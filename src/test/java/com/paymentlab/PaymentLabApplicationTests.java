@@ -1,0 +1,34 @@
+package com.paymentlab;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mysql.MySQLContainer;
+
+@SpringBootTest
+@Testcontainers
+class PaymentLabApplicationTests {
+
+    // 실제 운영 대상과 동일한 MySQL 9.7 컨테이너를 사용한다.
+    @Container
+    @ServiceConnection
+    static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7");
+
+    @Autowired
+    JdbcTemplate jdbcTemplate;
+
+    @Test
+    void 컨텍스트가_로드되고_V1_마이그레이션이_적용된다() {
+        // Flyway가 V1을 성공적으로 적용했는지 이력 테이블로 검증한다.
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM flyway_schema_history WHERE version = '1' AND success = 1",
+                Integer.class);
+        assertThat(count).isEqualTo(1);
+    }
+}

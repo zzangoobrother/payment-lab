@@ -1,0 +1,21 @@
+services:
+  mysql:
+    image: mysql:9.7
+    container_name: payment-lab-mysql
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_DATABASE: payment_lab
+      MYSQL_USER: paymentlab
+      MYSQL_PASSWORD: paymentlab
+      MYSQL_ROOT_PASSWORD: root
+      TZ: UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+volumes:
+  mysql-data:

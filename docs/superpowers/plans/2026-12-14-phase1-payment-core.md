@@ -154,6 +154,7 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 
 **Files:**
 - Create: `src/main/java/com/paymentlab/shared/money/{Money, MoneyConverter}.java`
+- Create: `src/main/resources/db/migration/V2__payment_core.sql` (스키마는 Task 3의 표. 엔티티가 생기는 순간 스모크 테스트의 `ddl-auto: validate`가 테이블을 요구하므로 엔티티와 같은 Task에서 만든다)
 - Create: `src/main/java/com/paymentlab/shared/Channel.java`
 - Create: `src/main/java/com/paymentlab/payment/domain/*.java` (파일 구조 참조)
 - Create: `src/main/java/com/paymentlab/order/OrderStub.java`
@@ -212,7 +213,7 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 
 - [ ] **Step 3: 구현** — `Money`와 `MoneyConverter`를 먼저 만들고, 엔티티는 JPA로 작성(`@Entity`, 테이블/컬럼 이름은 Task 3 스키마와 동일, `@Enumerated(STRING)`, `@Version long version`, 금액 필드는 `Money` 타입이며 컨버터가 자동 적용). JPA용 `protected` 기본 생성자, 상태 변경은 위 도메인 메서드로만. 사용하지 않는 setter는 만들지 않는다.
 
-- [ ] **Step 4: 통과 확인** — 같은 명령, 17 tests PASS
+- [ ] **Step 4: 통과 확인** — 같은 명령, 17 tests PASS. 이어서 `./gradlew test` 전체 PASS (스모크 테스트의 `ddl-auto: validate`가 엔티티와 V2 스키마의 일치를 검증한다)
 
 - [ ] **Step 5: 커밋** — `git commit -m "금액 값 타입 Money와 결제 도메인 모델: 상태 전이와 금액 불변식 I-01"`
 
@@ -221,7 +222,6 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 ### Task 3: 스키마, 리포지토리, 통합 테스트 기반
 
 **Files:**
-- Create: `src/main/resources/db/migration/V2__payment_core.sql`
 - Create: `src/main/java/com/paymentlab/order/OrderStubRepository.java`, `payment/infrastructure/*Repository.java`, `shared/idempotency/{IdempotencyRequest, IdempotencyRequestRepository}.java`
 - Create: `src/test/java/com/paymentlab/support/{IntegrationTest, MockGatewayClient, TestOrders}.java`
 - Test: `src/test/java/com/paymentlab/payment/infrastructure/SchemaConstraintTest.java`
@@ -237,7 +237,7 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
   - `IdempotencyRequestRepository`: `Optional<IdempotencyRequest> findByClientScopeAndOperationAndIdemKey(String, String, String)`
   - 테스트 지원: `abstract class IntegrationTest` (`@SpringBootTest`), `MockGatewayClient`(`stats() : Stats(long authorizeCalls, long approvedCount)`, `reset()`), `TestOrders.create(String orderRef, Channel channel, long amount) : OrderStub`(memberId 1, 테스트 편의를 위해 `long`을 받아 `Money.won`으로 감싼다)
 
-**스키마 (PDF p.5, 여기서 확정):**
+**스키마 (PDF p.5, 여기서 확정. `V2__payment_core.sql`은 Task 2에서 이 표대로 만든다):**
 
 | 테이블 | 컬럼 | 제약/인덱스 |
 |---|---|---|
@@ -265,9 +265,9 @@ class SchemaConstraintTest extends IntegrationTest {
 
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*SchemaConstraintTest'` → FAIL(테이블 없음 또는 컴파일 실패)
 
-- [ ] **Step 3: 구현** — `V2__payment_core.sql`, 리포지토리, 테스트 지원 클래스. 기존 스모크 테스트(`PaymentLabApplicationTests`)는 그대로 둔다.
+- [ ] **Step 3: 구현** — 리포지토리, 테스트 지원 클래스. (`V2__payment_core.sql`은 Task 2에서 이미 만들었다. 제약 누락이 발견되면 `V3`를 추가하지 말고 아직 공유되지 않은 V2를 고친다.) 기존 스모크 테스트(`PaymentLabApplicationTests`)는 그대로 둔다.
 
-- [ ] **Step 4: 통과 확인** — Run: `./gradlew test` → 전체 PASS (스모크 테스트의 `ddl-auto: validate`가 Task 2 엔티티와 V2 스키마의 일치를 함께 검증한다)
+- [ ] **Step 4: 통과 확인** — Run: `./gradlew test` → 전체 PASS (스모크 테스트가 Task 2 엔티티와 V2 스키마의 일치를 계속 검증한다)
 
 - [ ] **Step 5: 커밋** — `git commit -m "결제 코어 스키마(V2)와 리포지토리, 통합 테스트 기반"`
 

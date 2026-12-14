@@ -1,11 +1,12 @@
 package com.mockpg;
 
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-/** 승인 결과와 순번, 통계를 메모리에 보관한다. requestId 단위로 멱등하다. */
+/** 승인 결과와 통계를 메모리에 보관한다. requestId 단위로 멱등하다. */
 @Component
 public class AuthorizationStore {
 
@@ -24,7 +25,6 @@ public class AuthorizationStore {
 
     private final String providerId;
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
-    private final AtomicLong sequence = new AtomicLong();
     private final AtomicLong authorizeCalls = new AtomicLong();
 
     public AuthorizationStore(@Value("${mockpg.provider-id:A}") String providerId) {
@@ -41,12 +41,12 @@ public class AuthorizationStore {
         return entry.result();
     }
 
-    // computeIfAbsent 안에서만 호출되므로 requestId당 최대 1회 실행되어 순번이 중복 소모되지 않는다
+    // 재시작 후에도 기존 결제 원장의 외부 거래 ID를 재사용하지 않는다.
     private Result decide(String requestId, String authToken) {
         if ("mock-decline".equals(authToken)) {
             return new Result(requestId, "DECLINED", null, "CARD_DECLINED");
         }
-        String extTxId = "%s-%06d".formatted(providerId, sequence.incrementAndGet());
+        String extTxId = providerId + "-" + UUID.randomUUID();
         return new Result(requestId, "APPROVED", extTxId, null);
     }
 
@@ -60,7 +60,6 @@ public class AuthorizationStore {
 
     public void reset() {
         entries.clear();
-        sequence.set(0);
         authorizeCalls.set(0);
     }
 }

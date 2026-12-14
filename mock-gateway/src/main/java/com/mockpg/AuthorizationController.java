@@ -18,6 +18,10 @@ public class AuthorizationController {
     private static final Pattern DELAY_TOKEN = Pattern.compile("mock-delay-(\\d+)");
 
     public record AuthorizationRequest(String requestId, long amount, String authToken) {
+        @Override
+        public String toString() {
+            return "AuthorizationRequest[requestId=%s, amount=%d, authToken=****]".formatted(requestId, amount);
+        }
     }
 
     private final AuthorizationStore store;

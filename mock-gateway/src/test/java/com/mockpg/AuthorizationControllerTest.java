@@ -1,6 +1,7 @@
 package com.mockpg;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.matchesPattern;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -53,7 +54,7 @@ class AuthorizationControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.requestId").value("r-1"))
                 .andExpect(jsonPath("$.status").value("APPROVED"))
-                .andExpect(jsonPath("$.extTxId").value("A-000001"))
+                .andExpect(jsonPath("$.extTxId").value(matchesPattern("A-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")))
                 .andExpect(jsonPath("$.declineCode").doesNotExist());
     }
 
@@ -162,15 +163,28 @@ class AuthorizationControllerTest {
 
     @Test
     void resetClearsState() throws Exception {
-        authorize("r-8", 100, "tok");
+        String first = authorize("r-8", 100, "tok").getResponse().getContentAsString();
         mockMvc.perform(post("/admin/reset")).andExpect(status().isNoContent());
 
         mockMvc.perform(get("/admin/stats"))
                 .andExpect(jsonPath("$.authorizeCalls").value(0))
                 .andExpect(jsonPath("$.approvedCount").value(0));
 
-        mockMvc.perform(post("/v1/authorizations").contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"requestId\":\"r-8\",\"amount\":100,\"authToken\":\"tok\"}"))
-                .andExpect(jsonPath("$.extTxId").value("A-000001"));
+        MvcResult second = authorize("r-8", 100, "tok");
+        assertThat(second.getResponse().getStatus()).isEqualTo(200);
+        assertThat(second.getResponse().getContentAsString()).contains("APPROVED").isNotEqualTo(first);
+    }
+
+    @Test
+    void freshStoreIssuesDifferentTransactionId() {
+        var first = new AuthorizationStore("A").authorize("r-1", 100, "tok");
+        var second = new AuthorizationStore("A").authorize("r-2", 100, "tok");
+        assertThat(second.extTxId()).isNotNull().isNotEqualTo(first.extTxId());
+    }
+
+    @Test
+    void requestMasksAuthToken() {
+        var request = new AuthorizationController.AuthorizationRequest("r-1", 100, "secret-token");
+        assertThat(request.toString()).contains("****").doesNotContain("secret-token");
     }
 }

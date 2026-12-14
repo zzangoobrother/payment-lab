@@ -57,3 +57,11 @@
 - 주문 Stub 테이블 이름은 `orders`다 (`order`는 MySQL 예약어).
 - 금액은 값 타입 `Money`(내부 `long`, 원 단위, 0 이상)로 다룬다. PDF p.5·p.14의 "KRW 금액은 정수(BIGINT), 비율은 BigDecimal"을 따르되, 금액과 ID를 섞어 쓰는 실수를 컴파일 단계에서 막기 위해 `long`을 감쌌다. DB는 `BIGINT` 그대로이고 JPA `AttributeConverter`로 매핑한다. `BigDecimal`은 Phase 4 수수료처럼 비율을 곱하는 계산에만 쓰고, 결과는 정책에 정한 반올림으로 다시 `Money`가 된다. 음수가 필요한 값(대사 차이 등)은 Phase 4에서 별도 타입으로 정한다.
 - 주문에 결제가 FAILED로 끝났으면 새 결제를 허용하고, 그 외 상태의 결제가 있으면 409로 막는다.
+
+### Phase 1 리뷰 반영 (2026-12-14)
+
+- Mock 승인 ID는 `<providerId>-<UUID>`로 발급한다. 재시작 뒤에도 MySQL 원장과 충돌하지 않도록 한다. Mock의 요청별 결과는 프로세스 수명 동안만 유지하며 Phase 2 복구 테스트 전에 영속화한다.
+- 승인 응답은 HTTP 200, 요청 ID 일치, 상태별 필수 필드 검증을 모두 통과해야 확정한다. APPROVED에는 1~64자의 공백이 아닌 extTxId, DECLINED에는 공백이 아닌 declineCode가 필요하다.
+- 주문 참조, 멱등 키, 외부 요청·거래 ID, 원장 참조는 대소문자를 구분한다. 멱등 키 유니크 제약 위반만 TX1 롤백 후 별도로 재조회한다.
+- SENDING의 초기 lease는 10초로 정한다(프로젝트 선택값). 만료된 SENDING은 Phase 2에서 원 결제사 조회 대상이다. 만료만으로 재승인하지 않는다.
+- Payment와 Leg는 단일 JOIN 조회로 같은 시점의 상태를 반환한다. PAID 전이 전에 활성 시도, 소속, 승인 상태와 원장 금액을 검증한다.

@@ -235,7 +235,7 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 // 잘못된 전이를 거부하는 테스트는 예외와 함께 기존 상태가 유지되는지도 단언한다
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.shared.money.*' --tests 'com.paymentlab.payment.domain.*' --tests 'com.paymentlab.order.*'` → 컴파일 실패
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests 'com.paymentlab.shared.money.*' --tests 'com.paymentlab.payment.domain.*' --tests 'com.paymentlab.order.*'` → 컴파일 실패
 
 - [ ] **Step 3: 구현** — `Money`와 `MoneyConverter`를 먼저 만들고, 엔티티는 JPA로 작성(`@Entity`, 테이블/컬럼 이름은 Task 3 스키마와 동일, `@Enumerated(STRING)`, `@Version long version`, 금액 필드는 `Money` 타입이며 컨버터가 자동 적용). JPA용 `protected` 기본 생성자, 상태 변경은 위 도메인 메서드로만. 사용하지 않는 setter는 만들지 않는다.
 
@@ -293,7 +293,7 @@ class SchemaConstraintTest extends IntegrationTest {
 }
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*SchemaConstraintTest'` → FAIL(테이블 없음 또는 컴파일 실패)
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests '*SchemaConstraintTest'` → FAIL(테이블 없음 또는 컴파일 실패)
 
 - [ ] **Step 3: 구현** — 리포지토리, 테스트 지원 클래스. (`V2__payment_core.sql`은 Task 2에서 이미 만들었다. 제약 누락이 발견되면 `V3`를 추가하지 말고 아직 공유되지 않은 V2를 고친다.) 기존 스모크 테스트(`PaymentLabApplicationTests`)는 그대로 둔다.
 
@@ -335,7 +335,7 @@ class SchemaConstraintTest extends IntegrationTest {
 @Test void toStringMasksAuthToken()           // toString()에 "mock-token-1"이 없고 "****"가 있음
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.gateway.*'` → 컴파일 실패
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests 'com.paymentlab.gateway.*'` → 컴파일 실패
 
 - [ ] **Step 3: 구현** — `HttpPaymentGateway.authorize`는 HTTP 200이고 응답 requestId가 merchantRequestId와 정확히 일치할 때만 상태를 판정한다. APPROVED는 공백이 아닌 1~64자 extTxId, DECLINED는 공백이 아닌 declineCode가 필수다. 계약 위반·통신 오류·역직렬화 오류는 사유별 Unknown으로 반환한다. 예상하지 못한 내부 예외는 별도로 기록하고 전파해 TX1의 SENDING을 유지한다. 로그에는 요청 ID, 결과 분류, 예외 타입만 남긴다.
 
@@ -410,7 +410,7 @@ PDF p.8의 구조를 그대로 따른다. `PaymentService`는 트랜잭션이 �
     // TransactionSynchronizationManager.isActualTransactionActive() == false
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*PayloadHasherTest' --tests '*PaymentServiceIntegrationTest'` → 컴파일 실패
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests '*PayloadHasherTest' --tests '*PaymentServiceIntegrationTest'` → 컴파일 실패
 
 - [ ] **Step 3: 구현** — 위 순서와 규칙대로.
 
@@ -458,7 +458,7 @@ PDF p.8의 구조를 그대로 따른다. `PaymentService`는 트랜잭션이 �
 @Test void getUnknownPaymentReturns404()          // $.code="PAYMENT_NOT_FOUND"
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*PaymentApiTest'` → 컴파일 실패
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests '*PaymentApiTest'` → 컴파일 실패
 
 - [ ] **Step 3: 구현** — `LegRequest(PaymentMethod method, long amount)`는 `@Positive long`으로 검증한 뒤 `Money.won(amount)`로 바꾼다. 응답의 `amount`는 `Money`의 `@JsonValue` 덕분에 숫자로 나간다(`approvedPaymentReturns201`에서 `$.amount == 80000`, `$.legs[0].amount == 80000`을 함께 단언). 컨트롤러는 요청을 `PayCommand`로 바꾸고 `PayOutcome`을 위 규칙대로 `ResponseEntity`로 바꾸는 일만 한다. `PaymentErrorHandler`는 `@RestControllerAdvice`.
 
@@ -501,8 +501,8 @@ Phase 1 완료 조건(PDF p.19 "단일 결제 성공/거절, 중복 요청·주�
     // → DB payment 1행, mock stats authorizeCalls=1, approvedCount=1
 ```
 
-- [ ] **Step 2: 실행** — Run: `./gradlew test --tests '*PaymentConcurrencyAcceptanceTest'`
-Expected: 5 tests PASS. 앞 Task들이 순서대로 구현됐다면 처음부터 통과해야 한다. 실패하면 테스트를 고치지 말고 원인(락 순서, 격리 수준, 멱등 행 flush 시점)을 찾아 앱 코드를 고친다. 5번 연속 실행해서 매번 통과하는지도 확인한다: `for i in 1 2 3 4 5; do ./gradlew test --tests '*PaymentConcurrencyAcceptanceTest' --rerun-tasks -q || break; done`
+- [ ] **Step 2: 실행** — Run: `./gradlew :test --tests '*PaymentConcurrencyAcceptanceTest'`
+Expected: 5 tests PASS. 앞 Task들이 순서대로 구현됐다면 처음부터 통과해야 한다. 실패하면 테스트를 고치지 말고 원인(락 순서, 격리 수준, 멱등 행 flush 시점)을 찾아 앱 코드를 고친다. 5번 연속 실행해서 매번 통과하는지도 확인한다: `for i in 1 2 3 4 5; do ./gradlew :test --tests '*PaymentConcurrencyAcceptanceTest' --rerun-tasks -q || break; done`
 
 - [ ] **Step 3: 전체 빌드** — Run: `./gradlew clean build` → BUILD SUCCESSFUL
 

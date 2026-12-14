@@ -1,0 +1,454 @@
+# Phase 1 결제 코어 구현 계획
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 카드 단일 결제의 생성·조회 API를 만들고, 승인/거절/미확정 처리와 멱등 요청·주문 중복 차단(T01, T02)을 실제 MySQL과 별도 프로세스 Mock Gateway로 검증한다.
+
+**Architecture:** 하나의 Spring Boot 앱 안에서 `payment`(의도·Leg·Attempt·확정 원장), `order`(금액 원천 Stub), `gateway`(포트·HTTP 어댑터), `shared.idempotency`를 나눈다. 결제는 TX1(주문 잠금·멱등 확인·Attempt를 SENDING으로 기록) → 트랜잭션 밖 결제사 호출 → TX2(결과 반영) 순서로 처리한다(PDF p.8). Mock Gateway는 별도 Gradle 서브프로젝트이고 테스트에서는 Testcontainers 컨테이너로 띄운다.
+
+**Tech Stack:** Java 21, Spring Boot 4.2.0(webmvc, data-jpa, validation, flyway), MySQL 9.7, Flyway, Spring `RestClient`(JDK HttpClient), Testcontainers 2.0.5, JUnit 5, AssertJ
+
+**Spec:** `/Users/choeseongang/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` (p.3~8, p.10, p.18) + `docs/spec/decisions.md` (수치와 확정 결정). PDF 텍스트 추출은 숫자가 빠지므로 숫자는 `decisions.md`를 따른다.
+
+## Global Constraints
+
+- 코드 주석·문서·커밋 메시지는 한국어, 식별자는 영어. 모든 커밋 메시지 마지막 줄: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+- Spring Boot 4.x API를 쓴다. 3.x 블로그 예제와 이름이 다른 경우가 많으니(예: `spring-boot-starter-webmvc`, `spring-boot-starter-webmvc-test`, Testcontainers 2.x의 `org.testcontainers.mysql.MySQLContainer`) 의존성·애너테이션은 Context7 또는 Maven Central로 확인한다. Lombok 금지.
+- API 경로 접두사 `/v1`. 금액은 `long`(원 단위, DB `BIGINT`), 통화는 `KRW`만. 시각은 `Instant`, DB `DATETIME(6)` UTC.
+- 스키마는 Flyway만 바꾼다(`ddl-auto: validate`). 이미 있는 `V1__init.sql`은 건드리지 않고 `V2`부터 추가한다.
+- 외부 결제사 호출은 DB 트랜잭션 밖에서 한다. 호출 중 DB 락을 들고 있지 않는다 (PDF p.8).
+- 결제사 응답 중 본문에 명시된 `APPROVED`/`DECLINED`만 확정 결과다. timeout·연결 실패·모든 4xx/5xx·해석 불가 본문은 `UNKNOWN`이다. `UNKNOWN`을 `FAILED`로 바꾸지 않는다 (PDF p.6, p.7).
+- 결제사 timeout: connect 300ms, read 2s (PDF p.10).
+- `authToken`은 저장·로그·`toString`에 원문으로 남기지 않는다 (PDF p.6, p.17).
+- 응답 코드: 새 결제가 최종 상태(PAID/FAILED)면 201, 비최종(PROCESSING/UNKNOWN)이면 202, 같은 Idempotency-Key 재요청은 최종이면 200·비최종이면 202, 같은 키에 다른 내용은 409 (`decisions.md`).
+- Phase 1은 CARD 단일 Leg만 받는다. POINT·복합결제·취소·복구 작업자·라우팅·Circuit Breaker는 Phase 2~3 범위다. 인증/소유권 검사도 Phase 1 범위 밖이다.
+- 빌드 명령은 항상 프로젝트 루트(`/Users/choeseongang/IdeaProjects/payment-lab`)에서 `./gradlew`로 실행한다. Docker가 실행 중이어야 한다.
+
+## Review Focus
+
+1. **결제사가 5xx·4xx·연결 거부·이상한 본문을 돌려줄 때** → 결제는 `UNKNOWN`(202)이고 `FAILED`가 되면 안 된다. Task 4 `HttpPaymentGatewayTest`가 고정한다.
+2. **결제사가 승인한 뒤 응답이 read timeout을 넘길 때** → `UNKNOWN` 202, 원장 0건. Mock에는 승인 1건이 남는다(Phase 2 복구의 출발점). Task 5 `unknownWhenGatewayResponseTimesOut`가 고정한다.
+3. **금액 합계 불일치·0원·음수·POINT 수단** → 4xx를 돌려주고 결제 행 0건, 결제사 호출 0건. Task 5와 Task 6이 고정한다.
+4. **같은 주문을 다시 결제할 때** → 앞 결제가 FAILED면 새 결제를 허용하고, PAID나 UNKNOWN이면 409. Task 5가 고정한다.
+5. **결제사 호출이 트랜잭션 안에서 일어나는 회귀** → 호출 시점에 활성 트랜잭션이 없어야 한다. Task 5 `gatewayIsCalledOutsideTransaction`이 고정한다.
+
+---
+
+## 파일 구조
+
+```
+settings.gradle.kts                      # include("mock-gateway") 추가
+build.gradle.kts                         # 테스트가 mock-gateway bootJar에 의존
+docker-compose.yml                       # mock-gateway-a 서비스 추가
+mock-gateway/
+  build.gradle.kts, Dockerfile
+  src/main/java/com/mockpg/...           # Mock 결제사 (com.paymentlab 밖 패키지)
+src/main/resources/db/migration/V2__payment_core.sql
+src/main/java/com/paymentlab/
+  shared/Channel.java
+  shared/idempotency/{IdempotencyRequest, IdempotencyRequestRepository, PayloadHasher}.java
+  order/{OrderStub, OrderStubRepository}.java
+  payment/domain/{Payment, PaymentLeg, PaymentAttempt, PaymentEntry, LegSpec,
+                  PaymentStatus, LegStatus, AttemptStatus, PaymentMethod,
+                  PaymentException, PaymentErrorCode}.java
+  payment/infrastructure/{PaymentRepository, PaymentLegRepository,
+                          PaymentAttemptRepository, PaymentEntryRepository}.java
+  payment/application/{PayCommand, PreparedPayment, PaymentPreparation,
+                       PaymentCompletion, PaymentService, PayOutcome,
+                       PaymentQuery, PaymentView, LegView}.java
+  payment/api/{PaymentController, PaymentRequest, LegRequest, PaymentErrorHandler}.java
+  gateway/port/{PaymentGateway, AuthorizationRequest, GatewayResult}.java
+  gateway/adapter/{HttpPaymentGateway, GatewayProperties, GatewayConfig}.java
+src/test/java/com/paymentlab/
+  support/{IntegrationTest, MockGatewayClient, TestOrders}.java
+  ...각 Task의 테스트
+```
+
+---
+
+### Task 1: Mock Gateway 서브프로젝트
+
+PDF p.6의 Mock Gateway 계약 중 Phase 1에 필요한 승인(`authorize`)만 만든다. 조회·취소·장애 주입은 Phase 2에서 추가한다.
+
+**Files:**
+- Modify: `settings.gradle.kts`, `build.gradle.kts`, `docker-compose.yml`
+- Create: `mock-gateway/build.gradle.kts`, `mock-gateway/Dockerfile`, `mock-gateway/src/main/resources/application.yml`
+- Create: `mock-gateway/src/main/java/com/mockpg/{MockGatewayApplication, AuthorizationController, AuthorizationStore, AdminController}.java`
+- Test: `mock-gateway/src/test/java/com/mockpg/AuthorizationControllerTest.java`
+
+**Interfaces:**
+- Produces (HTTP, 앱의 Task 4와 테스트 지원 코드가 사용):
+  - `POST /v1/authorizations` 요청 `{"requestId":String,"amount":long,"authToken":String}` → 200 `{"requestId","status":"APPROVED"|"DECLINED","extTxId":String|null,"declineCode":String|null}`
+  - `GET /admin/stats` → 200 `{"authorizeCalls":long,"approvedCount":long}`
+  - `POST /admin/reset` → 204
+  - 컨테이너 내부 포트 `8090`, 환경변수 `MOCKPG_PROVIDER_ID`(기본 `A`)
+  - Gradle: `:mock-gateway:bootJar`가 `mock-gateway/build/libs/mock-gateway.jar`를 만든다
+
+**동작 규칙 (명세 대체 값, 여기서 확정):**
+- `authToken == "mock-decline"` → `DECLINED`, `declineCode = "CARD_DECLINED"`
+- `authToken`이 `mock-delay-<ms>` 형식 → 먼저 `APPROVED` 결과를 저장한 뒤 `<ms>`만큼 멈췄다가 응답한다 (승인 후 응답 지연·유실 재현)
+- 그 밖의 토큰 → `APPROVED`, `extTxId = "<providerId>-" + 6자리 0채움 순번` (예: `A-000001`)
+- 같은 `requestId`·같은 `amount` 재요청 → 저장된 결과를 그대로 반환하고 새 승인을 만들지 않는다(멱등). 동시 요청에도 승인은 1건이다(`ConcurrentHashMap.computeIfAbsent`).
+- 같은 `requestId`에 다른 `amount` → 409 `{"code":"REQUEST_ID_CONFLICT"}`
+- `amount <= 0` 또는 `requestId` 공백 → 400
+- `authorizeCalls`는 받은 요청 수(재요청 포함), `approvedCount`는 승인된 서로 다른 `requestId` 수
+
+- [ ] **Step 1: 서브프로젝트 빌드 구성**
+
+`settings.gradle.kts`에 `include("mock-gateway")`. `mock-gateway/build.gradle.kts`: 플러그인 `java`, `org.springframework.boot` `4.2.0`, Java 21 toolchain, 의존성 `spring-boot-starter-webmvc`, 테스트 `spring-boot-starter-test`, `spring-boot-starter-webmvc-test`, `junit-platform-launcher`(testRuntimeOnly). BOM은 루트와 같은 `platform(SpringBootPlugin.BOM_COORDINATES)` 방식. `tasks.bootJar { archiveFileName = "mock-gateway.jar" }`. `application.yml`: `server.port: 8090`, `mockpg.provider-id: ${MOCKPG_PROVIDER_ID:A}`.
+
+- [ ] **Step 2: 실패하는 테스트 작성** (`@WebMvcTest` 또는 `@SpringBootTest`+MockMvc)
+
+```java
+@Test void approvesAndIssuesExtTxId()            // status=APPROVED, extTxId="A-000001", declineCode=null
+@Test void declinesMockDeclineToken()           // status=DECLINED, declineCode="CARD_DECLINED", extTxId=null
+@Test void sameRequestIdReturnsSameResult()      // 두 번 호출 → 같은 extTxId, stats: authorizeCalls=2, approvedCount=1
+@Test void sameRequestIdDifferentAmountIs409()   // 409, code="REQUEST_ID_CONFLICT"
+@Test void rejectsNonPositiveAmount()            // amount=0 → 400
+@Test void concurrentSameRequestIdApprovesOnce() // 20스레드 동시 → extTxId 1종류, approvedCount=1
+@Test void delayTokenStoresApprovalBeforeResponding() // mock-delay-300 → 응답 300ms 이상 소요, APPROVED
+@Test void resetClearsState()                    // reset 후 stats 0, 같은 requestId 재승인 시 extTxId="A-000001"
+```
+
+- [ ] **Step 3: 테스트가 실패하는지 확인**
+
+Run: `./gradlew :mock-gateway:test`
+Expected: 컴파일 실패 또는 FAIL
+
+- [ ] **Step 4: 구현** — 위 동작 규칙대로 `AuthorizationStore`(상태 보관·순번), `AuthorizationController`, `AdminController`, `MockGatewayApplication`.
+
+- [ ] **Step 5: 테스트 통과 확인**
+
+Run: `./gradlew :mock-gateway:test`
+Expected: 8 tests PASS
+
+- [ ] **Step 6: 컨테이너 이미지와 compose 서비스**
+
+`mock-gateway/Dockerfile`:
+```dockerfile
+FROM eclipse-temurin:21-jre
+COPY build/libs/mock-gateway.jar /app.jar
+EXPOSE 8090
+ENTRYPOINT ["java", "-jar", "/app.jar"]
+```
+`docker-compose.yml`에 서비스 `mock-gateway-a` 추가: `build: ./mock-gateway`, 포트 `8091:8090`, `MOCKPG_PROVIDER_ID: A`. 루트 `build.gradle.kts`에 `tasks.test { dependsOn(":mock-gateway:bootJar"); systemProperty("mockpg.dir", project(":mock-gateway").projectDir.absolutePath) }`.
+
+Run: `./gradlew :mock-gateway:bootJar && docker compose config -q && docker compose build mock-gateway-a`
+Expected: 오류 없이 이미지 빌드 성공
+
+- [ ] **Step 7: 전체 빌드 확인 후 커밋**
+
+Run: `./gradlew build` → BUILD SUCCESSFUL
+```bash
+git add settings.gradle.kts build.gradle.kts docker-compose.yml mock-gateway
+git commit -m "Mock Gateway 서브프로젝트: 멱등 승인 API와 관리용 통계 API"
+```
+
+---
+
+### Task 2: 결제 도메인 모델
+
+DB 없이 단위 테스트로 상태 전이와 금액 불변식 I-01을 고정한다. 엔티티에는 JPA 애너테이션을 달지만 이 Task의 테스트는 DB를 쓰지 않는다. 컬럼 매핑 검증은 Task 3에서 한다.
+
+**Files:**
+- Create: `src/main/java/com/paymentlab/shared/Channel.java`
+- Create: `src/main/java/com/paymentlab/payment/domain/*.java` (파일 구조 참조)
+- Create: `src/main/java/com/paymentlab/order/OrderStub.java`
+- Test: `src/test/java/com/paymentlab/payment/domain/{PaymentTest, PaymentAttemptTest}.java`, `src/test/java/com/paymentlab/order/OrderStubTest.java`
+
+**Interfaces:**
+- Produces:
+  - `enum Channel { ONLINE, POS }`
+  - `enum PaymentMethod { CARD, POINT }`
+  - `enum PaymentStatus { PROCESSING, UNKNOWN, PAID, FAILED; boolean isFinal() }` — `PAID`, `FAILED`만 최종
+  - `enum LegStatus { PROCESSING, UNKNOWN, APPROVED, FAILED }`
+  - `enum AttemptStatus { SENDING, UNKNOWN, SUCCEEDED, REJECTED }`
+  - `record LegSpec(PaymentMethod method, long amount)`
+  - `enum PaymentErrorCode { IDEMPOTENCY_KEY_REQUIRED, INVALID_REQUEST, UNSUPPORTED_PAYMENT_METHOD, ORDER_NOT_FOUND, AMOUNT_MISMATCH, IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT, PAYMENT_NOT_FOUND }`
+  - `class PaymentException extends RuntimeException { PaymentException(PaymentErrorCode code, String message); PaymentErrorCode code() }`
+  - `Payment.start(String orderRef, Channel channel, long memberId, long amount, List<LegSpec> legs, Instant now) : Payment` — I-01 검사 후 `PROCESSING`, `currency="KRW"`. 메서드: `markPaid(Instant)`, `markFailed(Instant)`, `markUnknown(Instant)`, getter `id()`, `status()`, `amount()`, `updatedAt()` 등
+  - `PaymentLeg.start(long paymentId, PaymentMethod method, long amount) : PaymentLeg` — `PROCESSING`. 메서드: `assignActiveAttempt(long attemptId)`, `approve()`, `fail()`, `markUnknown()`
+  - `PaymentAttempt.authorizeSending(long legId, String provider, String merchantRequestId, long amount, Instant now) : PaymentAttempt` — `operation="AUTHORIZE"`, `attemptNo=1`, `SENDING`. 메서드: `markSucceeded(String extTxId)`, `markRejected()`, `markUnknown(Instant nextCheckAt)`
+  - `PaymentEntry.authorized(long legId, long attemptId, long amount, String sourceRef, Instant now) : PaymentEntry` — `action="AUTHORIZE"`
+  - `OrderStub`: getter `id()`, `orderRef()`, `channel()`, `memberId()`, `amount()`, `activePaymentId()`(nullable `Long`), `assignActivePayment(long paymentId)`, 생성 팩토리 `OrderStub.of(String orderRef, Channel channel, long memberId, long amount, Instant now)`
+
+**전이 규칙 (PDF p.7):**
+- Attempt: `SENDING → SUCCEEDED | REJECTED | UNKNOWN`, `UNKNOWN → SUCCEEDED | REJECTED`. 그 밖의 전이(예: `UNKNOWN → SENDING`, `SUCCEEDED → REJECTED`)는 `IllegalStateException`.
+- Payment: `PROCESSING → PAID | FAILED | UNKNOWN`, `UNKNOWN → PAID | FAILED`. 그 밖은 `IllegalStateException`. `updatedAt` 갱신.
+- `Payment.start` 검사(I-01): legs가 비어 있지 않음, 각 Leg 금액 > 0, Leg 금액 합계 == `amount`, `amount > 0`. 위반 시 `PaymentException(AMOUNT_MISMATCH)`.
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+
+```java
+// PaymentTest
+@Test void startsProcessingWhenLegSumEqualsAmount()      // amount=80000, legs=[CARD 80000] → PROCESSING, currency "KRW"
+@Test void rejectsLegSumMismatch()                       // amount=80000, legs=[CARD 70000] → PaymentException code AMOUNT_MISMATCH
+@Test void rejectsNonPositiveLegAmount()                 // legs=[CARD 0] → AMOUNT_MISMATCH
+@Test void unknownCanBecomePaid()                        // markUnknown → markPaid → PAID
+@Test void paidCannotBecomeFailed()                      // markPaid → markFailed → IllegalStateException
+@Test void finalStatusesArePaidAndFailedOnly()           // isFinal: PAID,FAILED true / PROCESSING,UNKNOWN false
+// PaymentAttemptTest
+@Test void sendingToUnknownToSucceeded()                 // ext_tx_id 기록 확인
+@Test void unknownCannotGoBackToSending()                // PDF p.7 "SENDING을 CREATED로 되돌리지 않는다"의 Phase 1 대응
+@Test void succeededCannotBeRejected()
+// OrderStubTest
+@Test void assignsActivePayment()
+```
+
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.payment.domain.*' --tests 'com.paymentlab.order.*'` → 컴파일 실패
+
+- [ ] **Step 3: 구현** — JPA 엔티티로 작성(`@Entity`, 테이블/컬럼 이름은 Task 3 스키마와 동일, `@Enumerated(STRING)`, `@Version long version`). JPA용 `protected` 기본 생성자, 상태 변경은 위 도메인 메서드로만. 사용하지 않는 setter는 만들지 않는다.
+
+- [ ] **Step 4: 통과 확인** — 같은 명령, 10 tests PASS
+
+- [ ] **Step 5: 커밋** — `git commit -m "결제 도메인 모델: 상태 전이와 금액 불변식 I-01"`
+
+---
+
+### Task 3: 스키마, 리포지토리, 통합 테스트 기반
+
+**Files:**
+- Create: `src/main/resources/db/migration/V2__payment_core.sql`
+- Create: `src/main/java/com/paymentlab/order/OrderStubRepository.java`, `payment/infrastructure/*Repository.java`, `shared/idempotency/{IdempotencyRequest, IdempotencyRequestRepository}.java`
+- Create: `src/test/java/com/paymentlab/support/{IntegrationTest, MockGatewayClient, TestOrders}.java`
+- Test: `src/test/java/com/paymentlab/payment/infrastructure/SchemaConstraintTest.java`
+
+**Interfaces:**
+- Produces:
+  - `OrderStubRepository extends JpaRepository<OrderStub, Long>`: `@Lock(PESSIMISTIC_WRITE) Optional<OrderStub> findForUpdate(Channel channel, String orderRef)` (JPQL)
+  - `PaymentRepository`: `@Lock(PESSIMISTIC_WRITE) Optional<Payment> findForUpdateById(long id)`
+  - `PaymentLegRepository`: `List<PaymentLeg> findByPaymentIdOrderByIdAsc(long paymentId)`, `@Lock(PESSIMISTIC_WRITE) Optional<PaymentLeg> findForUpdateById(long id)`
+  - `PaymentAttemptRepository`: `@Lock(PESSIMISTIC_WRITE) Optional<PaymentAttempt> findForUpdateById(long id)`
+  - `PaymentEntryRepository`: `long countByLegId(long legId)`
+  - `IdempotencyRequest.of(String clientScope, String operation, String idemKey, String payloadHash, long paymentId, Instant now)`, getter `payloadHash()`, `paymentId()`
+  - `IdempotencyRequestRepository`: `Optional<IdempotencyRequest> findByClientScopeAndOperationAndIdemKey(String, String, String)`
+  - 테스트 지원: `abstract class IntegrationTest` (`@SpringBootTest`), `MockGatewayClient`(`stats() : Stats(long authorizeCalls, long approvedCount)`, `reset()`), `TestOrders.create(String orderRef, Channel channel, long amount) : OrderStub`(memberId 1)
+
+**스키마 (PDF p.5, 여기서 확정):**
+
+| 테이블 | 컬럼 | 제약/인덱스 |
+|---|---|---|
+| `orders` | id PK AI, order_ref VARCHAR(64), channel VARCHAR(16), member_id BIGINT, amount BIGINT, active_payment_id BIGINT NULL, created_at DATETIME(6) | U(channel, order_ref) |
+| `payment` | id, order_ref, channel, member_id, amount BIGINT, currency CHAR(3), status VARCHAR(16), version BIGINT, created_at, updated_at DATETIME(6) | idx(channel, order_ref), idx(status, updated_at) |
+| `payment_leg` | id, payment_id FK, method VARCHAR(16), amount, status, active_attempt_id BIGINT NULL, version | U(payment_id, method) |
+| `payment_attempt` | id, leg_id FK, operation VARCHAR(16), attempt_no INT, provider VARCHAR(16), merchant_request_id VARCHAR(64), ext_tx_id VARCHAR(64) NULL, amount, status, lease_until DATETIME(6) NULL, next_check_at DATETIME(6) NULL, version, created_at, updated_at | U(leg_id, operation, attempt_no), U(provider, merchant_request_id), idx(status, next_check_at) |
+| `payment_entry` | id, leg_id FK, attempt_id BIGINT NULL, action VARCHAR(16), amount, source_ref VARCHAR(128), created_at | U(source_ref), idx(leg_id, created_at) |
+| `idempotency_request` | id, client_scope VARCHAR(32), operation VARCHAR(32), idem_key VARCHAR(100), payload_hash CHAR(64), payment_id BIGINT, created_at | U(client_scope, operation, idem_key) |
+
+금액 컬럼에는 `CHECK (amount > 0)`을 건다. `recovery_task`는 Phase 2에서 만든다.
+
+**IntegrationTest 규칙:** MySQL(`mysql:9.7`, `@ServiceConnection`)과 Mock Gateway 컨테이너를 static 싱글턴으로 한 번만 띄워 모든 통합 테스트가 공유한다. Mock Gateway 이미지는 `ImageFromDockerfile`로 시스템 속성 `mockpg.dir`의 `Dockerfile`과 `build/libs/mock-gateway.jar`에서 만들고, `@DynamicPropertySource`로 `payment.gateway.providers.A.base-url`을 주입한다. `@BeforeEach`에서 6개 테이블을 비우고(외래키 순서 또는 `SET FOREIGN_KEY_CHECKS=0`) `MockGatewayClient.reset()`을 호출한다.
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+
+```java
+class SchemaConstraintTest extends IntegrationTest {
+  @Test void duplicateSourceRefIsRejected()          // 같은 source_ref Entry 2건 저장 → DataIntegrityViolationException (I-05의 최종 방어)
+  @Test void duplicateIdempotencyKeyIsRejected()     // 같은 (scope, operation, key) 2건 → DataIntegrityViolationException
+  @Test void duplicateOrderRefPerChannelIsRejected() // 같은 (channel, order_ref) 주문 2건 → 예외
+  @Test void findForUpdateLocksOrderRow()            // 트랜잭션 A가 findForUpdate로 잠근 동안 B의 findForUpdate가 A 커밋 전까지 반환하지 않음 (CountDownLatch와 타임스탬프로 검증)
+}
+```
+
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*SchemaConstraintTest'` → FAIL(테이블 없음 또는 컴파일 실패)
+
+- [ ] **Step 3: 구현** — `V2__payment_core.sql`, 리포지토리, 테스트 지원 클래스. 기존 스모크 테스트(`PaymentLabApplicationTests`)는 그대로 둔다.
+
+- [ ] **Step 4: 통과 확인** — Run: `./gradlew test` → 전체 PASS (스모크 테스트의 `ddl-auto: validate`가 Task 2 엔티티와 V2 스키마의 일치를 함께 검증한다)
+
+- [ ] **Step 5: 커밋** — `git commit -m "결제 코어 스키마(V2)와 리포지토리, 통합 테스트 기반"`
+
+---
+
+### Task 4: 결제사 포트와 HTTP 어댑터
+
+**Files:**
+- Create: `src/main/java/com/paymentlab/gateway/port/{PaymentGateway, AuthorizationRequest, GatewayResult}.java`
+- Create: `src/main/java/com/paymentlab/gateway/adapter/{HttpPaymentGateway, GatewayProperties, GatewayConfig}.java`
+- Modify: `src/main/resources/application.yml` (`payment.gateway` 설정, local 프로필 `base-url: http://localhost:8091`)
+- Test: `src/test/java/com/paymentlab/gateway/adapter/HttpPaymentGatewayTest.java`, `src/test/java/com/paymentlab/gateway/port/AuthorizationRequestTest.java`
+
+**Interfaces:**
+- Consumes: Task 1의 `POST /v1/authorizations` 계약
+- Produces:
+  - `interface PaymentGateway { GatewayResult authorize(AuthorizationRequest request); }` — 예외를 던지지 않고 항상 결과를 반환한다
+  - `record AuthorizationRequest(String provider, String merchantRequestId, long amount, String authToken)` — `toString()`은 `authToken`을 `****`로 가린다
+  - `sealed interface GatewayResult` + `record Approved(String extTxId)`, `record Declined(String declineCode)`, `record Unknown(String reason)`
+  - `@ConfigurationProperties("payment.gateway") record GatewayProperties(String defaultProvider, Map<String, Provider> providers)`, `record Provider(URI baseUrl, Duration connectTimeout, Duration readTimeout)` — 기본값 `defaultProvider=A`, connect `300ms`, read `2s`
+  - `HttpPaymentGateway(Map<String, RestClient> clientsByProvider)` — `GatewayConfig`가 Provider별로 JDK `HttpClient`(connect timeout) + `JdkClientHttpRequestFactory`(read timeout)로 `RestClient`를 만든다
+
+- [ ] **Step 1: 실패하는 테스트 작성** (`MockRestServiceServer.bindTo(RestClient.Builder)`로 응답을 흉내낸다)
+
+```java
+@Test void approvedBodyBecomesApproved()      // 200 {"status":"APPROVED","extTxId":"A-000001"} → Approved("A-000001")
+@Test void declinedBodyBecomesDeclined()      // 200 {"status":"DECLINED","declineCode":"CARD_DECLINED"} → Declined("CARD_DECLINED")
+@Test void serverErrorIsUnknown()             // 500 → Unknown
+@Test void clientErrorIsUnknown()             // 400, 409 → Unknown (4xx만으로 실패 확정 금지)
+@Test void unparseableBodyIsUnknown()         // 200 "not-json" 및 200 {"status":"WEIRD"} → Unknown
+@Test void connectionRefusedIsUnknown()       // 실제 RestClient로 닫힌 포트(예: 빈 ServerSocket을 열었다 닫은 포트) 호출 → Unknown
+@Test void sendsRequestIdAmountAndToken()     // 요청 본문 JSON에 requestId, amount, authToken이 들어감
+// AuthorizationRequestTest
+@Test void toStringMasksAuthToken()           // toString()에 "mock-token-1"이 없고 "****"가 있음
+```
+
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.gateway.*'` → 컴파일 실패
+
+- [ ] **Step 3: 구현** — `HttpPaymentGateway.authorize`는 `RestClientException`과 `RuntimeException` 전부를 잡아 `Unknown(원인 클래스명)`으로 바꾼다. 로그에는 `merchantRequestId`와 결과만 남긴다.
+
+- [ ] **Step 4: 통과 확인** — 같은 명령, 8 tests PASS
+
+- [ ] **Step 5: 커밋** — `git commit -m "결제사 포트와 HTTP 어댑터: 명시적 응답 외에는 UNKNOWN으로 분류"`
+
+---
+
+### Task 5: 결제 애플리케이션 서비스
+
+PDF p.8의 구조를 그대로 따른다. `PaymentService`는 트랜잭션이 없고, `PaymentPreparation`(TX1)과 `PaymentCompletion`(TX2)은 별도 빈이다(자기 호출로 트랜잭션이 합쳐지는 것을 막기 위해).
+
+**Files:**
+- Create: `src/main/java/com/paymentlab/shared/idempotency/PayloadHasher.java`
+- Create: `src/main/java/com/paymentlab/payment/application/*.java` (파일 구조 참조)
+- Test: `src/test/java/com/paymentlab/shared/idempotency/PayloadHasherTest.java`, `src/test/java/com/paymentlab/payment/application/PaymentServiceIntegrationTest.java`
+
+**Interfaces:**
+- Consumes: Task 2 도메인 메서드, Task 3 리포지토리·`IntegrationTest`·`TestOrders`·`MockGatewayClient`, Task 4 `PaymentGateway`·`GatewayProperties.defaultProvider()`
+- Produces:
+  - `record PayCommand(String idempotencyKey, String orderRef, Channel channel, List<LegSpec> legs, String authToken)` — `toString()`에서 `authToken` 가림
+  - `PayloadHasher.hash(String orderRef, Channel channel, List<LegSpec> legs) : String` — SHA-256 소문자 hex. 정규화 문자열은 `orderRef + "|" + channel + "|" + legs를 method 이름순 정렬해 "METHOD:amount"를 ","로 이은 것` (예: `O-1001|ONLINE|CARD:80000`). `authToken`은 넣지 않는다
+  - `record PreparedPayment(long paymentId, boolean ownedByCaller, Long attemptId, AuthorizationRequest request)` — `ownedByCaller=false`면 `attemptId`, `request`는 null
+  - `PaymentPreparation.prepareAndClaim(PayCommand) : PreparedPayment` — `@Transactional(isolation = READ_COMMITTED)`
+  - `PaymentPreparation.findExisting(PayCommand) : PreparedPayment` — `@Transactional(readOnly = true, isolation = READ_COMMITTED)`, 멱등 키 충돌 후 새 트랜잭션에서 조회용
+  - `PaymentCompletion.applyResult(long attemptId, GatewayResult result) : void` — `@Transactional(isolation = READ_COMMITTED)`
+  - `PaymentService.pay(PayCommand) : PayOutcome`, `record PayOutcome(PaymentView view, boolean created)`
+  - `PaymentQuery.view(long paymentId) : PaymentView` — 없으면 `PaymentException(PAYMENT_NOT_FOUND)`
+  - `record PaymentView(long paymentId, PaymentStatus status, long amount, List<LegView> legs, Instant updatedAt)`, `record LegView(PaymentMethod method, long amount, LegStatus status)`
+
+**`prepareAndClaim` 순서 (이 순서가 동시성 보장의 근거다):**
+1. `OrderStubRepository.findForUpdate(channel, orderRef)`로 주문 행을 잠근다. 없으면 `ORDER_NOT_FOUND`.
+2. 멱등 행을 `(clientScope = channel.name(), operation = "CREATE_PAYMENT", idemKey)`로 찾는다. 있으면 해시가 같을 때 `PreparedPayment(paymentId, false, null, null)`을 반환하고, 다르면 `IDEMPOTENCY_KEY_REUSED`.
+3. Phase 1 수단 검사: Leg가 정확히 1개이고 CARD가 아니면 `UNSUPPORTED_PAYMENT_METHOD`. Leg 합계 ≠ `order.amount()`이면 `AMOUNT_MISMATCH`.
+4. `order.activePaymentId()`가 있고 그 결제 상태가 `FAILED`가 아니면 `ORDER_ALREADY_HAS_ACTIVE_PAYMENT`.
+5. `Payment.start` → `PaymentLeg.start` → `PaymentAttempt.authorizeSending(provider = defaultProvider, merchantRequestId = UUID 문자열)` 저장 → `leg.assignActiveAttempt` → `order.assignActivePayment` → `IdempotencyRequest` 저장 후 `flush`. 커밋 시점에 Attempt는 이미 `SENDING`이다(PDF p.9 "TX 커밋 후 호출 전 종료 → SENDING").
+
+**`PaymentService.pay` 흐름:** `prepareAndClaim` 호출 → `DataIntegrityViolationException`(같은 키를 다른 주문에서 동시에 쓴 경우)이면 `findExisting`으로 다시 조회 → `ownedByCaller=false`면 `PayOutcome(query.view(id), false)` → 아니면 `gateway.authorize(request)` → `completion.applyResult(attemptId, result)` → `PayOutcome(query.view(id), true)`.
+
+**`applyResult` 규칙:** Payment → Leg → Attempt 순서로 `findForUpdateById` 잠금(PDF p.8 락 순서). Attempt가 `SENDING`이 아니면 아무것도 하지 않는다(중복 반영 방지). `Approved` → Attempt `SUCCEEDED`, Entry 1건(`sourceRef = provider + ":" + extTxId`), Leg `APPROVED`, Payment `PAID`. `Declined` → `REJECTED`, `FAILED`, `FAILED`. `Unknown` → Attempt `UNKNOWN`(`nextCheckAt = now + 5s`, PDF p.9 첫 조회 간격), Leg `UNKNOWN`, Payment `UNKNOWN`.
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+
+```java
+// PayloadHasherTest
+@Test void hashIsStableAndIgnoresLegOrder()       // 같은 입력 → 같은 64자 hex
+@Test void hashDiffersWhenAmountDiffers()
+
+// PaymentServiceIntegrationTest extends IntegrationTest  (주문은 TestOrders.create("O-1001", ONLINE, 80000))
+@Test void approvedCardPaymentBecomesPaid()
+    // created=true, PAID, Leg APPROVED, entry 1건, source_ref가 "A:A-"로 시작, mock stats authorizeCalls=1
+@Test void declinedCardPaymentBecomesFailed()     // authToken "mock-decline" → FAILED, entry 0건
+@Test void unknownWhenGatewayResponseTimesOut()
+    // authToken "mock-delay-3000"(read 2s 초과) → UNKNOWN, Attempt UNKNOWN·next_check_at not null, entry 0건,
+    // mock stats approvedCount=1 (결제사는 승인했지만 우리는 미확정으로 남긴다)
+@Test void sameKeySamePayloadReturnsExistingPayment() // 두 번째 pay → created=false, 같은 paymentId, authorizeCalls=1
+@Test void sameKeyDifferentPayloadIsRejected()    // 금액만 다른 두 번째 → IDEMPOTENCY_KEY_REUSED
+@Test void amountMismatchCreatesNothing()         // legs CARD 70000 → AMOUNT_MISMATCH, payment 0행, authorizeCalls=0
+@Test void pointLegIsNotSupportedYet()            // legs POINT 80000 → UNSUPPORTED_PAYMENT_METHOD, authorizeCalls=0
+@Test void unknownOrderIsRejected()               // ORDER_NOT_FOUND
+@Test void newPaymentAllowedAfterFailedPayment()  // 1차 mock-decline(FAILED) → 다른 키로 2차 → PAID
+@Test void newPaymentRejectedAfterPaid()          // 1차 PAID → 다른 키로 2차 → ORDER_ALREADY_HAS_ACTIVE_PAYMENT
+@Test void newPaymentRejectedWhileUnknown()       // 1차 UNKNOWN → 다른 키로 2차 → ORDER_ALREADY_HAS_ACTIVE_PAYMENT (I-05: UNKNOWN은 신규 승인 근거가 아님)
+@Test void gatewayIsCalledOutsideTransaction()
+    // @MockitoSpyBean PaymentGateway에서 authorize 호출 시점의
+    // TransactionSynchronizationManager.isActualTransactionActive() == false
+```
+
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*PayloadHasherTest' --tests '*PaymentServiceIntegrationTest'` → 컴파일 실패
+
+- [ ] **Step 3: 구현** — 위 순서와 규칙대로.
+
+- [ ] **Step 4: 통과 확인** — 같은 명령, 14 tests PASS. 이어서 `./gradlew test` 전체 PASS.
+
+- [ ] **Step 5: 커밋** — `git commit -m "결제 애플리케이션 서비스: TX1 준비, 트랜잭션 밖 승인 호출, TX2 결과 반영"`
+
+---
+
+### Task 6: 결제 API
+
+**Files:**
+- Modify: `build.gradle.kts` (testImplementation `spring-boot-starter-webmvc-test`)
+- Create: `src/main/java/com/paymentlab/payment/api/{PaymentController, PaymentRequest, LegRequest, PaymentErrorHandler}.java`
+- Test: `src/test/java/com/paymentlab/payment/api/PaymentApiTest.java`
+
+**Interfaces:**
+- Consumes: Task 5 `PaymentService.pay`, `PaymentQuery.view`, `PayOutcome`, `PaymentView`
+- Produces (HTTP):
+  - `POST /v1/payments` 헤더 `Idempotency-Key`(필수, 1~100자), 본문 `{"orderRef","channel","legs":[{"method","amount"}],"authToken"}` → 본문 `PaymentView` JSON (`paymentId`, `status`, `amount`, `legs[].method/amount/status`, `updatedAt`)
+  - `GET /v1/payments/{id}` → 200 `PaymentView`, 없으면 404
+  - 오류는 `ProblemDetail`(RFC 9457) + 확장 속성 `code`(= `PaymentErrorCode` 이름)
+
+**응답 코드 매핑:**
+- 성공: `created && status.isFinal()` → 201, `!status.isFinal()` → 202, `!created && status.isFinal()` → 200
+- 오류: `IDEMPOTENCY_KEY_REQUIRED`·`INVALID_REQUEST`·`UNSUPPORTED_PAYMENT_METHOD` → 400, `ORDER_NOT_FOUND`·`PAYMENT_NOT_FOUND` → 404, `AMOUNT_MISMATCH` → 422, `IDEMPOTENCY_KEY_REUSED`·`ORDER_ALREADY_HAS_ACTIVE_PAYMENT` → 409
+- Bean Validation 실패(`@NotBlank orderRef`, `@NotNull channel`, `@NotEmpty @Valid legs`, `@NotBlank authToken`, `@NotNull method`, `@Positive amount`)와 잘못된 enum 값은 `INVALID_REQUEST` 400
+
+- [ ] **Step 1: 실패하는 테스트 작성** (`@SpringBootTest` + `@AutoConfigureMockMvc`, `IntegrationTest` 상속)
+
+```java
+@Test void approvedPaymentReturns201()            // status 201, $.status="PAID", $.legs[0].status="APPROVED"
+@Test void declinedPaymentReturns201WithFailed()  // mock-decline → 201, $.status="FAILED"
+@Test void unknownPaymentReturns202()             // mock-delay-3000 → 202, $.status="UNKNOWN"
+@Test void replayOfFinalPaymentReturns200()       // 같은 키·같은 본문 2회 → 두 번째 200, 같은 paymentId
+@Test void replayOfUnknownPaymentReturns202()     // UNKNOWN 결제 재요청 → 202
+@Test void reusedKeyWithDifferentBodyReturns409() // $.code="IDEMPOTENCY_KEY_REUSED"
+@Test void missingIdempotencyKeyReturns400()      // $.code="IDEMPOTENCY_KEY_REQUIRED"
+@Test void tooLongIdempotencyKeyReturns400()      // 101자 → $.code="INVALID_REQUEST"
+@Test void invalidBodyReturns400()                // amount=-1, channel="WEB", legs=[] 각각 → $.code="INVALID_REQUEST"
+@Test void amountMismatchReturns422()             // $.code="AMOUNT_MISMATCH"
+@Test void getPaymentReturnsView()                // 200, 생성 응답과 같은 paymentId·status
+@Test void getUnknownPaymentReturns404()          // $.code="PAYMENT_NOT_FOUND"
+```
+
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*PaymentApiTest'` → 컴파일 실패
+
+- [ ] **Step 3: 구현** — 컨트롤러는 요청을 `PayCommand`로 바꾸고 `PayOutcome`을 위 규칙대로 `ResponseEntity`로 바꾸는 일만 한다. `PaymentErrorHandler`는 `@RestControllerAdvice`.
+
+- [ ] **Step 4: 통과 확인** — 같은 명령, 12 tests PASS
+
+- [ ] **Step 5: 커밋** — `git commit -m "결제 생성·조회 API와 응답 코드 규칙"`
+
+---
+
+### Task 7: 동시성 인수 테스트 T01, T02
+
+Phase 1 완료 조건(PDF p.19 "단일 결제 성공/거절, 중복 요청·주문 차단 T01–02")을 실제 HTTP 동시 요청으로 검증한다.
+
+**Files:**
+- Test: `src/test/java/com/paymentlab/acceptance/PaymentConcurrencyAcceptanceTest.java`
+
+**Interfaces:**
+- Consumes: Task 6 HTTP API, Task 3 `IntegrationTest`·`MockGatewayClient`·`TestOrders`
+
+동시 요청은 `@SpringBootTest(webEnvironment = RANDOM_PORT)`에서 JDK `HttpClient`로 보낸다. 20개 스레드가 `CountDownLatch` 하나를 기다렸다가 동시에 출발하고, 각 요청은 30초 안에 끝나야 한다.
+
+- [ ] **Step 1: 테스트 작성**
+
+```java
+@Test void t01_sameKeyConcurrent20Requests()
+    // 같은 Idempotency-Key·같은 본문 20건 동시
+    // → 모든 응답이 같은 paymentId, 201은 정확히 1건, 나머지는 200 또는 202, 4xx/5xx 0건
+    // → DB payment 1행, payment_entry 1행, mock stats authorizeCalls=1, approvedCount=1
+@Test void t01_sameKeyDifferentPayloadIs409()
+    // 첫 결제 완료 후 같은 키·다른 금액 → 409 IDEMPOTENCY_KEY_REUSED
+@Test void t02_sameOrderDifferentKeysConcurrent20Requests()
+    // 같은 orderRef, 서로 다른 키 20건 동시
+    // → 201 정확히 1건, 409(ORDER_ALREADY_HAS_ACTIVE_PAYMENT) 19건
+    // → DB payment 1행, mock stats authorizeCalls=1, approvedCount=1
+```
+
+- [ ] **Step 2: 실행** — Run: `./gradlew test --tests '*PaymentConcurrencyAcceptanceTest'`
+Expected: 3 tests PASS. 앞 Task들이 순서대로 구현됐다면 처음부터 통과해야 한다. 실패하면 테스트를 고치지 말고 원인(락 순서, 격리 수준, 멱등 행 flush 시점)을 찾아 앱 코드를 고친다. 5번 연속 실행해서 매번 통과하는지도 확인한다: `for i in 1 2 3 4 5; do ./gradlew test --tests '*PaymentConcurrencyAcceptanceTest' --rerun-tasks -q || break; done`
+
+- [ ] **Step 3: 전체 빌드** — Run: `./gradlew clean build` → BUILD SUCCESSFUL
+
+- [ ] **Step 4: 로컬 실행 확인** — `docker compose up -d --build` 후 `./gradlew bootRun --args='--spring.profiles.active=local'`을 띄우고, MySQL에 `orders` 행 하나를 넣은 뒤 `curl`로 `POST /v1/payments`를 보내 201과 `PAID`를 확인한다. 확인이 끝나면 앱을 종료하고 `docker compose down`.
+
+- [ ] **Step 5: 커밋** — `git commit -m "T01·T02 동시성 인수 테스트: 멱등 요청과 주문 중복 차단"`

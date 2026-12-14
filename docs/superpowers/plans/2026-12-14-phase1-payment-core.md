@@ -175,13 +175,14 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
   - `enum PaymentErrorCode { IDEMPOTENCY_KEY_REQUIRED, INVALID_REQUEST, UNSUPPORTED_PAYMENT_METHOD, ORDER_NOT_FOUND, AMOUNT_MISMATCH, IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT, PAYMENT_NOT_FOUND }`
   - `class PaymentException extends RuntimeException { PaymentException(PaymentErrorCode code, String message); PaymentErrorCode code() }`
   - `Payment.start(String orderRef, Channel channel, long memberId, Money amount, List<LegSpec> legs, Instant now) : Payment` — I-01 검사 후 `PROCESSING`, `currency="KRW"`. 메서드: `markPaid(PaymentLeg, PaymentAttempt, PaymentEntry, Instant)`, `markFailed(Instant)`, `markUnknown(Instant)`, getter `id()`, `status()`, `amount() : Money`, `updatedAt()` 등
-  - `PaymentLeg.start(long paymentId, PaymentMethod method, Money amount) : PaymentLeg` — `PROCESSING`. 메서드: `assignActiveAttempt(long attemptId)`, `approve()`, `fail()`, `markUnknown()`
-  - `PaymentAttempt.authorizeSending(long legId, String provider, String merchantRequestId, Money amount, Instant now) : PaymentAttempt` — `operation="AUTHORIZE"`, `attemptNo=1`, `SENDING`. 메서드: `markSucceeded(String extTxId)`, `markRejected()`, `markUnknown(Instant nextCheckAt)`
-  - `PaymentEntry.authorized(long legId, long attemptId, Money amount, String sourceRef, Instant now) : PaymentEntry` — `action="AUTHORIZE"`
-  - `OrderStub`: getter `id()`, `orderRef()`, `channel()`, `memberId()`, `amount() : Money`, `activePaymentId()`(nullable `Long`), `assignActivePayment(long paymentId)`, 생성 팩토리 `OrderStub.of(String orderRef, Channel channel, long memberId, Money amount, Instant now)`
+  - `PaymentLeg.start(long paymentId, PaymentMethod method, Money amount) : PaymentLeg` — `PROCESSING`, `amount.isPositive()` 아니면 `IllegalArgumentException`. 메서드: `assignActiveAttempt(long attemptId)`(PROCESSING이고 활성 시도가 아직 없을 때만 허용, 아니면 `IllegalStateException`. Phase 2 재시도 때 조건을 다시 정의), `approve()`, `fail()`, `markUnknown()`
+  - `PaymentAttempt.authorizeSending(long legId, String provider, String merchantRequestId, Money amount, Instant now) : PaymentAttempt` — `operation="AUTHORIZE"`, `attemptNo=1`, `SENDING`, `amount.isPositive()` 아니면 `IllegalArgumentException`. 메서드: `markSucceeded(String extTxId)`(extTxId가 null·공백·65자 이상이면 상태를 바꾸지 않고 `IllegalArgumentException`), `markRejected()`, `markUnknown(Instant nextCheckAt)`(null이면 상태를 바꾸지 않고 `NullPointerException`), `sourceRef() : String`(SUCCEEDED일 때만 `provider + ":" + extTxId`, 아니면 `IllegalStateException`). 검증 실패 시 status·lease·nextCheckAt은 호출 전 그대로다
+  - `PaymentEntry.authorized(PaymentAttempt attempt, Instant now) : PaymentEntry` — `action="AUTHORIZE"`. ID가 있고 SUCCEEDED인 시도만 받는다(아니면 `IllegalStateException`). legId·attemptId·amount는 시도에서, `sourceRef`는 `attempt.sourceRef()`에서 가져온다. 호출자는 sourceRef를 지정할 수 없다(I-05의 `U(source_ref)` 방어가 "같은 외부 거래 = 같은 문자열"을 전제로 하기 때문). `"AUTHORIZE"` 문자열 상수는 Attempt와 Entry가 하나를 공유한다
+  - `OrderStub`: getter `id()`, `orderRef()`, `channel()`, `memberId()`, `amount() : Money`, `activePaymentId()`(nullable `Long`), `assignActivePayment(long paymentId)`, 생성 팩토리 `OrderStub.of(String orderRef, Channel channel, long memberId, Money amount, Instant now)`(`amount.isPositive()` 아니면 `IllegalArgumentException`)
 
 **전이 규칙 (PDF p.7):**
-- I-02는 단일 CARD 기준으로 `markPaid`에서 검사한다. Leg가 해당 Payment 소속이고 APPROVED이며, 그 Leg의 활성 Attempt가 SUCCEEDED여야 한다. AUTHORIZE Entry의 legId·attemptId가 일치하고 Payment·Leg·Attempt·Entry 금액이 모두 같아야 한다. 위반 시 예외로 TX2 전체를 롤백한다.
+- I-02는 단일 CARD 기준으로 `markPaid`에서 검사한다. Leg가 해당 Payment 소속이고 APPROVED이며, 그 Leg의 활성 Attempt가 SUCCEEDED여야 한다. AUTHORIZE Entry의 legId·attemptId가 일치하고 `entry.sourceRef().equals(attempt.sourceRef())`이며 Payment·Leg·Attempt·Entry 금액이 모두 같아야 한다. 위반 시 예외로 TX2 전체를 롤백한다.
+- `Payment.start`의 I-01 검사 중 합산 오버플로(`ArithmeticException`)나 null 금액·null Leg도 `PaymentException(AMOUNT_MISMATCH)`로 바꾼다.
 - SENDING 생성 시 `leaseUntil = now + 10s`(프로젝트 선택값), `nextCheckAt = null`. SENDING 이탈 시 lease를 비우고 UNKNOWN에서만 다음 조회 시각을 둔다. Phase 2에서 만료된 SENDING은 원 결제사에 조회한다.
 - Attempt: `SENDING → SUCCEEDED | REJECTED | UNKNOWN`, `UNKNOWN → SUCCEEDED | REJECTED`. 그 밖의 전이(예: `UNKNOWN → SENDING`, `SUCCEEDED → REJECTED`)는 `IllegalStateException`.
 - Payment: `PROCESSING → PAID | FAILED | UNKNOWN`, `UNKNOWN → PAID | FAILED`. 그 밖은 `IllegalStateException`. `updatedAt` 갱신.
@@ -206,20 +207,39 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 @Test void paidCannotBecomeFailed()                      // markPaid → markFailed → IllegalStateException
 @Test void finalStatusesArePaidAndFailedOnly()           // isFinal: PAID,FAILED true / PROCESSING,UNKNOWN false
 @Test void rejectsInvalidApprovalEvidence() // 소속·활성 시도·승인 상태·금액 불일치 각각 PAID 불가
+@Test void rejectsMismatchedSourceRef()     // 다른 시도에서 만든 Entry(sourceRef 불일치) → PAID 불가, PROCESSING 유지
+@Test void legSumOverflowIsAmountMismatch() // Leg 금액 Long.MAX_VALUE 두 개 → AMOUNT_MISMATCH
 // PaymentAttemptTest
 @Test void leaseExistsOnlyWhileSending() // 생성 시 10초, 결과 반영 후 null
+@Test void rejectsMissingExtTxId()       // markSucceeded(null) → 예외, SENDING·lease 유지
+@Test void rejectsBlankExtTxId()         // "  " → 예외, 상태 유지
+@Test void rejectsTooLongExtTxId()       // 65자 → 예외, 상태 유지 (64자는 허용)
+@Test void unknownRequiresNextCheckAt()  // markUnknown(null) → 예외, SENDING·lease 유지
+@Test void unknownCanBecomeRejected()
+@Test void rejectsZeroAmount()           // authorizeSending 0원 → 예외
 @Test void sendingToUnknownToSucceeded()                 // ext_tx_id 기록 확인
 @Test void unknownCannotGoBackToSending()                // PDF p.7 "SENDING을 CREATED로 되돌리지 않는다"의 Phase 1 대응
 @Test void succeededCannotBeRejected()
 // OrderStubTest
 @Test void assignsActivePayment()
+@Test void rejectsZeroOrderAmount()       // OrderStub.of 0원 → 예외
+// PaymentLegTest (신규)
+@Test void approvedCannotBecomeFailed()
+@Test void failedCannotBecomeApproved()
+@Test void cannotReplaceActiveAttempt()  // 두 번째 assignActiveAttempt → 예외, 첫 ID 유지
+@Test void rejectsZeroAmount()
+// PaymentEntryTest (신규)
+@Test void derivesSourceRefFromSuccessfulAttempt() // provider "MOCKPG", extTxId "tx-1" → sourceRef "MOCKPG:tx-1", legId·attemptId·amount도 시도와 같음
+@Test void rejectsUnsuccessfulAttempt()  // SENDING 시도 → 예외
+@Test void rejectsUnsavedAttempt()       // id 없는 SUCCEEDED 시도 → 예외
+// 잘못된 전이를 거부하는 테스트는 예외와 함께 기존 상태가 유지되는지도 단언한다
 ```
 
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.shared.money.*' --tests 'com.paymentlab.payment.domain.*' --tests 'com.paymentlab.order.*'` → 컴파일 실패
 
 - [ ] **Step 3: 구현** — `Money`와 `MoneyConverter`를 먼저 만들고, 엔티티는 JPA로 작성(`@Entity`, 테이블/컬럼 이름은 Task 3 스키마와 동일, `@Enumerated(STRING)`, `@Version long version`, 금액 필드는 `Money` 타입이며 컨버터가 자동 적용). JPA용 `protected` 기본 생성자, 상태 변경은 위 도메인 메서드로만. 사용하지 않는 setter는 만들지 않는다.
 
-- [ ] **Step 4: 통과 확인** — 같은 명령, 19 tests PASS. 이어서 `./gradlew test` 전체 PASS (스모크 테스트의 `ddl-auto: validate`가 엔티티와 V2 스키마의 일치를 검증한다)
+- [ ] **Step 4: 통과 확인** — 같은 명령, 35 tests PASS. 이어서 `./gradlew test` 전체 PASS (스모크 테스트의 `ddl-auto: validate`가 엔티티와 V2 스키마의 일치를 검증한다)
 
 - [ ] **Step 5: 커밋** — `git commit -m "금액 값 타입 Money와 결제 도메인 모델: 상태 전이와 금액 불변식 I-01"`
 
@@ -256,7 +276,7 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 
 `order_ref`(두 테이블), `idem_key`, `merchant_request_id`, `ext_tx_id`, `source_ref`에는 `CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`을 명시한다. 멱등성 복합 UNIQUE 제약 이름은 `uk_idempotency_scope_operation_key`로 고정한다. 복합 키 구성 컬럼과 source_ref는 NOT NULL이다.
 
-금액 컬럼에는 `CHECK (amount > 0)`을 건다. `recovery_task`는 Phase 2에서 만든다.
+금액 컬럼에는 `CHECK (amount > 0)`을 건다. `payment_attempt`에는 `CHECK (status <> 'UNKNOWN' OR next_check_at IS NOT NULL)`을 건다(다음 조회 시각 없는 UNKNOWN이 복구 조회에서 영구히 빠지는 것을 DB에서도 막는다). `payment_entry.attempt_id`는 `payment_attempt.id`를 가리키는 nullable FK다. `recovery_task`는 Phase 2에서 만든다.
 
 **IntegrationTest 규칙:** MySQL(`mysql:9.7`, `@ServiceConnection`)과 Mock Gateway 컨테이너를 static 싱글턴으로 한 번만 띄워 모든 통합 테스트가 공유한다. Mock Gateway 이미지는 `ImageFromDockerfile`로 시스템 속성 `mockpg.dir`의 `Dockerfile`과 `build/libs/mock-gateway.jar`에서 만들고, `@DynamicPropertySource`로 `payment.gateway.providers.A.base-url`을 주입한다. `@BeforeEach`에서 6개 테이블을 비우고(외래키 순서 또는 `SET FOREIGN_KEY_CHECKS=0`) `MockGatewayClient.reset()`을 호출한다.
 
@@ -264,6 +284,7 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 
 ```java
 class SchemaConstraintTest extends IntegrationTest {
+  @Test void unknownAttemptRequiresNextCheckAt()   // status='UNKNOWN', next_check_at NULL 행을 네이티브 SQL로 넣으면 CHECK 위반
   @Test void duplicateSourceRefIsRejected()          // 같은 source_ref Entry 2건 저장 → DataIntegrityViolationException (I-05의 최종 방어)
   @Test void duplicateIdempotencyKeyIsRejected()     // 같은 (scope, operation, key) 2건 → DataIntegrityViolationException
   @Test void identifiersAreCaseSensitive() // 동일 scope에서 ABC와 abc 키 각각 저장·조회, 주문·외부 ID·원장 참조도 검증
@@ -355,7 +376,7 @@ PDF p.8의 구조를 그대로 따른다. `PaymentService`는 트랜잭션이 �
 
 **`PaymentService.pay` 흐름:** `prepareAndClaim` 호출 → TX1 롤백 후 중복 키 오류의 제약 이름이 `uk_idempotency_scope_operation_key`일 때만 새 트랜잭션의 `findExisting`으로 재조회(동일 범위·키에서 해시가 다르면 409, 같으면 기존 결제 반환, 행이 없거나 제약을 식별할 수 없으면 원래 예외 전파). 다른 무결성 예외는 그대로 전파 → `ownedByCaller=false`면 `PayOutcome(query.view(id), false)` → 아니면 `gateway.authorize(request)` → `completion.applyResult(attemptId, result)` → `PayOutcome(query.view(id), true)`.
 
-**`applyResult` 규칙:** Payment → Leg → Attempt 순서로 `findForUpdateById` 잠금(PDF p.8 락 순서). Attempt ID로 상위 ID만 먼저 조회한 후 잠근 행에서 소속 관계를 다시 확인한다. Attempt가 `SENDING`이 아니면 아무것도 하지 않는다(중복 반영 방지). SENDING일 때 Payment·Leg가 PROCESSING이고 `leg.activeAttemptId == attempt.id`인지 검증한다. 불일치 시 관련 ID와 사유를 운영 로그에 남기고 롤백한다. `Approved` → Attempt `SUCCEEDED`, Entry 1건(`sourceRef = provider + ":" + extTxId`), Leg `APPROVED`, Task 2의 I-02 검사 후 Payment `PAID`. `Declined` → `REJECTED`, `FAILED`, `FAILED`. `Unknown` → Attempt `UNKNOWN`(`nextCheckAt = now + 5s`, PDF p.9 첫 조회 간격), Leg `UNKNOWN`, Payment `UNKNOWN`.
+**`applyResult` 규칙:** Payment → Leg → Attempt 순서로 `findForUpdateById` 잠금(PDF p.8 락 순서). Attempt ID로 상위 ID만 먼저 조회한 후 잠근 행에서 소속 관계를 다시 확인한다. Attempt가 `SENDING`이 아니면 아무것도 하지 않는다(중복 반영 방지). SENDING일 때 Payment·Leg가 PROCESSING이고 `leg.activeAttemptId == attempt.id`인지 검증한다. 불일치 시 관련 ID와 사유를 운영 로그에 남기고 롤백한다. `Approved` → Attempt `SUCCEEDED`, Entry 1건(`PaymentEntry.authorized(attempt, now)`, sourceRef는 도메인이 `provider + ":" + extTxId`로 만든다), Leg `APPROVED`, Task 2의 I-02 검사 후 Payment `PAID`. `Declined` → `REJECTED`, `FAILED`, `FAILED`. `Unknown` → Attempt `UNKNOWN`(`nextCheckAt = now + 5s`, PDF p.9 첫 조회 간격), Leg `UNKNOWN`, Payment `UNKNOWN`.
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 

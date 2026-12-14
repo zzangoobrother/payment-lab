@@ -55,4 +55,5 @@
 - 멱등성 payload 해시에는 `authToken`을 넣지 않는다. 같은 결제 의도를 토큰만 바꿔 재시도해도 같은 요청으로 본다.
 - 결제 준비(TX1)와 결과 반영(TX2) 트랜잭션은 `READ_COMMITTED` 격리 수준을 쓴다. 주문 행 잠금 뒤에 다른 트랜잭션이 커밋한 멱등성 행을 바로 보기 위해서다.
 - 주문 Stub 테이블 이름은 `orders`다 (`order`는 MySQL 예약어).
+- 금액은 값 타입 `Money`(내부 `long`, 원 단위, 0 이상)로 다룬다. PDF p.5·p.14의 "KRW 금액은 정수(BIGINT), 비율은 BigDecimal"을 따르되, 금액과 ID를 섞어 쓰는 실수를 컴파일 단계에서 막기 위해 `long`을 감쌌다. DB는 `BIGINT` 그대로이고 JPA `AttributeConverter`로 매핑한다. `BigDecimal`은 Phase 4 수수료처럼 비율을 곱하는 계산에만 쓰고, 결과는 정책에 정한 반올림으로 다시 `Money`가 된다. 음수가 필요한 값(대사 차이 등)은 Phase 4에서 별도 타입으로 정한다.
 - 주문에 결제가 FAILED로 끝났으면 새 결제를 허용하고, 그 외 상태의 결제가 있으면 409로 막는다.

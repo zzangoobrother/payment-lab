@@ -14,7 +14,8 @@
 
 - 코드 주석·문서·커밋 메시지는 한국어, 식별자는 영어. 모든 커밋 메시지 마지막 줄: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
 - Spring Boot 4.x API를 쓴다. 3.x 블로그 예제와 이름이 다른 경우가 많으니(예: `spring-boot-starter-webmvc`, `spring-boot-starter-webmvc-test`, Testcontainers 2.x의 `org.testcontainers.mysql.MySQLContainer`) 의존성·애너테이션은 Context7 또는 Maven Central로 확인한다. Lombok 금지.
-- API 경로 접두사 `/v1`. 금액은 `long`(원 단위, DB `BIGINT`), 통화는 `KRW`만. 시각은 `Instant`, DB `DATETIME(6)` UTC.
+- API 경로 접두사 `/v1`. 금액은 코드에서 값 타입 `com.paymentlab.shared.money.Money`(내부 `long`, 원 단위, 0 이상)로만 다루고 DB는 `BIGINT`. 금액에 `BigDecimal`·`double`을 쓰지 않는다(비율 계산은 Phase 4에서 `BigDecimal`). 통화는 `KRW`만. 시각은 `Instant`, DB `DATETIME(6)` UTC.
+- 경계 규칙: HTTP 요청 DTO는 `long` + Bean Validation으로 받아 컨트롤러에서 `Money`로 바꾼다. 도메인·애플리케이션·게이트웨이 포트의 금액은 모두 `Money`다. 응답 JSON에서 `Money`는 숫자 하나(`80000`)로 직렬화된다.
 - 스키마는 Flyway만 바꾼다(`ddl-auto: validate`). 이미 있는 `V1__init.sql`은 건드리지 않고 `V2`부터 추가한다.
 - 외부 결제사 호출은 DB 트랜잭션 밖에서 한다. 호출 중 DB 락을 들고 있지 않는다 (PDF p.8).
 - 결제사 응답 중 본문에 명시된 `APPROVED`/`DECLINED`만 확정 결과다. timeout·연결 실패·모든 4xx/5xx·해석 불가 본문은 `UNKNOWN`이다. `UNKNOWN`을 `FAILED`로 바꾸지 않는다 (PDF p.6, p.7).
@@ -46,6 +47,7 @@ mock-gateway/
 src/main/resources/db/migration/V2__payment_core.sql
 src/main/java/com/paymentlab/
   shared/Channel.java
+  shared/money/{Money, MoneyConverter}.java
   shared/idempotency/{IdempotencyRequest, IdempotencyRequestRepository, PayloadHasher}.java
   order/{OrderStub, OrderStubRepository}.java
   payment/domain/{Payment, PaymentLeg, PaymentAttempt, PaymentEntry, LegSpec,
@@ -146,40 +148,51 @@ git commit -m "Mock Gateway 서브프로젝트: 멱등 승인 API와 관리용 �
 
 ---
 
-### Task 2: 결제 도메인 모델
+### Task 2: 금액 값 타입과 결제 도메인 모델
 
-DB 없이 단위 테스트로 상태 전이와 금액 불변식 I-01을 고정한다. 엔티티에는 JPA 애너테이션을 달지만 이 Task의 테스트는 DB를 쓰지 않는다. 컬럼 매핑 검증은 Task 3에서 한다.
+DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식 I-01을 고정한다. 엔티티에는 JPA 애너테이션을 달지만 이 Task의 테스트는 DB를 쓰지 않는다. 컬럼 매핑 검증은 Task 3에서 한다. 테이블·컬럼 이름은 Task 3의 스키마 표를 따른다.
 
 **Files:**
+- Create: `src/main/java/com/paymentlab/shared/money/{Money, MoneyConverter}.java`
 - Create: `src/main/java/com/paymentlab/shared/Channel.java`
 - Create: `src/main/java/com/paymentlab/payment/domain/*.java` (파일 구조 참조)
 - Create: `src/main/java/com/paymentlab/order/OrderStub.java`
-- Test: `src/test/java/com/paymentlab/payment/domain/{PaymentTest, PaymentAttemptTest}.java`, `src/test/java/com/paymentlab/order/OrderStubTest.java`
+- Test: `src/test/java/com/paymentlab/shared/money/MoneyTest.java`, `src/test/java/com/paymentlab/payment/domain/{PaymentTest, PaymentAttemptTest}.java`, `src/test/java/com/paymentlab/order/OrderStubTest.java`
 
 **Interfaces:**
 - Produces:
+  - `record Money(@JsonValue long value) implements Comparable<Money>` — compact 생성자에서 `value < 0`이면 `IllegalArgumentException`. 정적 `Money ZERO`, `static Money won(long value)`(`@JsonCreator`), `Money plus(Money other)`(`Math.addExact`, 넘치면 `ArithmeticException`), `Money minus(Money other)`(결과가 음수면 `IllegalArgumentException`), `boolean isPositive()`, `boolean isGreaterThan(Money other)`, `static Money sum(Collection<Money> amounts)`. record의 `equals`가 값 비교이므로 `BigDecimal`의 scale 문제가 없다. Jackson 애너테이션은 `com.fasterxml.jackson.annotation` 패키지(Jackson 3에서도 같은 패키지)
+  - `@Converter(autoApply = true) class MoneyConverter implements AttributeConverter<Money, Long>` — null은 null로 변환
   - `enum Channel { ONLINE, POS }`
   - `enum PaymentMethod { CARD, POINT }`
   - `enum PaymentStatus { PROCESSING, UNKNOWN, PAID, FAILED; boolean isFinal() }` — `PAID`, `FAILED`만 최종
   - `enum LegStatus { PROCESSING, UNKNOWN, APPROVED, FAILED }`
   - `enum AttemptStatus { SENDING, UNKNOWN, SUCCEEDED, REJECTED }`
-  - `record LegSpec(PaymentMethod method, long amount)`
+  - `record LegSpec(PaymentMethod method, Money amount)`
   - `enum PaymentErrorCode { IDEMPOTENCY_KEY_REQUIRED, INVALID_REQUEST, UNSUPPORTED_PAYMENT_METHOD, ORDER_NOT_FOUND, AMOUNT_MISMATCH, IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT, PAYMENT_NOT_FOUND }`
   - `class PaymentException extends RuntimeException { PaymentException(PaymentErrorCode code, String message); PaymentErrorCode code() }`
-  - `Payment.start(String orderRef, Channel channel, long memberId, long amount, List<LegSpec> legs, Instant now) : Payment` — I-01 검사 후 `PROCESSING`, `currency="KRW"`. 메서드: `markPaid(Instant)`, `markFailed(Instant)`, `markUnknown(Instant)`, getter `id()`, `status()`, `amount()`, `updatedAt()` 등
-  - `PaymentLeg.start(long paymentId, PaymentMethod method, long amount) : PaymentLeg` — `PROCESSING`. 메서드: `assignActiveAttempt(long attemptId)`, `approve()`, `fail()`, `markUnknown()`
-  - `PaymentAttempt.authorizeSending(long legId, String provider, String merchantRequestId, long amount, Instant now) : PaymentAttempt` — `operation="AUTHORIZE"`, `attemptNo=1`, `SENDING`. 메서드: `markSucceeded(String extTxId)`, `markRejected()`, `markUnknown(Instant nextCheckAt)`
-  - `PaymentEntry.authorized(long legId, long attemptId, long amount, String sourceRef, Instant now) : PaymentEntry` — `action="AUTHORIZE"`
-  - `OrderStub`: getter `id()`, `orderRef()`, `channel()`, `memberId()`, `amount()`, `activePaymentId()`(nullable `Long`), `assignActivePayment(long paymentId)`, 생성 팩토리 `OrderStub.of(String orderRef, Channel channel, long memberId, long amount, Instant now)`
+  - `Payment.start(String orderRef, Channel channel, long memberId, Money amount, List<LegSpec> legs, Instant now) : Payment` — I-01 검사 후 `PROCESSING`, `currency="KRW"`. 메서드: `markPaid(Instant)`, `markFailed(Instant)`, `markUnknown(Instant)`, getter `id()`, `status()`, `amount() : Money`, `updatedAt()` 등
+  - `PaymentLeg.start(long paymentId, PaymentMethod method, Money amount) : PaymentLeg` — `PROCESSING`. 메서드: `assignActiveAttempt(long attemptId)`, `approve()`, `fail()`, `markUnknown()`
+  - `PaymentAttempt.authorizeSending(long legId, String provider, String merchantRequestId, Money amount, Instant now) : PaymentAttempt` — `operation="AUTHORIZE"`, `attemptNo=1`, `SENDING`. 메서드: `markSucceeded(String extTxId)`, `markRejected()`, `markUnknown(Instant nextCheckAt)`
+  - `PaymentEntry.authorized(long legId, long attemptId, Money amount, String sourceRef, Instant now) : PaymentEntry` — `action="AUTHORIZE"`
+  - `OrderStub`: getter `id()`, `orderRef()`, `channel()`, `memberId()`, `amount() : Money`, `activePaymentId()`(nullable `Long`), `assignActivePayment(long paymentId)`, 생성 팩토리 `OrderStub.of(String orderRef, Channel channel, long memberId, Money amount, Instant now)`
 
 **전이 규칙 (PDF p.7):**
 - Attempt: `SENDING → SUCCEEDED | REJECTED | UNKNOWN`, `UNKNOWN → SUCCEEDED | REJECTED`. 그 밖의 전이(예: `UNKNOWN → SENDING`, `SUCCEEDED → REJECTED`)는 `IllegalStateException`.
 - Payment: `PROCESSING → PAID | FAILED | UNKNOWN`, `UNKNOWN → PAID | FAILED`. 그 밖은 `IllegalStateException`. `updatedAt` 갱신.
-- `Payment.start` 검사(I-01): legs가 비어 있지 않음, 각 Leg 금액 > 0, Leg 금액 합계 == `amount`, `amount > 0`. 위반 시 `PaymentException(AMOUNT_MISMATCH)`.
+- `Payment.start` 검사(I-01): legs가 비어 있지 않음, 각 Leg 금액 `isPositive()`, `Money.sum(Leg 금액).equals(amount)`, `amount.isPositive()`. 위반 시 `PaymentException(AMOUNT_MISMATCH)`.
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 
 ```java
+// MoneyTest
+@Test void rejectsNegativeValue()                        // Money.won(-1) → IllegalArgumentException
+@Test void plusAndSum()                                  // won(20000).plus(won(80000)) == won(100000), sum([20000, 80000]) == won(100000), sum([]) == ZERO
+@Test void minusBelowZeroIsRejected()                    // won(100).minus(won(101)) → IllegalArgumentException
+@Test void plusOverflowIsRejected()                      // won(Long.MAX_VALUE).plus(won(1)) → ArithmeticException
+@Test void equalityIsByValue()                           // won(80000).equals(won(80000)), compareTo == 0
+@Test void serializesAsPlainNumber()                     // JsonMapper로 직렬화 → "80000", 역직렬화 "80000" → won(80000)
+@Test void converterMapsToLongAndBack()                  // MoneyConverter: won(5) ↔ 5L, null ↔ null
 // PaymentTest
 @Test void startsProcessingWhenLegSumEqualsAmount()      // amount=80000, legs=[CARD 80000] → PROCESSING, currency "KRW"
 @Test void rejectsLegSumMismatch()                       // amount=80000, legs=[CARD 70000] → PaymentException code AMOUNT_MISMATCH
@@ -195,13 +208,13 @@ DB 없이 단위 테스트로 상태 전이와 금액 불변식 I-01을 고정�
 @Test void assignsActivePayment()
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.payment.domain.*' --tests 'com.paymentlab.order.*'` → 컴파일 실패
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests 'com.paymentlab.shared.money.*' --tests 'com.paymentlab.payment.domain.*' --tests 'com.paymentlab.order.*'` → 컴파일 실패
 
-- [ ] **Step 3: 구현** — JPA 엔티티로 작성(`@Entity`, 테이블/컬럼 이름은 Task 3 스키마와 동일, `@Enumerated(STRING)`, `@Version long version`). JPA용 `protected` 기본 생성자, 상태 변경은 위 도메인 메서드로만. 사용하지 않는 setter는 만들지 않는다.
+- [ ] **Step 3: 구현** — `Money`와 `MoneyConverter`를 먼저 만들고, 엔티티는 JPA로 작성(`@Entity`, 테이블/컬럼 이름은 Task 3 스키마와 동일, `@Enumerated(STRING)`, `@Version long version`, 금액 필드는 `Money` 타입이며 컨버터가 자동 적용). JPA용 `protected` 기본 생성자, 상태 변경은 위 도메인 메서드로만. 사용하지 않는 setter는 만들지 않는다.
 
-- [ ] **Step 4: 통과 확인** — 같은 명령, 10 tests PASS
+- [ ] **Step 4: 통과 확인** — 같은 명령, 17 tests PASS
 
-- [ ] **Step 5: 커밋** — `git commit -m "결제 도메인 모델: 상태 전이와 금액 불변식 I-01"`
+- [ ] **Step 5: 커밋** — `git commit -m "금액 값 타입 Money와 결제 도메인 모델: 상태 전이와 금액 불변식 I-01"`
 
 ---
 
@@ -222,7 +235,7 @@ DB 없이 단위 테스트로 상태 전이와 금액 불변식 I-01을 고정�
   - `PaymentEntryRepository`: `long countByLegId(long legId)`
   - `IdempotencyRequest.of(String clientScope, String operation, String idemKey, String payloadHash, long paymentId, Instant now)`, getter `payloadHash()`, `paymentId()`
   - `IdempotencyRequestRepository`: `Optional<IdempotencyRequest> findByClientScopeAndOperationAndIdemKey(String, String, String)`
-  - 테스트 지원: `abstract class IntegrationTest` (`@SpringBootTest`), `MockGatewayClient`(`stats() : Stats(long authorizeCalls, long approvedCount)`, `reset()`), `TestOrders.create(String orderRef, Channel channel, long amount) : OrderStub`(memberId 1)
+  - 테스트 지원: `abstract class IntegrationTest` (`@SpringBootTest`), `MockGatewayClient`(`stats() : Stats(long authorizeCalls, long approvedCount)`, `reset()`), `TestOrders.create(String orderRef, Channel channel, long amount) : OrderStub`(memberId 1, 테스트 편의를 위해 `long`을 받아 `Money.won`으로 감싼다)
 
 **스키마 (PDF p.5, 여기서 확정):**
 
@@ -272,7 +285,7 @@ class SchemaConstraintTest extends IntegrationTest {
 - Consumes: Task 1의 `POST /v1/authorizations` 계약
 - Produces:
   - `interface PaymentGateway { GatewayResult authorize(AuthorizationRequest request); }` — 예외를 던지지 않고 항상 결과를 반환한다
-  - `record AuthorizationRequest(String provider, String merchantRequestId, long amount, String authToken)` — `toString()`은 `authToken`을 `****`로 가린다
+  - `record AuthorizationRequest(String provider, String merchantRequestId, Money amount, String authToken)` — `toString()`은 `authToken`을 `****`로 가린다. 어댑터가 HTTP 본문을 만들 때 `amount.value()`를 쓴다
   - `sealed interface GatewayResult` + `record Approved(String extTxId)`, `record Declined(String declineCode)`, `record Unknown(String reason)`
   - `@ConfigurationProperties("payment.gateway") record GatewayProperties(String defaultProvider, Map<String, Provider> providers)`, `record Provider(URI baseUrl, Duration connectTimeout, Duration readTimeout)` — 기본값 `defaultProvider=A`, connect `300ms`, read `2s`
   - `HttpPaymentGateway(Map<String, RestClient> clientsByProvider)` — `GatewayConfig`가 Provider별로 JDK `HttpClient`(connect timeout) + `JdkClientHttpRequestFactory`(read timeout)로 `RestClient`를 만든다
@@ -314,14 +327,14 @@ PDF p.8의 구조를 그대로 따른다. `PaymentService`는 트랜잭션이 �
 - Consumes: Task 2 도메인 메서드, Task 3 리포지토리·`IntegrationTest`·`TestOrders`·`MockGatewayClient`, Task 4 `PaymentGateway`·`GatewayProperties.defaultProvider()`
 - Produces:
   - `record PayCommand(String idempotencyKey, String orderRef, Channel channel, List<LegSpec> legs, String authToken)` — `toString()`에서 `authToken` 가림
-  - `PayloadHasher.hash(String orderRef, Channel channel, List<LegSpec> legs) : String` — SHA-256 소문자 hex. 정규화 문자열은 `orderRef + "|" + channel + "|" + legs를 method 이름순 정렬해 "METHOD:amount"를 ","로 이은 것` (예: `O-1001|ONLINE|CARD:80000`). `authToken`은 넣지 않는다
+  - `PayloadHasher.hash(String orderRef, Channel channel, List<LegSpec> legs) : String` — SHA-256 소문자 hex. 정규화 문자열은 `orderRef + "|" + channel + "|" + legs를 method 이름순 정렬해 "METHOD:" + amount.value()를 ","로 이은 것` (예: `O-1001|ONLINE|CARD:80000`). `authToken`은 넣지 않는다
   - `record PreparedPayment(long paymentId, boolean ownedByCaller, Long attemptId, AuthorizationRequest request)` — `ownedByCaller=false`면 `attemptId`, `request`는 null
   - `PaymentPreparation.prepareAndClaim(PayCommand) : PreparedPayment` — `@Transactional(isolation = READ_COMMITTED)`
   - `PaymentPreparation.findExisting(PayCommand) : PreparedPayment` — `@Transactional(readOnly = true, isolation = READ_COMMITTED)`, 멱등 키 충돌 후 새 트랜잭션에서 조회용
   - `PaymentCompletion.applyResult(long attemptId, GatewayResult result) : void` — `@Transactional(isolation = READ_COMMITTED)`
   - `PaymentService.pay(PayCommand) : PayOutcome`, `record PayOutcome(PaymentView view, boolean created)`
   - `PaymentQuery.view(long paymentId) : PaymentView` — 없으면 `PaymentException(PAYMENT_NOT_FOUND)`
-  - `record PaymentView(long paymentId, PaymentStatus status, long amount, List<LegView> legs, Instant updatedAt)`, `record LegView(PaymentMethod method, long amount, LegStatus status)`
+  - `record PaymentView(long paymentId, PaymentStatus status, Money amount, List<LegView> legs, Instant updatedAt)`, `record LegView(PaymentMethod method, Money amount, LegStatus status)`
 
 **`prepareAndClaim` 순서 (이 순서가 동시성 보장의 근거다):**
 1. `OrderStubRepository.findForUpdate(channel, orderRef)`로 주문 행을 잠근다. 없으면 `ORDER_NOT_FOUND`.
@@ -409,7 +422,7 @@ PDF p.8의 구조를 그대로 따른다. `PaymentService`는 트랜잭션이 �
 
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew test --tests '*PaymentApiTest'` → 컴파일 실패
 
-- [ ] **Step 3: 구현** — 컨트롤러는 요청을 `PayCommand`로 바꾸고 `PayOutcome`을 위 규칙대로 `ResponseEntity`로 바꾸는 일만 한다. `PaymentErrorHandler`는 `@RestControllerAdvice`.
+- [ ] **Step 3: 구현** — `LegRequest(PaymentMethod method, long amount)`는 `@Positive long`으로 검증한 뒤 `Money.won(amount)`로 바꾼다. 응답의 `amount`는 `Money`의 `@JsonValue` 덕분에 숫자로 나간다(`approvedPaymentReturns201`에서 `$.amount == 80000`, `$.legs[0].amount == 80000`을 함께 단언). 컨트롤러는 요청을 `PayCommand`로 바꾸고 `PayOutcome`을 위 규칙대로 `ResponseEntity`로 바꾸는 일만 한다. `PaymentErrorHandler`는 `@RestControllerAdvice`.
 
 - [ ] **Step 4: 통과 확인** — 같은 명령, 12 tests PASS
 

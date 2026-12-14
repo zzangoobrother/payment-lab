@@ -14,8 +14,6 @@ import java.time.Instant;
 @Table(name = "payment_entry")
 public class PaymentEntry {
 
-    static final String AUTHORIZE = "AUTHORIZE";
-
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -50,9 +48,13 @@ public class PaymentEntry {
         this.createdAt = now;
     }
 
-    public static PaymentEntry authorized(long legId, long attemptId, Money amount, String sourceRef,
-            Instant now) {
-        return new PaymentEntry(legId, attemptId, AUTHORIZE, amount, sourceRef, now);
+    /** 저장된 SUCCEEDED 시도로만 만든다. sourceRef는 시도에서 파생되며 호출자가 지정할 수 없다. */
+    public static PaymentEntry authorized(PaymentAttempt attempt, Instant now) {
+        if (attempt.id() == null || attempt.status() != AttemptStatus.SUCCEEDED) {
+            throw new IllegalStateException("저장된 SUCCEEDED Attempt만 원장에 기록할 수 있습니다");
+        }
+        return new PaymentEntry(attempt.legId(), attempt.id(), PaymentAttempt.AUTHORIZE, attempt.amount(),
+                attempt.sourceRef(), now);
     }
 
     public Long id() {

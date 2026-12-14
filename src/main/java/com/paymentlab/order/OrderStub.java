@@ -55,6 +55,9 @@ public class OrderStub {
     }
 
     public static OrderStub of(String orderRef, Channel channel, long memberId, Money amount, Instant now) {
+        if (amount == null || !amount.isPositive()) {
+            throw new IllegalArgumentException("주문 금액은 0보다 커야 합니다");
+        }
         return new OrderStub(orderRef, channel, memberId, amount, now);
     }
 

@@ -55,10 +55,18 @@ public class PaymentLeg {
     }
 
     public static PaymentLeg start(long paymentId, PaymentMethod method, Money amount) {
+        if (amount == null || !amount.isPositive()) {
+            throw new IllegalArgumentException("Leg 금액은 0보다 커야 합니다");
+        }
         return new PaymentLeg(paymentId, method, amount);
     }
 
+    /** Phase 1에서는 PROCESSING이고 활성 시도가 없을 때만 지정한다. 재시도 조건은 Phase 2에서 다시 정의한다. */
     public void assignActiveAttempt(long attemptId) {
+        if (status != LegStatus.PROCESSING || activeAttemptId != null) {
+            throw new IllegalStateException("활성 Attempt를 지정할 수 없습니다: status=" + status
+                    + ", activeAttemptId=" + activeAttemptId);
+        }
         this.activeAttemptId = attemptId;
     }
 

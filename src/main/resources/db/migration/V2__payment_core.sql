@@ -65,7 +65,9 @@ CREATE TABLE payment_attempt (
     CONSTRAINT uk_payment_attempt_leg_operation_no UNIQUE (leg_id, operation, attempt_no),
     CONSTRAINT uk_payment_attempt_provider_request UNIQUE (provider, merchant_request_id),
     INDEX idx_payment_attempt_status_next_check_at (status, next_check_at),
-    CONSTRAINT chk_payment_attempt_amount CHECK (amount > 0)
+    CONSTRAINT chk_payment_attempt_amount CHECK (amount > 0),
+    -- 다음 조회 시각 없는 UNKNOWN은 복구 조회에서 영구히 빠지므로 DB에서도 막는다
+    CONSTRAINT chk_payment_attempt_unknown_next_check CHECK (status <> 'UNKNOWN' OR next_check_at IS NOT NULL)
 );
 
 CREATE TABLE payment_entry (
@@ -78,6 +80,7 @@ CREATE TABLE payment_entry (
     created_at DATETIME(6)  NOT NULL,
     PRIMARY KEY (id),
     CONSTRAINT fk_payment_entry_leg FOREIGN KEY (leg_id) REFERENCES payment_leg (id),
+    CONSTRAINT fk_payment_entry_attempt FOREIGN KEY (attempt_id) REFERENCES payment_attempt (id),
     CONSTRAINT uk_payment_entry_source_ref UNIQUE (source_ref),
     INDEX idx_payment_entry_leg_created_at (leg_id, created_at),
     CONSTRAINT chk_payment_entry_amount CHECK (amount > 0)

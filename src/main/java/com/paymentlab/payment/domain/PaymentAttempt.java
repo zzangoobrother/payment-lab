@@ -13,6 +13,7 @@ import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -22,6 +23,8 @@ import org.hibernate.type.SqlTypes;
 public class PaymentAttempt {
 
     static final String AUTHORIZE = "AUTHORIZE";
+
+    private static final int MAX_EXT_TX_ID_LENGTH = 64;
 
     /** 프로젝트 선택값: SENDING lease 길이. */
     static final Duration SENDING_LEASE = Duration.ofSeconds(10);
@@ -90,10 +93,16 @@ public class PaymentAttempt {
 
     public static PaymentAttempt authorizeSending(long legId, String provider, String merchantRequestId,
             Money amount, Instant now) {
+        if (amount == null || !amount.isPositive()) {
+            throw new IllegalArgumentException("Attempt 금액은 0보다 커야 합니다");
+        }
         return new PaymentAttempt(legId, provider, merchantRequestId, amount, now);
     }
 
     public void markSucceeded(String extTxId) {
+        if (extTxId == null || extTxId.isBlank() || extTxId.length() > MAX_EXT_TX_ID_LENGTH) {
+            throw new IllegalArgumentException("extTxId는 공백 아닌 " + MAX_EXT_TX_ID_LENGTH + "자 이하여야 합니다");
+        }
         requireFrom(AttemptStatus.SUCCEEDED, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
         this.status = AttemptStatus.SUCCEEDED;
         this.extTxId = extTxId;
@@ -108,6 +117,7 @@ public class PaymentAttempt {
 
     /** SENDING에서만 UNKNOWN이 될 수 있다. lease는 비우고 다음 조회 시각을 둔다. */
     public void markUnknown(Instant nextCheckAt) {
+        Objects.requireNonNull(nextCheckAt, "UNKNOWN에는 다음 조회 시각이 필요합니다");
         requireFrom(AttemptStatus.UNKNOWN, AttemptStatus.SENDING);
         this.status = AttemptStatus.UNKNOWN;
         this.leaseUntil = null;
@@ -126,6 +136,14 @@ public class PaymentAttempt {
             }
         }
         throw new IllegalStateException("Attempt 상태 전이 불가: " + status + " -> " + to);
+    }
+
+    /** 원장 참조. 성공한 외부 거래만 제공하며 같은 외부 거래는 항상 같은 문자열이다. */
+    public String sourceRef() {
+        if (status != AttemptStatus.SUCCEEDED) {
+            throw new IllegalStateException("SUCCEEDED가 아닌 Attempt에는 sourceRef가 없습니다: " + status);
+        }
+        return provider + ":" + extTxId;
     }
 
     /** 상태 변경 메서드 시그니처에 시각이 없으므로 flush 시점에 갱신한다. */

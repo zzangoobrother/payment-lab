@@ -1,6 +1,7 @@
 package com.paymentlab.order;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
@@ -18,5 +19,11 @@ class OrderStubTest {
         order.assignActivePayment(42L);
         assertThat(order.activePaymentId()).isEqualTo(42L);
         assertThat(order.amount()).isEqualTo(Money.won(80000));
+    }
+
+    @Test
+    void rejectsZeroOrderAmount() {
+        assertThatThrownBy(() -> OrderStub.of("ORD-1", Channel.POS, 7L, Money.ZERO, Instant.now()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

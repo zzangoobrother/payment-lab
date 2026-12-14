@@ -33,6 +33,62 @@ class PaymentAttemptTest {
         assertThat(rejected.leaseUntil()).isNull();
     }
 
+    private static void assertStillSending(PaymentAttempt attempt) {
+        assertThat(attempt.status()).isEqualTo(AttemptStatus.SENDING);
+        assertThat(attempt.leaseUntil()).isEqualTo(NOW.plusSeconds(10));
+        assertThat(attempt.nextCheckAt()).isNull();
+        assertThat(attempt.extTxId()).isNull();
+    }
+
+    @Test
+    void rejectsMissingExtTxId() {
+        PaymentAttempt attempt = sending();
+        assertThatThrownBy(() -> attempt.markSucceeded(null)).isInstanceOf(IllegalArgumentException.class);
+        assertStillSending(attempt);
+    }
+
+    @Test
+    void rejectsBlankExtTxId() {
+        PaymentAttempt attempt = sending();
+        assertThatThrownBy(() -> attempt.markSucceeded("  ")).isInstanceOf(IllegalArgumentException.class);
+        assertStillSending(attempt);
+    }
+
+    @Test
+    void rejectsTooLongExtTxId() {
+        PaymentAttempt attempt = sending();
+        assertThatThrownBy(() -> attempt.markSucceeded("x".repeat(65)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertStillSending(attempt);
+
+        PaymentAttempt ok = sending();
+        ok.markSucceeded("x".repeat(64));
+        assertThat(ok.status()).isEqualTo(AttemptStatus.SUCCEEDED);
+    }
+
+    @Test
+    void unknownRequiresNextCheckAt() {
+        PaymentAttempt attempt = sending();
+        assertThatThrownBy(() -> attempt.markUnknown(null)).isInstanceOf(NullPointerException.class);
+        assertStillSending(attempt);
+    }
+
+    @Test
+    void unknownCanBecomeRejected() {
+        PaymentAttempt attempt = sending();
+        attempt.markUnknown(NOW.plusSeconds(30));
+        attempt.markRejected();
+        assertThat(attempt.status()).isEqualTo(AttemptStatus.REJECTED);
+        assertThat(attempt.leaseUntil()).isNull();
+        assertThat(attempt.nextCheckAt()).isNull();
+    }
+
+    @Test
+    void rejectsZeroAmount() {
+        assertThatThrownBy(() -> PaymentAttempt.authorizeSending(10L, "MOCKPG", "mr-1", Money.ZERO, NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     void sendingToUnknownToSucceeded() {
         PaymentAttempt attempt = sending();
@@ -56,6 +112,8 @@ class PaymentAttemptTest {
         assertThatThrownBy(() -> attempt.markUnknown(NOW.plusSeconds(60)))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(attempt.status()).isEqualTo(AttemptStatus.UNKNOWN);
+        assertThat(attempt.nextCheckAt()).isEqualTo(NOW.plusSeconds(30));
+        assertThat(attempt.leaseUntil()).isNull();
     }
 
     @Test
@@ -63,5 +121,7 @@ class PaymentAttemptTest {
         PaymentAttempt attempt = sending();
         attempt.markSucceeded("tx-1");
         assertThatThrownBy(attempt::markRejected).isInstanceOf(IllegalStateException.class);
+        assertThat(attempt.status()).isEqualTo(AttemptStatus.SUCCEEDED);
+        assertThat(attempt.extTxId()).isEqualTo("tx-1");
     }
 }

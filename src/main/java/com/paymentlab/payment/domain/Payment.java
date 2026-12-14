@@ -80,15 +80,20 @@ public class Payment {
         if (legs == null || legs.isEmpty()) {
             throw amountMismatch("Leg가 비어 있습니다");
         }
-        if (!amount.isPositive()) {
+        if (amount == null || !amount.isPositive()) {
             throw amountMismatch("결제 금액은 0보다 커야 합니다");
         }
         for (LegSpec leg : legs) {
-            if (!leg.amount().isPositive()) {
-                throw amountMismatch("Leg 금액은 0보다 커야 합니다: " + leg.method());
+            if (leg == null || leg.amount() == null || !leg.amount().isPositive()) {
+                throw amountMismatch("Leg 금액은 0보다 커야 합니다");
             }
         }
-        Money legSum = Money.sum(legs.stream().map(LegSpec::amount).toList());
+        Money legSum;
+        try {
+            legSum = Money.sum(legs.stream().map(LegSpec::amount).toList());
+        } catch (ArithmeticException e) {
+            throw amountMismatch("Leg 금액 합계가 표현 범위를 넘습니다");
+        }
         if (!legSum.equals(amount)) {
             throw amountMismatch("Leg 금액 합계가 결제 금액과 다릅니다");
         }
@@ -110,9 +115,10 @@ public class Payment {
         requireEvidence(sameId(leg.activeAttemptId(), attempt.id()), "활성 Attempt가 일치하지 않습니다");
         requireEvidence(sameId(attempt.legId(), leg.id()), "Attempt가 이 Leg 소속이 아닙니다");
         requireEvidence(attempt.status() == AttemptStatus.SUCCEEDED, "Attempt가 SUCCEEDED가 아닙니다");
-        requireEvidence(PaymentEntry.AUTHORIZE.equals(entry.action()), "AUTHORIZE Entry가 아닙니다");
+        requireEvidence(PaymentAttempt.AUTHORIZE.equals(entry.action()), "AUTHORIZE Entry가 아닙니다");
         requireEvidence(sameId(entry.legId(), leg.id()), "Entry의 Leg가 일치하지 않습니다");
         requireEvidence(sameId(entry.attemptId(), attempt.id()), "Entry의 Attempt가 일치하지 않습니다");
+        requireEvidence(entry.sourceRef().equals(attempt.sourceRef()), "Entry의 sourceRef가 Attempt와 다릅니다");
         requireEvidence(amount.equals(leg.amount()) && amount.equals(attempt.amount())
                 && amount.equals(entry.amount()), "Payment·Leg·Attempt·Entry 금액이 모두 같지 않습니다");
         this.status = PaymentStatus.PAID;

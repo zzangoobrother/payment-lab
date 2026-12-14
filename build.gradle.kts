@@ -39,3 +39,9 @@ dependencies {
 tasks.withType<Test> {
     useJUnitPlatform()
 }
+
+tasks.test {
+    // 통합 테스트가 Mock Gateway 이미지를 빌드할 수 있도록 bootJar를 먼저 만들고 경로를 전달한다
+    dependsOn(":mock-gateway:bootJar")
+    systemProperty("mockpg.dir", project(":mock-gateway").projectDir.absolutePath)
+}

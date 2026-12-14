@@ -17,5 +17,13 @@ services:
     volumes:
       - mysql-data:/var/lib/mysql
 
+  mock-gateway-a:
+    build: ./mock-gateway
+    container_name: payment-lab-mock-gateway-a
+    ports:
+      - "8091:8090"
+    environment:
+      MOCKPG_PROVIDER_ID: A
+
 volumes:
   mysql-data:

@@ -1,0 +1,68 @@
+package com.paymentlab.shared.idempotency;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
+import java.time.Instant;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
+/** 멱등성 키로 처리된 요청의 기록. (clientScope, operation, idemKey)는 DB에서 유일하다. */
+@Entity
+@Table(name = "idempotency_request", uniqueConstraints = @UniqueConstraint(
+        name = "uk_idempotency_scope_operation_key", columnNames = {"client_scope", "operation", "idem_key"}))
+public class IdempotencyRequest {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(name = "client_scope", nullable = false, length = 32)
+    private String clientScope;
+
+    @Column(nullable = false, length = 32)
+    private String operation;
+
+    @Column(name = "idem_key", nullable = false, length = 100)
+    private String idemKey;
+
+    @JdbcTypeCode(SqlTypes.CHAR)
+    @Column(name = "payload_hash", nullable = false, length = 64)
+    private String payloadHash;
+
+    @Column(name = "payment_id", nullable = false)
+    private long paymentId;
+
+    @Column(name = "created_at", nullable = false)
+    private Instant createdAt;
+
+    protected IdempotencyRequest() {
+    }
+
+    private IdempotencyRequest(String clientScope, String operation, String idemKey, String payloadHash,
+            long paymentId, Instant now) {
+        this.clientScope = clientScope;
+        this.operation = operation;
+        this.idemKey = idemKey;
+        this.payloadHash = payloadHash;
+        this.paymentId = paymentId;
+        this.createdAt = now;
+    }
+
+    public static IdempotencyRequest of(String clientScope, String operation, String idemKey,
+            String payloadHash, long paymentId, Instant now) {
+        return new IdempotencyRequest(clientScope, operation, idemKey, payloadHash, paymentId, now);
+    }
+
+    public String payloadHash() {
+        return payloadHash;
+    }
+
+    public long paymentId() {
+        return paymentId;
+    }
+}

@@ -132,14 +132,32 @@ class AuthorizationControllerTest {
 
     @Test
     void delayTokenStoresApprovalBeforeResponding() throws Exception {
-        long start = System.nanoTime();
-        MvcResult result = authorize("r-7", 300, "mock-delay-300");
-        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        long delayMs = 1000;
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            long start = System.nanoTime();
+            Future<MvcResult> delayed = pool.submit(() -> authorize("r-7", 300, "mock-delay-" + delayMs));
 
-        assertThat(elapsedMs).isGreaterThanOrEqualTo(300);
-        assertThat(result.getResponse().getContentAsString()).contains("\"status\":\"APPROVED\"");
-        // 응답 지연과 무관하게 승인은 이미 저장되어 있다
-        mockMvc.perform(get("/admin/stats")).andExpect(jsonPath("$.approvedCount").value(1));
+            // 지연 응답이 아직 sleep 중인 동안 승인이 이미 저장되어 있어야 한다 (폴링 상한은 지연 시간보다 충분히 짧게)
+            long pollDeadline = System.nanoTime() + 500_000_000L;
+            long approvedCount = 0;
+            while (approvedCount != 1 && System.nanoTime() < pollDeadline) {
+                String stats = mockMvc.perform(get("/admin/stats")).andReturn().getResponse().getContentAsString();
+                approvedCount = Long.parseLong(stats.replaceAll(".*\"approvedCount\":(\\d+).*", "$1"));
+                if (approvedCount != 1) {
+                    Thread.sleep(10);
+                }
+            }
+            assertThat(approvedCount).as("sleep 중에 승인이 저장되어 있어야 한다").isEqualTo(1);
+            assertThat(delayed.isDone()).as("이 시점에 지연 응답은 아직 돌아오지 않았어야 한다").isFalse();
+
+            MvcResult result = delayed.get();
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+            assertThat(elapsedMs).isGreaterThanOrEqualTo(delayMs);
+            assertThat(result.getResponse().getContentAsString()).contains("\"status\":\"APPROVED\"");
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

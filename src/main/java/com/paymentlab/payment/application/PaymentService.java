@@ -5,11 +5,14 @@ import com.paymentlab.gateway.port.PaymentGateway;
 import java.util.NoSuchElementException;
 import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 결제 요청 진입점. 이 클래스에는 트랜잭션이 없다.
  * TX1(준비) → 트랜잭션 밖 결제사 호출 → TX2(결과 반영) 순서로 각각 별도 빈에 위임해,
  * 결제사 호출 중 DB 락·커넥션을 잡지 않는다.
+ * 상위 트랜잭션 안에서 호출되면 TX1·TX2가 거기에 합류하므로 NEVER로 막는다.
  */
 @Service
 public class PaymentService {
@@ -29,6 +32,7 @@ public class PaymentService {
         this.query = query;
     }
 
+    @Transactional(propagation = Propagation.NEVER)
     public PayOutcome pay(PayCommand command) {
         PreparedPayment prepared = prepare(command);
         if (!prepared.ownedByCaller()) {

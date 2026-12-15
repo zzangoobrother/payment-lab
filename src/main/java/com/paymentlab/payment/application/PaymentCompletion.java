@@ -12,6 +12,7 @@ import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.NoSuchElementException;
@@ -34,13 +35,15 @@ public class PaymentCompletion {
     private final PaymentLegRepository legs;
     private final PaymentAttemptRepository attempts;
     private final PaymentEntryRepository entries;
+    private final Clock clock;
 
     public PaymentCompletion(PaymentRepository payments, PaymentLegRepository legs,
-            PaymentAttemptRepository attempts, PaymentEntryRepository entries) {
+            PaymentAttemptRepository attempts, PaymentEntryRepository entries, Clock clock) {
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
         this.entries = entries;
+        this.clock = clock;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -70,22 +73,22 @@ public class PaymentCompletion {
             throw inconsistent("활성 Attempt가 아님", payment, leg, attempt);
         }
 
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         switch (result) {
             case GatewayResult.Approved approved -> {
-                attempt.markSucceeded(approved.extTxId());
+                attempt.markSucceeded(approved.extTxId(), now);
                 // 유일 제약(source_ref) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
                 PaymentEntry entry = entries.saveAndFlush(PaymentEntry.authorized(attempt, now));
                 leg.approve();
                 payment.markPaid(leg, attempt, entry, now);
             }
             case GatewayResult.Declined declined -> {
-                attempt.markRejected();
+                attempt.markRejected(now);
                 leg.fail();
                 payment.markFailed(now);
             }
             case GatewayResult.Unknown unknown -> {
-                attempt.markUnknown(now.plus(FIRST_CHECK_DELAY));
+                attempt.markUnknown(now, now.plus(FIRST_CHECK_DELAY));
                 leg.markUnknown();
                 payment.markUnknown(now);
             }

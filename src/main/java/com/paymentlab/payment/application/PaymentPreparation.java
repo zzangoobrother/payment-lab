@@ -19,6 +19,7 @@ import com.paymentlab.shared.idempotency.IdempotencyRequest;
 import com.paymentlab.shared.idempotency.IdempotencyRequestRepository;
 import com.paymentlab.shared.idempotency.PayloadHasher;
 import com.paymentlab.shared.money.Money;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -43,16 +44,18 @@ public class PaymentPreparation {
     private final PaymentAttemptRepository attempts;
     private final IdempotencyRequestRepository idempotencyRequests;
     private final GatewayProperties gatewayProperties;
+    private final Clock clock;
 
     public PaymentPreparation(OrderStubRepository orders, PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
-            GatewayProperties gatewayProperties) {
+            GatewayProperties gatewayProperties, Clock clock) {
         this.orders = orders;
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
         this.idempotencyRequests = idempotencyRequests;
         this.gatewayProperties = gatewayProperties;
+        this.clock = clock;
     }
 
     /** 주문 행 잠금 → 멱등 조회 → 검증 → 저장 순서로 진행한다. 이 순서가 동시 요청 직렬화의 근거다. */
@@ -71,7 +74,7 @@ public class PaymentPreparation {
         validatePhase1(command.legs(), order);
         rejectIfActivePaymentExists(order);
 
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         LegSpec spec = command.legs().getFirst();
         Payment payment = payments.save(Payment.start(command.orderRef(), command.channel(), order.memberId(),
                 order.amount(), command.legs(), now));

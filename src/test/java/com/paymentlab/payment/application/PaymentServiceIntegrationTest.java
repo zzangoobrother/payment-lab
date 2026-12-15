@@ -21,6 +21,8 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.exception.ConstraintViolationException;
@@ -28,7 +30,10 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class PaymentServiceIntegrationTest extends IntegrationTest {
 
@@ -43,6 +48,22 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     PaymentGateway gateway;
     @MockitoSpyBean
     PaymentPreparation preparation;
+    @MockitoSpyBean
+    Clock clock;
+    @Autowired
+    PlatformTransactionManager transactionManager;
+
+    private static final Instant TX1_NOW = Instant.parse("2026-12-16T01:00:00Z");
+    private static final Instant TX2_NOW = Instant.parse("2026-12-16T01:00:07Z");
+
+    /** TX1·TX2가 읽는 시각을 서로 다른 초 단위 값으로 고정한다. */
+    private void fixClock() {
+        doReturn(TX1_NOW, TX2_NOW).when(clock).instant();
+    }
+
+    private String dbTime(String sql, Object... args) {
+        return jdbcTemplate.queryForObject(sql, String.class, args);
+    }
 
     private static PayCommand command(String key, String orderRef, long amount, String token) {
         return new PayCommand(key, orderRef, Channel.ONLINE,
@@ -237,6 +258,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
     @Test
     void unknownWhenGatewayResponseTimesOut() {
+        fixClock();
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
 
         PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"));
@@ -247,6 +269,9 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
         assertThat(count("""
                 SELECT COUNT(*) FROM payment_attempt a JOIN payment_leg l ON a.leg_id = l.id
                 WHERE l.payment_id = ? AND a.next_check_at IS NOT NULL""", paymentId)).isEqualTo(1);
+        assertThat(dbTime("SELECT DATE_FORMAT(a.next_check_at, '%Y-%m-%dT%H:%i:%sZ') FROM payment_attempt a "
+                + "JOIN payment_leg l ON a.leg_id = l.id WHERE l.payment_id = ?", paymentId))
+                .isEqualTo(TX2_NOW.plusSeconds(5).toString());
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
         // 결제사는 승인했지만 우리는 미확정으로 남긴다
         assertThat(mockGateway.stats().approvedCount()).isEqualTo(1);
@@ -353,5 +378,36 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
         assertThat(transactionActive).isFalse();
         verify(gateway).authorize(any());
+    }
+
+    @Test
+    void payInsideCallerTransactionIsRejected() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+
+        assertThatThrownBy(() -> template.executeWithoutResult(
+                status -> paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"))))
+                .isInstanceOf(IllegalTransactionStateException.class);
+
+        assertThat(count("SELECT COUNT(*) FROM payment")).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void completionUsesSingleTimestampForAllChanges() {
+        fixClock();
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+
+        String fmt = "'%Y-%m-%dT%H:%i:%sZ'";
+        String expected = TX2_NOW.toString();
+        assertThat(dbTime("SELECT DATE_FORMAT(updated_at, " + fmt + ") FROM payment WHERE id = ?", paymentId))
+                .isEqualTo(expected);
+        assertThat(dbTime("SELECT DATE_FORMAT(a.updated_at, " + fmt + ") FROM payment_attempt a "
+                + "JOIN payment_leg l ON a.leg_id = l.id WHERE l.payment_id = ?", paymentId)).isEqualTo(expected);
+        assertThat(dbTime("SELECT DATE_FORMAT(created_at, " + fmt + ") FROM payment_entry")).isEqualTo(expected);
+        assertThat(dbTime("SELECT DATE_FORMAT(created_at, " + fmt + ") FROM payment WHERE id = ?", paymentId))
+                .isEqualTo(TX1_NOW.toString());
     }
 }

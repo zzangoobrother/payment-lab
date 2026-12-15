@@ -27,7 +27,7 @@ class PaymentTest {
     private static PaymentAttempt succeededAttempt(long legId, long id, long amount, String txId) {
         PaymentAttempt attempt = withId(
                 PaymentAttempt.authorizeSending(legId, "MOCKPG", "mr-1", Money.won(amount), NOW), id);
-        attempt.markSucceeded(txId);
+        attempt.markSucceeded(txId, NOW);
         return attempt;
     }
 

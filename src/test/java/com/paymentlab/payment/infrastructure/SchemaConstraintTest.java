@@ -297,7 +297,7 @@ class SchemaConstraintTest extends IntegrationTest {
         PaymentLeg leg = savedLeg(orderRef);
         PaymentAttempt attempt = attemptRepository.save(
                 PaymentAttempt.authorizeSending(leg.id(), provider, merchantRequestId, AMOUNT, Instant.now()));
-        attempt.markSucceeded(extTxId);
+        attempt.markSucceeded(extTxId, Instant.now());
         return attemptRepository.saveAndFlush(attempt);
     }
 }

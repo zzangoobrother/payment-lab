@@ -20,7 +20,7 @@ class PaymentEntryTest {
     void derivesSourceRefFromSuccessfulAttempt() {
         PaymentAttempt attempt = sending();
         ReflectionTestUtils.setField(attempt, "id", 100L);
-        attempt.markSucceeded("tx-1");
+        attempt.markSucceeded("tx-1", NOW);
 
         PaymentEntry entry = PaymentEntry.authorized(attempt, NOW);
 
@@ -42,7 +42,7 @@ class PaymentEntryTest {
     @Test
     void rejectsUnsavedAttempt() {
         PaymentAttempt attempt = sending();
-        attempt.markSucceeded("tx-1");
+        attempt.markSucceeded("tx-1", NOW);
         assertThatThrownBy(() -> PaymentEntry.authorized(attempt, NOW))
                 .isInstanceOf(IllegalStateException.class);
     }

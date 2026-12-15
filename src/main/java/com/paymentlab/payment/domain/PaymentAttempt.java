@@ -8,7 +8,6 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
-import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Duration;
@@ -99,29 +98,35 @@ public class PaymentAttempt {
         return new PaymentAttempt(legId, provider, merchantRequestId, amount, now);
     }
 
-    public void markSucceeded(String extTxId) {
+    public void markSucceeded(String extTxId, Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
         if (extTxId == null || extTxId.isBlank() || extTxId.length() > MAX_EXT_TX_ID_LENGTH) {
             throw new IllegalArgumentException("extTxId는 공백 아닌 " + MAX_EXT_TX_ID_LENGTH + "자 이하여야 합니다");
         }
         requireFrom(AttemptStatus.SUCCEEDED, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
         this.status = AttemptStatus.SUCCEEDED;
         this.extTxId = extTxId;
+        this.updatedAt = now;
         clearSchedule();
     }
 
-    public void markRejected() {
+    public void markRejected(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
         requireFrom(AttemptStatus.REJECTED, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
         this.status = AttemptStatus.REJECTED;
+        this.updatedAt = now;
         clearSchedule();
     }
 
     /** SENDING에서만 UNKNOWN이 될 수 있다. lease는 비우고 다음 조회 시각을 둔다. */
-    public void markUnknown(Instant nextCheckAt) {
+    public void markUnknown(Instant now, Instant nextCheckAt) {
+        Objects.requireNonNull(now, "now가 필요합니다");
         Objects.requireNonNull(nextCheckAt, "UNKNOWN에는 다음 조회 시각이 필요합니다");
         requireFrom(AttemptStatus.UNKNOWN, AttemptStatus.SENDING);
         this.status = AttemptStatus.UNKNOWN;
         this.leaseUntil = null;
         this.nextCheckAt = nextCheckAt;
+        this.updatedAt = now;
     }
 
     private void clearSchedule() {
@@ -144,12 +149,6 @@ public class PaymentAttempt {
             throw new IllegalStateException("SUCCEEDED가 아닌 Attempt에는 sourceRef가 없습니다: " + status);
         }
         return provider + ":" + extTxId;
-    }
-
-    /** 상태 변경 메서드 시그니처에 시각이 없으므로 flush 시점에 갱신한다. */
-    @PreUpdate
-    void touch() {
-        this.updatedAt = Instant.now();
     }
 
     public Long id() {
@@ -190,6 +189,10 @@ public class PaymentAttempt {
 
     public Instant leaseUntil() {
         return leaseUntil;
+    }
+
+    public Instant updatedAt() {
+        return updatedAt;
     }
 
     public Instant nextCheckAt() {

@@ -72,3 +72,9 @@
 - 승인 시도의 extTxId는 도메인에서도 1~64자, 공백 불가로 검증한다(어댑터 검증과 이중 방어). UNKNOWN 전이에는 다음 조회 시각이 필수이고, DB CHECK로도 막는다.
 - Phase 1에서 Leg의 활성 승인 시도는 최초 1회만 지정한다. Phase 2에서 다른 경로 재시도를 만들 때 교체 조건을 다시 정한다.
 - Leg·승인 시도·주문 금액은 도메인에서도 0원을 거부한다(DB `CHECK (amount > 0)`과 일치).
+
+### Task 3 리뷰 반영 (2026-12-15, `docs/superpowers/reviews/2026-12-15-phase1-task3-review.md`)
+
+- 제약 위반 예외 형식(MySQL 9.7 + Hibernate 7에서 실행 확인): JPA 저장 중 중복은 Spring `DataIntegrityViolationException` → `org.hibernate.exception.ConstraintViolationException` → `SQLIntegrityConstraintViolationException`(오류 코드 1062, SQLState 23000) 체인으로 올라온다. `getConstraintName()`은 `idempotency_request.uk_idempotency_scope_operation_key`처럼 테이블 접두사를 붙여 돌려준다.
+- Task 5의 멱등 충돌 판별은 예외 체인에서 Hibernate `ConstraintViolationException`을 찾아, 제약 이름이 `uk_idempotency_scope_operation_key`와 같거나 `.uk_idempotency_scope_operation_key`로 끝날 때만 재조회한다. 다른 제약 위반은 그대로 전파한다.
+- MySQL CHECK 위반(오류 3819)은 `DataIntegrityViolationException`이 아니라 `UncategorizedSQLException`으로 올라온다. 경쟁 상황이 아니라 프로그래밍 오류이므로 잡아서 재시도하지 않는다.

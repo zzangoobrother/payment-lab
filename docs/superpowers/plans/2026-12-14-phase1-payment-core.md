@@ -247,6 +247,8 @@ DB 없이 단위 테스트로 `Money`의 규칙, 상태 전이, 금액 불변식
 
 ### Task 3: 스키마, 리포지토리, 통합 테스트 기반
 
+[Task 3 코드 리뷰 및 후속 검증 체크리스트](../reviews/2026-12-15-phase1-task3-review.md) · 검토 커밋 `3a3884b`
+
 **Files:**
 - Create: `src/main/java/com/paymentlab/order/OrderStubRepository.java`, `payment/infrastructure/*Repository.java`, `shared/idempotency/{IdempotencyRequest, IdempotencyRequestRepository}.java`
 - Create: `src/test/java/com/paymentlab/support/{IntegrationTest, MockGatewayClient, TestOrders}.java`

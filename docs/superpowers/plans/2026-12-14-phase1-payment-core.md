@@ -307,6 +307,8 @@ class SchemaConstraintTest extends IntegrationTest {
 
 ### Task 4: 결제사 포트와 HTTP 어댑터
 
+[Task 4 코드 리뷰 및 응답 오류 재현 사례](../reviews/2026-12-15-phase1-task4-review.md) · 검토 커밋 `4b1fbfd`
+
 **Files:**
 - Create: `src/main/java/com/paymentlab/gateway/port/{PaymentGateway, AuthorizationRequest, GatewayResult}.java`
 - Create: `src/main/java/com/paymentlab/gateway/adapter/{HttpPaymentGateway, GatewayProperties, GatewayConfig}.java`

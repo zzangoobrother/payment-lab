@@ -78,3 +78,28 @@
 - 제약 위반 예외 형식(MySQL 9.7 + Hibernate 7에서 실행 확인): JPA 저장 중 중복은 Spring `DataIntegrityViolationException` → `org.hibernate.exception.ConstraintViolationException` → `SQLIntegrityConstraintViolationException`(오류 코드 1062, SQLState 23000) 체인으로 올라온다. `getConstraintName()`은 `idempotency_request.uk_idempotency_scope_operation_key`처럼 테이블 접두사를 붙여 돌려준다.
 - Task 5의 멱등 충돌 판별은 예외 체인에서 Hibernate `ConstraintViolationException`을 찾아, 제약 이름이 `uk_idempotency_scope_operation_key`와 같거나 `.uk_idempotency_scope_operation_key`로 끝날 때만 재조회한다. 다른 제약 위반은 그대로 전파한다.
 - MySQL CHECK 위반(오류 3819)은 `DataIntegrityViolationException`이 아니라 `UncategorizedSQLException`으로 올라온다. 경쟁 상황이 아니라 프로그래밍 오류이므로 잡아서 재시도하지 않는다.
+
+### Task 4 리뷰 반영 (2026-12-15, `docs/superpowers/reviews/2026-12-15-phase1-task4-review.md`)
+
+결제사 응답 확정 계약을 아래처럼 강화한다. 하나라도 어기면 확정하지 않고 사유를 붙인 Unknown이다. 잘못된 Approved는 근거 없는 원장 기록으로, 잘못된 Declined는 FAILED 후 다른 키 재결제(이중 승인)로 이어지기 때문이다.
+
+- 응답은 Spring 메시지 변환기에 맡기지 않는다. 상태 코드, Content-Type, 본문 문자열을 그대로 받아 어댑터가 직접 검증한다.
+- JSON은 중복 키를 거부하는 전용 파서로 읽는다. `requestId`, `status`, `extTxId`, `declineCode`는 값이 있으면 반드시 JSON 문자열이어야 한다(숫자·불리언을 문자열로 강제 변환하지 않는다).
+- APPROVED에 null이 아닌 `declineCode`가 있거나 DECLINED에 null이 아닌 `extTxId`가 있으면 상충 응답으로 Unknown이다. 반대 필드가 null이거나 없는 응답만 확정한다(Mock Gateway 계약도 반대 필드를 null로 보낸다).
+- Unknown 사유 코드:
+
+| 사유 | 조건 |
+|---|---|
+| `COMMUNICATION_ERROR` | 연결 실패, 타임아웃 등 전송 오류 |
+| `UNEXPECTED_HTTP_STATUS` | 200이 아닌 모든 상태(3xx·4xx·5xx·201 등) |
+| `INVALID_CONTENT_TYPE` | Content-Type이 없거나 해석할 수 없거나 JSON이 아님 |
+| `EMPTY_BODY` | 본문이 비어 있음 |
+| `MALFORMED_BODY` | JSON이 아니거나 객체가 아니거나 중복 키가 있음 |
+| `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값 |
+| `REQUEST_ID_MISMATCH` | requestId 누락 또는 요청 ID와 정확히 일치하지 않음 |
+| `UNKNOWN_STATUS_VALUE` | status가 없거나 APPROVED·DECLINED가 아님 |
+| `INVALID_EXT_TX_ID` | APPROVED인데 extTxId가 없거나 공백이거나 64자 초과 |
+| `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백 |
+| `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |
+
+- 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.

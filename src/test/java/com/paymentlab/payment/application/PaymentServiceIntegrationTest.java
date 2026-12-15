@@ -97,14 +97,75 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     @Test
     void inactiveAttemptCannotComplete() {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
-        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-decline")).view().paymentId();
-        long attemptId = attemptIdOf(paymentId);
+        // 결제사 호출 없이 TX1만 수행해 PROCESSING 결제와 활성 Attempt를 만든다
+        long paymentId = preparation.prepareAndClaim(command("K-1", ORDER_REF, 80_000, "token")).paymentId();
+        long legId = jdbcTemplate.queryForObject("SELECT id FROM payment_leg WHERE payment_id = ?",
+                Long.class, paymentId);
+        long activeAttemptId = attemptIdOf(paymentId);
+        // 같은 Leg에 활성이 아닌 SENDING Attempt를 하나 더 만든다
+        jdbcTemplate.update("""
+                INSERT INTO payment_attempt (leg_id, operation, attempt_no, provider, merchant_request_id,
+                    amount, status, lease_until, version, created_at, updated_at)
+                VALUES (?, 'AUTHORIZE', 2, 'A', 'stale-request', 80000, 'SENDING', NOW(6), 0, NOW(6), NOW(6))""",
+                legId);
+        long staleAttemptId = jdbcTemplate.queryForObject(
+                "SELECT id FROM payment_attempt WHERE merchant_request_id = 'stale-request'", Long.class);
 
-        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("A-late"));
+        assertThatThrownBy(() -> paymentCompletion.applyResult(staleAttemptId, new GatewayResult.Approved("A-stale")))
+                .isInstanceOf(IllegalStateException.class);
 
-        assertThat(paymentStatusOf(paymentId)).isEqualTo("FAILED");
-        assertThat(attemptStatusOf(paymentId)).isEqualTo("REJECTED");
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PROCESSING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_leg WHERE id = ?", String.class, legId))
+                .isEqualTo("PROCESSING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt WHERE id = ?", String.class,
+                staleAttemptId)).isEqualTo("SENDING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt WHERE id = ?", String.class,
+                activeAttemptId)).isEqualTo("SENDING");
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+    }
+
+    private DataIntegrityViolationException idempotencyConflict() {
+        return new DataIntegrityViolationException("idempotency conflict", new ConstraintViolationException(
+                "duplicate", new SQLException("dup", "23000", 1062),
+                "idempotency_request.uk_idempotency_scope_operation_key"));
+    }
+
+    @Test
+    void idempotencyConflictReturnsExistingPayment() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PayOutcome first = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+        doThrow(idempotencyConflict()).when(preparation).prepareAndClaim(any());
+
+        PayOutcome replay = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        verify(preparation).findExisting(any());
+        assertThat(replay.created()).isFalse();
+        assertThat(replay.view().paymentId()).isEqualTo(first.view().paymentId());
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void idempotencyConflictWithDifferentPayloadIsRejected() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+        doThrow(idempotencyConflict()).when(preparation).prepareAndClaim(any());
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", ORDER_REF, 70_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+    }
+
+    @Test
+    void idempotencyConflictWithoutRowRethrowsOriginal() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        DataIntegrityViolationException original = idempotencyConflict();
+        doThrow(original).when(preparation).prepareAndClaim(any());
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-9", ORDER_REF, 80_000, "token")))
+                .isSameAs(original);
+
+        verify(preparation).findExisting(any());
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
     }
 
     @Test

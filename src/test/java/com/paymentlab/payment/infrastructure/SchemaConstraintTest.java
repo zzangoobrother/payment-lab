@@ -1,6 +1,9 @@
 package com.paymentlab.payment.infrastructure;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static com.paymentlab.support.ConstraintViolations.MYSQL_DUPLICATE_ENTRY;
+import static com.paymentlab.support.ConstraintViolations.MYSQL_FK_CHILD_ROW;
+import static com.paymentlab.support.ConstraintViolations.assertViolation;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.order.OrderStub;
@@ -84,18 +87,30 @@ class SchemaConstraintTest extends IntegrationTest {
         entryRepository.saveAndFlush(PaymentEntry.authorized(first, Instant.now()));
 
         assertThatThrownBy(() -> entryRepository.saveAndFlush(PaymentEntry.authorized(second, Instant.now())))
-                .isInstanceOf(DataIntegrityViolationException.class);
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, "uk_payment_entry_source_ref"));
         assertThat(entryRepository.count()).isEqualTo(1);
     }
 
     @Test
     void duplicateIdempotencyKeyIsRejected() {
-        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "KEY-1"));
+        long onlinePaymentId = savedPaymentId("O-1");
+        long posPaymentId = savedPaymentId("O-2");
+        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "KEY-1", onlinePaymentId));
 
-        assertThatThrownBy(() -> idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "KEY-1")))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        // 다른 operation이면 같은 키도 허용된다 (제약이 복합 키임을 확인)
-        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "REFUND", "KEY-1"));
+        assertThatThrownBy(() -> idempotencyRepository.saveAndFlush(
+                idempotency("ONLINE", "PAY", "KEY-1", onlinePaymentId)))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, "uk_idempotency_scope_operation_key"));
+        // operation 또는 client_scope가 다르면 같은 키도 허용된다 (제약이 3개 컬럼 복합 키임을 확인)
+        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "REFUND", "KEY-1", onlinePaymentId));
+        idempotencyRepository.saveAndFlush(idempotency("POS", "PAY", "KEY-1", posPaymentId));
+
+        assertThat(idempotencyRepository.count()).isEqualTo(3);
+        assertThat(idempotencyRepository.findByClientScopeAndOperationAndIdemKey("ONLINE", "PAY", "KEY-1")).get()
+                .extracting(IdempotencyRequest::paymentId).isEqualTo(onlinePaymentId);
+        assertThat(idempotencyRepository.findByClientScopeAndOperationAndIdemKey("POS", "PAY", "KEY-1")).get()
+                .extracting(IdempotencyRequest::paymentId).isEqualTo(posPaymentId);
     }
 
     @Test
@@ -107,8 +122,9 @@ class SchemaConstraintTest extends IntegrationTest {
         assertThat(lockedOrderRef("O-abc")).isEqualTo("O-abc");
 
         // 멱등성 키
-        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "ABC"));
-        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "abc"));
+        long paymentId = savedPaymentId("O-PAY");
+        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "ABC", paymentId));
+        idempotencyRepository.saveAndFlush(idempotency("ONLINE", "PAY", "abc", paymentId));
         assertThat(idempotencyRepository.findByClientScopeAndOperationAndIdemKey("ONLINE", "PAY", "ABC")).isPresent();
         assertThat(idempotencyRepository.findByClientScopeAndOperationAndIdemKey("ONLINE", "PAY", "abc")).isPresent();
         assertThat(idempotencyRepository.count()).isEqualTo(2);
@@ -131,8 +147,22 @@ class SchemaConstraintTest extends IntegrationTest {
                     assertThat(a.merchantRequestId()).isEqualTo("M-abc");
                     assertThat(a.extTxId()).isEqualTo("tx-1");
                 });
-        assertThat(jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM payment_entry WHERE source_ref = ?", Integer.class, "A:tx-1")).isEqualTo(1);
+
+        // PK 재조회는 정렬 규칙과 무관하게 원문을 돌려주므로, WHERE 비교가 대소문자를 구분하는지 SQL로 직접 확인한다
+        assertCountOne("SELECT COUNT(*) FROM orders WHERE channel = 'ONLINE' AND order_ref = ?", "O-ABC");
+        assertCountOne("SELECT COUNT(*) FROM orders WHERE channel = 'ONLINE' AND order_ref = ?", "O-abc");
+        assertCountOne("SELECT COUNT(*) FROM idempotency_request"
+                + " WHERE client_scope = 'ONLINE' AND operation = 'PAY' AND idem_key = ?", "ABC");
+        assertCountOne("SELECT COUNT(*) FROM idempotency_request"
+                + " WHERE client_scope = 'ONLINE' AND operation = 'PAY' AND idem_key = ?", "abc");
+        assertCountOne("SELECT COUNT(*) FROM payment_attempt WHERE provider = 'A' AND merchant_request_id = ?",
+                "M-ABC");
+        assertCountOne("SELECT COUNT(*) FROM payment_attempt WHERE provider = 'A' AND merchant_request_id = ?",
+                "M-abc");
+        assertCountOne("SELECT COUNT(*) FROM payment_attempt WHERE provider = 'A' AND ext_tx_id = ?", "TX-1");
+        assertCountOne("SELECT COUNT(*) FROM payment_attempt WHERE provider = 'A' AND ext_tx_id = ?", "tx-1");
+        assertCountOne("SELECT COUNT(*) FROM payment_entry WHERE source_ref = ?", "A:TX-1");
+        assertCountOne("SELECT COUNT(*) FROM payment_entry WHERE source_ref = ?", "A:tx-1");
     }
 
     @Test
@@ -140,9 +170,28 @@ class SchemaConstraintTest extends IntegrationTest {
         testOrders.create("O-1", Channel.ONLINE, 1_000);
 
         assertThatThrownBy(() -> testOrders.create("O-1", Channel.ONLINE, 2_000))
-                .isInstanceOf(DataIntegrityViolationException.class);
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, "uk_orders_channel_order_ref"));
         // 다른 채널이면 같은 주문 참조도 허용된다
         testOrders.create("O-1", Channel.POS, 1_000);
+    }
+
+    @Test
+    void entryAttemptForeignKeyIsEnforced() {
+        long legId = savedLeg("O-1").id();
+        String insert = "INSERT INTO payment_entry (leg_id, attempt_id, action, amount, source_ref, created_at)"
+                + " VALUES (?, ?, 'AUTHORIZE', 1000, ?, NOW(6))";
+        long missingAttemptId = 999_999L;
+
+        // 존재하지 않는 attempt_id는 FK가 막는다 (Spring은 1452를 DataIntegrityViolationException으로 매핑한다)
+        assertThatThrownBy(() -> jdbcTemplate.update(insert, legId, missingAttemptId, "A:TX-FK"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_FK_CHILD_ROW, "fk_payment_entry_attempt"));
+        assertThat(entryRepository.count()).isZero();
+
+        // attempt_id가 NULL이면 허용된다 (스키마 검증용이며 카드 승인 원장은 팩토리가 Attempt를 요구한다)
+        assertThat(jdbcTemplate.update(insert, legId, null, "A:TX-NULL")).isEqualTo(1);
+        assertThat(entryRepository.countByLegId(legId)).isEqualTo(1);
     }
 
     @Test
@@ -223,8 +272,17 @@ class SchemaConstraintTest extends IntegrationTest {
                 orderRepository.findForUpdate(Channel.ONLINE, orderRef).map(OrderStub::orderRef).orElse(null));
     }
 
-    private IdempotencyRequest idempotency(String scope, String operation, String key) {
-        return IdempotencyRequest.of(scope, operation, key, "0".repeat(64), 1L, Instant.now());
+    private void assertCountOne(String sql, String value) {
+        assertThat(jdbcTemplate.queryForObject(sql, Integer.class, value)).as("%s [%s]", sql, value).isEqualTo(1);
+    }
+
+    private IdempotencyRequest idempotency(String scope, String operation, String key, long paymentId) {
+        return IdempotencyRequest.of(scope, operation, key, "0".repeat(64), paymentId, Instant.now());
+    }
+
+    private long savedPaymentId(String orderRef) {
+        return paymentRepository.save(Payment.start(orderRef, Channel.ONLINE, 1L, AMOUNT,
+                List.of(new LegSpec(PaymentMethod.CARD, AMOUNT)), Instant.now())).id();
     }
 
     private PaymentLeg savedLeg(String orderRef) {

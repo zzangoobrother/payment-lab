@@ -105,7 +105,14 @@ public class HttpPaymentGateway implements PaymentGateway {
         return result;
     }
 
-    private record GatewayRequest(String requestId, long amount, String authToken) {}
+    /** HTTP 요청 본문. authToken 원문이 toString으로 새지 않도록 가린다. */
+    record GatewayRequest(String requestId, long amount, String authToken) {
+
+        @Override
+        public String toString() {
+            return "GatewayRequest[requestId=" + requestId + ", amount=" + amount + ", authToken=****]";
+        }
+    }
 
     private record GatewayResponse(String requestId, String status, String extTxId, String declineCode) {}
 }

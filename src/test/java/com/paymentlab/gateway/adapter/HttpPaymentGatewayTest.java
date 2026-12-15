@@ -163,4 +163,11 @@ class HttpPaymentGatewayTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> gateway.authorize(other))
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void gatewayRequestToStringMasksAuthToken() {
+        String text = new HttpPaymentGateway.GatewayRequest("r-1", 1000, "mock-token-1").toString();
+
+        assertThat(text).doesNotContain("mock-token-1").contains("****").contains("r-1").contains("1000");
+    }
 }

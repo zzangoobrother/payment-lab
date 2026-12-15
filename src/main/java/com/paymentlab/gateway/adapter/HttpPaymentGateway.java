@@ -6,32 +6,50 @@ import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
 import com.paymentlab.gateway.port.GatewayResult.Unknown;
 import com.paymentlab.gateway.port.PaymentGateway;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Mock Gateway 계약(POST /v1/authorizations)을 호출하는 어댑터.
- * HTTP 200과 검증된 APPROVED/DECLINED 본문만 확정 결과로 취급하고, 나머지는 모두 Unknown이다.
- * 로그에는 요청 ID, 결과 분류, 예외 타입만 남긴다(본문·authToken 금지).
+ * 상태 코드, Content-Type, 본문을 메시지 변환기에 맡기지 않고 직접 검증하며,
+ * HTTP 200과 검증된 APPROVED/DECLINED 본문만 확정 결과로 취급한다. 나머지는 모두 사유가 붙은 Unknown이다.
+ * 로그에는 요청 ID, 사유, 예외 타입만 남긴다(본문·예외 메시지·authToken 금지).
  */
 public class HttpPaymentGateway implements PaymentGateway {
 
     static final String REASON_COMMUNICATION = "COMMUNICATION_ERROR";
     static final String REASON_HTTP_STATUS = "UNEXPECTED_HTTP_STATUS";
+    static final String REASON_CONTENT_TYPE = "INVALID_CONTENT_TYPE";
     static final String REASON_EMPTY_BODY = "EMPTY_BODY";
+    static final String REASON_MALFORMED_BODY = "MALFORMED_BODY";
+    static final String REASON_FIELD_TYPE = "INVALID_FIELD_TYPE";
     static final String REASON_REQUEST_ID = "REQUEST_ID_MISMATCH";
     static final String REASON_UNKNOWN_STATUS = "UNKNOWN_STATUS_VALUE";
     static final String REASON_EXT_TX_ID = "INVALID_EXT_TX_ID";
     static final String REASON_DECLINE_CODE = "INVALID_DECLINE_CODE";
+    static final String REASON_CONFLICT = "CONFLICTING_RESULT_FIELDS";
 
     private static final int MAX_EXT_TX_ID_LENGTH = 64;
     private static final Logger log = LoggerFactory.getLogger(HttpPaymentGateway.class);
+
+    /** 어댑터 전용 파서(스레드 안전). 중복 키와 후행 토큰을 거부하며 전역 ObjectMapper와 무관하다. */
+    private static final JsonMapper STRICT_JSON = JsonMapper.builder()
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
 
     private final Map<String, RestClient> clientsByProvider;
 
@@ -47,17 +65,20 @@ public class HttpPaymentGateway implements PaymentGateway {
             throw new IllegalStateException("결제사 클라이언트가 설정되지 않았습니다: " + request.provider());
         }
         try {
-            ResponseEntity<GatewayResponse> entity = client.post()
+            GatewayResult result = client.post()
                     .uri("/v1/authorizations")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(new GatewayRequest(
                             request.merchantRequestId(), request.amount().value(), request.authToken()))
-                    .retrieve()
-                    .toEntity(GatewayResponse.class);
-            return logged(request, classify(request, entity));
+                    .exchange((req, res) -> classify(
+                            request,
+                            res.getStatusCode().value(),
+                            res.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
+                            new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8)));
+            return logged(request, result);
         } catch (RestClientException e) {
-            log.warn("결제사 호출 실패 requestId={} result=UNKNOWN exception={}",
-                    request.merchantRequestId(), e.getClass().getSimpleName());
+            log.warn("결제사 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
+                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
             return new Unknown(REASON_COMMUNICATION);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
@@ -66,37 +87,85 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
     }
 
-    private GatewayResult classify(AuthorizationRequest request, ResponseEntity<GatewayResponse> entity) {
-        // 3xx 등 200이 아닌 응답은 본문이 그럴듯해도 판정하지 않는다
-        if (entity.getStatusCode().value() != HttpStatus.OK.value()) {
+    private GatewayResult classify(AuthorizationRequest request, int statusCode, String contentType, String body)
+            throws IOException {
+        // 200이 아닌 응답(3xx·4xx·5xx 포함)은 본문이 그럴듯해도 판정하지 않는다
+        if (statusCode != 200) {
             return new Unknown(REASON_HTTP_STATUS);
         }
-        GatewayResponse body = entity.getBody();
-        if (body == null) {
+        if (!isJson(contentType)) {
+            return new Unknown(REASON_CONTENT_TYPE);
+        }
+        if (body.isBlank()) {
             return new Unknown(REASON_EMPTY_BODY);
         }
-        if (!request.merchantRequestId().equals(body.requestId())) {
+        JsonNode root;
+        try {
+            root = STRICT_JSON.readTree(body);
+        } catch (JacksonException e) {
+            return new Unknown(REASON_MALFORMED_BODY);
+        }
+        if (root == null || !root.isObject()) {
+            return new Unknown(REASON_MALFORMED_BODY);
+        }
+        for (String field : new String[] {"requestId", "status", "extTxId", "declineCode"}) {
+            JsonNode node = root.get(field);
+            if (node != null && !node.isNull() && !node.isString()) {
+                return new Unknown(REASON_FIELD_TYPE);
+            }
+        }
+        String requestId = text(root, "requestId");
+        String status = text(root, "status");
+        String extTxId = text(root, "extTxId");
+        String declineCode = text(root, "declineCode");
+
+        if (!request.merchantRequestId().equals(requestId)) {
             return new Unknown(REASON_REQUEST_ID);
         }
-        if ("APPROVED".equals(body.status())) {
-            String extTxId = body.extTxId();
+        if ("APPROVED".equals(status)) {
+            if (declineCode != null) {
+                return new Unknown(REASON_CONFLICT);
+            }
             if (extTxId == null || extTxId.isBlank() || extTxId.length() > MAX_EXT_TX_ID_LENGTH) {
                 return new Unknown(REASON_EXT_TX_ID);
             }
             return new Approved(extTxId);
         }
-        if ("DECLINED".equals(body.status())) {
-            if (body.declineCode() == null || body.declineCode().isBlank()) {
+        if ("DECLINED".equals(status)) {
+            if (extTxId != null) {
+                return new Unknown(REASON_CONFLICT);
+            }
+            if (declineCode == null || declineCode.isBlank()) {
                 return new Unknown(REASON_DECLINE_CODE);
             }
-            return new Declined(body.declineCode());
+            return new Declined(declineCode);
         }
         return new Unknown(REASON_UNKNOWN_STATUS);
     }
 
+    /** 헤더 해석 예외는 여기서만 좁게 처리한다. */
+    private static boolean isJson(String contentType) {
+        if (contentType == null || contentType.isBlank()) {
+            return false;
+        }
+        try {
+            MediaType type = MediaType.parseMediaType(contentType);
+            return type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)
+                    || ("application".equalsIgnoreCase(type.getType())
+                            && type.getSubtype().toLowerCase().endsWith("+json"));
+        } catch (InvalidMediaTypeException e) {
+            return false;
+        }
+    }
+
+    private static String text(JsonNode root, String field) {
+        JsonNode node = root.get(field);
+        return node == null || node.isNull() ? null : node.asString();
+    }
+
     private GatewayResult logged(AuthorizationRequest request, GatewayResult result) {
         if (result instanceof Unknown unknown) {
-            log.warn("결제사 응답 계약 위반 requestId={} result=UNKNOWN reason={}",
+            log.warn("결제사 응답 확정 불가 requestId={} result=UNKNOWN reason={}",
                     request.merchantRequestId(), unknown.reason());
         } else {
             log.info("결제사 응답 requestId={} result={}",
@@ -113,6 +182,4 @@ public class HttpPaymentGateway implements PaymentGateway {
             return "GatewayRequest[requestId=" + requestId + ", amount=" + amount + ", authToken=****]";
         }
     }
-
-    private record GatewayResponse(String requestId, String status, String extTxId, String declineCode) {}
 }

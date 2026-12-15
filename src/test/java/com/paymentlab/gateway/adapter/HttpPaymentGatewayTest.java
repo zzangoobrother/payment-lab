@@ -1,12 +1,12 @@
 package com.paymentlab.gateway.adapter;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
-import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import com.paymentlab.gateway.port.AuthorizationRequest;
 import com.paymentlab.gateway.port.GatewayResult;
@@ -20,14 +20,18 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.test.web.client.response.DefaultResponseCreator;
 import org.springframework.web.client.RestClient;
 
 class HttpPaymentGatewayTest {
 
     private static final String BASE_URL = "http://pg-a.test";
+    private static final String URL = BASE_URL + "/v1/authorizations";
     private static final AuthorizationRequest REQUEST =
             new AuthorizationRequest("A", "r-1", Money.won(1000), "mock-token-1");
 
@@ -35,95 +39,134 @@ class HttpPaymentGatewayTest {
     private final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
     private final HttpPaymentGateway gateway = new HttpPaymentGateway(Map.of("A", builder.build()));
 
-    private void respond(HttpStatus status, String body) {
-        server.expect(requestTo(BASE_URL + "/v1/authorizations"))
-                .andRespond(withStatus(status).contentType(MediaType.APPLICATION_JSON).body(body));
+    private GatewayResult call(DefaultResponseCreator response) {
+        RestClient.Builder b = RestClient.builder().baseUrl(BASE_URL);
+        MockRestServiceServer s = MockRestServiceServer.bindTo(b).build();
+        s.expect(requestTo(URL)).andRespond(response);
+        return new HttpPaymentGateway(Map.of("A", b.build())).authorize(REQUEST);
     }
 
-    private void respondOk(String body) {
-        respond(HttpStatus.OK, body);
+    private static DefaultResponseCreator json(HttpStatus status, String body) {
+        return withStatus(status).contentType(MediaType.APPLICATION_JSON).body(body);
+    }
+
+    private GatewayResult callJson(String body) {
+        return call(json(HttpStatus.OK, body));
+    }
+
+    private void assertUnknown(GatewayResult result, String reason) {
+        assertThat(result).isEqualTo(new Unknown(reason));
+    }
+
+    private void assertJsonUnknown(String body, String reason) {
+        assertThat(callJson(body)).as("body=%s", body).isEqualTo(new Unknown(reason));
     }
 
     @Test
     void approvedBodyBecomesApproved() {
-        respondOk("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}");
-
-        assertThat(gateway.authorize(REQUEST)).isEqualTo(new Approved("A-000001"));
+        assertThat(callJson("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}"))
+                .isEqualTo(new Approved("A-000001"));
     }
 
     @Test
     void declinedBodyBecomesDeclined() {
-        respondOk("{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\"CARD_DECLINED\"}");
+        assertThat(callJson("{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\"CARD_DECLINED\"}"))
+                .isEqualTo(new Declined("CARD_DECLINED"));
+    }
 
-        assertThat(gateway.authorize(REQUEST)).isEqualTo(new Declined("CARD_DECLINED"));
+    @Test
+    void oppositeFieldNullOrAbsentStillConfirms() {
+        assertThat(callJson("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\",\"declineCode\":null}"))
+                .isEqualTo(new Approved("A-1"));
+        assertThat(callJson("{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\"X\",\"extTxId\":null}"))
+                .isEqualTo(new Declined("X"));
+    }
+
+    @Test
+    void extTxIdBoundaryIs64Chars() {
+        String id64 = "A".repeat(64);
+        assertThat(callJson("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"" + id64 + "\"}"))
+                .isEqualTo(new Approved(id64));
     }
 
     @Test
     void invalidResponseIsUnknown() {
-        String id65 = "A".repeat(65);
-        String[] bodies = {
-            "",
-            "{\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}",
-            "{\"requestId\":\"other\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}",
-            "{\"requestId\":\"r-1\",\"status\":\"APPROVED\"}",
-            "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":null}",
-            "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"   \"}",
-            "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"" + id65 + "\"}",
-            "{\"requestId\":\"r-1\",\"status\":\"DECLINED\"}",
-            "{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\" \"}",
-        };
-        for (String body : bodies) {
-            MockRestServiceServer s = MockRestServiceServer.bindTo(builder).build();
-            s.expect(requestTo(BASE_URL + "/v1/authorizations"))
-                    .andRespond(withSuccess(body, MediaType.APPLICATION_JSON));
-            GatewayResult result = new HttpPaymentGateway(Map.of("A", builder.build())).authorize(REQUEST);
-            assertThat(result).as("body=%s", body).isInstanceOf(Unknown.class);
-            assertThat(((Unknown) result).reason()).isNotBlank();
-        }
+        assertThat(callJson("")).isEqualTo(new Unknown("EMPTY_BODY"));
+        // requestId 누락·불일치·대소문자 차이
+        assertJsonUnknown("{\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}", "REQUEST_ID_MISMATCH");
+        assertJsonUnknown("{\"requestId\":\"other\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}", "REQUEST_ID_MISMATCH");
+        assertJsonUnknown("{\"requestId\":\"R-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}", "REQUEST_ID_MISMATCH");
+        // status 이상
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"WEIRD\"}", "UNKNOWN_STATUS_VALUE");
+        assertJsonUnknown("{\"requestId\":\"r-1\"}", "UNKNOWN_STATUS_VALUE");
+        // extTxId
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"APPROVED\"}", "INVALID_EXT_TX_ID");
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":null}", "INVALID_EXT_TX_ID");
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"   \"}", "INVALID_EXT_TX_ID");
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"" + "A".repeat(65) + "\"}",
+                "INVALID_EXT_TX_ID");
+        // declineCode
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"DECLINED\"}", "INVALID_DECLINE_CODE");
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\" \"}", "INVALID_DECLINE_CODE");
     }
 
     @Test
-    void invalidStatusCodeIsUnknown() {
-        // 200이 아닌 성공/리다이렉트 상태는 본문이 유효해도 판정하지 않는다
+    void nonStringFieldsAreInvalidFieldType() {
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":123}", "INVALID_FIELD_TYPE");
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":false}", "INVALID_FIELD_TYPE");
+        assertJsonUnknown("{\"requestId\":1,\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}", "INVALID_FIELD_TYPE");
+        assertJsonUnknown("{\"requestId\":\"r-1\",\"status\":1,\"extTxId\":\"A-1\"}", "INVALID_FIELD_TYPE");
+    }
+
+    @Test
+    void duplicateKeysAreMalformed() {
+        assertJsonUnknown(
+                "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"status\":\"DECLINED\",\"declineCode\":\"X\"}",
+                "MALFORMED_BODY");
+        assertJsonUnknown(
+                "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\",\"extTxId\":\"A-2\"}",
+                "MALFORMED_BODY");
+    }
+
+    @Test
+    void nonObjectOrNonJsonBodyIsMalformed() {
+        assertJsonUnknown("[]", "MALFORMED_BODY");
+        assertJsonUnknown("\"APPROVED\"", "MALFORMED_BODY");
+        assertJsonUnknown("not-json", "MALFORMED_BODY");
+    }
+
+    @Test
+    void conflictingResultFieldsAreUnknown() {
+        assertJsonUnknown(
+                "{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"extTxId\":\"A-1\",\"declineCode\":\"X\"}",
+                "CONFLICTING_RESULT_FIELDS");
+        assertJsonUnknown(
+                "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\",\"declineCode\":\"X\"}",
+                "CONFLICTING_RESULT_FIELDS");
+    }
+
+    @Test
+    void invalidContentTypeIsUnknown() {
+        String ok = "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}";
+        assertUnknown(call(withStatus(HttpStatus.OK).header(HttpHeaders.CONTENT_TYPE, "bad").body(ok)),
+                "INVALID_CONTENT_TYPE");
+        assertUnknown(call(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(ok)),
+                "INVALID_CONTENT_TYPE");
+        assertUnknown(call(withStatus(HttpStatus.OK).body(ok)), "INVALID_CONTENT_TYPE");
+        assertThat(call(withStatus(HttpStatus.OK)
+                .header(HttpHeaders.CONTENT_TYPE, "application/json;charset=UTF-8").body(ok)))
+                .isEqualTo(new Approved("A-1"));
+    }
+
+    @Test
+    void unexpectedStatusIsUnknown() {
         String valid = "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-1\"}";
         for (HttpStatus status : new HttpStatus[] {HttpStatus.FOUND, HttpStatus.MOVED_PERMANENTLY,
-                HttpStatus.CREATED, HttpStatus.ACCEPTED}) {
-            MockRestServiceServer s = MockRestServiceServer.bindTo(builder).build();
-            s.expect(requestTo(BASE_URL + "/v1/authorizations"))
-                    .andRespond(withStatus(status).contentType(MediaType.APPLICATION_JSON).body(valid));
-            GatewayResult result = new HttpPaymentGateway(Map.of("A", builder.build())).authorize(REQUEST);
-            assertThat(result).as("status=%s", status).isInstanceOf(Unknown.class);
+                HttpStatus.CREATED, HttpStatus.ACCEPTED, HttpStatus.BAD_REQUEST, HttpStatus.CONFLICT,
+                HttpStatus.INTERNAL_SERVER_ERROR}) {
+            assertThat(call(json(status, valid))).as("status=%s", status)
+                    .isEqualTo(new Unknown("UNEXPECTED_HTTP_STATUS"));
         }
-    }
-
-    @Test
-    void serverErrorIsUnknown() {
-        respond(HttpStatus.INTERNAL_SERVER_ERROR, "{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\"X\"}");
-
-        assertThat(gateway.authorize(REQUEST)).isInstanceOf(Unknown.class);
-    }
-
-    @Test
-    void clientErrorIsUnknown() {
-        for (HttpStatus status : new HttpStatus[] {HttpStatus.BAD_REQUEST, HttpStatus.CONFLICT}) {
-            MockRestServiceServer s = MockRestServiceServer.bindTo(builder).build();
-            s.expect(requestTo(BASE_URL + "/v1/authorizations"))
-                    .andRespond(withStatus(status).contentType(MediaType.APPLICATION_JSON).body("{}"));
-            GatewayResult result = new HttpPaymentGateway(Map.of("A", builder.build())).authorize(REQUEST);
-            assertThat(result).as("status=%s", status).isInstanceOf(Unknown.class);
-        }
-    }
-
-    @Test
-    void unparseableBodyIsUnknown() {
-        respondOk("not-json");
-        assertThat(gateway.authorize(REQUEST)).isInstanceOf(Unknown.class);
-
-        MockRestServiceServer s = MockRestServiceServer.bindTo(builder).build();
-        s.expect(requestTo(BASE_URL + "/v1/authorizations"))
-                .andRespond(withSuccess("{\"requestId\":\"r-1\",\"status\":\"WEIRD\"}", MediaType.APPLICATION_JSON));
-        assertThat(new HttpPaymentGateway(Map.of("A", builder.build())).authorize(REQUEST))
-                .isInstanceOf(Unknown.class);
     }
 
     @Test
@@ -135,22 +178,30 @@ class HttpPaymentGatewayTest {
         RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
                 URI.create("http://localhost:" + closedPort), Duration.ofMillis(300), Duration.ofSeconds(2)));
 
-        GatewayResult result = new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST);
+        assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+    }
 
-        assertThat(result).isInstanceOf(Unknown.class);
+    @Test
+    void readTimeoutIsUnknown() throws IOException {
+        // 연결은 받지만 응답하지 않는 서버
+        try (ServerSocket socket = new ServerSocket(0)) {
+            RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
+                    URI.create("http://localhost:" + socket.getLocalPort()),
+                    Duration.ofMillis(300), Duration.ofMillis(200)));
+
+            assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+        }
     }
 
     @Test
     void sendsRequestIdAmountAndToken() {
-        server.expect(requestTo(BASE_URL + "/v1/authorizations"))
-                .andExpect(method(org.springframework.http.HttpMethod.POST))
+        server.expect(requestTo(URL))
+                .andExpect(method(HttpMethod.POST))
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.requestId").value("r-1"))
                 .andExpect(jsonPath("$.amount").value(1000))
                 .andExpect(jsonPath("$.authToken").value("mock-token-1"))
-                .andRespond(withSuccess(
-                        "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}",
-                        MediaType.APPLICATION_JSON));
+                .andRespond(json(HttpStatus.OK, "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}"));
 
         gateway.authorize(REQUEST);
 
@@ -160,8 +211,7 @@ class HttpPaymentGatewayTest {
     @Test
     void unconfiguredProviderIsConfigurationBug() {
         AuthorizationRequest other = new AuthorizationRequest("Z", "r-1", Money.won(1000), "t");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gateway.authorize(other))
-                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> gateway.authorize(other)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test

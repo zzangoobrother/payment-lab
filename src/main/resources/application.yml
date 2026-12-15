@@ -11,6 +11,10 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+  jackson:
+    deserialization:
+      # 80000.5 같은 소수 금액이 long으로 조용히 절삭되지 않도록 거부한다
+      accept-float-as-int: false
 
 payment:
   gateway:

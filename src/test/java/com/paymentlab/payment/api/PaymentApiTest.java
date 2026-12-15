@@ -204,6 +204,43 @@ class PaymentApiTest extends IntegrationTest {
     }
 
     @Test
+    void serviceErrorsDoNotReflectRequestValues(CapturedOutput output) throws Exception {
+        String secret = "SECRET-TOKEN-7c1d";
+        String missingRef = "REF-reflect-4417";
+        String mismatchRef = "REF-reflect-9902";
+        testOrders.create(mismatchRef, Channel.ONLINE, 50000);
+
+        MvcResult notFound = pay("k-1", body(missingRef, "\"ONLINE\"", "[" + CARD_80000 + "]", secret))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("ORDER_NOT_FOUND")).andReturn();
+        MvcResult mismatch = pay("k-2", body(mismatchRef, "\"ONLINE\"", "[" + CARD_80000 + "]", secret))
+                .andExpect(status().isUnprocessableContent())
+                .andExpect(jsonPath("$.code").value("AMOUNT_MISMATCH")).andReturn();
+
+        assertThat(notFound.getResponse().getContentAsString())
+                .doesNotContain(secret).doesNotContain(missingRef);
+        assertThat(mismatch.getResponse().getContentAsString())
+                .doesNotContain(secret).doesNotContain(mismatchRef);
+        assertThat(output.getAll()).doesNotContain(secret).doesNotContain(missingRef)
+                .doesNotContain(mismatchRef);
+    }
+
+    @Test
+    void fractionalAmountIsRejected() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        int i = 0;
+        for (String amount : List.of("80000.5", "1.5", "80000.0")) {
+            pay("k-" + i++, body(ORDER_REF, "\"ONLINE\"",
+                    "[{\"method\":\"CARD\",\"amount\":" + amount + "}]", "mock-approve"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+        assertThat(paymentCount()).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
     void getPaymentReturnsView() throws Exception {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
         long id = idOf(pay("k-1", cardBody("mock-approve")).andExpect(status().isCreated()));

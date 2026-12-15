@@ -22,7 +22,7 @@ public class PaymentErrorHandler {
 
     @ExceptionHandler(PaymentException.class)
     ResponseEntity<ProblemDetail> handlePayment(PaymentException e) {
-        return problem(statusOf(e.code()), e.code(), e.getMessage());
+        return problem(statusOf(e.code()), e.code(), detailOf(e.code()));
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentNotValidException.class,
@@ -35,6 +35,20 @@ public class PaymentErrorHandler {
         ProblemDetail body = ProblemDetail.forStatusAndDetail(status, detail);
         body.setProperty("code", code.name());
         return ResponseEntity.status(status).body(body);
+    }
+
+    /** 요청 값이 섞인 서비스 예외 메시지 대신 코드별 고정 문구를 응답한다. */
+    private static String detailOf(PaymentErrorCode code) {
+        return switch (code) {
+            case IDEMPOTENCY_KEY_REQUIRED -> "Idempotency-Key 헤더가 필요합니다";
+            case INVALID_REQUEST -> INVALID_REQUEST_DETAIL;
+            case UNSUPPORTED_PAYMENT_METHOD -> "지원하지 않는 결제 수단 구성입니다";
+            case ORDER_NOT_FOUND -> "주문을 찾을 수 없습니다";
+            case AMOUNT_MISMATCH -> "결제 금액이 주문 금액과 일치하지 않습니다";
+            case IDEMPOTENCY_KEY_REUSED -> "같은 Idempotency-Key로 다른 내용의 요청이 이미 처리되었습니다";
+            case ORDER_ALREADY_HAS_ACTIVE_PAYMENT -> "이미 진행 중인 결제가 있는 주문입니다";
+            case PAYMENT_NOT_FOUND -> "결제를 찾을 수 없습니다";
+        };
     }
 
     private static HttpStatus statusOf(PaymentErrorCode code) {

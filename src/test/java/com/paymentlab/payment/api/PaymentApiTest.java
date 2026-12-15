@@ -3,6 +3,7 @@ package com.paymentlab.payment.api;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -16,10 +17,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.ResultMatcher;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 @AutoConfigureMockMvc
@@ -113,26 +116,22 @@ class PaymentApiTest extends IntegrationTest {
 
         pay("k-1", cardBody("mock-approve")).andExpect(status().isCreated());
         pay("k-1", body("O-2002", "\"ONLINE\"", "[" + CARD_80000 + "]", "mock-approve"))
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+                .andExpect(problem(HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_REUSED"));
     }
 
     @Test
     void missingIdempotencyKeyReturns400() throws Exception {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
 
-        pay(null, cardBody("mock-approve")).andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REQUIRED"));
-        pay("  ", cardBody("mock-approve")).andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REQUIRED"));
+        pay(null, cardBody("mock-approve")).andExpect(problem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED"));
+        pay("  ", cardBody("mock-approve")).andExpect(problem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED"));
     }
 
     @Test
     void tooLongIdempotencyKeyReturns400() throws Exception {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
 
-        pay("k".repeat(101), cardBody("mock-approve")).andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        pay("k".repeat(101), cardBody("mock-approve")).andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
         assertThat(paymentCount()).isZero();
     }
 
@@ -186,21 +185,19 @@ class PaymentApiTest extends IntegrationTest {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
 
         pay("k-1", body(ORDER_REF, "\"ONLINE\"", "[{\"method\":\"CARD\",\"amount\":-1}]", "t"))
-                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+                .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
         pay("k-2", body(ORDER_REF, "\"WEB\"", "[" + CARD_80000 + "]", "t"))
-                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+                .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
         pay("k-3", body(ORDER_REF, "\"ONLINE\"", "[]", "t"))
-                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
-        pay("k-4", "{not json").andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+                .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+        pay("k-4", "{not json").andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
     }
 
     @Test
     void amountMismatchReturns422() throws Exception {
         testOrders.create(ORDER_REF, Channel.ONLINE, 50000);
 
-        pay("k-1", cardBody("mock-approve")).andExpect(status().isUnprocessableContent())
-                .andExpect(jsonPath("$.code").value("AMOUNT_MISMATCH"));
+        pay("k-1", cardBody("mock-approve")).andExpect(problem(HttpStatus.UNPROCESSABLE_CONTENT, "AMOUNT_MISMATCH"));
     }
 
     @Test
@@ -211,11 +208,9 @@ class PaymentApiTest extends IntegrationTest {
         testOrders.create(mismatchRef, Channel.ONLINE, 50000);
 
         MvcResult notFound = pay("k-1", body(missingRef, "\"ONLINE\"", "[" + CARD_80000 + "]", secret))
-                .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.code").value("ORDER_NOT_FOUND")).andReturn();
+                .andExpect(problem(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND")).andReturn();
         MvcResult mismatch = pay("k-2", body(mismatchRef, "\"ONLINE\"", "[" + CARD_80000 + "]", secret))
-                .andExpect(status().isUnprocessableContent())
-                .andExpect(jsonPath("$.code").value("AMOUNT_MISMATCH")).andReturn();
+                .andExpect(problem(HttpStatus.UNPROCESSABLE_CONTENT, "AMOUNT_MISMATCH")).andReturn();
 
         assertThat(notFound.getResponse().getContentAsString())
                 .doesNotContain(secret).doesNotContain(missingRef);
@@ -233,11 +228,80 @@ class PaymentApiTest extends IntegrationTest {
         for (String amount : List.of("80000.5", "1.5", "80000.0")) {
             pay("k-" + i++, body(ORDER_REF, "\"ONLINE\"",
                     "[{\"method\":\"CARD\",\"amount\":" + amount + "}]", "mock-approve"))
-                    .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+                    .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
         }
         assertThat(paymentCount()).isZero();
         assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    /** 오류 응답 공통 계약: HTTP 상태, 본문 status, problem+json, code, 비어 있지 않은 title·detail. */
+    private static ResultMatcher problem(HttpStatus expected, String code) {
+        return result -> {
+            status().is(expected.value()).match(result);
+            content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON).match(result);
+            jsonPath("$.status").value(expected.value()).match(result);
+            jsonPath("$.code").value(code).match(result);
+            jsonPath("$.title").isNotEmpty().match(result);
+            jsonPath("$.detail").isNotEmpty().match(result);
+        };
+    }
+
+    /** 거부되어야 하는 POST: 400 INVALID_REQUEST이면서 결제 생성·결제사 호출이 없어야 한다. */
+    private void assertRejected(String json) throws Exception {
+        pay("k-" + System.nanoTime(), json).andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+        assertThat(paymentCount()).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    private static final String VALID = "{\"orderRef\":\"O-2001\",\"channel\":\"ONLINE\","
+            + "\"legs\":[{\"method\":\"CARD\",\"amount\":80000}],\"authToken\":\"mock-approve\"}";
+
+    @Test
+    void numericEnumsAreRejected() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        for (String v : List.of("0", "1", "\"0\"", "\"1\"")) {
+            assertRejected(VALID.replace("\"channel\":\"ONLINE\"", "\"channel\":" + v));
+            assertRejected(VALID.replace("\"method\":\"CARD\"", "\"method\":" + v));
+        }
+    }
+
+    @Test
+    void duplicateFieldsAreRejected() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        assertRejected(VALID.replace("\"amount\":80000", "\"amount\":1,\"amount\":80000"));
+        assertRejected(VALID.replace("\"amount\":80000", "\"amount\":80000,\"amount\":80000"));
+        assertRejected(VALID.replace("\"method\":\"CARD\"", "\"method\":\"CARD\",\"method\":\"CARD\""));
+        assertRejected(VALID.replace("\"orderRef\":\"O-2001\"", "\"orderRef\":\"O-2001\",\"orderRef\":\"O-2001\""));
+        assertRejected(VALID.replace("\"authToken\":\"mock-approve\"",
+                "\"authToken\":\"mock-approve\",\"authToken\":\"mock-approve\""));
+        assertRejected(VALID.replace("\"channel\":\"ONLINE\"", "\"channel\":\"ONLINE\",\"channel\":\"ONLINE\""));
+    }
+
+    @Test
+    void wrongJsonTypesAreRejected() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        assertRejected(VALID.replace("\"amount\":80000", "\"amount\":\"80000\""));
+        assertRejected(VALID.replace("\"amount\":80000", "\"amount\":true"));
+        assertRejected(VALID.replace("\"authToken\":\"mock-approve\"", "\"authToken\":true"));
+        assertRejected(VALID.replace("\"authToken\":\"mock-approve\"", "\"authToken\":12345"));
+        assertRejected(VALID.replace("\"orderRef\":\"O-2001\"", "\"orderRef\":2001"));
+        assertRejected(VALID.replace("\"orderRef\":\"O-2001\"", "\"orderRef\":true"));
+        assertRejected(VALID.replace("[{\"method\":\"CARD\",\"amount\":80000}]",
+                "{\"method\":\"CARD\",\"amount\":80000}"));
+    }
+
+    @Test
+    void trailingTokensAreRejected() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        assertRejected(VALID + "{}");
+    }
+
+    @Test
+    void malformedPaymentIdReturns400() throws Exception {
+        for (String id : List.of("abc", "9223372036854775808")) {
+            mockMvc.perform(get("/v1/payments/{id}", id))
+                    .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+        }
     }
 
     @Test
@@ -252,7 +316,6 @@ class PaymentApiTest extends IntegrationTest {
 
     @Test
     void getUnknownPaymentReturns404() throws Exception {
-        mockMvc.perform(get("/v1/payments/{id}", 999999)).andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.code").value("PAYMENT_NOT_FOUND"));
+        mockMvc.perform(get("/v1/payments/{id}", 999999)).andExpect(problem(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND"));
     }
 }

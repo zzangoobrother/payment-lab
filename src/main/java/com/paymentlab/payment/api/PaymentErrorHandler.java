@@ -10,6 +10,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 /**
  * 오류를 ProblemDetail(RFC 9457)로 바꾼다.
@@ -26,7 +27,7 @@ public class PaymentErrorHandler {
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentNotValidException.class,
-            HandlerMethodValidationException.class})
+            HandlerMethodValidationException.class, MethodArgumentTypeMismatchException.class})
     ResponseEntity<ProblemDetail> handleInvalidRequest(Exception e) {
         return problem(HttpStatus.BAD_REQUEST, PaymentErrorCode.INVALID_REQUEST, INVALID_REQUEST_DETAIL);
     }

@@ -4,6 +4,8 @@ import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import java.util.NoSuchElementException;
 import org.hibernate.exception.ConstraintViolationException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,6 +18,8 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class PaymentService {
+
+    private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
 
     static final String IDEMPOTENCY_CONSTRAINT = "uk_idempotency_scope_operation_key";
 
@@ -38,8 +42,15 @@ public class PaymentService {
         if (!prepared.ownedByCaller()) {
             return new PayOutcome(query.view(prepared.paymentId()), false);
         }
-        GatewayResult result = gateway.authorize(prepared.request());
-        completion.applyResult(prepared.attemptId(), result);
+        try {
+            GatewayResult result = gateway.authorize(prepared.request());
+            completion.applyResult(prepared.attemptId(), result);
+        } catch (RuntimeException e) {
+            // TX1은 이미 커밋됐다. 결제는 비최종(PROCESSING/SENDING)으로 남으므로 500 대신 현재 상태를 202로 돌려주고,
+            // 복구는 Phase 2가 맡는다. 예외 메시지는 요청 값을 담을 수 있어 타입만 남긴다
+            log.error("결제사 호출 또는 결과 반영 실패, 비최종 상태로 응답합니다: paymentId={}, attemptId={}, exception={}",
+                    prepared.paymentId(), prepared.attemptId(), e.getClass().getName());
+        }
         return new PayOutcome(query.view(prepared.paymentId()), true);
     }
 

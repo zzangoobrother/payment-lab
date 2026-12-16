@@ -196,9 +196,11 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
         doReturn(new GatewayResult.Approved("A-fixed")).when(gateway).authorize(any());
         paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
 
-        // 같은 외부 거래 ID로 두 번째 승인이 오면 source_ref(A:A-fixed) 유일 제약에 걸린다
-        assertThatThrownBy(() -> paymentService.pay(command("K-2", "O-1002", 80_000, "token")))
-                .isInstanceOf(DataIntegrityViolationException.class);
+        // 같은 외부 거래 ID로 두 번째 승인이 오면 source_ref(A:A-fixed) 유일 제약에 걸려 TX2가 롤백된다.
+        // 계약: 예외를 전파하지 않고 비최종 상태(PROCESSING)를 돌려준다(API는 202)
+        PayOutcome outcome = paymentService.pay(command("K-2", "O-1002", 80_000, "token"));
+        assertThat(outcome.created()).isTrue();
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PROCESSING);
 
         long secondPaymentId = jdbcTemplate.queryForObject(
                 "SELECT id FROM payment WHERE order_ref = ?", Long.class, "O-1002");

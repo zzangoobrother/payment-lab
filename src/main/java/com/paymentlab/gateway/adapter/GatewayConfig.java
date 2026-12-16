@@ -16,6 +16,11 @@ public class GatewayConfig {
 
     @Bean
     PaymentGateway paymentGateway(GatewayProperties properties) {
+        // 기본 결제사 설정이 없으면 TX1 커밋 뒤에야 실패하므로 기동 시점에 막는다
+        if (!properties.providers().containsKey(properties.defaultProvider())) {
+            throw new IllegalStateException("payment.gateway.default-provider='" + properties.defaultProvider()
+                    + "'에 해당하는 payment.gateway.providers 항목이 없습니다");
+        }
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(provider)));
         return new HttpPaymentGateway(clients);

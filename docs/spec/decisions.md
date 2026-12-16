@@ -103,3 +103,15 @@
 | `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |
 
 - 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.
+
+### Phase 1 최종 리뷰 반영 (2026-12-17)
+
+- **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2가 예외로 끝나면 결제는 비최종(PROCESSING, Attempt SENDING)으로 남고, API는 500 대신 202와 현재 상태를 돌려준다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
+- **P-2 UNKNOWN→FAILED 전이**: 도메인의 `Payment.markFailed`, `PaymentLeg.fail`, `PaymentAttempt.markRejected`는 Phase 1에서 UNKNOWN 상태에서 도달할 수 없다(결제사의 명시적 DECLINED만 PROCESSING에서 FAILED로 보낸다). Phase 2에서는 "원 결제사 조회로 거절이 확정될 때만" 허용하도록 시그니처에 근거 인자를 추가해 바꾼다.
+- **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장하며, Phase 2 V3에서 재검토한다.
+- **기동 시 설정 검증**: `payment.gateway.default-provider`에 해당하는 `providers` 항목이 없으면 기동이 실패한다(TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).
+- **입력 길이 상한**: `orderRef` 64자(`orders.order_ref`와 동일), `authToken` 512자(Mock Gateway는 길이를 제한하지 않아 정한 값).
+- **Phase 2 착수 조건**
+  - `payment_attempt (status, lease_until)` 인덱스를 V3로 추가한다(복구 대상 조회용).
+  - 결제사 응답 본문 크기 상한을 둔다.
+  - 복구 작업자는 TX2와 같은 Payment→Leg→Attempt 락 순서와 SENDING/UNKNOWN 상태 검사를 사용한다.

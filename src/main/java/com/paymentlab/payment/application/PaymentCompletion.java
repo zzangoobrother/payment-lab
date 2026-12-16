@@ -63,7 +63,8 @@ public class PaymentCompletion {
             throw inconsistent("소속 관계 불일치", payment, leg, attempt);
         }
         if (attempt.status() != AttemptStatus.SENDING) {
-            log.info("이미 처리된 Attempt라 결과를 무시합니다: attemptId={}, status={}", attemptId, attempt.status());
+            log.warn("이미 처리된 Attempt라 결과를 무시합니다: attemptId={}, attemptStatus={}, result={}",
+                    attemptId, attempt.status(), describe(result));
             return;
         }
         if (payment.status() != PaymentStatus.PROCESSING || leg.status() != LegStatus.PROCESSING) {
@@ -93,6 +94,15 @@ public class PaymentCompletion {
                 payment.markUnknown(now);
             }
         }
+    }
+
+    /** 로그용 결과 요약. 승인은 extTxId, 거절은 declineCode만 담는다. */
+    private static String describe(GatewayResult result) {
+        return switch (result) {
+            case GatewayResult.Approved approved -> "Approved(extTxId=" + approved.extTxId() + ")";
+            case GatewayResult.Declined declined -> "Declined(declineCode=" + declined.declineCode() + ")";
+            case GatewayResult.Unknown unknown -> "Unknown";
+        };
     }
 
     private IllegalStateException inconsistent(String reason, Payment payment, PaymentLeg leg,

@@ -1,12 +1,17 @@
 package com.paymentlab.payment.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
@@ -18,6 +23,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpStatus;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -34,6 +40,11 @@ class PaymentApiTest extends IntegrationTest {
 
     @Autowired
     MockMvc mockMvc;
+
+    @MockitoSpyBean
+    PaymentCompletion completion;
+    @MockitoSpyBean
+    PaymentGateway gateway;
 
     private static String body(String orderRef, String channel, String legs, String token) {
         return "{\"orderRef\":\"" + orderRef + "\",\"channel\":" + channel + ",\"legs\":" + legs
@@ -317,5 +328,44 @@ class PaymentApiTest extends IntegrationTest {
     @Test
     void getUnknownPaymentReturns404() throws Exception {
         mockMvc.perform(get("/v1/payments/{id}", 999999)).andExpect(problem(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND"));
+    }
+
+    @Test
+    void tooLongAuthTokenAndOrderRefAreRejected() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        assertRejected(cardBody("t".repeat(513)));
+        assertRejected(body("o".repeat(65), "\"ONLINE\"", "[" + CARD_80000 + "]", "mock-approve"));
+        pay("k-ok", cardBody("t".repeat(512))).andExpect(status().is2xxSuccessful());
+    }
+
+    @Test
+    void completionFailureReturns202WithoutLeakingMessage(CapturedOutput output) throws Exception {
+        String sentinel = "SENTINEL-TX2-5521";
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        doThrow(new RuntimeException(sentinel)).when(completion).applyResult(anyLong(), any());
+
+        MvcResult result = pay("k-1", cardBody("mock-approve")).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("PROCESSING")).andReturn();
+
+        assertThat(result.getResponse().getContentAsString()).doesNotContain(sentinel);
+        assertThat(output.getAll()).doesNotContain(sentinel);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt", String.class))
+                .isEqualTo("SENDING");
+    }
+
+    @Test
+    void gatewayRuntimeExceptionReturns202WithoutLeakingMessage(CapturedOutput output) throws Exception {
+        String sentinel = "SENTINEL-GW-8830";
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        doThrow(new IllegalStateException(sentinel)).when(gateway).authorize(any());
+
+        MvcResult result = pay("k-1", cardBody("mock-approve")).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("PROCESSING")).andReturn();
+
+        assertThat(result.getResponse().getContentAsString()).doesNotContain(sentinel);
+        assertThat(output.getAll()).doesNotContain(sentinel);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt", String.class))
+                .isEqualTo("SENDING");
     }
 }

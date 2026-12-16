@@ -93,6 +93,7 @@
 | `COMMUNICATION_ERROR` | 연결 실패, 타임아웃 등 전송 오류 |
 | `UNEXPECTED_HTTP_STATUS` | 200이 아닌 모든 상태(3xx·4xx·5xx·201 등) |
 | `INVALID_CONTENT_TYPE` | Content-Type이 없거나 해석할 수 없거나 JSON이 아님 |
+| `INVALID_ENCODING` | 본문이 올바른 UTF-8이 아님(잘못된 바이트를 대체 문자로 바꾸지 않고 거부) |
 | `EMPTY_BODY` | 본문이 비어 있음 |
 | `MALFORMED_BODY` | JSON이 아니거나 객체가 아니거나 중복 키가 있음 |
 | `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값 |
@@ -106,7 +107,7 @@
 
 ### Phase 1 최종 리뷰 반영 (2026-12-17)
 
-- **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2가 예외로 끝나면 결제는 비최종(PROCESSING, Attempt SENDING)으로 남고, API는 500 대신 202와 현재 상태를 돌려준다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
+- **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2에서 런타임 예외가 발생하면 현재 결제 상태를 재조회한다. 조회에 성공하면 기존 HTTP 상태 코드 정책을 적용한다. 신규 결제가 비최종 상태이면 202, 이미 최종 상태로 커밋됐다면 201을 반환한다. DB 장애 등으로 재조회까지 실패하면 5xx가 발생할 수 있다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
 - **P-2 UNKNOWN→FAILED 전이**: 도메인의 `Payment.markFailed`, `PaymentLeg.fail`, `PaymentAttempt.markRejected`는 Phase 1에서 UNKNOWN 상태에서 도달할 수 없다(결제사의 명시적 DECLINED만 PROCESSING에서 FAILED로 보낸다). Phase 2에서는 "원 결제사 조회로 거절이 확정될 때만" 허용하도록 시그니처에 근거 인자를 추가해 바꾼다.
 - **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장하며, Phase 2 V3에서 재검토한다.
 - **기동 시 설정 검증**: `payment.gateway.default-provider`에 해당하는 `providers` 항목이 없으면 기동이 실패한다(TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).

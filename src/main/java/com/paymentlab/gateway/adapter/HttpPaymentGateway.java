@@ -7,6 +7,9 @@ import com.paymentlab.gateway.port.GatewayResult.Declined;
 import com.paymentlab.gateway.port.GatewayResult.Unknown;
 import com.paymentlab.gateway.port.PaymentGateway;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -40,6 +43,7 @@ public class HttpPaymentGateway implements PaymentGateway {
     static final String REASON_UNKNOWN_STATUS = "UNKNOWN_STATUS_VALUE";
     static final String REASON_EXT_TX_ID = "INVALID_EXT_TX_ID";
     static final String REASON_DECLINE_CODE = "INVALID_DECLINE_CODE";
+    static final String REASON_ENCODING = "INVALID_ENCODING";
     static final String REASON_CONFLICT = "CONFLICTING_RESULT_FIELDS";
 
     private static final int MAX_EXT_TX_ID_LENGTH = 64;
@@ -74,7 +78,7 @@ public class HttpPaymentGateway implements PaymentGateway {
                             request,
                             res.getStatusCode().value(),
                             res.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
-                            new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8)));
+                            decodeUtf8(res.getBody().readAllBytes())));
             return logged(request, result);
         } catch (RestClientException e) {
             log.warn("결제사 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
@@ -87,6 +91,22 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
     }
 
+    /**
+     * 본문을 엄격한 UTF-8로 디코딩한다. 잘못된 바이트가 대체 문자로 바뀌어 검증을 통과하는 것을 막기 위해
+     * 응답마다 새 디코더(스레드 안전하지 않음)를 만들고 오류를 REPORT한다. 실패 시 null을 반환한다.
+     */
+    private static String decodeUtf8(byte[] bytes) {
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
     private GatewayResult classify(AuthorizationRequest request, int statusCode, String contentType, String body)
             throws IOException {
         // 200이 아닌 응답(3xx·4xx·5xx 포함)은 본문이 그럴듯해도 판정하지 않는다
@@ -95,6 +115,9 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
         if (!isJson(contentType)) {
             return new Unknown(REASON_CONTENT_TYPE);
+        }
+        if (body == null) {
+            return new Unknown(REASON_ENCODING);
         }
         if (body.isBlank()) {
             return new Unknown(REASON_EMPTY_BODY);

@@ -27,6 +27,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -35,6 +38,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+@ExtendWith(OutputCaptureExtension.class)
 class PaymentServiceIntegrationTest extends IntegrationTest {
 
     private static final String ORDER_REF = "O-1001";
@@ -113,6 +117,39 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
         assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+    }
+
+    @Test
+    void duplicateApprovedDoesNotLogExternalValues(CapturedOutput output) {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+        long attemptId = attemptIdOf(paymentId);
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("A-first"));
+        long entries = count("SELECT COUNT(*) FROM payment_entry");
+
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("SENTINEL-EXT-TX-9f3a\nforged"));
+
+        assertThat(output.getAll()).contains("이미 처리된 Attempt").doesNotContain("SENTINEL-EXT-TX-9f3a");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(entries);
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void duplicateDeclinedDoesNotLogExternalValues(CapturedOutput output) {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+        long attemptId = attemptIdOf(paymentId);
+        // Mock Gateway가 이미 승인했으므로 Attempt는 SUCCEEDED, 결제는 PAID다
+        String attemptStatus = attemptStatusOf(paymentId);
+        long entries = count("SELECT COUNT(*) FROM payment_entry");
+
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Declined("SENTINEL-DECLINE-7c1b"));
+
+        assertThat(output.getAll()).contains("이미 처리된 Attempt").doesNotContain("SENTINEL-DECLINE-7c1b");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(entries);
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo(attemptStatus);
     }
 
     @Test

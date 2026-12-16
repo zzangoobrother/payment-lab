@@ -62,6 +62,34 @@ class HttpPaymentGatewayTest {
         assertThat(callJson(body)).as("body=%s", body).isEqualTo(new Unknown(reason));
     }
 
+    private static byte[] bytes(String prefix, int[] raw, String suffix) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        out.writeBytes(prefix.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        for (int b : raw) {
+            out.write(b);
+        }
+        out.writeBytes(suffix.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return out.toByteArray();
+    }
+
+    @Test
+    void invalidUtf8InsideExtTxIdBecomesUnknown() {
+        for (int[] raw : new int[][] {{0xC3, 0x28}, {0xFF}}) {
+            byte[] body = bytes("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-", raw, "-1\"}");
+            assertUnknown(call(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON).body(body)),
+                    "INVALID_ENCODING");
+        }
+    }
+
+    @Test
+    void invalidUtf8InsideDeclineCodeBecomesUnknown() {
+        for (int[] raw : new int[][] {{0xC3, 0x28}, {0xFF}}) {
+            byte[] body = bytes("{\"requestId\":\"r-1\",\"status\":\"DECLINED\",\"declineCode\":\"X", raw, "Y\"}");
+            assertUnknown(call(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON).body(body)),
+                    "INVALID_ENCODING");
+        }
+    }
+
     @Test
     void approvedBodyBecomesApproved() {
         assertThat(callJson("{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}"))

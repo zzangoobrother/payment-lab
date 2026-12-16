@@ -1,0 +1,83 @@
+package com.paymentlab.payment.domain;
+
+import com.paymentlab.shared.money.Money;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import java.time.Instant;
+
+/** 원장 항목. 승인 증거로 한 번 기록되며 변경되지 않는다. */
+@Entity
+@Table(name = "payment_entry")
+public class PaymentEntry {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(name = "leg_id", nullable = false)
+    private long legId;
+
+    @Column(name = "attempt_id")
+    private Long attemptId;
+
+    @Column(nullable = false, length = 16)
+    private String action;
+
+    @Column(nullable = false)
+    private Money amount;
+
+    @Column(name = "source_ref", nullable = false, length = 128)
+    private String sourceRef;
+
+    @Column(name = "created_at", nullable = false)
+    private Instant createdAt;
+
+    protected PaymentEntry() {
+    }
+
+    private PaymentEntry(long legId, Long attemptId, String action, Money amount, String sourceRef, Instant now) {
+        this.legId = legId;
+        this.attemptId = attemptId;
+        this.action = action;
+        this.amount = amount;
+        this.sourceRef = sourceRef;
+        this.createdAt = now;
+    }
+
+    /** 저장된 SUCCEEDED 시도로만 만든다. sourceRef는 시도에서 파생되며 호출자가 지정할 수 없다. */
+    public static PaymentEntry authorized(PaymentAttempt attempt, Instant now) {
+        if (attempt.id() == null || attempt.status() != AttemptStatus.SUCCEEDED) {
+            throw new IllegalStateException("저장된 SUCCEEDED Attempt만 원장에 기록할 수 있습니다");
+        }
+        return new PaymentEntry(attempt.legId(), attempt.id(), PaymentAttempt.AUTHORIZE, attempt.amount(),
+                attempt.sourceRef(), now);
+    }
+
+    public Long id() {
+        return id;
+    }
+
+    public long legId() {
+        return legId;
+    }
+
+    public Long attemptId() {
+        return attemptId;
+    }
+
+    public String action() {
+        return action;
+    }
+
+    public Money amount() {
+        return amount;
+    }
+
+    public String sourceRef() {
+        return sourceRef;
+    }
+}

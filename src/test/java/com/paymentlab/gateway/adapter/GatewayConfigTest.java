@@ -1,0 +1,115 @@
+package com.paymentlab.gateway.adapter;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+
+class GatewayConfigTest {
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withUserConfiguration(GatewayConfig.class);
+
+    @Test
+    void startupFailsWhenDefaultProviderHasNoEntry() {
+        runner.withPropertyValues("payment.gateway.default-provider=A").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("default-provider");
+        });
+    }
+
+    @Test
+    void startsWhenDefaultProviderIsConfigured() {
+        runner.withPropertyValues("payment.gateway.default-provider=A",
+                "payment.gateway.providers.A.base-url=http://localhost:9999")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    private static final String URL_A = "payment.gateway.providers.A.base-url=http://localhost:9999";
+
+    private static String stackTrace(Throwable t) {
+        java.io.StringWriter w = new java.io.StringWriter();
+        t.printStackTrace(new java.io.PrintWriter(w));
+        return w.toString();
+    }
+
+    private void assertFailsWith(ApplicationContextRunner r, String... fragments) {
+        r.run(context -> {
+            assertThat(context).hasFailed();
+            for (String fragment : fragments) {
+                // 바인더가 속성 경로를 소문자로 보고하는 경우가 있어 대소문자를 무시한다
+                assertThat(org.springframework.util.StringUtils.hasText(fragment)).isTrue();
+                assertThat(stackTrace(context.getStartupFailure()).toLowerCase())
+                        .contains(fragment.toLowerCase());
+            }
+        });
+    }
+
+    @Test
+    void defaultsApplyWhenOmitted() {
+        runner.withPropertyValues(URL_A).run(context -> {
+            assertThat(context).hasNotFailed();
+            GatewayProperties properties = context.getBean(GatewayProperties.class);
+            assertThat(properties.defaultProvider()).isEqualTo("A");
+            GatewayProperties.Provider provider = properties.providers().get("A");
+            assertThat(provider.connectTimeout()).isEqualTo(java.time.Duration.ofMillis(300));
+            assertThat(provider.readTimeout()).isEqualTo(java.time.Duration.ofSeconds(2));
+        });
+    }
+
+    @Test
+    void sixteenCharProviderNameStarts() {
+        String name = "P".repeat(16);
+        runner.withPropertyValues("payment.gateway.default-provider=" + name,
+                "payment.gateway.providers." + name + ".base-url=https://pg.example.com")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void seventeenCharProviderNameFails() {
+        String name = "P".repeat(17);
+        assertFailsWith(runner.withPropertyValues(URL_A,
+                "payment.gateway.providers." + name + ".base-url=https://pg.example.com"),
+                "payment.gateway.providers", "16");
+    }
+
+    @Test
+    void seventeenCharDefaultProviderFails() {
+        String name = "P".repeat(17);
+        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=" + name, URL_A),
+                "payment.gateway.default-provider", "16");
+    }
+
+    @Test
+    void blankProviderNameFails() {
+        assertFailsWith(runner.withPropertyValues("payment.gateway.providers.\" \".base-url=http://localhost:9999",
+                URL_A), "payment.gateway.providers");
+    }
+
+    @Test
+    void missingBaseUrlFails() {
+        assertFailsWith(runner.withPropertyValues("payment.gateway.providers.A.connect-timeout=1s"),
+                "payment.gateway.providers.A.base-url");
+    }
+
+    @Test
+    void invalidBaseUrlsFail() {
+        for (String bad : new String[] {"/relative/path", "ftp://localhost:21", "http://", "https:///path",
+                "localhost:8091", "file:///tmp/x"}) {
+            assertFailsWith(runner.withPropertyValues("payment.gateway.providers.A.base-url=" + bad),
+                    "payment.gateway.providers.A.base-url");
+        }
+    }
+
+    @Test
+    void nonPositiveTimeoutsFail() {
+        for (String bad : new String[] {"0", "0s", "-1s", "-5ms"}) {
+            assertFailsWith(runner.withPropertyValues(URL_A,
+                    "payment.gateway.providers.A.connect-timeout=" + bad),
+                    "payment.gateway.providers.A.connect-timeout");
+            assertFailsWith(runner.withPropertyValues(URL_A,
+                    "payment.gateway.providers.A.read-timeout=" + bad),
+                    "payment.gateway.providers.A.read-timeout");
+        }
+    }
+}

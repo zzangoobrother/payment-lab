@@ -1,0 +1,75 @@
+package com.paymentlab.support;
+
+import java.nio.file.Path;
+import java.util.List;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.images.builder.ImageFromDockerfile;
+import org.testcontainers.mysql.MySQLContainer;
+
+/**
+ * 모든 통합 테스트의 기반 클래스.
+ * MySQL과 Mock Gateway 컨테이너는 JVM당 한 번만 띄워 공유하고, 테스트마다 데이터를 비운다.
+ */
+@SpringBootTest
+@Import(TestOrders.class)
+public abstract class IntegrationTest {
+
+    private static final int MOCK_GATEWAY_PORT = 8090;
+
+    /** 외래키 의존 순서(자식 먼저)로 비운다. */
+    private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
+            "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
+
+    @ServiceConnection
+    protected static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7");
+
+    static final GenericContainer<?> MOCK_GATEWAY;
+
+    static {
+        // 수동으로 한 번만 시작하고 JVM 종료 시 Ryuk이 정리한다.
+        MYSQL.start();
+
+        Path mockDir = Path.of(System.getProperty("mockpg.dir"));
+        MOCK_GATEWAY = new GenericContainer<>(new ImageFromDockerfile()
+                .withFileFromPath("Dockerfile", mockDir.resolve("Dockerfile"))
+                .withFileFromPath("build/libs/mock-gateway.jar", mockDir.resolve("build/libs/mock-gateway.jar")))
+                .withExposedPorts(MOCK_GATEWAY_PORT)
+                .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));
+        MOCK_GATEWAY.start();
+    }
+
+    @DynamicPropertySource
+    static void gatewayProperties(DynamicPropertyRegistry registry) {
+        registry.add("payment.gateway.providers.A.base-url", IntegrationTest::mockGatewayBaseUrl);
+    }
+
+    private static String mockGatewayBaseUrl() {
+        return "http://" + MOCK_GATEWAY.getHost() + ":" + MOCK_GATEWAY.getMappedPort(MOCK_GATEWAY_PORT);
+    }
+
+    @Autowired
+    protected JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    protected TestOrders testOrders;
+
+    protected MockGatewayClient mockGateway;
+
+    @BeforeEach
+    void cleanUp() {
+        for (String table : TABLES_IN_DELETE_ORDER) {
+            jdbcTemplate.execute("DELETE FROM " + table);
+        }
+        mockGateway = new MockGatewayClient(mockGatewayBaseUrl());
+        mockGateway.reset();
+    }
+}

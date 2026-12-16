@@ -1,0 +1,5 @@
+server:
+  port: 8090
+
+mockpg:
+  provider-id: ${MOCKPG_PROVIDER_ID:A}

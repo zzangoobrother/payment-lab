@@ -1,0 +1,36 @@
+package com.paymentlab.shared.idempotency;
+
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.shared.Channel;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.stream.Collectors;
+
+/**
+ * 멱등 키 재사용 여부를 판별하기 위한 요청 본문 해시.
+ * 인증 토큰은 재시도마다 달라질 수 있으므로 해시 대상이 아니다.
+ */
+public final class PayloadHasher {
+
+    private PayloadHasher() {
+    }
+
+    /** 정규화 문자열(예: {@code O-1001|ONLINE|CARD:80000})의 SHA-256 소문자 hex. Leg 순서와 무관하다. */
+    public static String hash(String orderRef, Channel channel, List<LegSpec> legs) {
+        String legPart = legs.stream()
+                .sorted(Comparator.comparing(leg -> leg.method().name()))
+                .map(leg -> leg.method().name() + ":" + leg.amount().value())
+                .collect(Collectors.joining(","));
+        String canonical = orderRef + "|" + channel + "|" + legPart;
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256을 사용할 수 없습니다", e);
+        }
+    }
+}

@@ -30,6 +30,7 @@ dependencies {
     runtimeOnly("com.mysql:mysql-connector-j")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
+    testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
     testImplementation("org.springframework.boot:spring-boot-testcontainers")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers-mysql")
@@ -38,4 +39,10 @@ dependencies {
 
 tasks.withType<Test> {
     useJUnitPlatform()
+}
+
+tasks.test {
+    // 통합 테스트가 Mock Gateway 이미지를 빌드할 수 있도록 bootJar를 먼저 만들고 경로를 전달한다
+    dependsOn(":mock-gateway:bootJar")
+    systemProperty("mockpg.dir", project(":mock-gateway").projectDir.absolutePath)
 }

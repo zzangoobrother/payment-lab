@@ -57,3 +57,62 @@
 - 주문 Stub 테이블 이름은 `orders`다 (`order`는 MySQL 예약어).
 - 금액은 값 타입 `Money`(내부 `long`, 원 단위, 0 이상)로 다룬다. PDF p.5·p.14의 "KRW 금액은 정수(BIGINT), 비율은 BigDecimal"을 따르되, 금액과 ID를 섞어 쓰는 실수를 컴파일 단계에서 막기 위해 `long`을 감쌌다. DB는 `BIGINT` 그대로이고 JPA `AttributeConverter`로 매핑한다. `BigDecimal`은 Phase 4 수수료처럼 비율을 곱하는 계산에만 쓰고, 결과는 정책에 정한 반올림으로 다시 `Money`가 된다. 음수가 필요한 값(대사 차이 등)은 Phase 4에서 별도 타입으로 정한다.
 - 주문에 결제가 FAILED로 끝났으면 새 결제를 허용하고, 그 외 상태의 결제가 있으면 409로 막는다.
+
+### Phase 1 리뷰 반영 (2026-12-14)
+
+- Mock 승인 ID는 `<providerId>-<UUID>`로 발급한다. 재시작 뒤에도 MySQL 원장과 충돌하지 않도록 한다. Mock의 요청별 결과는 프로세스 수명 동안만 유지하며 Phase 2 복구 테스트 전에 영속화한다.
+- 승인 응답은 HTTP 200, 요청 ID 일치, 상태별 필수 필드 검증을 모두 통과해야 확정한다. APPROVED에는 1~64자의 공백이 아닌 extTxId, DECLINED에는 공백이 아닌 declineCode가 필요하다.
+- 주문 참조, 멱등 키, 외부 요청·거래 ID, 원장 참조는 대소문자를 구분한다. 멱등 키 유니크 제약 위반만 TX1 롤백 후 별도로 재조회한다.
+- SENDING의 초기 lease는 10초로 정한다(프로젝트 선택값). 만료된 SENDING은 Phase 2에서 원 결제사 조회 대상이다. 만료만으로 재승인하지 않는다.
+- Payment와 Leg는 단일 JOIN 조회로 같은 시점의 상태를 반환한다. PAID 전이 전에 활성 시도, 소속, 승인 상태와 원장 금액을 검증한다.
+
+### Task 2 리뷰 반영 (2026-12-14, `docs/superpowers/reviews/2026-12-14-phase1-task2-review.md`)
+
+- 원장 참조(`source_ref`)는 도메인이 성공한 승인 시도에서만 만든다(`provider + ":" + extTxId`). 호출자가 지정할 수 없다. I-05의 `U(source_ref)` 방어는 같은 외부 거래가 항상 같은 문자열을 만들 때만 작동하기 때문이다.
+- 승인 시도의 extTxId는 도메인에서도 1~64자, 공백 불가로 검증한다(어댑터 검증과 이중 방어). UNKNOWN 전이에는 다음 조회 시각이 필수이고, DB CHECK로도 막는다.
+- Phase 1에서 Leg의 활성 승인 시도는 최초 1회만 지정한다. Phase 2에서 다른 경로 재시도를 만들 때 교체 조건을 다시 정한다.
+- Leg·승인 시도·주문 금액은 도메인에서도 0원을 거부한다(DB `CHECK (amount > 0)`과 일치).
+
+### Task 3 리뷰 반영 (2026-12-15, `docs/superpowers/reviews/2026-12-15-phase1-task3-review.md`)
+
+- 제약 위반 예외 형식(MySQL 9.7 + Hibernate 7에서 실행 확인): JPA 저장 중 중복은 Spring `DataIntegrityViolationException` → `org.hibernate.exception.ConstraintViolationException` → `SQLIntegrityConstraintViolationException`(오류 코드 1062, SQLState 23000) 체인으로 올라온다. `getConstraintName()`은 `idempotency_request.uk_idempotency_scope_operation_key`처럼 테이블 접두사를 붙여 돌려준다.
+- Task 5의 멱등 충돌 판별은 예외 체인에서 Hibernate `ConstraintViolationException`을 찾아, 제약 이름이 `uk_idempotency_scope_operation_key`와 같거나 `.uk_idempotency_scope_operation_key`로 끝날 때만 재조회한다. 다른 제약 위반은 그대로 전파한다.
+- MySQL CHECK 위반(오류 3819)은 `DataIntegrityViolationException`이 아니라 `UncategorizedSQLException`으로 올라온다. 경쟁 상황이 아니라 프로그래밍 오류이므로 잡아서 재시도하지 않는다.
+
+### Task 4 리뷰 반영 (2026-12-15, `docs/superpowers/reviews/2026-12-15-phase1-task4-review.md`)
+
+결제사 응답 확정 계약을 아래처럼 강화한다. 하나라도 어기면 확정하지 않고 사유를 붙인 Unknown이다. 잘못된 Approved는 근거 없는 원장 기록으로, 잘못된 Declined는 FAILED 후 다른 키 재결제(이중 승인)로 이어지기 때문이다.
+
+- 응답은 Spring 메시지 변환기에 맡기지 않는다. 상태 코드, Content-Type, 본문 문자열을 그대로 받아 어댑터가 직접 검증한다.
+- JSON은 중복 키를 거부하는 전용 파서로 읽는다. `requestId`, `status`, `extTxId`, `declineCode`는 값이 있으면 반드시 JSON 문자열이어야 한다(숫자·불리언을 문자열로 강제 변환하지 않는다).
+- APPROVED에 null이 아닌 `declineCode`가 있거나 DECLINED에 null이 아닌 `extTxId`가 있으면 상충 응답으로 Unknown이다. 반대 필드가 null이거나 없는 응답만 확정한다(Mock Gateway 계약도 반대 필드를 null로 보낸다).
+- Unknown 사유 코드:
+
+| 사유 | 조건 |
+|---|---|
+| `COMMUNICATION_ERROR` | 연결 실패, 타임아웃 등 전송 오류 |
+| `UNEXPECTED_HTTP_STATUS` | 200이 아닌 모든 상태(3xx·4xx·5xx·201 등) |
+| `INVALID_CONTENT_TYPE` | Content-Type이 없거나 해석할 수 없거나 JSON이 아님 |
+| `INVALID_ENCODING` | 본문이 올바른 UTF-8이 아님(잘못된 바이트를 대체 문자로 바꾸지 않고 거부) |
+| `EMPTY_BODY` | 본문이 비어 있음 |
+| `MALFORMED_BODY` | JSON이 아니거나 객체가 아니거나 중복 키가 있음 |
+| `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값 |
+| `REQUEST_ID_MISMATCH` | requestId 누락 또는 요청 ID와 정확히 일치하지 않음 |
+| `UNKNOWN_STATUS_VALUE` | status가 없거나 APPROVED·DECLINED가 아님 |
+| `INVALID_EXT_TX_ID` | APPROVED인데 extTxId가 없거나 공백이거나 64자 초과 |
+| `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백 |
+| `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |
+
+- 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.
+
+### Phase 1 최종 리뷰 반영 (2026-12-17)
+
+- **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2에서 런타임 예외가 발생하면 현재 결제 상태를 재조회한다. 조회에 성공하면 기존 HTTP 상태 코드 정책을 적용한다. 신규 결제가 비최종 상태이면 202, 이미 최종 상태로 커밋됐다면 201을 반환한다. DB 장애 등으로 재조회까지 실패하면 5xx가 발생할 수 있다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
+- **P-2 UNKNOWN→FAILED 전이**: 도메인의 `Payment.markFailed`, `PaymentLeg.fail`, `PaymentAttempt.markRejected`는 Phase 1에서 UNKNOWN 상태에서 도달할 수 없다(결제사의 명시적 DECLINED만 PROCESSING에서 FAILED로 보낸다). Phase 2에서는 "원 결제사 조회로 거절이 확정될 때만" 허용하도록 시그니처에 근거 인자를 추가해 바꾼다.
+- **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장하며, Phase 2 V3에서 재검토한다.
+- **기동 시 설정 검증**: `payment.gateway.default-provider`에 해당하는 `providers` 항목이 없으면 기동이 실패한다(TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).
+- **입력 길이 상한**: `orderRef` 64자(`orders.order_ref`와 동일), `authToken` 512자(Mock Gateway는 길이를 제한하지 않아 정한 값).
+- **Phase 2 착수 조건**
+  - `payment_attempt (status, lease_until)` 인덱스를 V3로 추가한다(복구 대상 조회용).
+  - 결제사 응답 본문 크기 상한을 둔다.
+  - 복구 작업자는 TX2와 같은 Payment→Leg→Attempt 락 순서와 SENDING/UNKNOWN 상태 검사를 사용한다.

@@ -11,7 +11,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
-@SpringBootTest
+@SpringBootTest(properties = "payment.gateway.providers.A.base-url=http://localhost:9")
 @Testcontainers
 class PaymentLabApplicationTests {
 

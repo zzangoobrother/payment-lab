@@ -1,0 +1,452 @@
+package com.paymentlab.payment.application;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+
+import com.paymentlab.gateway.port.GatewayResult;
+import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.LegStatus;
+import com.paymentlab.payment.domain.PaymentErrorCode;
+import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.IntegrationTest;
+import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.hibernate.exception.ConstraintViolationException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@ExtendWith(OutputCaptureExtension.class)
+class PaymentServiceIntegrationTest extends IntegrationTest {
+
+    private static final String ORDER_REF = "O-1001";
+
+    @Autowired
+    PaymentService paymentService;
+    @Autowired
+    PaymentCompletion paymentCompletion;
+
+    @MockitoSpyBean
+    PaymentGateway gateway;
+    @MockitoSpyBean
+    PaymentPreparation preparation;
+    @MockitoSpyBean
+    Clock clock;
+    @Autowired
+    PlatformTransactionManager transactionManager;
+
+    private static final Instant TX1_NOW = Instant.parse("2026-12-16T01:00:00Z");
+    private static final Instant TX2_NOW = Instant.parse("2026-12-16T01:00:07Z");
+
+    /** TX1·TX2가 읽는 시각을 서로 다른 초 단위 값으로 고정한다. */
+    private void fixClock() {
+        doReturn(TX1_NOW, TX2_NOW).when(clock).instant();
+    }
+
+    private String dbTime(String sql, Object... args) {
+        return jdbcTemplate.queryForObject(sql, String.class, args);
+    }
+
+    private static PayCommand command(String key, String orderRef, long amount, String token) {
+        return new PayCommand(key, orderRef, Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(amount))), token);
+    }
+
+    private long count(String sql, Object... args) {
+        return jdbcTemplate.queryForObject(sql, Long.class, args);
+    }
+
+    private long attemptIdOf(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.id FROM payment_attempt a JOIN payment_leg l ON a.leg_id = l.id
+                WHERE l.payment_id = ?""", Long.class, paymentId);
+    }
+
+    private String attemptStatusOf(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.status FROM payment_attempt a JOIN payment_leg l ON a.leg_id = l.id
+                WHERE l.payment_id = ?""", String.class, paymentId);
+    }
+
+    private String paymentStatusOf(long paymentId) {
+        return jdbcTemplate.queryForObject("SELECT status FROM payment WHERE id = ?", String.class, paymentId);
+    }
+
+    @Test
+    void tokenOnlyChangeReplaysPayment() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        PayOutcome first = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token-a"));
+        PayOutcome replay = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token-b"));
+
+        assertThat(replay.created()).isFalse();
+        assertThat(replay.view().paymentId()).isEqualTo(first.view().paymentId());
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void duplicateCompletionIsIgnored() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+        long attemptId = attemptIdOf(paymentId);
+
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("A-dup"));
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("A-dup"));
+
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+    }
+
+    @Test
+    void duplicateApprovedDoesNotLogExternalValues(CapturedOutput output) {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+        long attemptId = attemptIdOf(paymentId);
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("A-first"));
+        long entries = count("SELECT COUNT(*) FROM payment_entry");
+
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("SENTINEL-EXT-TX-9f3a\nforged"));
+
+        assertThat(output.getAll()).contains("이미 처리된 Attempt").doesNotContain("SENTINEL-EXT-TX-9f3a");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(entries);
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void duplicateDeclinedDoesNotLogExternalValues(CapturedOutput output) {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+        long attemptId = attemptIdOf(paymentId);
+        // Mock Gateway가 이미 승인했으므로 Attempt는 SUCCEEDED, 결제는 PAID다
+        String attemptStatus = attemptStatusOf(paymentId);
+        long entries = count("SELECT COUNT(*) FROM payment_entry");
+
+        paymentCompletion.applyResult(attemptId, new GatewayResult.Declined("SENTINEL-DECLINE-7c1b"));
+
+        assertThat(output.getAll()).contains("이미 처리된 Attempt").doesNotContain("SENTINEL-DECLINE-7c1b");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(entries);
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo(attemptStatus);
+    }
+
+    @Test
+    void inactiveAttemptCannotComplete() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        // 결제사 호출 없이 TX1만 수행해 PROCESSING 결제와 활성 Attempt를 만든다
+        long paymentId = preparation.prepareAndClaim(command("K-1", ORDER_REF, 80_000, "token")).paymentId();
+        long legId = jdbcTemplate.queryForObject("SELECT id FROM payment_leg WHERE payment_id = ?",
+                Long.class, paymentId);
+        long activeAttemptId = attemptIdOf(paymentId);
+        // 같은 Leg에 활성이 아닌 SENDING Attempt를 하나 더 만든다
+        jdbcTemplate.update("""
+                INSERT INTO payment_attempt (leg_id, operation, attempt_no, provider, merchant_request_id,
+                    amount, status, lease_until, version, created_at, updated_at)
+                VALUES (?, 'AUTHORIZE', 2, 'A', 'stale-request', 80000, 'SENDING', NOW(6), 0, NOW(6), NOW(6))""",
+                legId);
+        long staleAttemptId = jdbcTemplate.queryForObject(
+                "SELECT id FROM payment_attempt WHERE merchant_request_id = 'stale-request'", Long.class);
+
+        assertThatThrownBy(() -> paymentCompletion.applyResult(staleAttemptId, new GatewayResult.Approved("A-stale")))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PROCESSING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_leg WHERE id = ?", String.class, legId))
+                .isEqualTo("PROCESSING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt WHERE id = ?", String.class,
+                staleAttemptId)).isEqualTo("SENDING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt WHERE id = ?", String.class,
+                activeAttemptId)).isEqualTo("SENDING");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+    }
+
+    private DataIntegrityViolationException idempotencyConflict() {
+        return new DataIntegrityViolationException("idempotency conflict", new ConstraintViolationException(
+                "duplicate", new SQLException("dup", "23000", 1062),
+                "idempotency_request.uk_idempotency_scope_operation_key"));
+    }
+
+    @Test
+    void idempotencyConflictReturnsExistingPayment() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PayOutcome first = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+        doThrow(idempotencyConflict()).when(preparation).prepareAndClaim(any());
+
+        PayOutcome replay = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        verify(preparation).findExisting(any());
+        assertThat(replay.created()).isFalse();
+        assertThat(replay.view().paymentId()).isEqualTo(first.view().paymentId());
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void idempotencyConflictWithDifferentPayloadIsRejected() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+        doThrow(idempotencyConflict()).when(preparation).prepareAndClaim(any());
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", ORDER_REF, 70_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+    }
+
+    @Test
+    void idempotencyConflictWithoutRowRethrowsOriginal() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        DataIntegrityViolationException original = idempotencyConflict();
+        doThrow(original).when(preparation).prepareAndClaim(any());
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-9", ORDER_REF, 80_000, "token")))
+                .isSameAs(original);
+
+        verify(preparation).findExisting(any());
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void failedEntryInsertRollsBackCompletion() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        testOrders.create("O-1002", Channel.ONLINE, 80_000);
+        doReturn(new GatewayResult.Approved("A-fixed")).when(gateway).authorize(any());
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        // 같은 외부 거래 ID로 두 번째 승인이 오면 source_ref(A:A-fixed) 유일 제약에 걸려 TX2가 롤백된다.
+        // 계약: 예외를 전파하지 않고 비최종 상태(PROCESSING)를 돌려준다(API는 202)
+        PayOutcome outcome = paymentService.pay(command("K-2", "O-1002", 80_000, "token"));
+        assertThat(outcome.created()).isTrue();
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PROCESSING);
+
+        long secondPaymentId = jdbcTemplate.queryForObject(
+                "SELECT id FROM payment WHERE order_ref = ?", Long.class, "O-1002");
+        assertThat(paymentStatusOf(secondPaymentId)).isEqualTo("PROCESSING");
+        assertThat(attemptStatusOf(secondPaymentId)).isEqualTo("SENDING");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM payment_leg WHERE payment_id = ? AND status = 'PROCESSING'",
+                secondPaymentId)).isEqualTo(1);
+    }
+
+    @Test
+    void unrelatedConstraintFailurePropagates() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        ConstraintViolationException unrelated = new ConstraintViolationException("duplicate",
+                new SQLException("dup", "23000", 1062), "payment_attempt.uk_payment_attempt_provider_request");
+        doThrow(new DataIntegrityViolationException("unrelated", unrelated))
+                .when(preparation).prepareAndClaim(any());
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("unrelated");
+
+        verify(preparation, never()).findExisting(any());
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void approvedCardPaymentBecomesPaid() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        assertThat(outcome.created()).isTrue();
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PAID);
+        assertThat(outcome.view().amount()).isEqualTo(Money.won(80_000));
+        assertThat(outcome.view().legs()).singleElement().satisfies(leg -> {
+            assertThat(leg.method()).isEqualTo(PaymentMethod.CARD);
+            assertThat(leg.status()).isEqualTo(LegStatus.APPROVED);
+        });
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject("SELECT source_ref FROM payment_entry", String.class))
+                .startsWith("A:A-");
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void declinedCardPaymentBecomesFailed() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-decline"));
+
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(outcome.view().legs()).singleElement()
+                .satisfies(leg -> assertThat(leg.status()).isEqualTo(LegStatus.FAILED));
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+    }
+
+    @Test
+    void unknownWhenGatewayResponseTimesOut() {
+        fixClock();
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"));
+
+        long paymentId = outcome.view().paymentId();
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.UNKNOWN);
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("UNKNOWN");
+        assertThat(count("""
+                SELECT COUNT(*) FROM payment_attempt a JOIN payment_leg l ON a.leg_id = l.id
+                WHERE l.payment_id = ? AND a.next_check_at IS NOT NULL""", paymentId)).isEqualTo(1);
+        assertThat(dbTime("SELECT DATE_FORMAT(a.next_check_at, '%Y-%m-%dT%H:%i:%sZ') FROM payment_attempt a "
+                + "JOIN payment_leg l ON a.leg_id = l.id WHERE l.payment_id = ?", paymentId))
+                .isEqualTo(TX2_NOW.plusSeconds(5).toString());
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+        // 결제사는 승인했지만 우리는 미확정으로 남긴다
+        assertThat(mockGateway.stats().approvedCount()).isEqualTo(1);
+    }
+
+    @Test
+    void sameKeySamePayloadReturnsExistingPayment() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        PayOutcome first = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+        PayOutcome second = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        assertThat(second.created()).isFalse();
+        assertThat(second.view().paymentId()).isEqualTo(first.view().paymentId());
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void sameKeyDifferentPayloadIsRejected() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", ORDER_REF, 70_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+    }
+
+    @Test
+    void amountMismatchCreatesNothing() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", ORDER_REF, 70_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.AMOUNT_MISMATCH));
+
+        assertThat(count("SELECT COUNT(*) FROM payment")).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void pointLegIsNotSupportedYet() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PayCommand pointOnly = new PayCommand("K-1", ORDER_REF, Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.POINT, Money.won(80_000))), "token");
+
+        assertThatThrownBy(() -> paymentService.pay(pointOnly))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.UNSUPPORTED_PAYMENT_METHOD));
+
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void unknownOrderIsRejected() {
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", "O-NONE", 80_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.ORDER_NOT_FOUND));
+    }
+
+    @Test
+    void newPaymentAllowedAfterFailedPayment() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PayOutcome failed = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-decline"));
+
+        PayOutcome retried = paymentService.pay(command("K-2", ORDER_REF, 80_000, "token"));
+
+        assertThat(failed.view().status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(retried.created()).isTrue();
+        assertThat(retried.view().status()).isEqualTo(PaymentStatus.PAID);
+        assertThat(retried.view().paymentId()).isNotEqualTo(failed.view().paymentId());
+    }
+
+    @Test
+    void newPaymentRejectedAfterPaid() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-2", ORDER_REF, 80_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.ORDER_ALREADY_HAS_ACTIVE_PAYMENT));
+    }
+
+    @Test
+    void newPaymentRejectedWhileUnknown() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PayOutcome unknown = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"));
+
+        assertThat(unknown.view().status()).isEqualTo(PaymentStatus.UNKNOWN);
+        assertThatThrownBy(() -> paymentService.pay(command("K-2", ORDER_REF, 80_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.ORDER_ALREADY_HAS_ACTIVE_PAYMENT));
+    }
+
+    @Test
+    void gatewayIsCalledOutsideTransaction() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        AtomicBoolean transactionActive = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            transactionActive.set(TransactionSynchronizationManager.isActualTransactionActive());
+            return invocation.callRealMethod();
+        }).when(gateway).authorize(any());
+
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        assertThat(transactionActive).isFalse();
+        verify(gateway).authorize(any());
+    }
+
+    @Test
+    void payInsideCallerTransactionIsRejected() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+
+        assertThatThrownBy(() -> template.executeWithoutResult(
+                status -> paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"))))
+                .isInstanceOf(IllegalTransactionStateException.class);
+
+        assertThat(count("SELECT COUNT(*) FROM payment")).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void completionUsesSingleTimestampForAllChanges() {
+        fixClock();
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+
+        String fmt = "'%Y-%m-%dT%H:%i:%sZ'";
+        String expected = TX2_NOW.toString();
+        assertThat(dbTime("SELECT DATE_FORMAT(updated_at, " + fmt + ") FROM payment WHERE id = ?", paymentId))
+                .isEqualTo(expected);
+        assertThat(dbTime("SELECT DATE_FORMAT(a.updated_at, " + fmt + ") FROM payment_attempt a "
+                + "JOIN payment_leg l ON a.leg_id = l.id WHERE l.payment_id = ?", paymentId)).isEqualTo(expected);
+        assertThat(dbTime("SELECT DATE_FORMAT(created_at, " + fmt + ") FROM payment_entry")).isEqualTo(expected);
+        assertThat(dbTime("SELECT DATE_FORMAT(created_at, " + fmt + ") FROM payment WHERE id = ?", paymentId))
+                .isEqualTo(TX1_NOW.toString());
+    }
+}

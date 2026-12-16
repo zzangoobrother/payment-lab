@@ -11,6 +11,21 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+  jackson:
+    deserialization:
+      # 80000.5 같은 소수 금액이 long으로 조용히 절삭되지 않도록 거부한다
+      accept-float-as-int: false
+    datatype:
+      enum:
+        # enum에 숫자(0, "0")를 넣어 ordinal로 변환되는 것을 막는다
+        fail-on-numbers-for-enums: true
+    read:
+      # 같은 객체 안의 중복 키를 거부한다(요청 해석 구성 요소마다 다른 값을 채택하는 것을 방지)
+      strict-duplicate-detection: true
+
+payment:
+  gateway:
+    default-provider: A
 
 management:
   endpoints:
@@ -28,3 +43,9 @@ spring:
     url: jdbc:mysql://localhost:3306/payment_lab?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&characterEncoding=UTF-8
     username: paymentlab
     password: paymentlab
+
+payment:
+  gateway:
+    providers:
+      A:
+        base-url: http://localhost:8091

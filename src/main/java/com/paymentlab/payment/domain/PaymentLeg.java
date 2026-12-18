@@ -75,12 +75,19 @@ public class PaymentLeg {
         this.status = LegStatus.APPROVED;
     }
 
-    public void fail() {
+    public void fail(FailureEvidence evidence) {
+        if (evidence == null) {
+            throw new IllegalArgumentException("실패 확정에는 근거가 필요합니다");
+        }
         requireStatus(LegStatus.FAILED, LegStatus.PROCESSING, LegStatus.UNKNOWN);
         this.status = LegStatus.FAILED;
     }
 
+    /** 이미 UNKNOWN이면 상태를 유지한다(멱등). */
     public void markUnknown() {
+        if (status == LegStatus.UNKNOWN) {
+            return;
+        }
         requireStatus(LegStatus.UNKNOWN, LegStatus.PROCESSING);
         this.status = LegStatus.UNKNOWN;
     }

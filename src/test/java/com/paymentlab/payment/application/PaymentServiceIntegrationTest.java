@@ -6,7 +6,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.GatewayResult;
@@ -20,10 +22,19 @@ import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestTime;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.Clock;
+import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
@@ -35,6 +46,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -53,16 +65,22 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     @MockitoSpyBean
     PaymentPreparation preparation;
     @MockitoSpyBean
-    Clock clock;
+    RecoveryScheduling recoveryScheduling;
     @Autowired
     PlatformTransactionManager transactionManager;
 
     private static final Instant TX1_NOW = Instant.parse("2026-12-16T01:00:00Z");
     private static final Instant TX2_NOW = Instant.parse("2026-12-16T01:00:07Z");
 
-    /** TX1·TX2가 읽는 시각을 서로 다른 초 단위 값으로 고정한다. */
-    private void fixClock() {
-        doReturn(TX1_NOW, TX2_NOW).when(clock).instant();
+    /**
+     * TX1은 TX1_NOW, TX2는 TX2_NOW를 읽도록 게이트웨이 호출(두 트랜잭션 사이) 직전에 시계를 옮긴다.
+     * 앱·Mock 시계가 함께 움직이고 7초는 유효 기한(5분) 안이라 Mock은 그대로 승인한다.
+     */
+    private void advanceClockBetweenTransactions() {
+        doAnswer(invocation -> {
+            testTime.advance(Duration.between(TX1_NOW, TX2_NOW));
+            return invocation.callRealMethod();
+        }).when(gateway).authorize(any());
     }
 
     private String dbTime(String sql, Object... args) {
@@ -246,6 +264,196 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM payment_leg WHERE payment_id = ? AND status = 'PROCESSING'",
                 secondPaymentId)).isEqualTo(1);
+        // 원장 저장에서 실패해 작업 완료 처리 전에 롤백되므로 작업은 그대로다(작업 변경 롤백은 아래 별도 테스트가 고정)
+        assertThat(taskStateOf(secondPaymentId)).isEqualTo("PENDING");
+    }
+
+    private static final String TASK_SNAPSHOT_SQL = """
+            SELECT CONCAT_WS('|', state, DATE_FORMAT(next_run_at, '%Y-%m-%d %H:%i:%s.%f'), retry_count, version,
+                   COALESCE(lease_owner, 'null'), COALESCE(lease_until, 'null'), COALESCE(last_outcome, 'null'))
+            FROM recovery_task""";
+
+    /** 바깥 트랜잭션에 TX2를 합류시킨 뒤, 정상 반환 후 바깥에서 롤백시킨다. */
+    private void applyThenRollbackOuter(long attemptId, GatewayResult result) {
+        TransactionTemplate outer = new TransactionTemplate(transactionManager);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        assertThatThrownBy(() -> outer.executeWithoutResult(status -> {
+            paymentCompletion.applyResult(attemptId, result);
+            throw new IllegalStateException("바깥 트랜잭션 롤백");
+        })).isInstanceOf(IllegalStateException.class).hasMessage("바깥 트랜잭션 롤백");
+    }
+
+    @Test
+    void taskChangeIsRolledBackWithOuterTransactionOnApproved() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        // 결제사 호출 없이 TX1까지만 진행한 SENDING 상태
+        long paymentId = preparation.prepareAndClaim(command("K-0", ORDER_REF, 80_000, "token")).paymentId();
+        String before = dbTime(TASK_SNAPSHOT_SQL);
+        long attemptId = attemptIdOf(paymentId);
+
+        applyThenRollbackOuter(attemptId, new GatewayResult.Approved("A-1"));
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PROCESSING");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("SENDING");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_leg WHERE payment_id = ?",
+                String.class, paymentId)).isEqualTo("PROCESSING");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+        assertThat(dbTime(TASK_SNAPSHOT_SQL)).isEqualTo(before).startsWith("PENDING|");
+    }
+
+    @Test
+    void taskChangeIsRolledBackWithOuterTransactionOnUnknown() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = preparation.prepareAndClaim(command("K-0", ORDER_REF, 80_000, "token")).paymentId();
+        String before = dbTime(TASK_SNAPSHOT_SQL);
+        long attemptId = attemptIdOf(paymentId);
+        // 3초 뒤 TX2라면 재예약 시각이 now+5s=8초로 TX1의 10초와 달라져, 변경이 새면 스냅샷에 드러난다
+        testTime.advance(Duration.ofSeconds(3));
+
+        applyThenRollbackOuter(attemptId, new GatewayResult.Unknown("timeout"));
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PROCESSING");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("SENDING");
+        assertThat(count("SELECT COUNT(*) FROM payment_attempt WHERE next_check_at IS NOT NULL")).isZero();
+        assertThat(dbTime(TASK_SNAPSHOT_SQL)).isEqualTo(before).startsWith("PENDING|");
+    }
+
+    /** 스텁 호출도 프록시를 거치므로 MANDATORY 전파가 요구하는 트랜잭션 안에서 설정한다. */
+    private void stubInsideTransaction(Runnable stubbing) {
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> stubbing.run());
+    }
+
+    @Test
+    void realIdempotencyConflictRollsBackAttemptAndTask() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        testOrders.create("O-1002", Channel.ONLINE, 80_000);
+        long firstPaymentId = paymentService.pay(command("K-0", ORDER_REF, 80_000, "token")).view().paymentId();
+        AtomicLong rowsVisibleInTx1 = new AtomicLong();
+        // TX1에서 Attempt와 작업을 저장한 직후(멱등 행 저장 이전)에 다른 요청이 같은 키를 커밋한 상황을 재현한다.
+        // 작업 생성 호출이 그 시점이며, 같은 스레드에서 읽으면 TX1 안의 미커밋 행이 보인다
+        stubInsideTransaction(() -> doAnswer(invocation -> {
+            invocation.callRealMethod();
+            rowsVisibleInTx1.set(count("SELECT COUNT(*) FROM payment_attempt")
+                    + count("SELECT COUNT(*) FROM recovery_task"));
+            // 다른 스레드에서 실행해야 TX1의 트랜잭션에 묶이지 않고 별도 연결로 바로 커밋된다.
+            // 제한 시간을 넘기면 예외로 TX1을 롤백시키고, 스레드는 정리 후 종료를 기다린다
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                executor.submit(() -> jdbcTemplate.update("""
+                        INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash,
+                            payment_id, created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
+                        "0".repeat(64), firstPaymentId)).get(10, TimeUnit.SECONDS);
+            } finally {
+                executor.shutdownNow();
+                executor.awaitTermination(10, TimeUnit.SECONDS);
+            }
+            return null;
+        }).when(recoveryScheduling).scheduleAuthorizationInquiry(anyLong(), any(), any()));
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", "O-1002", 80_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+
+        // 두 번째 요청이 실제로 TX1에 진입했고, 그 안에서 Attempt 2건·작업 2건(기존 1 + 신규 1)이 보였다
+        verify(preparation, times(2)).prepareAndClaim(any());
+        assertThat(rowsVisibleInTx1.get()).isEqualTo(4);
+        // 롤백된 TX1이 만든 payment·attempt·작업은 남지 않는다
+        assertThat(count("SELECT COUNT(*) FROM payment")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM payment_attempt")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM recovery_task")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM idempotency_request")).isEqualTo(2);
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+    }
+
+    private String mockpgQuery(String sql) {
+        try (Connection connection = DriverManager.getConnection(
+                "jdbc:mysql://" + MYSQL.getHost() + ":" + MYSQL.getFirstMappedPort() + "/mockpg", "root",
+                MYSQL.getPassword());
+                Statement statement = connection.createStatement();
+                ResultSet rs = statement.executeQuery(sql)) {
+            rs.next();
+            return rs.getString(1);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private String taskStateOf(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT t.state FROM recovery_task t JOIN payment_attempt a ON t.attempt_id = a.id
+                JOIN payment_leg l ON a.leg_id = l.id WHERE l.payment_id = ?""", String.class, paymentId);
+    }
+
+    @Test
+    void prepareCreatesPendingInquiryTaskAtLeaseExpiry() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = preparation.prepareAndClaim(command("K-1", ORDER_REF, 80_000, "token")).paymentId();
+
+        assertThat(count("SELECT COUNT(*) FROM recovery_task")).isEqualTo(1);
+        assertThat(taskStateOf(paymentId)).isEqualTo("PENDING");
+        assertThat(count("""
+                SELECT COUNT(*) FROM recovery_task t JOIN payment_attempt a ON t.attempt_id = a.id
+                WHERE t.task_type = 'INQUIRE_AUTHORIZATION' AND t.retry_count = 0
+                  AND t.next_run_at = DATE_ADD(a.created_at, INTERVAL 10 SECOND)
+                  AND t.next_run_at = a.lease_until AND t.lease_owner IS NULL AND t.lease_until IS NULL"""))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void approvedCompletionMarksTaskDone() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+        assertThat(taskStateOf(paymentId)).isEqualTo("DONE");
+    }
+
+    @Test
+    void declinedCompletionMarksTaskDone() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-decline")).view().paymentId();
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("FAILED");
+        assertThat(taskStateOf(paymentId)).isEqualTo("DONE");
+    }
+
+    @Test
+    void unknownCompletionPullsTaskForwardFiveSeconds() {
+        advanceClockBetweenTransactions();
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"))
+                .view().paymentId();
+
+        assertThat(taskStateOf(paymentId)).isEqualTo("PENDING");
+        String fmt = "'%Y-%m-%dT%H:%i:%sZ'";
+        assertThat(dbTime("SELECT DATE_FORMAT(t.next_run_at, " + fmt + ") FROM recovery_task t "
+                + "JOIN payment_attempt a ON t.attempt_id = a.id JOIN payment_leg l ON a.leg_id = l.id "
+                + "WHERE l.payment_id = ?", paymentId)).isEqualTo(TX2_NOW.plusSeconds(5).toString());
+        assertThat(count("""
+                SELECT COUNT(*) FROM recovery_task t JOIN payment_attempt a ON t.attempt_id = a.id
+                JOIN payment_leg l ON a.leg_id = l.id
+                WHERE l.payment_id = ? AND t.next_run_at = a.next_check_at AND t.retry_count = 0
+                  AND t.lease_owner IS NULL AND t.lease_until IS NULL""", paymentId)).isEqualTo(1);
+    }
+
+    @Test
+    void requestedAtEqualsStoredCreatedAt() {
+        testTime.set(TestTime.BASE_TIME.plusNanos(123_456_789));
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        // 앱 계정은 mockpg를 볼 수 없어 root로 Mock의 저장 값을 읽는다
+        String format = "DATE_FORMAT(%s, '%%Y-%%m-%%d %%H:%%i:%%s.%%f')";
+        String mockRequestedAt = mockpgQuery(
+                "SELECT " + format.formatted("requested_at") + " FROM mock_authorization");
+        String storedCreatedAt = dbTime("SELECT " + format.formatted("created_at") + " FROM payment_attempt");
+        assertThat(storedCreatedAt).isEqualTo("2026-12-16 01:00:00.123456");
+        assertThat(mockRequestedAt).isEqualTo(storedCreatedAt);
     }
 
     @Test
@@ -297,7 +505,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
     @Test
     void unknownWhenGatewayResponseTimesOut() {
-        fixClock();
+        advanceClockBetweenTransactions();
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
 
         PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"));
@@ -434,7 +642,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
     @Test
     void completionUsesSingleTimestampForAllChanges() {
-        fixClock();
+        advanceClockBetweenTransactions();
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
 
         long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();

@@ -125,13 +125,20 @@ public class Payment {
         this.updatedAt = now;
     }
 
-    public void markFailed(Instant now) {
+    public void markFailed(FailureEvidence evidence, Instant now) {
+        if (evidence == null) {
+            throw new IllegalArgumentException("실패 확정에는 근거가 필요합니다");
+        }
         requireTransition(Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN), PaymentStatus.FAILED);
         this.status = PaymentStatus.FAILED;
         this.updatedAt = now;
     }
 
+    /** 이미 UNKNOWN이면 상태와 갱신 시각을 그대로 둔다(멱등). */
     public void markUnknown(Instant now) {
+        if (status == PaymentStatus.UNKNOWN) {
+            return;
+        }
         requireTransition(Set.of(PaymentStatus.PROCESSING), PaymentStatus.UNKNOWN);
         this.status = PaymentStatus.UNKNOWN;
         this.updatedAt = now;

@@ -80,7 +80,7 @@ class PaymentTest {
     void paidCannotBecomeFailed() {
         Evidence ev = new Evidence();
         ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW);
-        assertThatThrownBy(() -> ev.payment.markFailed(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> ev.payment.markFailed(FailureEvidence.GATEWAY_DECLINED, NOW)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
@@ -174,5 +174,22 @@ class PaymentTest {
         assertThatThrownBy(() -> ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
+    }
+
+    @Test
+    void markFailedRequiresEvidence() {
+        Evidence ev = new Evidence();
+        assertThatThrownBy(() -> ev.payment.markFailed(null, NOW)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(ev.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
+    }
+
+    @Test
+    void markUnknownIsIdempotentFromUnknown() {
+        Evidence ev = new Evidence();
+        ev.payment.markUnknown(NOW);
+        ev.payment.markUnknown(NOW.plusSeconds(5));
+        assertThat(ev.payment.status()).isEqualTo(PaymentStatus.UNKNOWN);
+        // 이미 UNKNOWN이면 상태와 갱신 시각 모두 그대로 둔다
+        assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
     }
 }

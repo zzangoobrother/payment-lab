@@ -16,14 +16,14 @@ class PaymentLegTest {
     void approvedCannotBecomeFailed() {
         PaymentLeg leg = leg();
         leg.approve();
-        assertThatThrownBy(leg::fail).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> leg.fail(FailureEvidence.GATEWAY_DECLINED)).isInstanceOf(IllegalStateException.class);
         assertThat(leg.status()).isEqualTo(LegStatus.APPROVED);
     }
 
     @Test
     void failedCannotBecomeApproved() {
         PaymentLeg leg = leg();
-        leg.fail();
+        leg.fail(FailureEvidence.GATEWAY_DECLINED);
         assertThatThrownBy(leg::approve).isInstanceOf(IllegalStateException.class);
         assertThat(leg.status()).isEqualTo(LegStatus.FAILED);
     }
@@ -40,5 +40,20 @@ class PaymentLegTest {
     void rejectsZeroAmount() {
         assertThatThrownBy(() -> PaymentLeg.start(1L, PaymentMethod.CARD, Money.ZERO))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void failRequiresEvidence() {
+        PaymentLeg leg = leg();
+        assertThatThrownBy(() -> leg.fail(null)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(leg.status()).isEqualTo(LegStatus.PROCESSING);
+    }
+
+    @Test
+    void markUnknownIsIdempotentFromUnknown() {
+        PaymentLeg leg = leg();
+        leg.markUnknown();
+        leg.markUnknown();
+        assertThat(leg.status()).isEqualTo(LegStatus.UNKNOWN);
     }
 }

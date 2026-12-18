@@ -11,6 +11,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.mysql.MySQLContainer;
@@ -20,17 +21,21 @@ import org.testcontainers.mysql.MySQLContainer;
  * MySQL과 Mock Gateway 컨테이너는 JVM당 한 번만 띄워 공유하고, 테스트마다 데이터를 비운다.
  */
 @SpringBootTest
-@Import(TestOrders.class)
+@Import({TestOrders.class, TestClockConfig.class})
 public abstract class IntegrationTest {
 
     private static final int MOCK_GATEWAY_PORT = 8090;
 
     /** 외래키 의존 순서(자식 먼저)로 비운다. */
     private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
-            "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
+            "recovery_task", "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
+
+    private static final Network NETWORK = Network.newNetwork();
 
     @ServiceConnection
-    protected static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7");
+    protected static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7")
+            .withNetwork(NETWORK)
+            .withNetworkAliases("mysql");
 
     static final GenericContainer<?> MOCK_GATEWAY;
 
@@ -42,7 +47,15 @@ public abstract class IntegrationTest {
         MOCK_GATEWAY = new GenericContainer<>(new ImageFromDockerfile()
                 .withFileFromPath("Dockerfile", mockDir.resolve("Dockerfile"))
                 .withFileFromPath("build/libs/mock-gateway.jar", mockDir.resolve("build/libs/mock-gateway.jar")))
+                .withNetwork(NETWORK)
                 .withExposedPorts(MOCK_GATEWAY_PORT)
+                .withEnv("MOCKPG_DB_URL", "jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true")
+                .withEnv("MOCKPG_DB_USERNAME", "root")
+                .withEnv("MOCKPG_DB_PASSWORD", MYSQL.getPassword())
+                .withEnv("MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED", "true")
+                .withEnv("MOCKPG_ADMIN_RESET_ENABLED", "true")
+                // 설계 유효 기한. 테스트마다 앱·Mock 시계를 TestTime으로 동기화한다
+                .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "5m")
                 .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));
         MOCK_GATEWAY.start();
     }
@@ -52,7 +65,7 @@ public abstract class IntegrationTest {
         registry.add("payment.gateway.providers.A.base-url", IntegrationTest::mockGatewayBaseUrl);
     }
 
-    private static String mockGatewayBaseUrl() {
+    static String mockGatewayBaseUrl() {
         return "http://" + MOCK_GATEWAY.getHost() + ":" + MOCK_GATEWAY.getMappedPort(MOCK_GATEWAY_PORT);
     }
 
@@ -62,6 +75,10 @@ public abstract class IntegrationTest {
     @Autowired
     protected TestOrders testOrders;
 
+    @Autowired
+    protected TestTime testTime;
+
+    @Autowired
     protected MockGatewayClient mockGateway;
 
     @BeforeEach
@@ -69,7 +86,8 @@ public abstract class IntegrationTest {
         for (String table : TABLES_IN_DELETE_ORDER) {
             jdbcTemplate.execute("DELETE FROM " + table);
         }
-        mockGateway = new MockGatewayClient(mockGatewayBaseUrl());
         mockGateway.reset();
+        // Mock reset은 시계를 건드리지 않으므로 매 테스트 시작 시 두 시계를 같은 기준 시각으로 맞춘다
+        testTime.set(TestTime.BASE_TIME);
     }
 }

@@ -44,17 +44,19 @@ public class PaymentPreparation {
     private final PaymentAttemptRepository attempts;
     private final IdempotencyRequestRepository idempotencyRequests;
     private final GatewayProperties gatewayProperties;
+    private final RecoveryScheduling recovery;
     private final Clock clock;
 
     public PaymentPreparation(OrderStubRepository orders, PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
-            GatewayProperties gatewayProperties, Clock clock) {
+            GatewayProperties gatewayProperties, RecoveryScheduling recovery, Clock clock) {
         this.orders = orders;
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
         this.idempotencyRequests = idempotencyRequests;
         this.gatewayProperties = gatewayProperties;
+        this.recovery = recovery;
         this.clock = clock;
     }
 
@@ -83,6 +85,8 @@ public class PaymentPreparation {
         String merchantRequestId = UUID.randomUUID().toString();
         PaymentAttempt attempt = attempts.save(
                 PaymentAttempt.authorizeSending(leg.id(), provider, merchantRequestId, spec.amount(), now));
+        // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
+        recovery.scheduleAuthorizationInquiry(attempt.id(), attempt.leaseUntil(), now);
         leg.assignActiveAttempt(attempt.id());
         order.assignActivePayment(payment.id());
         idempotencyRequests.save(IdempotencyRequest.of(command.channel().name(), OPERATION_CREATE_PAYMENT,
@@ -91,7 +95,8 @@ public class PaymentPreparation {
         idempotencyRequests.flush();
 
         return new PreparedPayment(payment.id(), true, attempt.id(),
-                new AuthorizationRequest(provider, merchantRequestId, spec.amount(), command.authToken()));
+                new AuthorizationRequest(provider, merchantRequestId, spec.amount(), command.authToken(),
+                        attempt.createdAt()));
     }
 
     /** 멱등 키 충돌로 TX1이 롤백된 뒤, 새 트랜잭션에서 먼저 처리된 결제를 찾는다. 없으면 NoSuchElementException. */

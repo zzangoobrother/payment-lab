@@ -1,0 +1,20 @@
+package com.paymentlab.payment.application;
+
+import java.time.Instant;
+
+/**
+ * 결제 흐름(TX1·TX2)이 복구 작업을 만들고 바꾸는 창구. payment가 recovery를 직접 의존하지 않도록
+ * 인터페이스는 payment에 두고 구현은 recovery.application이 맡는다.
+ * 모든 메서드는 호출자의 트랜잭션 안에서 실행되며, 작업 행은 락 순서의 마지막에 잠근다.
+ */
+public interface RecoveryScheduling {
+
+    /** TX1: 승인 조회 작업을 PENDING으로 만든다. */
+    void scheduleAuthorizationInquiry(long attemptId, Instant nextRunAt, Instant now);
+
+    /** TX2: 결과가 확정되어 더 조회할 필요가 없으므로 작업을 DONE으로 닫는다. */
+    void completeAuthorizationInquiry(long attemptId, Instant now);
+
+    /** TX2 Unknown: 작업의 다음 실행 시각을 Attempt의 next_check_at과 같게 맞추고 lease를 해제한다. */
+    void scheduleAuthorizationInquiryAfterUnknown(long attemptId, Instant nextRunAt, Instant now);
+}

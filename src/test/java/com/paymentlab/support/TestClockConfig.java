@@ -1,0 +1,23 @@
+package com.paymentlab.support;
+
+import java.time.Clock;
+import java.time.Instant;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+
+/** 운영 Clock 대신 조정 가능한 시계를 주 빈으로 등록한다. */
+@TestConfiguration
+public class TestClockConfig {
+
+    @Bean
+    @Primary
+    MutableClock mutableClock() {
+        return new MutableClock(Instant.parse("2026-12-16T01:00:00Z"));
+    }
+
+    @Bean
+    TestTime testTime(MutableClock mutableClock) {
+        return new TestTime(mutableClock, new MockGatewayClient(IntegrationTest.mockGatewayBaseUrl()));
+    }
+}

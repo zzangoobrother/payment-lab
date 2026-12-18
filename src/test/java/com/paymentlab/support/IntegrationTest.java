@@ -1,6 +1,7 @@
 package com.paymentlab.support;
 
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,7 +22,7 @@ import org.testcontainers.mysql.MySQLContainer;
  * MySQL과 Mock Gateway 컨테이너는 JVM당 한 번만 띄워 공유하고, 테스트마다 데이터를 비운다.
  */
 @SpringBootTest
-@Import(TestOrders.class)
+@Import({TestOrders.class, TestClockConfig.class})
 public abstract class IntegrationTest {
 
     private static final int MOCK_GATEWAY_PORT = 8090;
@@ -54,8 +55,8 @@ public abstract class IntegrationTest {
                 .withEnv("MOCKPG_DB_PASSWORD", MYSQL.getPassword())
                 .withEnv("MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED", "true")
                 .withEnv("MOCKPG_ADMIN_RESET_ENABLED", "true")
-                // 임시: Phase 1 테스트가 앱 시계를 과거로 고정하므로 기한을 넉넉히 둔다. 시계 동기화 후 5m으로 바꾼다
-                .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "3650d")
+                // 설계 유효 기한. 테스트마다 앱·Mock 시계를 TestTime으로 동기화한다
+                .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "5m")
                 .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));
         MOCK_GATEWAY.start();
     }
@@ -65,7 +66,7 @@ public abstract class IntegrationTest {
         registry.add("payment.gateway.providers.A.base-url", IntegrationTest::mockGatewayBaseUrl);
     }
 
-    private static String mockGatewayBaseUrl() {
+    static String mockGatewayBaseUrl() {
         return "http://" + MOCK_GATEWAY.getHost() + ":" + MOCK_GATEWAY.getMappedPort(MOCK_GATEWAY_PORT);
     }
 
@@ -74,6 +75,9 @@ public abstract class IntegrationTest {
 
     @Autowired
     protected TestOrders testOrders;
+
+    @Autowired
+    protected TestTime testTime;
 
     protected MockGatewayClient mockGateway;
 
@@ -84,5 +88,7 @@ public abstract class IntegrationTest {
         }
         mockGateway = new MockGatewayClient(mockGatewayBaseUrl());
         mockGateway.reset();
+        // Mock reset은 시계를 건드리지 않으므로 매 테스트 시작 시 두 시계를 같은 기준 시각으로 맞춘다
+        testTime.set(Instant.parse("2026-12-16T01:00:00Z"));
     }
 }

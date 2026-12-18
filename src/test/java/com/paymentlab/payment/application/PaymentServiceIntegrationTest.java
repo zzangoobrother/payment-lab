@@ -21,7 +21,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
 import java.sql.SQLException;
-import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,17 +52,21 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     PaymentGateway gateway;
     @MockitoSpyBean
     PaymentPreparation preparation;
-    @MockitoSpyBean
-    Clock clock;
     @Autowired
     PlatformTransactionManager transactionManager;
 
     private static final Instant TX1_NOW = Instant.parse("2026-12-16T01:00:00Z");
     private static final Instant TX2_NOW = Instant.parse("2026-12-16T01:00:07Z");
 
-    /** TX1·TX2가 읽는 시각을 서로 다른 초 단위 값으로 고정한다. */
-    private void fixClock() {
-        doReturn(TX1_NOW, TX2_NOW).when(clock).instant();
+    /**
+     * TX1은 TX1_NOW, TX2는 TX2_NOW를 읽도록 게이트웨이 호출(두 트랜잭션 사이) 직전에 시계를 옮긴다.
+     * 앱·Mock 시계가 함께 움직이고 7초는 유효 기한(5분) 안이라 Mock은 그대로 승인한다.
+     */
+    private void advanceClockBetweenTransactions() {
+        doAnswer(invocation -> {
+            testTime.advance(Duration.between(TX1_NOW, TX2_NOW));
+            return invocation.callRealMethod();
+        }).when(gateway).authorize(any());
     }
 
     private String dbTime(String sql, Object... args) {
@@ -297,7 +301,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
     @Test
     void unknownWhenGatewayResponseTimesOut() {
-        fixClock();
+        advanceClockBetweenTransactions();
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
 
         PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"));
@@ -434,7 +438,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
 
     @Test
     void completionUsesSingleTimestampForAllChanges() {
-        fixClock();
+        advanceClockBetweenTransactions();
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
 
         long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();

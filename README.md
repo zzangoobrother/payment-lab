@@ -92,6 +92,33 @@ curl -i -X POST http://localhost:8080/v1/payments \
 
 무중단 배포가 필요하다면 먼저 구버전 요청을 처리하는 별도의 LEGACY 계약을 정의해야 한다. `requestedAt`이 없는 요청에 현재 시각을 채워 WINDOWED로 취급하지 않으며, 누락은 계속 400이다.
 
+## 결제사 승인 기록 보존 전제
+
+`WINDOWED` 시도의 확정 미처리 판정(NOT_FOUND_FINAL → FAILED)은 **결제사(Mock) 승인 기록이 끊김 없이 보존된다**는 전제 위에 있다. Mock DB(`mockpg`)가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제로 있던 승인을 찾지 못하고 `NOT_PROCESSED`를 **저장**한 뒤 NOT_FOUND_FINAL을 돌려준다. 앱은 이를 FAILED로 확정하고 같은 주문의 재결제를 허용하므로 이중 승인이 될 수 있다. 조회 자체가 판정을 저장하므로 한 번 잘못 저장된 판정은 이후 조회와 승인 요청에도 그대로 쓰인다. 빈 DB 자동 생성(`createDatabaseIfNotExist`, Mock Flyway)은 최초 기동 편의 기능일 뿐 기록 복구를 보장하지 않는다.
+
+Mock DB 유실이나 복원 시점 불일치가 의심되면:
+
+1. 복구 작업자를 멈추고(`payment.recovery.enabled=false`로 재기동) 신규 결제 유입을 차단한다. 작업자가 돌면 조회가 잘못된 `NOT_PROCESSED`를 계속 저장한다.
+2. 결제사 측 원장(실제 결제사라면 정산·거래 조회 자료)과 앱의 미확정 건(`payment_attempt.status IN ('SENDING','UNKNOWN')`, `recovery_task.state = 'PENDING'`)을 대조한다. 복원 이후 기간에 FAILED로 확정된 건도 다시 확인한다.
+3. 결제사 기록을 바로잡은 뒤 작업자와 결제 유입을 재개한다. 잘못 확정된 건의 정정은 Phase 2b 운영 기능 범위다.
+
+## 복구 작업 점검
+
+선점 실패와 반영 실패는 로그로 구분한다.
+
+- **선점 실패**: `복구 작업 선점 실패, 이번 실행을 마칩니다` (ERROR). 선점 트랜잭션이 롤백돼 lease·`alerted_at`이 기록되지 않고 그 실행이 끝난다. 원인이 특정 행(예: 변환할 수 없는 값)이면 다음 폴링에서도 같은 행에서 실패하므로, 그 뒤의 작업과 30분 알림이 함께 밀린다. DB 전체 장애라면 이전 실행이 끝난 뒤 폴링 간격(fixedDelay, 기본 1초)마다 한 번씩만 다시 시도하며 즉시 반복하지 않는다.
+- **반영 실패**: `복구 작업 처리 실패: taskId=..., attemptId=...` (ERROR). 선점은 커밋됐으므로 해당 작업만 lease가 끝난 뒤 다시 시도되고, 같은 실행의 다른 작업은 계속 처리된다.
+
+선점 실패 로그가 연속으로 나오면 기한이 지난 PENDING 작업의 적체를 함께 확인한다.
+
+```sql
+SELECT COUNT(*) AS overdue, MIN(next_run_at) AS oldest
+FROM recovery_task
+WHERE state = 'PENDING' AND next_run_at <= UTC_TIMESTAMP(6);
+```
+
+`oldest`가 계속 같고 `overdue`가 늘면 선점이 첫 행에서 막힌 것이다. 문제 행 식별·격리(PARKED 등)는 Phase 2b 운영 기능, 연속 실패와 적체의 지표 감시는 Phase 5 후속 후보다.
+
 ## Mock 관리 API 설정
 
 `POST /admin/reset`(승인·미처리 기록 전체 삭제)과 `PUT/DELETE /admin/clock`(시계 조정)은 기본적으로 꺼져 있어 404를 반환한다. 테스트 환경에서만 `MOCKPG_ADMIN_RESET_ENABLED=true`, `MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED=true`로 켠다. docker-compose에서는 켜지 않는다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.

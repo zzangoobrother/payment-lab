@@ -17,8 +17,9 @@ public final class SqlFailureSummary {
     private static final int MAX_DEPTH = 32;
 
     /**
-     * 마이그레이션(db/migration)에 정의된 제약 이름과 소속 테이블. 마이그레이션에 제약을 추가하면 여기에도 추가해야 하며,
-     * 어긋나면 SqlFailureSummaryTest의 마이그레이션 대조 테스트가 실패한다.
+     * 마이그레이션(db/migration)에 정의된 제약 이름과 소속 테이블. 마이그레이션에 제약을 추가하면 여기에도 추가해야 한다.
+     * SqlFailureSummaryTest의 대조 테스트는 CREATE TABLE 안의 CONSTRAINT 줄만 검사하므로,
+     * ALTER TABLE ... ADD CONSTRAINT나 CREATE UNIQUE INDEX로 추가한 제약은 직접 확인해야 한다.
      */
     static final Map<String, String> ALLOWED_CONSTRAINTS = Map.ofEntries(
             Map.entry("uk_orders_channel_order_ref", "orders"),

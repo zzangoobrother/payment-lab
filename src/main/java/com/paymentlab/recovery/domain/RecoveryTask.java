@@ -21,6 +21,8 @@ public class RecoveryTask {
 
     public static final String INQUIRE_AUTHORIZATION = "INQUIRE_AUTHORIZATION";
 
+    private static final int MAX_LEASE_OWNER_LENGTH = 64;
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -84,17 +86,34 @@ public class RecoveryTask {
         return new RecoveryTask(attemptId, nextRunAt, now);
     }
 
-    /** 작업자가 lease를 잡는다. 이미 끝난 작업은 잡을 수 없다. */
+    /**
+     * 작업자가 lease를 잡는다. 모든 조건을 확인한 뒤에만 필드를 바꾼다.
+     * 조건: PENDING, nextRunAt <= now, 기존 lease가 없거나 leaseUntil < now(SQL의 lease_until < :now와 같은 경계),
+     * 새 leaseUntil > now, owner는 공백 아닌 64자 이하.
+     */
     public void claim(String owner, Instant leaseUntil, Instant now) {
-        requirePending("claim");
-        Objects.requireNonNull(owner, "owner가 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
         Objects.requireNonNull(leaseUntil, "leaseUntil이 필요합니다");
+        if (owner == null || owner.isBlank() || owner.length() > MAX_LEASE_OWNER_LENGTH) {
+            throw new IllegalArgumentException("owner는 공백 아닌 " + MAX_LEASE_OWNER_LENGTH + "자 이하여야 합니다");
+        }
+        requirePending("claim");
+        if (nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("아직 실행 시각이 아닌 작업은 선점할 수 없습니다: nextRunAt=" + nextRunAt);
+        }
+        if (this.leaseUntil != null && !this.leaseUntil.isBefore(now)) {
+            throw new IllegalStateException("유효한 lease가 있는 작업은 선점할 수 없습니다: leaseUntil=" + this.leaseUntil);
+        }
+        if (!leaseUntil.isAfter(now)) {
+            throw new IllegalArgumentException("새 leaseUntil은 now보다 미래여야 합니다");
+        }
         this.leaseOwner = owner;
         this.leaseUntil = leaseUntil;
         this.updatedAt = now;
     }
 
     public void complete(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
         requirePending("complete");
         this.state = RecoveryTaskState.DONE;
         clearLease();
@@ -103,9 +122,10 @@ public class RecoveryTask {
 
     /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 늘리고 lease를 비운다. */
     public void reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now) {
-        requirePending("reschedule");
         Objects.requireNonNull(outcome, "outcome이 필요합니다");
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("reschedule");
         this.retryCount++;
         this.lastOutcome = outcome;
         this.nextRunAt = nextRunAt;
@@ -115,18 +135,27 @@ public class RecoveryTask {
 
     /**
      * 요청 경로(TX2 Unknown)가 다음 실행 시각을 주어진 값으로 맞춘다. Attempt의 next_check_at과
-     * 같은 값을 유지해야 하므로 더 늦은 시각이어도 그대로 설정한다. 재시도 횟수와 lease는 건드리지 않는다.
+     * 같은 값을 유지해야 하므로 더 이르거나 늦은 시각 모두 그대로 설정한다.
+     * 재시도 횟수와 기존 lease는 건드리지 않는다(lease 정책은 Task 5에서 결정).
      */
-    public void pullForward(Instant nextRunAt, Instant now) {
-        requirePending("pullForward");
+    public void scheduleAfterUnknown(Instant nextRunAt, Instant now) {
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("scheduleAfterUnknown");
         this.nextRunAt = nextRunAt;
         this.updatedAt = now;
     }
 
-    public void markAlerted(Instant now) {
+    /** 최초 알림 시각만 기록한다. 최초 기록이면 true, 이미 있으면 아무것도 바꾸지 않고 false. */
+    public boolean markAlerted(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("markAlerted");
+        if (alertedAt != null) {
+            return false;
+        }
         this.alertedAt = now;
         this.updatedAt = now;
+        return true;
     }
 
     private void clearLease() {

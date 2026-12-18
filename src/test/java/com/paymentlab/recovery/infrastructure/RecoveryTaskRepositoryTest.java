@@ -6,9 +6,16 @@ import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.support.IntegrationTest;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class RecoveryTaskRepositoryTest extends IntegrationTest {
@@ -20,6 +27,9 @@ class RecoveryTaskRepositoryTest extends IntegrationTest {
 
     @Autowired
     private TransactionTemplate tx;
+
+    @Autowired
+    private PlatformTransactionManager txManager;
 
     @BeforeEach
     void chain() {
@@ -40,7 +50,7 @@ class RecoveryTaskRepositoryTest extends IntegrationTest {
         tx.executeWithoutResult(s -> {
             tasks.save(RecoveryTask.inquireAuthorization(1L, NOW.plusSeconds(600), NOW)); // 미래
             RecoveryTask leased = RecoveryTask.inquireAuthorization(2L, NOW.minusSeconds(100), NOW);
-            leased.claim("w", NOW.plusSeconds(60), NOW);
+            leased.claim("w", NOW.plusSeconds(60), NOW.minusSeconds(50));
             tasks.save(leased);
             RecoveryTask done = RecoveryTask.inquireAuthorization(3L, NOW.minusSeconds(100), NOW);
             done.complete(NOW);
@@ -67,7 +77,8 @@ class RecoveryTaskRepositoryTest extends IntegrationTest {
     void claimNextDueReclaimsExpiredLease() {
         tx.executeWithoutResult(s -> {
             RecoveryTask expired = RecoveryTask.inquireAuthorization(1L, NOW.minusSeconds(100), NOW);
-            expired.claim("w", NOW.minusSeconds(1), NOW);
+            // 정상 경로로 미래 만료 시각을 지정해 선점한 뒤, 조회 기준 시각을 만료 이후로 옮긴다
+            expired.claim("w", NOW.minusSeconds(40), NOW.minusSeconds(50));
             tasks.save(expired);
         });
         Long claimed = tx.execute(s -> tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null));
@@ -85,5 +96,50 @@ class RecoveryTaskRepositoryTest extends IntegrationTest {
         // 저장 순서(= id 오름차순)대로 attempt 3, 2, 1이 잡혀야 한다
         Long first = tx.execute(s -> tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null));
         assertThat(first).isEqualTo(3L);
+    }
+
+    /** 다른 트랜잭션이 행 잠금을 쥐고 있어도 기다리지 않고 다음 작업을 가져와야 한다(실제 MySQL). */
+    @Test
+    void claimNextDueSkipsRowLockedByAnotherTransaction() throws Exception {
+        Instant due = NOW.minusSeconds(10);
+        tx.executeWithoutResult(s -> {
+            tasks.save(RecoveryTask.inquireAuthorization(1L, due, NOW));
+            tasks.save(RecoveryTask.inquireAuthorization(2L, due.plusSeconds(1), NOW));
+        });
+        TransactionTemplate readCommitted = new TransactionTemplate(txManager);
+        readCommitted.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+
+        CountDownLatch aLocked = new CountDownLatch(1);
+        CountDownLatch releaseA = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Long> a = pool.submit(() -> readCommitted.execute(s -> {
+                Long attemptId = tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null);
+                aLocked.countDown();
+                try {
+                    releaseA.await(20, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return attemptId;
+            }));
+            assertThat(aLocked.await(10, TimeUnit.SECONDS)).isTrue();
+
+            Future<Long> b = pool.submit(() -> readCommitted.execute(
+                    s -> tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null)));
+            // A가 잠금을 쥔 채여도 B는 대기하지 않고 두 번째 작업을 받는다
+            assertThat(b.get(5, TimeUnit.SECONDS)).isEqualTo(2L);
+
+            releaseA.countDown();
+            assertThat(a.get(10, TimeUnit.SECONDS)).isEqualTo(1L);
+        } finally {
+            releaseA.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+
+        // A가 변경 없이 커밋했으므로 첫 작업을 다시 잡을 수 있다
+        Long c = readCommitted.execute(s -> tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null));
+        assertThat(c).isEqualTo(1L);
     }
 }

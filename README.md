@@ -62,6 +62,19 @@ curl -i -X POST http://localhost:8080/v1/payments \
 3. 새 Mock을 배포하고 DB 마이그레이션 완료와 준비 상태(`GET /admin/stats` 200)를 확인한다.
 4. `requestedAt`을 전송하는 앱으로 교체하고, 구버전 인스턴스가 더 이상 승인 요청을 보내지 않는지 확인한 뒤 결제를 재개한다.
 
+5. Phase 2a 복구 작업 배포 조건: Task 4(V3 스키마·도메인)와 Task 5(TX1 복구 작업 생성 연결)는 같은 배포 단위로 관리한다. TX1의 작업 생성이 연결되기 전에는 결제 유입을 재개하지 않는다.
+6. 중간 버전(Task 4만 적용)으로 결제를 받은 DB는 아래 읽기 전용 SQL로 복구 작업 누락 여부를 확인한다. 결과가 0건이어야 한다.
+
+   ```sql
+   SELECT a.id, a.status, a.gateway_contract
+   FROM payment_attempt a
+   LEFT JOIN recovery_task t
+     ON t.attempt_id = a.id AND t.task_type = 'INQUIRE_AUTHORIZATION'
+   WHERE a.status IN ('SENDING', 'UNKNOWN') AND t.id IS NULL;
+   ```
+
+7. 누락이 있으면 기존 계약 버전(`gateway_contract`)을 보존한 채 누락된 조회 작업만 만드는 후속 마이그레이션을 검토한다. 적용 후 누락 0건과 기존 작업의 중복·변경 없음을 확인한다.
+
 무중단 배포가 필요하다면 먼저 구버전 요청을 처리하는 별도의 LEGACY 계약을 정의해야 한다. `requestedAt`이 없는 요청에 현재 시각을 채워 WINDOWED로 취급하지 않으며, 누락은 계속 400이다.
 
 ## Mock 관리 API 설정

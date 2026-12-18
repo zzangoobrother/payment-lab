@@ -136,13 +136,15 @@ public class RecoveryTask {
     /**
      * 요청 경로(TX2 Unknown)가 다음 실행 시각을 주어진 값으로 맞춘다. Attempt의 next_check_at과
      * 같은 값을 유지해야 하므로 더 이르거나 늦은 시각 모두 그대로 설정한다.
-     * 재시도 횟수와 기존 lease는 건드리지 않는다(lease 정책은 Task 5에서 결정).
+     * 재시도 횟수는 유지하고 lease는 해제한다. nextRunAt이 "그 시각부터 선점 가능"을 뜻해야 하기 때문이다.
+     * 이미 선점한 작업자의 조회와 겹칠 수 있지만 조회는 읽기 전용이고, 그 작업자의 늦은 결과는 version 검사로 폐기된다.
      */
     public void scheduleAfterUnknown(Instant nextRunAt, Instant now) {
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
         Objects.requireNonNull(now, "now가 필요합니다");
         requirePending("scheduleAfterUnknown");
         this.nextRunAt = nextRunAt;
+        clearLease();
         this.updatedAt = now;
     }
 

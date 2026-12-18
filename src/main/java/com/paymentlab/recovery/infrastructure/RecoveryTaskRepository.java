@@ -13,6 +13,10 @@ public interface RecoveryTaskRepository extends JpaRepository<RecoveryTask, Long
 
     Optional<RecoveryTask> findByAttemptIdAndTaskType(long attemptId, String taskType);
 
+    @Query("select t.id from RecoveryTask t where t.attemptId = :attemptId and t.taskType = :taskType")
+    Optional<Long> findIdByAttemptIdAndTaskType(@Param("attemptId") long attemptId,
+            @Param("taskType") String taskType);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from RecoveryTask t where t.id = :id")
     Optional<RecoveryTask> findForUpdateById(@Param("id") long id);

@@ -2,15 +2,12 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.payment.domain.AttemptStatus;
-import com.paymentlab.payment.domain.FailureEvidence;
 import com.paymentlab.payment.domain.LegStatus;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
-import com.paymentlab.payment.domain.PaymentEntry;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
-import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
 import java.time.Clock;
@@ -35,15 +32,18 @@ public class PaymentCompletion {
     private final PaymentRepository payments;
     private final PaymentLegRepository legs;
     private final PaymentAttemptRepository attempts;
-    private final PaymentEntryRepository entries;
+    private final AttemptResultApplier applier;
+    private final RecoveryScheduling recovery;
     private final Clock clock;
 
     public PaymentCompletion(PaymentRepository payments, PaymentLegRepository legs,
-            PaymentAttemptRepository attempts, PaymentEntryRepository entries, Clock clock) {
+            PaymentAttemptRepository attempts, AttemptResultApplier applier, RecoveryScheduling recovery,
+            Clock clock) {
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
-        this.entries = entries;
+        this.applier = applier;
+        this.recovery = recovery;
         this.clock = clock;
     }
 
@@ -79,21 +79,18 @@ public class PaymentCompletion {
         Instant now = clock.instant();
         switch (result) {
             case GatewayResult.Approved approved -> {
-                attempt.markSucceeded(approved.extTxId(), now);
-                // 유일 제약(source_ref) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
-                PaymentEntry entry = entries.saveAndFlush(PaymentEntry.authorized(attempt, now));
-                leg.approve();
-                payment.markPaid(leg, attempt, entry, now);
+                applier.approve(payment, leg, attempt, approved.extTxId(), now);
+                recovery.completeAuthorizationInquiry(attemptId, now);
             }
             case GatewayResult.Declined declined -> {
-                attempt.markRejected(now);
-                leg.fail(FailureEvidence.GATEWAY_DECLINED);
-                payment.markFailed(FailureEvidence.GATEWAY_DECLINED, now);
+                applier.decline(payment, leg, attempt, now);
+                recovery.completeAuthorizationInquiry(attemptId, now);
             }
             case GatewayResult.Unknown unknown -> {
-                attempt.markUnknown(now, now.plus(FIRST_CHECK_DELAY));
-                leg.markUnknown();
-                payment.markUnknown(now);
+                // Attempt의 next_check_at과 작업의 next_run_at은 같은 값이어야 한다
+                Instant nextCheckAt = now.plus(FIRST_CHECK_DELAY);
+                applier.unresolved(payment, leg, attempt, nextCheckAt, now);
+                recovery.scheduleAuthorizationInquiryAfterUnknown(attemptId, nextCheckAt, now);
             }
         }
     }

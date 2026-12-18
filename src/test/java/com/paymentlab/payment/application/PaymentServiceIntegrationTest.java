@@ -20,7 +20,12 @@ import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestTime;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -250,6 +255,99 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM payment_leg WHERE payment_id = ? AND status = 'PROCESSING'",
                 secondPaymentId)).isEqualTo(1);
+        // TX2가 롤백되면 작업 완료도 함께 되돌려져 PENDING으로 남는다
+        assertThat(taskStateOf(secondPaymentId)).isEqualTo("PENDING");
+    }
+
+    private String mockpgQuery(String sql) {
+        try (Connection connection = DriverManager.getConnection(
+                "jdbc:mysql://" + MYSQL.getHost() + ":" + MYSQL.getFirstMappedPort() + "/mockpg", "root",
+                MYSQL.getPassword());
+                Statement statement = connection.createStatement();
+                ResultSet rs = statement.executeQuery(sql)) {
+            rs.next();
+            return rs.getString(1);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private String taskStateOf(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT t.state FROM recovery_task t JOIN payment_attempt a ON t.attempt_id = a.id
+                JOIN payment_leg l ON a.leg_id = l.id WHERE l.payment_id = ?""", String.class, paymentId);
+    }
+
+    @Test
+    void prepareCreatesPendingInquiryTaskAtLeaseExpiry() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = preparation.prepareAndClaim(command("K-1", ORDER_REF, 80_000, "token")).paymentId();
+
+        assertThat(count("SELECT COUNT(*) FROM recovery_task")).isEqualTo(1);
+        assertThat(taskStateOf(paymentId)).isEqualTo("PENDING");
+        assertThat(count("""
+                SELECT COUNT(*) FROM recovery_task t JOIN payment_attempt a ON t.attempt_id = a.id
+                WHERE t.task_type = 'INQUIRE_AUTHORIZATION' AND t.retry_count = 0
+                  AND t.next_run_at = DATE_ADD(a.created_at, INTERVAL 10 SECOND)
+                  AND t.next_run_at = a.lease_until AND t.lease_owner IS NULL AND t.lease_until IS NULL"""))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void approvedCompletionMarksTaskDone() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token")).view().paymentId();
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PAID");
+        assertThat(taskStateOf(paymentId)).isEqualTo("DONE");
+    }
+
+    @Test
+    void declinedCompletionMarksTaskDone() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-decline")).view().paymentId();
+
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("FAILED");
+        assertThat(taskStateOf(paymentId)).isEqualTo("DONE");
+    }
+
+    @Test
+    void unknownCompletionPullsTaskForwardFiveSeconds() {
+        advanceClockBetweenTransactions();
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        long paymentId = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"))
+                .view().paymentId();
+
+        assertThat(taskStateOf(paymentId)).isEqualTo("PENDING");
+        String fmt = "'%Y-%m-%dT%H:%i:%sZ'";
+        assertThat(dbTime("SELECT DATE_FORMAT(t.next_run_at, " + fmt + ") FROM recovery_task t "
+                + "JOIN payment_attempt a ON t.attempt_id = a.id JOIN payment_leg l ON a.leg_id = l.id "
+                + "WHERE l.payment_id = ?", paymentId)).isEqualTo(TX2_NOW.plusSeconds(5).toString());
+        assertThat(count("""
+                SELECT COUNT(*) FROM recovery_task t JOIN payment_attempt a ON t.attempt_id = a.id
+                JOIN payment_leg l ON a.leg_id = l.id
+                WHERE l.payment_id = ? AND t.next_run_at = a.next_check_at AND t.retry_count = 0
+                  AND t.lease_owner IS NULL AND t.lease_until IS NULL""", paymentId)).isEqualTo(1);
+    }
+
+    @Test
+    void requestedAtEqualsStoredCreatedAt() {
+        testTime.set(TestTime.BASE_TIME.plusNanos(123_456_789));
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+
+        paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        // 앱 계정은 mockpg를 볼 수 없어 root로 Mock의 저장 값을 읽는다
+        String format = "DATE_FORMAT(%s, '%%Y-%%m-%%d %%H:%%i:%%s.%%f')";
+        String mockRequestedAt = mockpgQuery(
+                "SELECT " + format.formatted("requested_at") + " FROM mock_authorization");
+        String storedCreatedAt = dbTime("SELECT " + format.formatted("created_at") + " FROM payment_attempt");
+        assertThat(storedCreatedAt).isEqualTo("2026-12-16 01:00:00.123456");
+        assertThat(mockRequestedAt).isEqualTo(storedCreatedAt);
     }
 
     @Test

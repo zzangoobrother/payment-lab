@@ -74,12 +74,16 @@ class RecoveryTaskTest {
     }
 
     @Test
-    void scheduleAfterUnknownKeepsExistingLease() {
+    void scheduleAfterUnknownReleasesLeaseAndKeepsRetryCount() {
         RecoveryTask task = task();
         task.claim("worker-1", NOW.plusSeconds(60), NOW.plusSeconds(30));
-        task.scheduleAfterUnknown(NOW.plusSeconds(33), NOW.plusSeconds(31));
-        assertThat(task.leaseOwner()).isEqualTo("worker-1");
-        assertThat(task.leaseUntil()).isEqualTo(NOW.plusSeconds(60));
+        task.reschedule(RecoveryOutcome.PENDING, NOW.plusSeconds(31), NOW.plusSeconds(30));
+        task.claim("worker-2", NOW.plusSeconds(90), NOW.plusSeconds(32));
+        task.scheduleAfterUnknown(NOW.plusSeconds(36), NOW.plusSeconds(33));
+        assertThat(task.leaseOwner()).isNull();
+        assertThat(task.leaseUntil()).isNull();
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(36));
+        assertThat(task.retryCount()).isEqualTo(1);
     }
 
     @Test

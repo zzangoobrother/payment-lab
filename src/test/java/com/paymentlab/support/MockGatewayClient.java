@@ -21,6 +21,15 @@ public class MockGatewayClient {
         return client.get().uri("/admin/stats").retrieve().body(Stats.class);
     }
 
+    /** 승인 요청을 직접 보내 HTTP 상태 코드만 돌려준다(4xx·5xx도 예외 없이). */
+    public int authorizeStatus(String requestId, long amount, String authToken, Instant requestedAt) {
+        return client.post().uri("/v1/authorizations")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("requestId", requestId, "amount", amount, "authToken", authToken,
+                        "requestedAt", requestedAt.toString()))
+                .exchange((req, res) -> res.getStatusCode().value());
+    }
+
     public void reset() {
         client.post().uri("/admin/reset").retrieve().toBodilessEntity();
     }

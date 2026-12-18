@@ -63,6 +63,16 @@ public abstract class IntegrationTest {
         MOCK_GATEWAY.start();
     }
 
+    /** Spring 컨텍스트 없이 같은 MySQL을 쓰는 테스트(Mock 재시작)가 공유 컨테이너를 얻는 통로. */
+    public static MySQLContainer sharedMysql() {
+        return MYSQL;
+    }
+
+    /** 공유 MySQL이 속한 Docker 네트워크. 전용 Mock 컨테이너가 "mysql" 별칭으로 접속하게 한다. */
+    public static Network sharedNetwork() {
+        return NETWORK;
+    }
+
     @DynamicPropertySource
     static void gatewayProperties(DynamicPropertyRegistry registry) {
         registry.add("payment.gateway.providers.A.base-url", IntegrationTest::mockGatewayBaseUrl);

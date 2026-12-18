@@ -114,10 +114,25 @@
 
 - **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2에서 런타임 예외가 발생하면 현재 결제 상태를 재조회한다. 조회에 성공하면 기존 HTTP 상태 코드 정책을 적용한다. 신규 결제가 비최종 상태이면 202, 이미 최종 상태로 커밋됐다면 201을 반환한다. DB 장애 등으로 재조회까지 실패하면 5xx가 발생할 수 있다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
 - **P-2 UNKNOWN→FAILED 전이**: 도메인의 `Payment.markFailed`, `PaymentLeg.fail`, `PaymentAttempt.markRejected`는 Phase 1에서 UNKNOWN 상태에서 도달할 수 없다(결제사의 명시적 DECLINED만 PROCESSING에서 FAILED로 보낸다). Phase 2에서는 "원 결제사 조회로 거절이 확정될 때만" 허용하도록 시그니처에 근거 인자를 추가해 바꾼다.
-- **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장하며, Phase 2 V3에서 재검토한다.
+- **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장한다. 2a V3에서도 추가하지 않고 2b 이후로 이월한다(아래 "Phase 2a 복구 결정" 참고).
 - **기동 시 설정 검증**: `payment.gateway.default-provider`에 해당하는 `providers` 항목이 없으면 기동이 실패한다(TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).
 - **입력 길이 상한**: `orderRef` 64자(`orders.order_ref`와 동일), `authToken` 512자(Mock Gateway는 길이를 제한하지 않아 정한 값).
 - **Phase 2 착수 조건**
   - `payment_attempt (status, lease_until)` 인덱스를 V3로 추가한다(복구 대상 조회용).
   - 결제사 응답 본문 크기 상한을 둔다.
   - 복구 작업자는 TX2와 같은 Payment→Leg→Attempt 락 순서와 SENDING/UNKNOWN 상태 검사를 사용한다.
+
+### Phase 2a 복구 결정 (2026-12-19)
+
+설계 문서: `docs/superpowers/specs/2026-12-18-phase2a-recovery-design.md`
+
+- **계약 버전**: `payment_attempt.gateway_contract`는 `LEGACY`(V3 적용 전에 있던 Attempt, 컬럼 기본값)와 `WINDOWED`(V3 이후 TX1이 명시)로 나눈다. `NOT_FOUND_FINAL`은 `WINDOWED`에서만 확정 미처리(NOT_SENT, FAILED, 근거 `CONFIRMED_NOT_PROCESSED`)이고, `LEGACY`에서는 미확정을 유지하며 `last_outcome = LEGACY_NOT_FOUND_FINAL`로 남긴다. Phase 1 Mock은 기록을 메모리에만 둬서, 재시작 뒤 새 DB에 기록이 없다는 사실이 승인이 없었다는 증거가 아니기 때문이다. 기존 데이터는 보존하고 V3가 기존 SENDING/UNKNOWN Attempt에 작업만 만든다. 배포는 중단 배포다(README "배포 순서").
+- **유효 기한과 만료 경계**: Mock `authorization-window`(기본 5분)가 유효 기한이다. 만료 조건은 `now - requestedAt > window`이므로 정확히 기한과 같은 시각은 유효하고 1μs 뒤부터 만료다. 승인과 조회가 같은 `requestedAt`(TX1이 마이크로초로 절삭해 저장한 Attempt `created_at`)과 Mock 시계를 쓴다. 만료 뒤 승인 요청은 HTTP 410으로 거부하고 `NOT_PROCESSED` 행을 남긴다.
+- **Mock 판정 원자성**: 판정은 `mockpg.mock_authorization`의 requestId 행 하나로 확정한다(`APPROVED`/`DECLINED`/`NOT_PROCESSED`). 기한 밖 승인과 기한 밖 조회는 `NOT_PROCESSED` 행을 넣고, 유일 제약에 걸리면 먼저 들어간 행을 다시 읽어 답한다. 그래서 승인과 조회가 경계에서 경합해도 "조회는 확정 미처리, 승인은 APPROVED"가 나오지 않는다. 기한 안에 행이 없으면 아무것도 쓰지 않는다(`NOT_FOUND`). Mock 재시작 뒤에도 같은 DB의 기록으로 조회에 답한다(`MockRestartAcceptanceTest`).
+- **금액 대조**: 조회의 `APPROVED`/`DECLINED`는 원 요청 금액을 싣고, 작업자가 잠근 Attempt 금액과 비교한다. 다르면 아무것도 확정하지 않고 UNKNOWN을 유지하며 `last_outcome = AMOUNT_MISMATCH`로 기록한다. 같은 requestId에 다른 금액이면 Mock이 409를 주는데, extTxId만 믿으면 결제사에만 있는 다른 금액의 거래를 이 결제로 기록할 수 있기 때문이다. WARN은 다른 값에서 이 값으로 바뀔 때마다 한 번 남기고(정책 B), 금액과 extTxId는 로그에 넣지 않는다. 작업 생애 최초 1회만 남기려면 영속 필드가 필요해 택하지 않았다.
+- **조회 사유 코드**: 조회 응답 검증은 승인 응답과 같은 엄격 규칙이며 사유 코드는 Task 4 표를 따른다. 조회에서는 `Unknown`이 아니라 `Failed(<사유>)`이고 미확정 유지다. 조회 전용으로 amount 관련 `INVALID_AMOUNT`, `INVALID_FIELD_TYPE`, NOT_FOUND 계열에 근거 필드가 있을 때 `CONFLICTING_RESULT_FIELDS`가 있다.
+- **작업 lease와 중복 조회 범위**: 작업자는 한 건씩 선점 → 조회(트랜잭션 밖) → 반영하고, `runOnce`는 `Propagation.NEVER`로 상위 트랜잭션 합류를 거부한다. lease가 유효하면 정상 경합에서 외부 조회는 작업당 한 번이다. 중복 조회는 (1) 작업자가 멈춰 lease가 자연 만료된 경우, (2) TX2 Unknown이 선점을 해제해 `now + 5s`부터 다시 선점되는 경우에만 허용한다. 조회는 새 승인을 만들지 않고 Mock 판정이 requestId 행 하나로 고정되며, 늦은 작업자의 결과는 반영 단계의 version·lease_owner 검사에서 버려진다. 기동 시 결제사 connect + read timeout 최댓값이 작업 lease 이상이면 WARN을 남긴다(기동 실패 아님).
+- **lease 주기 재조회 한계**: 반영 트랜잭션이 매번 롤백되거나 반영 검사에서 계속 버려지는 PENDING 작업은 재예약되지 않아 5분 상한 백오프가 아니라 작업 lease가 끝날 때마다 다시 조회된다. 불변식 위반으로 폐기한 경우는 WARN을 남긴다. 이런 작업은 30분 알림으로 드러나고 운영 조치는 2b 운영 API에서 다룬다.
+- **알림 한계**: 30분 초과 알림은 선점 트랜잭션에서 `alerted_at`을 기록한 뒤 커밋 후 운영 로그 WARN 한 번이다. 기록 직후 로그를 쓰기 전에 프로세스가 종료되면 그 로그는 남지 않는다(다시 남기지 않는다). 지표 기반 감시는 Phase 5에서 보완한다. 로그에는 paymentId, attemptId, retryCount, 경과 시간, `last_outcome`만 넣는다.
+- **M-6 FK 이월**: `idempotency_request.payment_id`, `orders.active_payment_id`의 FK는 2a에서 추가하지 않고 2b 이후로 넘긴다. 2a의 V3는 복구 스키마에 집중하며, FK 추가는 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향을 따로 확인해야 하기 때문이다.
+- **관리용 API**: Mock의 `POST /admin/reset`과 `PUT/DELETE /admin/clock`은 기본 꺼짐(404)이며 테스트 환경에서만 켠다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.

@@ -27,11 +27,14 @@ Mock Gateway jar를 먼저 만들고 Docker로 MySQL과 Mock Gateway 컨테이�
 ./gradlew :mock-gateway:bootJar
 
 # 2. MySQL(3306)과 Mock Gateway A(8091) 기동
+#    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 Mock이 시작된다(depends_on: service_healthy)
 docker compose up -d --build
 
 # 3. 앱 기동 (local 프로파일이 MySQL과 Mock Gateway 주소를 설정한다)
 ./gradlew bootRun --args='--spring.profiles.active=local'
 ```
+
+Mock Gateway는 승인 기록을 같은 MySQL의 별도 데이터베이스 `mockpg`에 저장한다. Mock이 기동할 때 자신의 Flyway(`mock-gateway`의 마이그레이션)로 `mockpg`와 `mock_authorization` 테이블을 만들므로(`createDatabaseIfNotExist=true`, 빈 볼륨에서도 별도 준비가 필요 없다) Mock을 재시작해도 승인 기록이 남아 조회에 답한다. 앱 데이터베이스(`payment_lab`)와 섞이지 않는다.
 
 결제할 주문은 Phase 1에서 Stub이므로 직접 넣는다.
 
@@ -52,6 +55,18 @@ curl -i -X POST http://localhost:8080/v1/payments \
 ```
 
 응답: 새 결제 최종 201, 비최종 202, 같은 키 재요청 최종 200·비최종 202, 같은 키에 다른 내용 409.
+
+## 복구 설정
+
+앱은 응답이 유실되거나 TX2가 실패한 승인을 `recovery_task`로 추적해 결제사에 조회하고 확정한다. 설정은 `payment.recovery.*`이며 기본값은 다음과 같다.
+
+| 설정 | 기본값 | 의미 |
+|---|---|---|
+| `enabled` | `true` | 스케줄러 폴링 사용 여부. 통합 테스트는 `false`로 두고 `RecoveryWorker.runOnce`를 직접 호출한다 |
+| `poll-interval` | `1s` | 폴링 주기 |
+| `max-tasks-per-run` | `10` | 한 번 실행에서 처리할 최대 작업 수 |
+| `task-lease` | `30s` | 작업 선점 유효 시간. 결제사별 connect + read timeout 최댓값보다 길어야 하며, 아니면 기동 시 WARN이 남는다 |
+| `alert-after` | `30m` | 이 시간이 지나도 미확정이면 운영 로그에 WARN을 한 번 남긴다 |
 
 ## 배포 순서
 

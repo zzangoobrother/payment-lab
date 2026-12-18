@@ -6,9 +6,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.paymentlab.gateway.adapter.GatewayProperties;
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.payment.domain.LegSpec;
@@ -29,6 +31,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
@@ -57,6 +60,10 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     PaymentGateway gateway;
     @MockitoSpyBean
     PaymentPreparation preparation;
+    @MockitoSpyBean
+    RecoveryScheduling recoveryScheduling;
+    @MockitoSpyBean
+    GatewayProperties gatewayProperties;
     @Autowired
     PlatformTransactionManager transactionManager;
 
@@ -255,8 +262,89 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM payment_leg WHERE payment_id = ? AND status = 'PROCESSING'",
                 secondPaymentId)).isEqualTo(1);
-        // TX2가 롤백되면 작업 완료도 함께 되돌려져 PENDING으로 남는다
+        // 원장 저장에서 실패해 작업 완료 처리 전에 롤백되므로 작업은 그대로다(작업 변경 롤백은 아래 별도 테스트가 고정)
         assertThat(taskStateOf(secondPaymentId)).isEqualTo("PENDING");
+    }
+
+    private static final String TASK_SNAPSHOT_SQL = """
+            SELECT CONCAT(state, '|', DATE_FORMAT(next_run_at, '%Y-%m-%d %H:%i:%s.%f'), '|', retry_count, '|',
+                   version, '|', COALESCE(lease_until, 'null')) FROM recovery_task""";
+
+    @Test
+    void taskChangeIsRolledBackWithCompletionOnApproved() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        // TX1이 만든 작업의 원래 모습을 얻기 위해 결제사 호출 없이 TX1만 수행한다
+        long paymentId = preparation.prepareAndClaim(command("K-0", ORDER_REF, 80_000, "token")).paymentId();
+        String before = dbTime(TASK_SNAPSHOT_SQL);
+        long attemptId = attemptIdOf(paymentId);
+        // 작업 완료는 실제로 실행된 뒤 TX2가 실패한다
+        stubInsideTransaction(() -> doAnswer(invocation -> {
+            invocation.callRealMethod();
+            throw new IllegalStateException("완료 직후 실패");
+        }).when(recoveryScheduling).completeAuthorizationInquiry(anyLong(), any()));
+
+        assertThatThrownBy(() -> paymentCompletion.applyResult(attemptId, new GatewayResult.Approved("A-1")))
+                .isInstanceOf(IllegalStateException.class);
+
+        verify(recoveryScheduling).completeAuthorizationInquiry(anyLong(), any());
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PROCESSING");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("SENDING");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+        assertThat(dbTime(TASK_SNAPSHOT_SQL)).isEqualTo(before).startsWith("PENDING|");
+    }
+
+    @Test
+    void taskChangeIsRolledBackWithCompletionOnUnknown() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        long paymentId = preparation.prepareAndClaim(command("K-0", ORDER_REF, 80_000, "token")).paymentId();
+        String before = dbTime(TASK_SNAPSHOT_SQL);
+        long attemptId = attemptIdOf(paymentId);
+        testTime.advance(Duration.ofSeconds(3));
+        stubInsideTransaction(() -> doAnswer(invocation -> {
+            invocation.callRealMethod();
+            throw new IllegalStateException("재예약 직후 실패");
+        }).when(recoveryScheduling).scheduleAuthorizationInquiryAfterUnknown(anyLong(), any(), any()));
+
+        assertThatThrownBy(() -> paymentCompletion.applyResult(attemptId, new GatewayResult.Unknown("timeout")))
+                .isInstanceOf(IllegalStateException.class);
+
+        verify(recoveryScheduling).scheduleAuthorizationInquiryAfterUnknown(anyLong(), any(), any());
+        assertThat(paymentStatusOf(paymentId)).isEqualTo("PROCESSING");
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("SENDING");
+        assertThat(dbTime(TASK_SNAPSHOT_SQL)).isEqualTo(before).startsWith("PENDING|");
+    }
+
+    /** 스텁 호출도 프록시를 거치므로 MANDATORY 전파가 요구하는 트랜잭션 안에서 설정한다. */
+    private void stubInsideTransaction(Runnable stubbing) {
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> stubbing.run());
+    }
+
+    @Test
+    void realIdempotencyConflictRollsBackAttemptAndTask() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        testOrders.create("O-1002", Channel.ONLINE, 80_000);
+        long firstPaymentId = paymentService.pay(command("K-0", ORDER_REF, 80_000, "token")).view().paymentId();
+        // 멱등 조회가 끝난 뒤 저장 직전에 다른 요청이 같은 키를 커밋한 상황을 재현한다(동시 요청 경합).
+        // TX1이 provider를 읽는 시점이 조회 이후·멱등 행 저장 이전이다
+        doAnswer(invocation -> {
+            // 다른 스레드에서 실행해야 TX1의 트랜잭션에 묶이지 않고 별도 연결로 바로 커밋된다
+            CompletableFuture.runAsync(() -> jdbcTemplate.update("""
+                    INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash, payment_id,
+                        created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
+                    "0".repeat(64), firstPaymentId)).join();
+            return invocation.callRealMethod();
+        }).when(gatewayProperties).defaultProvider();
+
+        assertThatThrownBy(() -> paymentService.pay(command("K-1", "O-1002", 80_000, "token")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+
+        // 롤백된 TX1이 만든 payment·attempt·작업은 남지 않는다
+        assertThat(count("SELECT COUNT(*) FROM payment")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM payment_attempt")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM recovery_task")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM idempotency_request")).isEqualTo(2);
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
     }
 
     private String mockpgQuery(String sql) {

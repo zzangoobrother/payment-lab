@@ -19,6 +19,9 @@ import org.springframework.stereotype.Component;
 @Component
 public class AuthorizationStore {
 
+    /** request_id 컬럼(VARCHAR(64))과 맞춘 requestId 최대 길이. 조회 API 등 모든 입력 검증이 이 값을 쓴다. */
+    public static final int REQUEST_ID_MAX_LENGTH = 64;
+
     static final String APPROVED = "APPROVED";
     static final String DECLINED = "DECLINED";
     static final String NOT_PROCESSED = "NOT_PROCESSED";
@@ -67,11 +70,13 @@ public class AuthorizationStore {
     /** 이미 기록된 requestId면 저장된 행으로 응답하고, 아니면 새로 판정해 기록한다. */
     public Decision authorize(String requestId, long amount, String authToken, Instant requestedAt) {
         authorizeCalls.incrementAndGet();
-        Row candidate = isExpired(requestedAt, clock.now())
+        // 시각은 한 번만 읽어 만료 판정과 created_at에 같은 값을 쓴다
+        Instant now = clock.now();
+        Row candidate = isExpired(requestedAt, now)
                 ? new Row(requestId, NOT_PROCESSED, amount, null, null)
                 : decide(requestId, amount, authToken);
         hooks.beforeInsert(requestId, candidate.status());
-        Row row = insertOrLoad(candidate, requestedAt);
+        Row row = insertOrLoad(candidate, requestedAt, now);
         // NOT_PROCESSED 행은 금액(NULL 가능)과 무관하게 처리하지 않는다
         if (NOT_PROCESSED.equals(row.status())) {
             return new Expired();
@@ -95,7 +100,7 @@ public class AuthorizationStore {
         return new Row(requestId, APPROVED, amount, providerId + "-" + UUID.randomUUID(), null);
     }
 
-    private Row insertOrLoad(Row candidate, Instant requestedAt) {
+    private Row insertOrLoad(Row candidate, Instant requestedAt, Instant now) {
         try {
             jdbc.update("""
                     INSERT INTO mock_authorization
@@ -103,7 +108,7 @@ public class AuthorizationStore {
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     candidate.requestId(), candidate.status(), candidate.amount(), candidate.extTxId(),
-                    candidate.declineCode(), utc(requestedAt), utc(clock.now()));
+                    candidate.declineCode(), utc(requestedAt), utc(now));
             return candidate;
         } catch (DuplicateKeyException e) {
             // 먼저 들어간 행이 커밋된 뒤의 새 문장이므로 그 행을 읽는다

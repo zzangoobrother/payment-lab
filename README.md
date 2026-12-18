@@ -53,6 +53,21 @@ curl -i -X POST http://localhost:8080/v1/payments \
 
 응답: 새 결제 최종 201, 비최종 202, 같은 키 재요청 최종 200·비최종 202, 같은 키에 다른 내용 409.
 
+## 배포 순서
+
+**배포 순서(중단 배포).** 새 Mock은 `requestedAt`을 필수로 요구하므로(누락 시 400) 구버전 앱이 결제 유입을 유지한 채 Mock만 먼저 교체하면 구버전 요청이 모두 400으로 거절된다. 따라서 다음 순서로 중단 배포한다.
+
+1. 신규 결제 유입을 차단하고, 진행 중인 승인 요청과 TX2가 모두 끝났는지 확인한다.
+2. 기존 미확정 거래를 확인해 별도로 추적한다. 메모리 기록이 사라진 기존 거래는 새 DB에 기록이 없다는 이유만으로 실패 처리하지 않는다.
+3. 새 Mock을 배포하고 DB 마이그레이션 완료와 준비 상태(`GET /admin/stats` 200)를 확인한다.
+4. `requestedAt`을 전송하는 앱으로 교체하고, 구버전 인스턴스가 더 이상 승인 요청을 보내지 않는지 확인한 뒤 결제를 재개한다.
+
+무중단 배포가 필요하다면 먼저 구버전 요청을 처리하는 별도의 LEGACY 계약을 정의해야 한다. `requestedAt`이 없는 요청에 현재 시각을 채워 WINDOWED로 취급하지 않으며, 누락은 계속 400이다.
+
+## Mock 관리 API 설정
+
+`POST /admin/reset`(승인·미처리 기록 전체 삭제)과 `PUT/DELETE /admin/clock`(시계 조정)은 기본적으로 꺼져 있어 404를 반환한다. 테스트 환경에서만 `MOCKPG_ADMIN_RESET_ENABLED=true`, `MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED=true`로 켠다. docker-compose에서는 켜지 않는다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
+
 종료:
 
 ```bash

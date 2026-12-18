@@ -15,9 +15,12 @@ services:
       - --collation-server=utf8mb4_0900_ai_ci
       - --default-time-zone=+00:00
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      # 빈 볼륨 초기화 중의 임시 서버(Unix socket)가 아니라 TCP로 인증까지 되는지 확인한다
+      test: ["CMD", "mysql", "--protocol=TCP", "-h", "127.0.0.1", "-uroot", "-proot", "-e", "SELECT 1"]
       interval: 5s
+      timeout: 5s
       retries: 20
+      start_period: 10s
     volumes:
       - mysql-data:/var/lib/mysql
 

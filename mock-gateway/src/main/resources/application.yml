@@ -13,3 +13,5 @@ mockpg:
   authorization-window: 5m
   admin:
     clock-control-enabled: false
+    # 승인 기록을 모두 지우는 초기화 API. 테스트 환경에서만 true로 켠다
+    reset-enabled: false

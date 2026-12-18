@@ -35,7 +35,9 @@ public class AuthorizationController {
     @PostMapping
     public ResponseEntity<?> authorize(@RequestBody AuthorizationRequest request)
             throws InterruptedException {
-        if (request.requestId() == null || request.requestId().isBlank() || request.amount() <= 0
+        if (request.requestId() == null || request.requestId().isBlank()
+                || request.requestId().length() > AuthorizationStore.REQUEST_ID_MAX_LENGTH
+                || request.amount() <= 0
                 || request.requestedAt() == null) {
             return ResponseEntity.badRequest().build();
         }

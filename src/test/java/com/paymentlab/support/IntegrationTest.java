@@ -53,6 +53,7 @@ public abstract class IntegrationTest {
                 .withEnv("MOCKPG_DB_USERNAME", "root")
                 .withEnv("MOCKPG_DB_PASSWORD", MYSQL.getPassword())
                 .withEnv("MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED", "true")
+                .withEnv("MOCKPG_ADMIN_RESET_ENABLED", "true")
                 // 임시: Phase 1 테스트가 앱 시계를 과거로 고정하므로 기한을 넉넉히 둔다. 시계 동기화 후 5m으로 바꾼다
                 .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "3650d")
                 .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));

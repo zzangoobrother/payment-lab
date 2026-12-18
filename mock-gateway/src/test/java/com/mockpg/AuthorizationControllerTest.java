@@ -12,11 +12,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.HashSet;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,7 +29,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
-@TestPropertySource(properties = "mockpg.admin.clock-control-enabled=true")
+@TestPropertySource(properties = {"mockpg.admin.clock-control-enabled=true", "mockpg.admin.reset-enabled=true"})
 class AuthorizationControllerTest extends MockDatabaseTest {
 
     @Autowired
@@ -154,10 +155,81 @@ class AuthorizationControllerTest extends MockDatabaseTest {
     }
 
     @Test
-    void sameRequestIdSameAmountReturnsStoredResult() throws Exception {
-        String first = authorize("r-s", 500, "tok").getResponse().getContentAsString();
-        String second = authorize("r-s", 500, "tok").getResponse().getContentAsString();
-        assertThat(second).isEqualTo(first);
+    void sameRequestRetriedAfterWindowReturnsStoredApproval() throws Exception {
+        Instant requestedAt = Instant.parse("2026-12-18T00:00:00Z");
+        setClock(requestedAt.plus(Duration.ofMinutes(1)));
+        MvcResult first = authorizeAt("r-s", 500, "tok", requestedAt);
+        assertThat(first.getResponse().getStatus()).isEqualTo(200);
+
+        // 기한(5분)을 훌쩍 넘긴 뒤 같은 requestedAt으로 재요청해도 저장된 승인이 그대로 돌아온다
+        setClock(requestedAt.plus(Duration.ofMinutes(11)));
+        MvcResult second = authorizeAt("r-s", 500, "tok", requestedAt);
+
+        assertThat(second.getResponse().getStatus()).isEqualTo(200);
+        assertThat(second.getResponse().getContentAsString()).isEqualTo(first.getResponse().getContentAsString());
+        mockMvc.perform(get("/admin/stats")).andExpect(jsonPath("$.approvedCount").value(1));
+    }
+
+    @Test
+    void createdAtEqualsDecisionTimeEvenIfClockMovesAfterDecision() {
+        Instant requestedAt = Instant.parse("2026-12-18T00:00:00Z");
+        Instant decisionTime = requestedAt.plus(Duration.ofMinutes(4));
+        mockClock.fix(decisionTime);
+        StoreHooks movingHooks = new StoreHooks() {
+            @Override
+            public void beforeInsert(String requestId, String status) {
+                mockClock.fix(requestedAt.plus(Duration.ofMinutes(30)));
+            }
+        };
+        AuthorizationStore store = new AuthorizationStore(
+                jdbcTemplate, mockClock, movingHooks, "A", Duration.ofMinutes(5));
+
+        var decision = store.authorize("r-ca", 100, "tok", requestedAt);
+
+        assertThat(decision).isInstanceOf(AuthorizationStore.Recorded.class);
+        java.sql.Timestamp createdAt = jdbcTemplate.queryForObject(
+                "SELECT created_at FROM mock_authorization WHERE request_id = 'r-ca'", java.sql.Timestamp.class);
+        assertThat(createdAt.toLocalDateTime())
+                .isEqualTo(java.time.LocalDateTime.ofInstant(decisionTime, java.time.ZoneOffset.UTC));
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT requested_at FROM mock_authorization WHERE request_id = 'r-ca'", java.sql.Timestamp.class)
+                .toLocalDateTime())
+                .isEqualTo(java.time.LocalDateTime.ofInstant(requestedAt, java.time.ZoneOffset.UTC));
+    }
+
+    @Test
+    void requestIdOfMaxLengthIsAccepted() throws Exception {
+        String id = "a".repeat(AuthorizationStore.REQUEST_ID_MAX_LENGTH);
+        assertThat(authorize(id, 100, "tok").getResponse().getStatus()).isEqualTo(200);
+        assertThat(rowCount()).isEqualTo(1);
+    }
+
+    @Test
+    void requestIdOverMaxLengthIs400WithoutRow() throws Exception {
+        String id = "a".repeat(AuthorizationStore.REQUEST_ID_MAX_LENGTH + 1);
+        assertThat(authorize(id, 100, "tok").getResponse().getStatus()).isEqualTo(400);
+        assertThat(rowCount()).isZero();
+    }
+
+    @Test
+    void missingRequestedAtIs400WithoutRow() throws Exception {
+        MvcResult result = mockMvc.perform(post("/v1/authorizations").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"requestId\":\"r-m\",\"amount\":100,\"authToken\":\"tok\"}")).andReturn();
+        assertThat(result.getResponse().getStatus()).isEqualTo(400);
+        assertThat(rowCount()).isZero();
+    }
+
+    @Test
+    void malformedRequestedAtIs400WithoutRow() throws Exception {
+        MvcResult result = mockMvc.perform(post("/v1/authorizations").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"requestId\":\"r-f\",\"amount\":100,\"authToken\":\"tok\",\"requestedAt\":\"not-a-time\"}"))
+                .andReturn();
+        assertThat(result.getResponse().getStatus()).isEqualTo(400);
+        assertThat(rowCount()).isZero();
+    }
+
+    private long rowCount() {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mock_authorization", Long.class);
     }
 
     @Test
@@ -223,24 +295,34 @@ class AuthorizationControllerTest extends MockDatabaseTest {
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         CountDownLatch ready = new CountDownLatch(threads);
         CountDownLatch go = new CountDownLatch(1);
-        List<Future<String>> futures = new ArrayList<>();
-        for (int i = 0; i < threads; i++) {
-            futures.add(pool.submit(() -> {
-                ready.countDown();
-                go.await();
-                String json = authorize("r-6", 900, "tok").getResponse().getContentAsString();
-                return json.replaceAll(".*\"extTxId\":\"([^\"]+)\".*", "$1");
-            }));
+        List<Future<MvcResult>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    go.await(10, TimeUnit.SECONDS);
+                    return authorize("r-6", 900, "tok");
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).as("모든 스레드가 준비되어야 한다").isTrue();
+            go.countDown();
+            Set<String> extTxIds = new HashSet<>();
+            for (Future<MvcResult> f : futures) {
+                MvcResult result = f.get(15, TimeUnit.SECONDS);
+                assertThat(result.getResponse().getStatus()).isEqualTo(200);
+                String extTxId = result.getResponse().getContentAsString()
+                        .replaceAll(".*\"extTxId\":\"([^\"]+)\".*", "$1");
+                assertThat(extTxId).matches("A-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+                extTxIds.add(extTxId);
+            }
+            assertThat(extTxIds).hasSize(1);
+        } finally {
+            go.countDown();
+            pool.shutdownNow();
         }
-        ready.await();
-        go.countDown();
-        Set<String> extTxIds = ConcurrentHashMap.newKeySet();
-        for (Future<String> f : futures) {
-            extTxIds.add(f.get());
-        }
-        pool.shutdown();
 
-        assertThat(extTxIds).hasSize(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM mock_authorization WHERE status = 'APPROVED'", Long.class)).isEqualTo(1L);
         mockMvc.perform(get("/admin/stats"))
                 .andExpect(jsonPath("$.authorizeCalls").value(threads))
                 .andExpect(jsonPath("$.approvedCount").value(1));

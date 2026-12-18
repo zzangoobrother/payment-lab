@@ -102,6 +102,10 @@
 | `INVALID_EXT_TX_ID` | APPROVED인데 extTxId가 없거나 공백이거나 64자 초과 |
 | `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백 |
 | `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |
+| `INVALID_AMOUNT` | (조회 응답) APPROVED·DECLINED인데 amount가 없거나 null이거나, 정수가 아닌 JSON 숫자(80000.5·80000.0)·0 이하·long 범위 밖 |
+| `RESPONSE_TOO_LARGE` | 응답 본문이 16KiB(`MAX_RESPONSE_BYTES`)를 초과함. 상한+1바이트까지만 읽고 파싱하지 않는다(정확히 16KiB는 허용) |
+
+- 조회 API(`inquire`)도 같은 사유 코드를 쓰되 `Unknown`이 아니라 `Failed(<사유>)`로 반환한다(조회 실패 → 미확정 유지). 조회 전용 규칙: amount가 숫자가 아닌 값(문자열·불리언·객체)이면 `INVALID_FIELD_TYPE`, 숫자지만 양의 정수가 아니면 `INVALID_AMOUNT`다. NOT_FOUND·NOT_FOUND_FINAL·PENDING에 null이 아닌 extTxId·declineCode·amount가 있으면 `CONFLICTING_RESULT_FIELDS`다. 필드가 없는 것과 JSON null은 같게 취급한다.
 
 - 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.
 

@@ -382,7 +382,7 @@ class AuthorizationControllerTest extends MockDatabaseTest {
 
     @Test
     void requestMasksAuthToken() {
-        var request = new AuthorizationController.AuthorizationRequest("r-1", 100, "secret-token", Instant.now());
+        var request = new AuthorizationController.AuthorizationRequest("r-1", 100, "secret-token", Instant.now().toString());
         assertThat(request.toString()).contains("****").doesNotContain("secret-token");
     }
 }

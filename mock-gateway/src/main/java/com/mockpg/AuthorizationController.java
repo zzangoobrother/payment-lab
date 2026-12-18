@@ -18,7 +18,7 @@ public class AuthorizationController {
 
     private static final Pattern DELAY_TOKEN = Pattern.compile("mock-delay-(\\d+)");
 
-    public record AuthorizationRequest(String requestId, long amount, String authToken, Instant requestedAt) {
+    public record AuthorizationRequest(String requestId, long amount, String authToken, String requestedAt) {
         @Override
         public String toString() {
             return "AuthorizationRequest[requestId=%s, amount=%d, authToken=****, requestedAt=%s]"
@@ -35,15 +35,16 @@ public class AuthorizationController {
     @PostMapping
     public ResponseEntity<?> authorize(@RequestBody AuthorizationRequest request)
             throws InterruptedException {
+        Instant requestedAt = RequestedAtParser.parseOrNull(request.requestedAt());
         if (request.requestId() == null || request.requestId().isBlank()
                 || request.requestId().length() > AuthorizationStore.REQUEST_ID_MAX_LENGTH
                 || request.amount() <= 0
-                || request.requestedAt() == null) {
+                || requestedAt == null) {
             return ResponseEntity.badRequest().build();
         }
         // 승인 결과를 먼저 저장한 뒤 지연시켜, 승인 후 응답 유실 상황을 재현한다
         AuthorizationStore.Decision decision = store.authorize(
-                request.requestId(), request.amount(), request.authToken(), request.requestedAt());
+                request.requestId(), request.amount(), request.authToken(), requestedAt);
         return switch (decision) {
             case AuthorizationStore.Recorded recorded -> {
                 sleepIfDelayToken(request.authToken());

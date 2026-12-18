@@ -79,6 +79,8 @@ Spring Batch는 제외한다. PDF p.15가 "복구 폴링은 단순 scheduler 먼
 
 **만료 경계.** 만료 조건은 `now - requestedAt > window`다. 정확히 기한과 같은 시각은 유효하고, 그보다 1μs 뒤부터 만료다. Mock의 승인 판정과 조회 판정이 같은 규칙을 쓴다.
 
+**조회 API의 상태 변경과 메서드·캐시 정책.** `GET /v1/authorizations/{requestId}?requestedAt=`는 기록이 없고 기한이 지났으면 NOT_PROCESSED 행을 저장해 `NOT_FOUND_FINAL`로 확정한다(상태를 바꾸는 GET). 그래서 HEAD는 405(`Allow: GET`)로 막아 본문 없는 호출이 확정을 만들지 못하게 하고, 정상 GET 응답에는 `Cache-Control: no-store`를 붙인다. `requestedAt`은 조회 쿼리와 승인 본문 모두 ISO-8601 UTC 문자열(`Instant.parse`)만 받는다. 숫자 epoch, RFC 1123, 빈 문자열은 저장소 호출 전에 400이다.
+
 **계약 버전.** 유효 기한 계약이 적용된 시도를 구분하기 위해 `payment_attempt`에 `gateway_contract` 컬럼을 추가한다(V3).
 
 | 값 | 대상 | `NOT_FOUND_FINAL`의 의미 |

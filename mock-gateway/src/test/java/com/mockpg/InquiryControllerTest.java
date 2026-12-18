@@ -6,8 +6,10 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -20,6 +22,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -168,8 +172,12 @@ class InquiryControllerTest extends MockDatabaseTest {
 
     /** 두 요청이 INSERT 직전에 멈추고, 재개 순서를 테스트가 정한다. */
     private static final class Gate {
-        final CountDownLatch reached = new CountDownLatch(1);
+        final CountDownLatch reached;
         final CountDownLatch release = new CountDownLatch(1);
+
+        Gate(int arrivals) {
+            this.reached = new CountDownLatch(arrivals);
+        }
     }
 
     private void pauseAt(String requestId, String status, Gate gate) {
@@ -183,8 +191,8 @@ class InquiryControllerTest extends MockDatabaseTest {
     }
 
     private void runRace(String requestId, boolean approvalFirst) throws Exception {
-        Gate approvalGate = new Gate();
-        Gate inquiryGate = new Gate();
+        Gate approvalGate = new Gate(1);
+        Gate inquiryGate = new Gate(1);
         pauseAt(requestId, "APPROVED", approvalGate);
         pauseAt(requestId, "NOT_PROCESSED", inquiryGate);
         ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -210,20 +218,27 @@ class InquiryControllerTest extends MockDatabaseTest {
             MvcResult inquiryResult = inquiry.get(WAIT_SECONDS, TimeUnit.SECONDS);
             assertThat(rowCount()).isEqualTo(1);
             if (approvalFirst) {
-                assertThat(approvalResult.getResponse().getStatus()).isEqualTo(200);
-                assertThat(json(approvalResult)).contains("\"status\":\"APPROVED\"");
                 String extTxId = jdbcTemplate.queryForObject(
                         "SELECT ext_tx_id FROM mock_authorization WHERE request_id = ?", String.class, requestId);
-                assertThat(json(approvalResult)).contains(extTxId);
+                assertThat(approvalResult.getResponse().getStatus()).isEqualTo(200);
+                jsonPath("$.status").value("APPROVED").match(approvalResult);
+                jsonPath("$.extTxId").value(extTxId).match(approvalResult);
                 assertThat(inquiryResult.getResponse().getStatus()).isEqualTo(200);
-                assertThat(json(inquiryResult)).contains("\"status\":\"APPROVED\"")
-                        .contains(extTxId).contains("\"amount\":3000");
+                jsonPath("$.requestId").value(requestId).match(inquiryResult);
+                jsonPath("$.status").value("APPROVED").match(inquiryResult);
+                jsonPath("$.extTxId").value(extTxId).match(inquiryResult);
+                jsonPath("$.amount").value(3000).match(inquiryResult);
+                jsonPath("$.declineCode").doesNotExist().match(inquiryResult);
                 assertThat(rowStatus(requestId)).isEqualTo("APPROVED");
             } else {
                 assertThat(approvalResult.getResponse().getStatus()).isEqualTo(410);
+                jsonPath("$.code").value("AUTHORIZATION_WINDOW_EXPIRED").match(approvalResult);
                 assertThat(inquiryResult.getResponse().getStatus()).isEqualTo(200);
-                assertThat(json(inquiryResult)).contains("\"status\":\"NOT_FOUND_FINAL\"")
-                        .doesNotContainPattern("\"amount\":\\d");
+                jsonPath("$.requestId").value(requestId).match(inquiryResult);
+                jsonPath("$.status").value("NOT_FOUND_FINAL").match(inquiryResult);
+                jsonPath("$.amount").doesNotExist().match(inquiryResult);
+                jsonPath("$.extTxId").doesNotExist().match(inquiryResult);
+                jsonPath("$.declineCode").doesNotExist().match(inquiryResult);
                 assertThat(rowStatus(requestId)).isEqualTo("NOT_PROCESSED");
             }
         } finally {
@@ -271,5 +286,157 @@ class InquiryControllerTest extends MockDatabaseTest {
 
         assertThat(rowCount()).isZero();
         mockMvc.perform(get("/admin/stats")).andExpect(jsonPath("$.inquireCalls").value(0));
+    }
+
+    private void assertRejectedWithoutSideEffects() throws Exception {
+        assertThat(rowCount()).isZero();
+        mockMvc.perform(get("/admin/stats"))
+                .andExpect(jsonPath("$.inquireCalls").value(0))
+                .andExpect(jsonPath("$.authorizeCalls").value(0));
+    }
+
+    // M-1: ISO-8601 UTC 이외의 requestedAt은 저장소 호출 전에 400이어야 한다
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "1766000000000", "Thu, 18 Dec 2025 00:00:00 GMT", "", "2026-13-45T00:00:00Z"})
+    void inquiryRejectsNonIsoRequestedAt(String requestedAt) throws Exception {
+        setClock(DEADLINE.plus(Duration.ofDays(1)));
+
+        mockMvc.perform(get("/v1/authorizations/q-iso").param("requestedAt", requestedAt))
+                .andExpect(status().isBadRequest());
+
+        assertRejectedWithoutSideEffects();
+    }
+
+    @Test
+    void inquiryRejectsMissingRequestedAtWithoutSideEffects() throws Exception {
+        setClock(DEADLINE.plus(Duration.ofDays(1)));
+
+        mockMvc.perform(get("/v1/authorizations/q-iso")).andExpect(status().isBadRequest());
+
+        assertRejectedWithoutSideEffects();
+    }
+
+    @Test
+    void inquiryAcceptsMicrosecondUtcAndKeepsBoundary() throws Exception {
+        Instant micros = Instant.parse("2026-12-18T00:00:00.123456Z");
+        setClock(micros.plus(Duration.ofMinutes(5)));
+        mockMvc.perform(get("/v1/authorizations/q-us1").param("requestedAt", "2026-12-18T00:00:00.123456Z"))
+                .andExpect(jsonPath("$.status").value("NOT_FOUND"));
+
+        setClock(micros.plus(Duration.ofMinutes(5)).plus(Duration.ofNanos(1000)));
+        mockMvc.perform(get("/v1/authorizations/q-us2").param("requestedAt", "2026-12-18T00:00:00.123456Z"))
+                .andExpect(jsonPath("$.status").value("NOT_FOUND_FINAL"));
+    }
+
+    // M-1(승인 API): 본문의 숫자 epoch·RFC 1123·빈 문자열도 저장 전에 400이어야 한다
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "1766000000000", "\"Thu, 18 Dec 2025 00:00:00 GMT\"", "\"\"",
+            "\"2026-13-45T00:00:00Z\""})
+    void authorizeRejectsNonIsoRequestedAt(String requestedAtJson) throws Exception {
+        setClock(DEADLINE.plus(Duration.ofDays(1)));
+
+        mockMvc.perform(post("/v1/authorizations").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"requestId\":\"q-post\",\"amount\":100,\"authToken\":\"tok\",\"requestedAt\":"
+                        + requestedAtJson + "}"))
+                .andExpect(status().isBadRequest());
+
+        assertRejectedWithoutSideEffects();
+    }
+
+    // M-2
+    @Test
+    void headOnExpiredMissingRequestIsRejectedWithoutTombstone() throws Exception {
+        setClock(DEADLINE.plus(Duration.ofDays(1)));
+
+        mockMvc.perform(head("/v1/authorizations/q-head").param("requestedAt", REQUESTED_AT.toString()))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(header().string("Allow", org.hamcrest.Matchers.containsString("GET")));
+
+        assertRejectedWithoutSideEffects();
+    }
+
+    @Test
+    void getInquiryIsNotCacheable() throws Exception {
+        setClock(REQUESTED_AT);
+        mockMvc.perform(get("/v1/authorizations/q-cache").param("requestedAt", REQUESTED_AT.toString()))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"));
+    }
+
+    // L-2
+    @Test
+    void repeatedNotFoundFinalInquiriesKeepSingleTombstone() throws Exception {
+        setClock(DEADLINE.plus(Duration.ofNanos(1000)));
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(get("/v1/authorizations/q-rep").param("requestedAt", REQUESTED_AT.toString()))
+                    .andExpect(jsonPath("$.status").value("NOT_FOUND_FINAL"));
+        }
+        setClock(REQUESTED_AT);
+        mockMvc.perform(get("/v1/authorizations/q-rep").param("requestedAt", REQUESTED_AT.toString()))
+                .andExpect(jsonPath("$.status").value("NOT_FOUND_FINAL"));
+
+        assertThat(rowCount()).isEqualTo(1);
+        assertThat(rowStatus("q-rep")).isEqualTo("NOT_PROCESSED");
+        assertThat(authorize("q-rep", 100, "tok", REQUESTED_AT).getResponse().getStatus()).isEqualTo(410);
+    }
+
+    @Test
+    void approvedInquiryAfterWindowReturnsOriginalApproval() throws Exception {
+        setClock(REQUESTED_AT);
+        authorize("q-aft-ok", 1500, "tok", REQUESTED_AT);
+        String extTxId = jdbcTemplate.queryForObject(
+                "SELECT ext_tx_id FROM mock_authorization WHERE request_id = 'q-aft-ok'", String.class);
+
+        setClock(DEADLINE.plus(Duration.ofDays(1)));
+        mockMvc.perform(get("/v1/authorizations/q-aft-ok").param("requestedAt", REQUESTED_AT.toString()))
+                .andExpect(jsonPath("$.status").value("APPROVED"))
+                .andExpect(jsonPath("$.extTxId").value(extTxId))
+                .andExpect(jsonPath("$.amount").value(1500));
+    }
+
+    @Test
+    void declinedInquiryAfterWindowReturnsOriginalDecline() throws Exception {
+        setClock(REQUESTED_AT);
+        authorize("q-aft-no", 800, "mock-decline", REQUESTED_AT);
+
+        setClock(DEADLINE.plus(Duration.ofDays(1)));
+        mockMvc.perform(get("/v1/authorizations/q-aft-no").param("requestedAt", REQUESTED_AT.toString()))
+                .andExpect(jsonPath("$.status").value("DECLINED"))
+                .andExpect(jsonPath("$.declineCode").value("CARD_DECLINED"))
+                .andExpect(jsonPath("$.amount").value(800));
+    }
+
+    // L-3
+    @Test
+    void concurrentExpiredInquiriesCreateSingleTombstone() throws Exception {
+        String requestId = "q-conc";
+        Gate gate = new Gate(2);
+        pauseAt(requestId, "NOT_PROCESSED", gate);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            setClock(DEADLINE.plus(Duration.ofNanos(1000)));
+            Future<MvcResult> first = executor.submit(() -> inquire(requestId, REQUESTED_AT));
+            Future<MvcResult> second = executor.submit(() -> inquire(requestId, REQUESTED_AT));
+            assertThat(gate.reached.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            gate.release.countDown();
+
+            for (Future<MvcResult> future : java.util.List.of(first, second)) {
+                MvcResult result = future.get(WAIT_SECONDS, TimeUnit.SECONDS);
+                assertThat(result.getResponse().getStatus()).isEqualTo(200);
+                jsonPath("$.status").value("NOT_FOUND_FINAL").match(result);
+                jsonPath("$.amount").doesNotExist().match(result);
+            }
+            assertThat(rowCount()).isEqualTo(1);
+            assertThat(rowStatus(requestId)).isEqualTo("NOT_PROCESSED");
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT amount FROM mock_authorization WHERE request_id = ?", Long.class, requestId)).isNull();
+            mockMvc.perform(get("/admin/stats"))
+                    .andExpect(jsonPath("$.inquireCalls").value(2))
+                    .andExpect(jsonPath("$.authorizeCalls").value(0));
+        } finally {
+            gate.release.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
     }
 }

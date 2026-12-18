@@ -320,9 +320,9 @@ src/test/java/com/paymentlab/
   | 정책 | 영향 |
   |---|---|
   | 기존 lease 유지 | 중복 조회를 억제하지만, 예약 시각(16초)이 지나도 40초가 지나야 다시 선점된다 |
-  | **lease 해제 (컨트롤러 후보안)** | 예약 시각부터 다시 조회할 수 있다. A의 조회와 겹칠 수 있지만 조회는 읽기 전용이고, A의 늦은 결과는 version 검사로 폐기된다 |
+  | **lease 해제 (Task 5에서 확정)** | 예약 시각부터 다시 조회할 수 있다. A의 조회와 겹칠 수 있지만 조회는 새 승인을 만들지 않고(Mock은 같은 requestId의 먼저 저장된 판정을 재사용), A의 늦은 결과는 version 검사로 폐기된다 |
 
-  후보안은 lease 해제다. 현재 도메인은 기존 lease를 유지하고 `RecoveryTaskTest.scheduleAfterUnknownKeepsExistingLease`가 이를 고정하므로, 해제로 확정하면 이 테스트도 함께 바꾼다. `next_check_at = now + 5s`가 "그 시각부터 선점 가능"을 뜻하게 되어 설계 §5.3의 불변식과 맞는다. Task 5에서 `scheduleAuthorizationInquiryAfterUnknown`의 lease 처리를 확정하고(해제하면 `RecoveryTask`에 해당 메서드나 인자를 추가), Task 7에서 재선점 가능 시각과 이전 작업자의 늦은 결과 폐기를 검증한다.
+  **확정: lease 해제**(Task 5, 커밋 `d98e317`). `RecoveryTask.scheduleAfterUnknown`이 lease를 비우고 version을 올리며, `RecoveryTaskTest`가 해제를 고정한다. 설계 §5.3·§5.4와 목표 절도 이 결정에 맞게 갱신했다(Task 5 Codex 리뷰 M-3). `next_check_at = now + 5s`가 "그 시각부터 선점 가능"을 뜻하게 되어 설계 §5.3의 불변식과 맞는다. Task 5에서 `scheduleAuthorizationInquiryAfterUnknown`의 lease 처리를 확정하고(해제하면 `RecoveryTask`에 해당 메서드나 인자를 추가), Task 7에서 재선점 가능 시각과 이전 작업자의 늦은 결과 폐기를 검증한다.
 - **근거와 Attempt 상태의 일치 (L 연계)**: `FailureEvidence` 인자 검사는 null 여부만 본다. 공용 결과 반영(`AttemptResultApplier`)에서 `GATEWAY_DECLINED`는 Attempt `REJECTED`와, `CONFIRMED_NOT_PROCESSED`는 `WINDOWED` Attempt의 `NOT_SENT`와만 함께 쓰이도록 고정하고 테스트한다(`notSent`가 LEGACY Attempt에 호출되면 도메인이 거부한다는 것도 단언).
 
 ### Task 6: 결제사 조회 포트와 HTTP 어댑터, 응답 크기 상한
@@ -385,6 +385,7 @@ src/test/java/com/paymentlab/
     3. `claim(owner, now + task-lease, now)`. `claim`은 `nextRunAt <= now`, 기존 lease `< now`, 새 lease `> now`, owner 1~64자를 검사하므로(Task 4 리뷰 M-2·M-3), `claimNextDue`에 넘긴 것과 **같은 `now`**를 넘긴다. Attempt `created_at + alert-after <= now`이면 `markAlerted(now)`를 부르고, 반환값이 true(최초 기록)일 때만 알림 대상으로 표시한다(30분 경과 판단은 선점 서비스에 둔다)
     4. 모든 변경 뒤 `entityManager.flush()`를 호출하고, **그 다음에** 엔티티의 `version()`을 읽어 반환 객체를 만든다. JPA `@Version`은 flush 때 증가하므로 flush 전에 읽으면 커밋된 행보다 1 작은 값이 담겨 자기 반영까지 거부된다. 버전을 수동으로 올리지 않는다
   - 반환 `record ClaimedTask(long taskId, long attemptId, long version, String owner, InquiryRequest request, Optional<RecoveryAlert> alert)`, `record RecoveryAlert(long paymentId, long attemptId, int retryCount, Duration elapsed, RecoveryOutcome lastOutcome /* null 가능: 첫 조회 전 */)`. `alert`가 있으면 `RecoveryWorker`가 **선점 커밋 뒤** 별도 재조회 없이 WARN을 남긴다
+  - Task 5 리뷰 연계: `RecoveryTaskService`의 `completeAuthorizationInquiry`·`scheduleAuthorizationInquiryAfterUnknown`은 version·lease_owner를 검사하지 않는 TX2 전용 경로다. 작업자는 이 둘을 재사용하지 않고, 잠근 `RecoveryTask`의 version·owner를 직접 확인한 뒤 `RecoveryTask` 메서드를 호출한다. `AttemptResultApplier`는 `MANDATORY`이고 소속·활성 Attempt를 검증하므로 작업자 반영 트랜잭션 안에서 호출한다(상태·version·owner 검사는 작업자 책임). applier가 던진 예외는 `MANDATORY` 프록시를 지나며 호출자 트랜잭션을 rollback-only로 표시한다. 작업자가 그 예외를 잡고 커밋하면 `UnexpectedRollbackException`이 나므로, 작업자는 version·owner·소속·활성 검사를 **applier 호출 전에 직접** 끝내고 불일치면 아무것도 쓰지 않고 반환한다. applier 예외는 반영 트랜잭션 전체 롤백으로 다룬다.
   - `RecoveryApplier.apply(ClaimedTask claimed, InquiryResult result) : void` — `@Transactional(READ_COMMITTED)`: Payment → Leg → Attempt → task 잠금. task가 PENDING이고 `version == claimed.version()`이며 `leaseOwner == claimed.owner()`, Attempt가 SENDING/UNKNOWN, 소속·활성 시도 검사 통과일 때만 설계 §5.4 결과 표대로 반영한다. 아니면 아무것도 쓰지 않고 반환한다. `AMOUNT_MISMATCH`로 처음 바뀔 때 커밋 후 WARN(paymentId, attemptId만)
   - `RecoveryWorker.runOnce(String owner) : int` — 처리 건수 반환. 한 건씩 claim → `gateway.inquire`(TX 밖) → apply를 `max-tasks-per-run`까지 반복
   - `RecoveryScheduler` — `@Scheduled(fixedDelayString = "${payment.recovery.poll-interval}")`, `enabled=false`면 빈 등록 안 함. owner = **UUID 문자열(36자)** — `lease_owner`는 64자 상한이라 `hostname:pid:UUID`는 넘칠 수 있다(Task 4 리뷰 M-2). 호스트명·PID가 필요하면 로그의 진단 정보로만 남긴다
@@ -410,6 +411,15 @@ src/test/java/com/paymentlab/
 @Test void amountMismatchStaysUnknown()                 // @ParameterizedTest: 조회 Approved(다른 금액)와 Declined(다른 금액) 각각
     // → UNKNOWN, AMOUNT_MISMATCH, 원장 0, FAILED 아님, 같은 주문 409, WARN 1회(금액·extTxId·declineCode 미포함), 두 번째 실행 WARN 추가 없음
 @Test void staleWorkerResultIsDiscarded()               // A claim → lease 만료로 시계 이동 → B claim·확정 → A apply(NotFound): DONE 유지, entry 1, retry·next_run_at 불변
+@Test void lateUnknownInvalidatesClaimAndAllowsEarlyReclaim()
+    // Task 5 Codex 리뷰 M-3. 실제 JPA 커밋과 TestTime 사용. 시각은 TX1 기준
+    // 10s: A가 claim(lease 40s까지) 커밋, 커밋된 version 보관, A의 반영은 대기
+    // 11s: 늦은 TX2 Unknown 커밋 → task version 증가, lease_owner·lease_until NULL,
+    //      task next_run_at = attempt next_check_at = 16s, retry_count 유지
+    // 16s 직전(16s − 1μs): claimNextDue 비어 있음(재선점 불가)
+    // 16s: B가 claim 성공(기존 만료 예정 40s보다 먼저)
+    // 17s: B가 Approved 반영 → PAID, DONE, entry 1
+    // 18s: A의 늦은 NotFound 반영 → 폐기. 결제 상태, 원장, task version, retry_count, next_run_at 불변
 @Test void completionBeforeWorkerApplyWins()            // claim 후 TX2가 승인 확정 → 작업자 apply 무시, entry 1, DONE
 @Test void lateCompletionAfterWorkerUnknownIsIgnored()  // 작업자가 UNKNOWN으로 바꾼 뒤 TX2 Approved → 무시, 다음 runOnce로 PAID
 @Test void concurrentWorkersResolveEachTaskOnce()       // 작업 10개, runOnce 2개 동시 → inquireCalls 10, entry 10, 모두 DONE

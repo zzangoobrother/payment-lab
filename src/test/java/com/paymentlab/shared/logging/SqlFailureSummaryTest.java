@@ -1,8 +1,10 @@
 package com.paymentlab.shared.logging;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.sql.SQLException;
+import java.time.Duration;
 import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
 
@@ -41,11 +43,22 @@ class SqlFailureSummaryTest {
 
     @Test
     void cyclicCauseChainTerminates() {
-        SQLException a = new SQLException("a", "08S01", 1);
-        SQLException b = new SQLException("b", "08S01", 2);
-        a.initCause(b);
-        b.setNextException(a);
+        // initCause는 순환을 막으므로 getCause를 오버라이드해 a -> b -> a 순환을 직접 만든다
+        RuntimeException[] other = new RuntimeException[1];
+        RuntimeException a = new RuntimeException("a") {
+            @Override
+            public synchronized Throwable getCause() {
+                return other[0];
+            }
+        };
+        RuntimeException b = new RuntimeException("b") {
+            @Override
+            public synchronized Throwable getCause() {
+                return a;
+            }
+        };
+        other[0] = b;
 
-        assertThat(SqlFailureSummary.of(a)).isEqualTo(", sqlState=08S01, errorCode=1");
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> assertThat(SqlFailureSummary.of(a)).isEmpty());
     }
 }

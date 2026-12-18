@@ -47,7 +47,8 @@ public class RecoveryWorker {
             try {
                 next = claimer.claimNext(owner);
             } catch (RuntimeException e) {
-                log.error("복구 작업 선점 실패, 이번 실행을 마칩니다: exception={}", e.getClass().getSimpleName());
+                log.error("복구 작업 선점 실패, 이번 실행을 마칩니다: exception={}{}", e.getClass().getSimpleName(),
+                        SqlFailureSummary.of(e));
                 return claimedCount;
             }
             if (next.isEmpty()) {

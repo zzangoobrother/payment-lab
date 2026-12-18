@@ -12,7 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 복구 작업자. 작업을 한 건씩 선점 -> 조회(트랜잭션 밖) -> 반영 순서로 처리한다.
  * 여러 건을 한꺼번에 선점하면 앞 작업을 처리하는 동안 뒤 작업의 lease가 만료돼 중복 조회가 생긴다.
- * 이 클래스에는 트랜잭션이 없다. 로그에는 ID·예외 클래스명만 남기고 메시지·금액·외부 값은 남기지 않는다.
+ * 이 메서드는 트랜잭션을 열지 않고(NEVER로 상위 트랜잭션 합류도 거부), 선점·반영이 각자 짧은 트랜잭션을 연다. 로그에는 ID·예외 클래스명만 남기고 메시지·금액·외부 값은 남기지 않는다.
  */
 @Component
 public class RecoveryWorker {

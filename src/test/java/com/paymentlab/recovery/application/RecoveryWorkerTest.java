@@ -465,7 +465,8 @@ class RecoveryWorkerTest extends RecoveryScenarios {
             Future<Integer> b = pool.submit(() -> worker.runOnce("worker-b"));
             // A가 멈춘 채로 B가 다른 요청의 조회에 들어갔음을 확인한 뒤 A를 푼다
             assertThat(otherEntered.await(10, TimeUnit.SECONDS)).isTrue();
-            assertThat(requestIds).hasSize(2).doesNotHaveDuplicates();
+            // B는 진입 신호 뒤에도 다음 작업으로 계속 진행하므로 크기는 2 이상일 수 있다
+            assertThat(requestIds).hasSizeGreaterThanOrEqualTo(2).doesNotHaveDuplicates();
             releaseFirst.countDown();
 
             int countA = a.get(10, TimeUnit.SECONDS);

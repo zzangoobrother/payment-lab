@@ -20,6 +20,7 @@ import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -38,6 +39,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public class RecoveryApplier {
 
     private static final Logger log = LoggerFactory.getLogger(RecoveryApplier.class);
+
+    /** 정상 경로에서는 생길 수 없는 폐기 사유. WARN으로 남긴다. */
+    private static final Set<String> INVARIANT_VIOLATIONS = Set.of("TASK_ATTEMPT_MISMATCH", "REQUEST_MISMATCH");
 
     private final PaymentRepository payments;
     private final PaymentLegRepository legs;
@@ -74,8 +78,14 @@ public class RecoveryApplier {
 
         String discardReason = discardReason(claimed, payment, leg, attempt, task);
         if (discardReason != null) {
-            log.info("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}",
-                    claimed.taskId(), attemptId, discardReason);
+            if (INVARIANT_VIOLATIONS.contains(discardReason)) {
+                // 정상 경로에서는 생길 수 없는 작업·Attempt·요청 불일치라 운영 확인이 필요하다
+                log.warn("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}",
+                        claimed.taskId(), attemptId, discardReason);
+            } else {
+                log.info("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}",
+                        claimed.taskId(), attemptId, discardReason);
+            }
             return;
         }
 

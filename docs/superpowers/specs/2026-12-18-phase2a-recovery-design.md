@@ -115,7 +115,7 @@ Spring Batch는 제외한다. PDF p.15가 "복구 폴링은 단순 scheduler 먼
 
 **금액 검증.** Mock은 APPROVED·DECLINED 조회 응답에 저장된 원 요청 금액(`amount`, 원 단위 정수)을 넣는다. `NOT_FOUND`, `NOT_FOUND_FINAL`, `PENDING`에는 금액이 없다(조회로 만든 `NOT_PROCESSED` 행은 금액을 모를 수 있다). 책임은 이렇게 나눈다.
 - 어댑터: 상태별 필수 필드로서 `amount`가 있고 양의 JSON 정수인지 검증한다. 누락·타입 오류는 조회 실패(`Failed`)다. 결과 타입 `Approved`, `Declined`는 `Money amount`를 담는다.
-- 작업자 반영: 잠근 Attempt의 `amount`와 조회 결과의 금액을 비교한다. 다르면 아무것도 확정하지 않고 미확정으로 남긴다(원장 생성과 FAILED 전이를 모두 막는다). 작업의 `last_outcome`을 `AMOUNT_MISMATCH`로 기록하고, 이 값으로 처음 바뀔 때 운영 로그에 WARN을 남긴다(paymentId, attemptId만. 금액과 extTxId는 넣지 않는다).
+- 작업자 반영: 잠근 Attempt의 `amount`와 조회 결과의 금액을 비교한다. 다르면 아무것도 확정하지 않고 미확정으로 남긴다(원장 생성과 FAILED 전이를 모두 막는다). 작업의 `last_outcome`을 `AMOUNT_MISMATCH`로 기록하고, 다른 값에서 이 값으로 바뀔 때마다(재진입마다) 커밋 후 운영 로그에 WARN을 한 번 남긴다(paymentId, attemptId만. 금액과 extTxId는 넣지 않는다). 불일치가 연속되면 추가 WARN은 없다. `AMOUNT_MISMATCH → INQUIRY_FAILED → AMOUNT_MISMATCH`처럼 다시 들어오면 그사이 결제사가 다른 답을 준 새 정보이므로 다시 경고한다. 불일치가 오래 지속되는 상황은 30분 장기 미확정 알림이 별도로 알린다. 작업 생애 최초 1회만 경고하려면 별도 영속 필드와 마이그레이션이 필요하므로 택하지 않았다(Task 7 Codex 리뷰 M-3).
 - 이 비교가 필요한 이유: Mock은 같은 requestId에 다른 금액이 오면 409를 돌려주고, 앱은 이를 UNKNOWN으로 둔다. 이때 조회에서 requestId와 extTxId만 확인하면 결제사에만 있는 다른 금액의 거래를 이 결제로 기록할 수 있다. 앱의 `(provider, merchant_request_id)` 유일 제약은 앱 내부 중복만 막고 외부 거래와의 충돌은 막지 못한다.
 
 - 유효 기한 판정과 승인 거부는 **둘 다 Mock 시계와 같은 `requestedAt`**으로 한다. 그래서 두 시스템의 시계가 어긋나도 Mock의 두 판정은 서로 모순되지 않는다.
@@ -184,7 +184,7 @@ PDF p.9의 "Claim · 짧은 TX → 조회 · TX 밖 → 결과 반영 · 짧은 
 
 1. **선점 (짧은 TX)**: `state = PENDING AND next_run_at <= now AND (lease_until IS NULL OR lease_until < now)`인 작업을 `next_run_at` 순으로 한 건 `FOR UPDATE SKIP LOCKED`로 읽는다. `lease_owner`, `lease_until = now + 작업 lease`, `version + 1`을 쓴다. 같은 트랜잭션에서 30분 초과 알림 여부를 판단한다(아래). 커밋한다.
 2. **조회 (TX 밖)**: 작업의 Attempt로 `gateway.inquire`를 호출한다. 이 시점에 락과 트랜잭션은 없다.
-3. **반영 (짧은 TX)**: Payment → Leg → Attempt → recovery_task 순서로 잠근다. 작업이 `PENDING`이고 `version`과 `lease_owner`가 선점 때와 같은지, Attempt가 SENDING/UNKNOWN인지, Phase 1 TX2와 같은 소속·활성 시도 검사를 통과하는지 확인한다. 하나라도 다르면 **아무것도 바꾸지 않는다**: Payment, Leg, Attempt 상태, 원장, `retry_count`, `next_run_at`, `last_outcome` 모두 그대로다(그사이 TX2나 다시 선점한 작업자가 처리했다).
+3. **반영 (짧은 TX)**: Payment → Leg → Attempt → recovery_task 순서로 잠근다. 작업이 `PENDING`이고 `version`과 `lease_owner`가 선점 때와 같은지, Attempt가 SENDING/UNKNOWN인지, Phase 1 TX2와 같은 소속·활성 시도 검사를 통과하는지 확인한다. 잠근 작업의 `attempt_id`가 반영할 Attempt와 같은지, 조회 요청의 provider·merchantRequestId·requestedAt이 잠근 Attempt의 provider·merchantRequestId·created_at과 같은지도 확인한다(작업과 다른 결제의 결과가 섞이는 것을 막는다. Task 7 Codex 리뷰 M-2). 하나라도 다르면 **아무것도 바꾸지 않는다**: Payment, Leg, Attempt 상태, 원장, `retry_count`, `next_run_at`, `last_outcome` 모두 그대로다(그사이 TX2나 다시 선점한 작업자가 처리했다).
 4. **결과별 처리** (금액 대조와 계약 버전 해석 포함)
 
 | 조회 결과 | 조건 | Attempt | Leg | Payment | 원장 | 작업 |
@@ -199,7 +199,8 @@ PDF p.9의 "Claim · 짧은 TX → 조회 · TX 밖 → 결과 반영 · 짧은 
 "재예약"은 `retry_count + 1`, 다음 실행 시각을 백오프로 정하고 lease를 비운다는 뜻이다. 미확정 행들은 주문의 활성 결제로 남아 있으므로 같은 주문의 새 결제는 계속 409다.
 
 **작업 lease와 중복 조회의 보장 범위**
-- 작업 lease 길이는 "조회 최대 시간(connect + read timeout) + 반영 트랜잭션 시간"에 여유를 둔 값으로 정한다. 한 건씩 처리하므로 선점 건수와 무관하다.
+- 작업 lease 길이는 "조회 최대 시간(connect + read timeout) + 반영 트랜잭션 시간 + 실행 지연"에 여유를 둔 값으로 정한다. 한 건씩 처리하므로 선점 건수와 무관하다. 기동 시 결제사별 connect + read timeout의 최댓값이 작업 lease 이상이면 WARN을 남긴다(기동 실패는 아니다. 조회 중 lease가 만료되면 다른 작업자가 다시 조회해 중복 조회가 늘기 때문이다. Task 7 Codex 리뷰 L-2).
+- 한계: 반영 트랜잭션이 매번 롤백되거나(예: 원장 유일 제약 위반), 반영 검사에서 계속 버려지는 PENDING 작업(예: Attempt는 이미 확정됐는데 작업이 남은 비정상 상태)은 재예약되지 않으므로 5분 상한 백오프가 아니라 작업 lease가 끝날 때마다 다시 조회된다. 정상 불변식(TX2가 확정과 작업 완료를 같은 트랜잭션에서 처리)에서는 두 번째 경우가 생기지 않는다. 이런 작업은 30분 알림으로 드러나며, 운영 조치는 2b 운영 API에서 다룬다.
 - lease가 유효하고 선점 권한이 유지되는 동안 다른 작업자는 그 작업을 선점하지 못한다. 그래서 정상 경합에서 외부 조회는 작업당 한 번이다.
 - 다음 두 경우에는 **중복 조회를 허용한다**.
   - 작업자가 멈춰 lease가 자연 만료되면 다른 작업자가 다시 선점하고 조회한다.
@@ -209,7 +210,7 @@ PDF p.9의 "Claim · 짧은 TX → 조회 · TX 밖 → 결과 반영 · 짧은 
 - **다음 조회 간격**: `retry_count` 기준 5초 → 15초 → 1분 → 5분(상한). 각 간격에 ±20% jitter를 섞는다.
 - **30분 초과 알림**: 결과 반영과 **독립적으로** 판단한다. 선점 트랜잭션에서 Attempt `created_at` 후 30분이 지났고 `alerted_at`이 비어 있으면 `alerted_at`을 기록하고, 커밋 후 운영 로그에 WARN을 한 번 남긴다. 반영 트랜잭션이 매번 롤백되는 장애(예: 원장 유일 제약 위반)에서도 알림이 남는다. 기존 데이터 보정 작업도 Attempt `created_at`을 기준으로 한다. 로그에는 paymentId, attemptId, retryCount, 경과 시간, `last_outcome`만 넣는다. 작업은 계속 5분 간격으로 조회한다.
   - 한계: `alerted_at` 커밋 직후 로그를 쓰기 전에 프로세스가 종료되면 그 알림 로그는 남지 않는다. `alerted_at`은 기록돼 있으므로 다시 남기지 않는다. 지표 기반 감시(Phase 5)로 보완한다.
-- **실행**: 앱 안의 `@Scheduled` 폴링. 주기, 실행당 최대 처리 건수, 작업 lease 길이는 설정값이다. 테스트에서는 스케줄을 끄고 "한 번 실행" 메서드를 직접 호출한다.
+- **실행**: 앱 안의 `@Scheduled` 폴링. "한 번 실행" 메서드는 `Propagation.NEVER`로 상위 트랜잭션 안에서 호출되는 것을 거부한다(합류하면 선점 잠금을 쥔 채 결제사를 호출하고, 한 작업의 실패가 다른 작업까지 롤백시키기 때문이다. Task 7 Codex 리뷰 M-1). 주기, 실행당 최대 처리 건수, 작업 lease 길이는 설정값이다. 테스트에서는 스케줄을 끄고 "한 번 실행" 메서드를 직접 호출한다.
 - **늦은 TX2와의 경합**: 작업자가 Attempt를 UNKNOWN으로 바꾼 뒤 TX2가 늦게 도착하면 TX2는 SENDING이 아니므로 무시한다(Phase 1 규칙). 결과는 작업자의 다음 조회가 확정한다. TX2가 먼저 확정하면 작업이 DONE이 되고 version이 바뀌므로 작업자의 반영은 버려진다.
 
 ### 5.5 Phase 1에서 이월된 착수 조건

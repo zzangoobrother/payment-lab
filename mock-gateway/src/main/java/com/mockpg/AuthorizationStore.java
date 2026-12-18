@@ -72,11 +72,12 @@ public class AuthorizationStore {
                 : decide(requestId, amount, authToken);
         hooks.beforeInsert(requestId, candidate.status());
         Row row = insertOrLoad(candidate, requestedAt);
-        if (row.amount() == null || row.amount() != amount) {
-            throw new RequestIdConflictException(requestId);
-        }
+        // NOT_PROCESSED 행은 금액(NULL 가능)과 무관하게 처리하지 않는다
         if (NOT_PROCESSED.equals(row.status())) {
             return new Expired();
+        }
+        if (row.amount() == null || row.amount() != amount) {
+            throw new RequestIdConflictException(requestId);
         }
         return new Recorded(new Result(row.requestId(), row.status(), row.extTxId(), row.declineCode()));
     }

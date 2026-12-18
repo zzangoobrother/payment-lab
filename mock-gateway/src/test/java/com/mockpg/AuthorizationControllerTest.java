@@ -95,7 +95,7 @@ class AuthorizationControllerTest extends MockDatabaseTest {
         Instant requestedAt = Instant.parse("2026-12-18T00:00:00Z");
         setClock(requestedAt.plus(Duration.ofMinutes(5)).plus(Duration.ofNanos(1000)));
 
-        authorizeAt("r-x", 700, "tok", requestedAt);
+        assertThat(authorizeAt("r-x", 700, "tok", requestedAt).getResponse().getStatus()).isEqualTo(410);
         MvcResult result = authorizeAt("r-x", 700, "tok", requestedAt);
 
         assertThat(result.getResponse().getStatus()).isEqualTo(410);
@@ -127,6 +127,30 @@ class AuthorizationControllerTest extends MockDatabaseTest {
 
         assertThat(retry.getResponse().getStatus()).isEqualTo(410);
         assertThat(rowStatus("r-b")).isEqualTo("NOT_PROCESSED");
+    }
+
+    @Test
+    void notProcessedRowWithNullAmountIs410EvenInsideWindow() throws Exception {
+        insertNotProcessed("r-n", null);
+
+        MvcResult result = authorize("r-n", 700, "tok");
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(410);
+        assertThat(rowStatus("r-n")).isEqualTo("NOT_PROCESSED");
+    }
+
+    @Test
+    void notProcessedRowWithDifferentAmountIs410() throws Exception {
+        insertNotProcessed("r-d", 500L);
+
+        assertThat(authorize("r-d", 700, "tok").getResponse().getStatus()).isEqualTo(410);
+    }
+
+    private void insertNotProcessed(String requestId, Long amount) {
+        jdbcTemplate.update("""
+                INSERT INTO mock_authorization (request_id, status, amount, requested_at, created_at)
+                VALUES (?, 'NOT_PROCESSED', ?, NOW(6), NOW(6))
+                """, requestId, amount);
     }
 
     @Test

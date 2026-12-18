@@ -1,7 +1,6 @@
 package com.paymentlab.support;
 
 import java.nio.file.Path;
-import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -79,6 +78,7 @@ public abstract class IntegrationTest {
     @Autowired
     protected TestTime testTime;
 
+    @Autowired
     protected MockGatewayClient mockGateway;
 
     @BeforeEach
@@ -86,9 +86,8 @@ public abstract class IntegrationTest {
         for (String table : TABLES_IN_DELETE_ORDER) {
             jdbcTemplate.execute("DELETE FROM " + table);
         }
-        mockGateway = new MockGatewayClient(mockGatewayBaseUrl());
         mockGateway.reset();
         // Mock reset은 시계를 건드리지 않으므로 매 테스트 시작 시 두 시계를 같은 기준 시각으로 맞춘다
-        testTime.set(Instant.parse("2026-12-16T01:00:00Z"));
+        testTime.set(TestTime.BASE_TIME);
     }
 }

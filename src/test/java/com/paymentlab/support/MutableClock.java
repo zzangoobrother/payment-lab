@@ -11,9 +11,15 @@ import java.util.concurrent.atomic.AtomicReference;
 public class MutableClock extends Clock {
 
     private final AtomicReference<Instant> now;
+    private final ZoneId zone;
 
     public MutableClock(Instant initial) {
-        this.now = new AtomicReference<>(initial);
+        this(new AtomicReference<>(initial), ZoneOffset.UTC);
+    }
+
+    private MutableClock(AtomicReference<Instant> now, ZoneId zone) {
+        this.now = now;
+        this.zone = zone;
     }
 
     public void set(Instant instant) {
@@ -26,13 +32,13 @@ public class MutableClock extends Clock {
 
     @Override
     public ZoneId getZone() {
-        return ZoneOffset.UTC;
+        return zone;
     }
 
     @Override
     public Clock withZone(ZoneId zone) {
-        // 항상 UTC로만 쓰므로 존 변경은 지원하지 않고 자기 자신을 돌려준다
-        return this;
+        // 같은 시각 저장소를 공유하는 파생 시계를 돌려줘, 원본을 옮기면 함께 움직인다
+        return zone.equals(this.zone) ? this : new MutableClock(now, zone);
     }
 
     @Override

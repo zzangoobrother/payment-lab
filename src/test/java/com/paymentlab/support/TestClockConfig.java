@@ -1,7 +1,5 @@
 package com.paymentlab.support;
 
-import java.time.Clock;
-import java.time.Instant;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
@@ -13,11 +11,16 @@ public class TestClockConfig {
     @Bean
     @Primary
     MutableClock mutableClock() {
-        return new MutableClock(Instant.parse("2026-12-16T01:00:00Z"));
+        return new MutableClock(TestTime.BASE_TIME);
     }
 
     @Bean
-    TestTime testTime(MutableClock mutableClock) {
-        return new TestTime(mutableClock, new MockGatewayClient(IntegrationTest.mockGatewayBaseUrl()));
+    MockGatewayClient mockGatewayClient() {
+        return new MockGatewayClient(IntegrationTest.mockGatewayBaseUrl());
+    }
+
+    @Bean
+    TestTime testTime(MutableClock mutableClock, MockGatewayClient mockGatewayClient) {
+        return new TestTime(mutableClock, mockGatewayClient);
     }
 }

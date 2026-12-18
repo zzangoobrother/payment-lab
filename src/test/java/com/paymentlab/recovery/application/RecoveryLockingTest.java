@@ -24,8 +24,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 class RecoveryLockingTest extends RecoveryScenarios {
 
     @Autowired
-    RecoveryClaimer claimer;
-    @Autowired
     RecoveryApplier recoveryApplier;
     @Autowired
     PaymentCompletion paymentCompletion;

@@ -3,6 +3,9 @@ package com.paymentlab.recovery.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -19,6 +22,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import com.paymentlab.gateway.port.InquiryRequest;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,6 +38,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @ExtendWith(OutputCaptureExtension.class)
 class RecoveryWorkerTest extends RecoveryScenarios {
@@ -41,13 +52,13 @@ class RecoveryWorkerTest extends RecoveryScenarios {
     @Autowired
     RecoveryWorker worker;
     @Autowired
-    RecoveryClaimer claimer;
-    @Autowired
     RecoveryApplier recoveryApplier;
     @Autowired
     PaymentCompletion paymentCompletion;
     @Autowired
     PaymentService paymentService;
+    @Autowired
+    PlatformTransactionManager transactionManager;
 
     private String nextRunAt(long attemptId) {
         return jdbcTemplate.queryForObject(
@@ -160,6 +171,9 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         worker.runOnce(OWNER);
 
         assertThat(taskRow(s.attemptId()).get("last_outcome")).isEqualTo("PENDING");
+        assertThat(taskRow(s.attemptId()).get("retry_count")).isEqualTo(1);
+        assertThat(nextRunAt(s.attemptId())).isEqualTo(testTime.now().plusSeconds(15).toString());
+        assertThat(nextCheckAt(s.attemptId())).isEqualTo(nextRunAt(s.attemptId()));
         assertThat(paymentStatus(s.paymentId())).isEqualTo("UNKNOWN");
     }
 
@@ -424,33 +438,47 @@ class RecoveryWorkerTest extends RecoveryScenarios {
 
     @Test
     void concurrentWorkersResolveEachTaskOnce() throws Exception {
-        List<Sending> all = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
-            Sending s = prepareSending("O-" + i, "token");
-            authorizeAtGateway(s);
-            all.add(s);
+            authorizeAtGateway(prepareSending("O-" + i, "token"));
         }
         testTime.advance(Duration.ofSeconds(10));
-        CountDownLatch start = new CountDownLatch(1);
+        ConcurrentLinkedQueue<String> requestIds = new ConcurrentLinkedQueue<>();
+        AtomicBoolean firstTaken = new AtomicBoolean();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch otherEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        // 첫 조회만 멈춰 두 작업자의 조회 구간을 실제로 겹친다. 실제 결제사 조회는 그대로 수행한다
+        doAnswer(invocation -> {
+            requestIds.add(((InquiryRequest) invocation.getArgument(0)).merchantRequestId());
+            if (firstTaken.compareAndSet(false, true)) {
+                firstEntered.countDown();
+                assertThat(releaseFirst.await(10, TimeUnit.SECONDS)).isTrue();
+            } else {
+                otherEntered.countDown();
+            }
+            return invocation.callRealMethod();
+        }).when(gateway).inquire(any());
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            List<Future<Integer>> futures = new ArrayList<>();
-            for (String owner : List.of("worker-a", "worker-b")) {
-                futures.add(pool.submit(() -> {
-                    start.await(10, TimeUnit.SECONDS);
-                    return worker.runOnce(owner);
-                }));
-            }
-            start.countDown();
-            int total = 0;
-            for (Future<Integer> f : futures) {
-                total += f.get(10, TimeUnit.SECONDS);
-            }
-            assertThat(total).isEqualTo(10);
+            Future<Integer> a = pool.submit(() -> worker.runOnce("worker-a"));
+            assertThat(firstEntered.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<Integer> b = pool.submit(() -> worker.runOnce("worker-b"));
+            // A가 멈춘 채로 B가 다른 요청의 조회에 들어갔음을 확인한 뒤 A를 푼다
+            assertThat(otherEntered.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(requestIds).hasSize(2).doesNotHaveDuplicates();
+            releaseFirst.countDown();
+
+            int countA = a.get(10, TimeUnit.SECONDS);
+            int countB = b.get(10, TimeUnit.SECONDS);
+            assertThat(countA).isGreaterThanOrEqualTo(1);
+            assertThat(countB).isGreaterThanOrEqualTo(1);
+            assertThat(countA + countB).isEqualTo(10);
         } finally {
+            releaseFirst.countDown();
             pool.shutdownNow();
         }
 
+        assertThat(requestIds).hasSize(10).doesNotHaveDuplicates();
         assertThat(mockGateway.stats().inquireCalls()).isEqualTo(10);
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(10);
         assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE state = 'DONE'")).isEqualTo(10);
@@ -501,7 +529,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
     }
 
     @Test
-    void failureOfOneTaskDoesNotStopTheRun() {
+    void failureOfOneTaskDoesNotStopTheRun(CapturedOutput output) {
         Sending first = prepareSending("O-1", "token");
         Sending second = prepareSending("O-2", "token");
         authorizeAtGateway(first);
@@ -515,5 +543,122 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         assertThat(processed).isEqualTo(2);
         assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE state = 'DONE'")).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE lease_owner IS NOT NULL")).isEqualTo(1);
+        assertThat(output.getAll()).contains("IllegalStateException").doesNotContain("boom-sentinel");
+    }
+
+    @Test
+    void claimFailureEndsRunWithoutInquiry() {
+        prepareSending("O-1", "token");
+        testTime.advance(Duration.ofSeconds(10));
+        doThrow(new IllegalStateException("claim-boom")).when(claimer).claimNext(any());
+
+        int processed = worker.runOnce(OWNER);
+
+        assertThat(processed).isZero();
+        verify(gateway, never()).inquire(any());
+    }
+
+    @Test
+    void runOnceInsideCallerTransactionIsRejectedWithoutSideEffects() {
+        Sending s = prepareSending("O-1", "token");
+        testTime.advance(Duration.ofSeconds(10));
+        Map<String, Object> before = taskRow(s.attemptId());
+
+        assertThatThrownBy(() -> new TransactionTemplate(transactionManager)
+                .executeWithoutResult(status -> worker.runOnce(OWNER)))
+                .isInstanceOf(IllegalTransactionStateException.class);
+
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+        verify(gateway, never()).inquire(any());
+        assertThat(mockGateway.stats().inquireCalls()).isZero();
+    }
+
+    @Test
+    void gatewayInquireRunsOutsideAnyTransaction() {
+        prepareSending("O-1", "token");
+        prepareSending("O-2", "token");
+        testTime.advance(Duration.ofSeconds(10));
+        List<Boolean> transactionActive = new java.util.concurrent.CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            transactionActive.add(TransactionSynchronizationManager.isActualTransactionActive());
+            return invocation.callRealMethod();
+        }).when(gateway).inquire(any());
+
+        assertThat(worker.runOnce(OWNER)).isEqualTo(2);
+
+        assertThat(transactionActive).hasSize(2).containsOnly(false);
+    }
+
+    private ClaimedTask forge(ClaimedTask claimOfA, Sending other, String merchantRequestId) {
+        var req = other.prepared().request();
+        InquiryRequest request = new InquiryRequest(req.provider(),
+                merchantRequestId != null ? merchantRequestId : req.merchantRequestId(), req.requestedAt());
+        return new ClaimedTask(claimOfA.taskId(), other.attemptId(), claimOfA.version(), claimOfA.owner(),
+                request, Optional.empty());
+    }
+
+    private List<Object> snapshot(Sending a, Sending b) {
+        return List.of(taskRow(a.attemptId()), taskRow(b.attemptId()),
+                paymentStatus(a.paymentId()), paymentStatus(b.paymentId()),
+                legStatus(a.paymentId()), legStatus(b.paymentId()),
+                attemptStatus(a.attemptId()), attemptStatus(b.attemptId()),
+                count("SELECT COUNT(*) FROM payment_entry"));
+    }
+
+    @Test
+    void claimOfOneTaskCannotResolveAnotherAttempt() {
+        Sending a = prepareSending("O-A", "token");
+        Sending b = prepareSending("O-B", "token");
+        testTime.advance(Duration.ofSeconds(10));
+        ClaimedTask claimA = claimer.claimNext(OWNER).orElseThrow();
+        assertThat(claimA.attemptId()).isEqualTo(a.attemptId());
+        List<Object> before = snapshot(a, b);
+
+        recoveryApplier.apply(forge(claimA, b, null), new InquiryResult.Approved("EXT-B", Money.won(AMOUNT)));
+
+        assertThat(snapshot(a, b)).isEqualTo(before);
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+    }
+
+    @Test
+    void requestNotMatchingLockedAttemptIsDiscarded() {
+        Sending a = prepareSending("O-A", "token");
+        Sending b = prepareSending("O-B", "token");
+        testTime.advance(Duration.ofSeconds(10));
+        ClaimedTask claimA = claimer.claimNext(OWNER).orElseThrow();
+        List<Object> before = snapshot(a, b);
+
+        // taskId와 attemptId는 정상이고 조회 요청의 merchantRequestId만 다르다
+        recoveryApplier.apply(forge(claimA, a, "other-request-id"),
+                new InquiryResult.Approved("EXT-A", Money.won(AMOUNT)));
+
+        assertThat(snapshot(a, b)).isEqualTo(before);
+    }
+
+    @Test
+    void amountMismatchWarnsOncePerReentry(CapturedOutput output) {
+        Sending s = prepareSending("O-1", "token");
+        InquiryResult mismatch = new InquiryResult.Approved("EXT-SENTINEL-77", Money.won(79_123));
+        InquiryResult failed = new InquiryResult.Failed("timeout");
+
+        testTime.advance(Duration.ofSeconds(10));
+        stubInquiry(mismatch);
+        worker.runOnce(OWNER);
+        testTime.set(Instant.parse(nextRunAt(s.attemptId())));
+        stubInquiry(failed);
+        worker.runOnce(OWNER);
+        testTime.set(Instant.parse(nextRunAt(s.attemptId())));
+        stubInquiry(mismatch);
+        worker.runOnce(OWNER);
+        assertThat(countOccurrences(output.getAll(), "조회 금액 불일치")).isEqualTo(2);
+
+        // 연속 불일치는 WARN을 더하지 않는다
+        testTime.set(Instant.parse(nextRunAt(s.attemptId())));
+        worker.runOnce(OWNER);
+
+        assertThat(countOccurrences(output.getAll(), "조회 금액 불일치")).isEqualTo(2);
+        assertThat(taskRow(s.attemptId()).get("last_outcome")).isEqualTo("AMOUNT_MISMATCH");
+        assertThat(taskRow(s.attemptId()).get("retry_count")).isEqualTo(4);
+        assertThat(output.getAll()).doesNotContain("79123", "EXT-SENTINEL-77");
     }
 }

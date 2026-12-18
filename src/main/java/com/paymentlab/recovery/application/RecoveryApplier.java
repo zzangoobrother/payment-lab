@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.payment.application.AttemptResultApplier;
 import com.paymentlab.payment.domain.AttemptStatus;
@@ -120,6 +121,16 @@ public class RecoveryApplier {
         if (task.state() != RecoveryTaskState.PENDING) {
             return "TASK_NOT_PENDING";
         }
+        // taskId와 attemptId는 독립적으로 전달되므로, 잠근 작업이 정말 이 Attempt의 것인지 확인한다
+        if (task.attemptId() != attempt.id()) {
+            return "TASK_ATTEMPT_MISMATCH";
+        }
+        InquiryRequest request = claimed.request();
+        if (!attempt.provider().equals(request.provider())
+                || !attempt.merchantRequestId().equals(request.merchantRequestId())
+                || !attempt.createdAt().equals(request.requestedAt())) {
+            return "REQUEST_MISMATCH";
+        }
         if (task.version() != claimed.version()) {
             return "VERSION_CHANGED";
         }
@@ -142,6 +153,8 @@ public class RecoveryApplier {
 
     private void amountMismatch(Payment payment, PaymentLeg leg, PaymentAttempt attempt, RecoveryTask task,
             Instant now) {
+        // 정책: 불일치 상태에 들어올 때마다 한 번 경고한다. 직전 결과가 이미 AMOUNT_MISMATCH인 연속 불일치는
+        // 경고하지 않고, 다른 결과(예: INQUIRY_FAILED)를 거쳐 다시 불일치가 되면 다시 경고한다.
         boolean first = task.lastOutcome() != RecoveryOutcome.AMOUNT_MISMATCH;
         reschedule(RecoveryOutcome.AMOUNT_MISMATCH, payment, leg, attempt, task, now);
         if (first) {

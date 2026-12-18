@@ -6,6 +6,8 @@ import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 복구 작업자. 작업을 한 건씩 선점 -> 조회(트랜잭션 밖) -> 반영 순서로 처리한다.
@@ -30,7 +32,13 @@ public class RecoveryWorker {
         this.properties = properties;
     }
 
-    /** @return 이번 실행에서 선점한 작업 수(처리에 실패한 작업 포함) */
+    /**
+     * 상위 트랜잭션이 있으면 선점과 반영이 거기에 합류해 선점 잠금을 쥔 채 HTTP를 호출하게 되므로
+     * NEVER로 진입을 막는다. 선점·반영은 각자 짧은 트랜잭션을 연다.
+     *
+     * @return 이번 실행에서 선점한 작업 수(처리에 실패한 작업 포함)
+     */
+    @Transactional(propagation = Propagation.NEVER)
     public int runOnce(String owner) {
         int claimedCount = 0;
         while (claimedCount < properties.maxTasksPerRun()) {

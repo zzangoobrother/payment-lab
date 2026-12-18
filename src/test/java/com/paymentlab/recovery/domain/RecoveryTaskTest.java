@@ -46,7 +46,7 @@ class RecoveryTaskTest {
     }
 
     @Test
-    void pullForwardKeepsRetryCount() {
+    void pullForwardSetsNextRunAtAndKeepsRetryCount() {
         RecoveryTask task = task();
         task.reschedule(RecoveryOutcome.NOT_FOUND, NOW.plusSeconds(600), NOW.plusSeconds(30));
         task.pullForward(NOW.plusSeconds(90), NOW.plusSeconds(60));
@@ -54,9 +54,10 @@ class RecoveryTaskTest {
         assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(90));
         assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(60));
 
-        // 더 늦은 시각으로는 당기지 않는다
+        // 더 늦은 시각이어도 주어진 값 그대로 설정된다(Attempt next_check_at과 일치시키기 위함)
         task.pullForward(NOW.plusSeconds(500), NOW.plusSeconds(61));
-        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(90));
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(500));
+        assertThat(task.retryCount()).isEqualTo(1);
     }
 
     @Test

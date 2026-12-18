@@ -91,13 +91,14 @@ public class PaymentAttempt {
         this.merchantRequestId = merchantRequestId;
         this.amount = amount;
         this.status = AttemptStatus.SENDING;
-        this.leaseUntil = now.plus(SENDING_LEASE);
         this.nextCheckAt = null;
         this.gatewayContract = GatewayContract.WINDOWED;
         // 요청 시각 정밀도: DB DATETIME(6)과 같은 마이크로초로 맞춘다
         Instant truncated = now.truncatedTo(ChronoUnit.MICROS);
         this.createdAt = truncated;
         this.updatedAt = truncated;
+        // lease도 절삭된 시각 기준이어야 메모리 값과 DB 재조회 값이 같다
+        this.leaseUntil = truncated.plus(SENDING_LEASE);
     }
 
     public static PaymentAttempt authorizeSending(long legId, String provider, String merchantRequestId,

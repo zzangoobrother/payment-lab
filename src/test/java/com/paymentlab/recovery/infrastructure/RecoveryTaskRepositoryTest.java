@@ -62,4 +62,28 @@ class RecoveryTaskRepositoryTest extends IntegrationTest {
         Optional<RecoveryTask> claimed = tx.execute(s -> tasks.claimNextDue(NOW));
         assertThat(claimed).isEmpty();
     }
+
+    @Test
+    void claimNextDueReclaimsExpiredLease() {
+        tx.executeWithoutResult(s -> {
+            RecoveryTask expired = RecoveryTask.inquireAuthorization(1L, NOW.minusSeconds(100), NOW);
+            expired.claim("w", NOW.minusSeconds(1), NOW);
+            tasks.save(expired);
+        });
+        Long claimed = tx.execute(s -> tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null));
+        assertThat(claimed).isEqualTo(1L);
+    }
+
+    @Test
+    void claimNextDueOrdersTiesById() {
+        Instant due = NOW.minusSeconds(10);
+        tx.executeWithoutResult(s -> {
+            tasks.save(RecoveryTask.inquireAuthorization(3L, due, NOW));
+            tasks.save(RecoveryTask.inquireAuthorization(2L, due, NOW));
+            tasks.save(RecoveryTask.inquireAuthorization(1L, due, NOW));
+        });
+        // 저장 순서(= id 오름차순)대로 attempt 3, 2, 1이 잡혀야 한다
+        Long first = tx.execute(s -> tasks.claimNextDue(NOW).map(RecoveryTask::attemptId).orElse(null));
+        assertThat(first).isEqualTo(3L);
+    }
 }

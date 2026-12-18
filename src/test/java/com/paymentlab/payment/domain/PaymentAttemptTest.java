@@ -164,6 +164,8 @@ class PaymentAttemptTest {
         assertThat(attempt.gatewayContract()).isEqualTo(GatewayContract.WINDOWED);
         assertThat(attempt.createdAt()).isEqualTo(Instant.parse("2026-12-14T00:00:00.123456Z"));
         assertThat(attempt.createdAt().getNano()).isEqualTo(123_456_000);
+        assertThat(attempt.leaseUntil()).isEqualTo(attempt.createdAt().plusSeconds(10));
+        assertThat(attempt.leaseUntil().getNano()).isEqualTo(123_456_000);
     }
 
     @Test

@@ -114,15 +114,13 @@ public class RecoveryTask {
     }
 
     /**
-     * 요청 경로(TX2 Unknown)가 첫 조회 시각을 앞당긴다. 재시도 횟수와 lease는 건드리지 않고,
-     * 이미 더 이른 시각이면 그대로 둔다.
+     * 요청 경로(TX2 Unknown)가 다음 실행 시각을 주어진 값으로 맞춘다. Attempt의 next_check_at과
+     * 같은 값을 유지해야 하므로 더 늦은 시각이어도 그대로 설정한다. 재시도 횟수와 lease는 건드리지 않는다.
      */
     public void pullForward(Instant nextRunAt, Instant now) {
         requirePending("pullForward");
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
-        if (nextRunAt.isBefore(this.nextRunAt)) {
-            this.nextRunAt = nextRunAt;
-        }
+        this.nextRunAt = nextRunAt;
         this.updatedAt = now;
     }
 

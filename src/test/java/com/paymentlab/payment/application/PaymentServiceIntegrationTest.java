@@ -31,7 +31,9 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.exception.ConstraintViolationException;
@@ -333,11 +335,18 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
             invocation.callRealMethod();
             rowsVisibleInTx1.set(count("SELECT COUNT(*) FROM payment_attempt")
                     + count("SELECT COUNT(*) FROM recovery_task"));
-            // 다른 스레드에서 실행해야 TX1의 트랜잭션에 묶이지 않고 별도 연결로 바로 커밋된다
-            CompletableFuture.runAsync(() -> jdbcTemplate.update("""
-                    INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash, payment_id,
-                        created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
-                    "0".repeat(64), firstPaymentId)).join();
+            // 다른 스레드에서 실행해야 TX1의 트랜잭션에 묶이지 않고 별도 연결로 바로 커밋된다.
+            // 제한 시간을 넘기면 예외로 TX1을 롤백시키고, 스레드는 정리 후 종료를 기다린다
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                executor.submit(() -> jdbcTemplate.update("""
+                        INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash,
+                            payment_id, created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
+                        "0".repeat(64), firstPaymentId)).get(10, TimeUnit.SECONDS);
+            } finally {
+                executor.shutdownNow();
+                executor.awaitTermination(10, TimeUnit.SECONDS);
+            }
             return null;
         }).when(recoveryScheduling).scheduleAuthorizationInquiry(anyLong(), any(), any()));
 

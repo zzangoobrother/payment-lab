@@ -96,9 +96,9 @@
 | `INVALID_ENCODING` | 본문이 올바른 UTF-8이 아님(잘못된 바이트를 대체 문자로 바꾸지 않고 거부) |
 | `EMPTY_BODY` | 본문이 비어 있음 |
 | `MALFORMED_BODY` | JSON이 아니거나 객체가 아니거나 중복 키가 있음 |
-| `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값 |
+| `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값, 또는 (조회 응답) amount가 숫자가 아닌 값 |
 | `REQUEST_ID_MISMATCH` | requestId 누락 또는 요청 ID와 정확히 일치하지 않음 |
-| `UNKNOWN_STATUS_VALUE` | status가 없거나 APPROVED·DECLINED가 아님 |
+| `UNKNOWN_STATUS_VALUE` | status가 없거나 허용 값이 아님(승인: APPROVED·DECLINED, 조회: APPROVED·DECLINED·NOT_FOUND·NOT_FOUND_FINAL·PENDING) |
 | `INVALID_EXT_TX_ID` | APPROVED인데 extTxId가 없거나 공백이거나 64자 초과 |
 | `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백 |
 | `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |

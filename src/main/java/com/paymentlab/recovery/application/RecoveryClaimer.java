@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,11 +41,26 @@ public class RecoveryClaimer {
         this.clock = clock;
     }
 
+    /** 제외 목록 없이 선점한다(한 번의 실행 안에서 반복 호출하는 경우는 {@link #claimNext(String, Set)}를 쓴다). */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<ClaimedTask> claimNext(String owner) {
+        return claimNext(owner, Set.of());
+    }
+
+    /**
+     * 후보 선택 단계에서 {@code excludedTaskIds}의 작업을 뺀다. 작업자가 한 번의 실행에서 이미 선점한 작업 ID를 넘기면,
+     * 반영이 실패해 재예약되지 않은 작업이 lease 만료 뒤 같은 실행에서 다시 첫 후보가 되어 뒤의 작업을 막는 일이 없다.
+     * 보장: 한 실행 안에서 한 작업은 최대 한 번만 선점된다. 한계: 실행 단위 제외이므로 max-tasks-per-run=1이면
+     * 실행 사이의 공정성은 없고, 계속 실패하는 가장 오래된 작업이 다음 실행에서도 먼저 재시도된다.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Optional<ClaimedTask> claimNext(String owner, Set<Long> excludedTaskIds) {
         // claimNextDue와 claim에 같은 now를 넘겨야 두 곳의 시각 조건이 어긋나지 않는다
         Instant now = clock.instant();
-        Optional<RecoveryTask> found = tasks.claimNextDue(now);
+        // 네이티브 쿼리는 빈 IN 목록을 받을 수 없어 비어 있으면 기존 쿼리를 그대로 쓴다
+        Optional<RecoveryTask> found = excludedTaskIds.isEmpty()
+                ? tasks.claimNextDue(now)
+                : tasks.claimNextDueExcluding(now, excludedTaskIds);
         if (found.isEmpty()) {
             return Optional.empty();
         }

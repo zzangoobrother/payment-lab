@@ -3,6 +3,7 @@ package com.paymentlab.recovery.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -14,6 +15,7 @@ import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.payment.application.PaymentService;
+import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.shared.money.Money;
@@ -24,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -35,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -519,6 +523,76 @@ class RecoveryWorkerTest extends RecoveryScenarios {
     }
 
     @Test
+    void expiredFailedTaskDoesNotStarveOtherDueTasks() {
+        Sending a = prepareSending("O-A", "token");
+        Sending b = prepareSending("O-B", "token");
+        authorizeAtGateway(a);
+        authorizeAtGateway(b);
+        testTime.advance(Duration.ofSeconds(10));
+        AtomicBoolean failA = new AtomicBoolean(true);
+        // A의 반영만 실패시키고, 실패하기 직전에 시계를 lease(30s)보다 길게 옮겨 다음 선점 때 lease가 만료돼 있게 한다
+        // approve는 MANDATORY 프록시라 스텁 등록 호출도 트랜잭션 안에서 해야 한다
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> doAnswer(invocation -> {
+            long attemptId = ((PaymentAttempt) invocation.getArgument(2)).id();
+            if (failA.get() && attemptId == a.attemptId()) {
+                testTime.advance(Duration.ofSeconds(31));
+                throw new IllegalStateException("apply-boom");
+            }
+            return invocation.callRealMethod();
+        }).when(applier).approve(any(), any(), any(), any(), any()));
+
+        int claimed = worker.runOnce(OWNER);
+
+        ArgumentCaptor<InquiryRequest> inquiries = ArgumentCaptor.forClass(InquiryRequest.class);
+        verify(gateway, atLeastOnce()).inquire(inquiries.capture());
+        String aRequestId = a.prepared().request().merchantRequestId();
+        long aInquiries = inquiries.getAllValues().stream()
+                .filter(r -> r.merchantRequestId().equals(aRequestId)).count();
+        assertThat(aInquiries).as("한 번의 실행에서 A는 한 번만 선점된다").isEqualTo(1);
+        assertThat(claimed).isEqualTo(2);
+        assertThat(paymentStatus(b.paymentId())).isEqualTo("PAID");
+        assertThat(taskRow(b.attemptId()).get("state")).isEqualTo("DONE");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
+        assertThat(paymentStatus(a.paymentId())).isEqualTo("PROCESSING");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON e.leg_id = l.id"
+                + " WHERE l.payment_id = ?", a.paymentId())).isZero();
+
+        // 장애가 풀리고 A의 lease가 끝나면 다음 실행에서 A도 복구된다
+        failA.set(false);
+        testTime.advance(Duration.ofSeconds(31));
+        worker.runOnce(OWNER);
+
+        assertThat(paymentStatus(a.paymentId())).isEqualTo("PAID");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(2);
+    }
+
+    @Test
+    void claimNextWithExclusionSkipsExcludedTask() {
+        Sending a = prepareSending("O-A", "token");
+        Sending b = prepareSending("O-B", "token");
+        testTime.advance(Duration.ofSeconds(10));
+
+        ClaimedTask first = claimer.claimNext(OWNER, Set.of()).orElseThrow();
+        assertThat(first.attemptId()).as("빈 제외 목록은 기존과 같다").isEqualTo(a.attemptId());
+        ClaimedTask second = claimer.claimNext(OWNER, Set.of(first.taskId())).orElseThrow();
+        assertThat(second.attemptId()).isEqualTo(b.attemptId());
+        assertThat(claimer.claimNext(OWNER, Set.of(first.taskId(), second.taskId()))).isEmpty();
+    }
+
+    @Test
+    void exclusionDoesNotBypassPerRunLimit() {
+        for (int i = 0; i < 12; i++) {
+            prepareSending("O-" + i, "token");
+        }
+        testTime.advance(Duration.ofSeconds(10));
+        stubInquiry(new InquiryResult.Pending());
+
+        // 기본 max-tasks-per-run은 10이다. 제외 목록이 커져도 한도를 넘겨 선점하지 않는다
+        assertThat(worker.runOnce(OWNER)).isEqualTo(10);
+        verify(gateway, times(10)).inquire(any());
+    }
+
+    @Test
     void claimSkipsTasksNotDueOrLeased() {
         Sending s = prepareSending("O-1", "token");
         testTime.advance(Duration.ofSeconds(9));
@@ -552,7 +626,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
     void claimFailureEndsRunWithoutInquiry() {
         prepareSending("O-1", "token");
         testTime.advance(Duration.ofSeconds(10));
-        doThrow(new IllegalStateException("claim-boom")).when(claimer).claimNext(any());
+        doThrow(new IllegalStateException("claim-boom")).when(claimer).claimNext(any(), any());
 
         int processed = worker.runOnce(OWNER);
 

@@ -1,16 +1,46 @@
 package com.paymentlab.shared.logging;
 
 import java.sql.SQLException;
+import java.util.Map;
 import org.hibernate.exception.ConstraintViolationException;
 
 /**
  * 예외 원인 체인에서 SQL 실패의 진단 정보만 뽑아 로그용 문자열로 만든다.
  * 예외 메시지에는 중복된 값(외부 거래 ID, 멱등 키 등)이 들어갈 수 있어 절대 읽지 않고,
  * 제약 이름·SQLState·벤더 오류 코드만 사용한다.
+ * Hibernate는 MySQL 오류 메시지의 문자열 구간에서 제약 이름을 추출하므로, 중복된 값 안에 특정 문자열이 들어 있으면
+ * 그 값이 제약 이름으로 나올 수 있다. 그래서 마이그레이션에 정의된 이름과 정확히 일치할 때만 정규 이름을 출력하고,
+ * 그 외에는 {@code UNKNOWN}으로 대체한다.
  */
 public final class SqlFailureSummary {
 
     private static final int MAX_DEPTH = 32;
+
+    /**
+     * 마이그레이션(db/migration)에 정의된 제약 이름과 소속 테이블. 마이그레이션에 제약을 추가하면 여기에도 추가해야 하며,
+     * 어긋나면 SqlFailureSummaryTest의 마이그레이션 대조 테스트가 실패한다.
+     */
+    static final Map<String, String> ALLOWED_CONSTRAINTS = Map.ofEntries(
+            Map.entry("uk_orders_channel_order_ref", "orders"),
+            Map.entry("chk_orders_amount", "orders"),
+            Map.entry("chk_payment_amount", "payment"),
+            Map.entry("fk_payment_leg_payment", "payment_leg"),
+            Map.entry("uk_payment_leg_payment_method", "payment_leg"),
+            Map.entry("chk_payment_leg_amount", "payment_leg"),
+            Map.entry("fk_payment_attempt_leg", "payment_attempt"),
+            Map.entry("uk_payment_attempt_leg_operation_no", "payment_attempt"),
+            Map.entry("uk_payment_attempt_provider_request", "payment_attempt"),
+            Map.entry("chk_payment_attempt_amount", "payment_attempt"),
+            Map.entry("chk_payment_attempt_unknown_next_check", "payment_attempt"),
+            Map.entry("fk_payment_entry_leg", "payment_entry"),
+            Map.entry("fk_payment_entry_attempt", "payment_entry"),
+            Map.entry("uk_payment_entry_source_ref", "payment_entry"),
+            Map.entry("chk_payment_entry_amount", "payment_entry"),
+            Map.entry("uk_idempotency_scope_operation_key", "idempotency_request"),
+            Map.entry("fk_recovery_task_attempt", "recovery_task"),
+            Map.entry("uk_recovery_task_attempt_type", "recovery_task"));
+
+    private static final String UNKNOWN = "UNKNOWN";
 
     private SqlFailureSummary() {
     }
@@ -37,11 +67,26 @@ public final class SqlFailureSummary {
         }
         StringBuilder summary = new StringBuilder();
         if (constraint != null) {
-            summary.append(", constraint=").append(constraint);
+            summary.append(", constraint=").append(canonical(constraint));
         }
         if (sql != null) {
             summary.append(", sqlState=").append(sql.getSQLState()).append(", errorCode=").append(sql.getErrorCode());
         }
         return summary.toString();
+    }
+
+    /** 허용 목록과 정확히 일치하는 이름(또는 그 제약의 테이블 접두사 `table.`가 붙은 이름)만 정규 이름으로 돌려준다. */
+    private static String canonical(String name) {
+        if (ALLOWED_CONSTRAINTS.containsKey(name)) {
+            return name;
+        }
+        int dot = name.indexOf('.');
+        if (dot > 0) {
+            String constraint = name.substring(dot + 1);
+            if (name.substring(0, dot).equals(ALLOWED_CONSTRAINTS.get(constraint))) {
+                return constraint;
+            }
+        }
+        return UNKNOWN;
     }
 }

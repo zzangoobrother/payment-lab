@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.support.IntegrationTest;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -63,6 +64,25 @@ class RecoveryTaskRepositoryTest extends IntegrationTest {
 
         Optional<RecoveryTask> found = tasks.findByAttemptIdAndTaskType(4L, "INQUIRE_AUTHORIZATION");
         assertThat(found).isPresent();
+    }
+
+    @Test
+    void claimNextDueExcludingSkipsExcludedIdsAndKeepsOrder() {
+        tx.executeWithoutResult(s -> {
+            tasks.save(RecoveryTask.inquireAuthorization(1L, NOW.minusSeconds(30), NOW));
+            tasks.save(RecoveryTask.inquireAuthorization(2L, NOW.minusSeconds(20), NOW));
+            tasks.save(RecoveryTask.inquireAuthorization(3L, NOW.minusSeconds(10), NOW));
+        });
+        long firstId = tasks.findByAttemptIdAndTaskType(1L, "INQUIRE_AUTHORIZATION").orElseThrow().id();
+        long secondId = tasks.findByAttemptIdAndTaskType(2L, "INQUIRE_AUTHORIZATION").orElseThrow().id();
+
+        Long next = tx.execute(s -> tasks.claimNextDueExcluding(NOW, List.of(firstId))
+                .map(RecoveryTask::attemptId).orElse(null));
+        Long afterTwo = tx.execute(s -> tasks.claimNextDueExcluding(NOW, List.of(firstId, secondId))
+                .map(RecoveryTask::attemptId).orElse(null));
+
+        assertThat(next).as("제외한 가장 이른 작업 다음 순서").isEqualTo(2L);
+        assertThat(afterTwo).isEqualTo(3L);
     }
 
     @Test

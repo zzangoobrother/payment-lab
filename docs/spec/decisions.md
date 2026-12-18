@@ -127,7 +127,14 @@
 설계 문서: `docs/superpowers/specs/2026-12-18-phase2a-recovery-design.md`
 
 - **계약 버전**: `payment_attempt.gateway_contract`는 `LEGACY`(V3 적용 전에 있던 Attempt, 컬럼 기본값)와 `WINDOWED`(V3 이후 TX1이 명시)로 나눈다. `NOT_FOUND_FINAL`은 `WINDOWED`에서만 확정 미처리(NOT_SENT, FAILED, 근거 `CONFIRMED_NOT_PROCESSED`)이고, `LEGACY`에서는 미확정을 유지하며 `last_outcome = LEGACY_NOT_FOUND_FINAL`로 남긴다. Phase 1 Mock은 기록을 메모리에만 둬서, 재시작 뒤 새 DB에 기록이 없다는 사실이 승인이 없었다는 증거가 아니기 때문이다. 기존 데이터는 보존하고 V3가 기존 SENDING/UNKNOWN Attempt에 작업만 만든다. 배포는 중단 배포다(README "배포 순서").
-- **유효 기한과 만료 경계**: Mock `authorization-window`(기본 5분)가 유효 기한이다. 만료 조건은 `now - requestedAt > window`이므로 정확히 기한과 같은 시각은 유효하고 1μs 뒤부터 만료다. 승인과 조회가 같은 `requestedAt`(TX1이 마이크로초로 절삭해 저장한 Attempt `created_at`)과 Mock 시계를 쓴다. 만료 뒤 승인 요청은 HTTP 410으로 거부하고 `NOT_PROCESSED` 행을 남긴다.
+- **유효 기한과 만료 경계**: Mock `authorization-window`(기본 5분)가 유효 기한이다. 만료 조건은 `now - requestedAt > window`이므로 정확히 기한과 같은 시각은 유효하고 1μs 뒤부터 만료다. 승인과 조회가 같은 `requestedAt`(TX1이 마이크로초로 절삭해 저장한 Attempt `created_at`)과 Mock 시계를 쓴다. 승인 요청은 requestId 행 하나로 판정하며 **이미 저장된 판정이 우선**한다. 동시 요청은 먼저 저장된 판정을 재사용한다(Task 8 Codex 리뷰 L-3).
+
+  | 승인 요청의 조건 | 응답과 저장 동작 |
+  |---|---|
+  | 만료, 기존 행 없음 | 410 `AUTHORIZATION_WINDOW_EXPIRED`, `NOT_PROCESSED` 저장 |
+  | 만료, 기존 APPROVED·DECLINED와 같은 금액 | 200, 기존 판정 반환(새로 저장하지 않음) |
+  | 만료, 기존 APPROVED·DECLINED와 다른 금액 | 409 `REQUEST_ID_CONFLICT`, 기존 판정 유지 |
+  | 기존 `NOT_PROCESSED`(만료 여부·금액 무관) | 410, 기존 판정 유지. 조회가 먼저 미처리를 확정했다면 기한 안의 요청도 처리하지 않는다 |
 - **Mock 판정 원자성**: 판정은 `mockpg.mock_authorization`의 requestId 행 하나로 확정한다(`APPROVED`/`DECLINED`/`NOT_PROCESSED`). 기한 밖 승인과 기한 밖 조회는 `NOT_PROCESSED` 행을 넣고, 유일 제약에 걸리면 먼저 들어간 행을 다시 읽어 답한다. 그래서 승인과 조회가 경계에서 경합해도 "조회는 확정 미처리, 승인은 APPROVED"가 나오지 않는다. 기한 안에 행이 없으면 아무것도 쓰지 않는다(`NOT_FOUND`). Mock 재시작 뒤에도 같은 DB의 기록으로 조회에 답한다(`MockRestartAcceptanceTest`).
 - **금액 대조**: 조회의 `APPROVED`/`DECLINED`는 원 요청 금액을 싣고, 작업자가 잠근 Attempt 금액과 비교한다. 다르면 아무것도 확정하지 않고 UNKNOWN을 유지하며 `last_outcome = AMOUNT_MISMATCH`로 기록한다. 같은 requestId에 다른 금액이면 Mock이 409를 주는데, extTxId만 믿으면 결제사에만 있는 다른 금액의 거래를 이 결제로 기록할 수 있기 때문이다. WARN은 다른 값에서 이 값으로 바뀔 때마다 한 번 남기고(정책 B), 금액과 extTxId는 로그에 넣지 않는다. 작업 생애 최초 1회만 남기려면 영속 필드가 필요해 택하지 않았다.
 - **조회 사유 코드**: 조회 응답 검증은 승인 응답과 같은 엄격 규칙이며 사유 코드는 Task 4 표를 따른다. 조회에서는 `Unknown`이 아니라 `Failed(<사유>)`이고 미확정 유지다. 조회 전용으로 amount 관련 `INVALID_AMOUNT`, `INVALID_FIELD_TYPE`, NOT_FOUND 계열에 근거 필드가 있을 때 `CONFLICTING_RESULT_FIELDS`가 있다.

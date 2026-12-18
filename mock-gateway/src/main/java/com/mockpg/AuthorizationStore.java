@@ -60,6 +60,7 @@ public class AuthorizationStore {
     private final StoreHooks hooks;
     private final String providerId;
     private final Duration window;
+    // 호출 카운터는 메모리에만 있어 재시작하면 초기화된다(approvedCount는 DB에서 읽는다)
     private final AtomicLong authorizeCalls = new AtomicLong();
     private final AtomicLong inquireCalls = new AtomicLong();
 

@@ -10,6 +10,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.GatewayResult;
+import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.payment.application.PaymentService;
@@ -22,15 +23,14 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import com.paymentlab.gateway.port.InquiryRequest;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -509,9 +509,10 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         verify(gateway, times(3)).inquire(any());
         verify(applier, times(3)).approve(any(), any(), any(), any(), any());
         assertThat(countOccurrences(output.getAll(), "장기 미확정")).isEqualTo(1);
-        // Hibernate가 남기는 제약 위반 로그는 앱 통제 밖이므로, 알림 줄만 검사한다
         String alertLine = output.getAll().lines().filter(l -> l.contains("장기 미확정")).findFirst().orElseThrow();
-        assertThat(alertLine).contains("lastOutcome=NONE").doesNotContain(approved.extTxId());
+        assertThat(alertLine).contains("lastOutcome=NONE");
+        // Hibernate 제약 위반 로그를 포함한 전체 출력에 외부 거래 ID가 남지 않아야 한다
+        assertThat(output.getAll()).doesNotContain(approved.extTxId());
         assertThat(taskRow(s.attemptId()).get("alerted_at")).isEqualTo(firstAlertedAt);
         assertThat(taskRow(s.attemptId()).get("retry_count")).isEqualTo(0);
         assertThat(paymentStatus(s.paymentId())).isEqualTo("PROCESSING");
@@ -536,7 +537,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         authorizeAtGateway(first);
         authorizeAtGateway(second);
         testTime.advance(Duration.ofSeconds(10));
-        org.mockito.Mockito.doThrow(new IllegalStateException("boom-sentinel")).doCallRealMethod()
+        doThrow(new IllegalStateException("boom-sentinel")).doCallRealMethod()
                 .when(gateway).inquire(any());
 
         int processed = worker.runOnce(OWNER);

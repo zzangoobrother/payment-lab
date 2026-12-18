@@ -35,6 +35,12 @@ payment:
     task-lease: 30s
     alert-after: 30m
 
+logging:
+  level:
+    # Hibernate 7은 SQL 예외를 이 카테고리로 남기며 "Duplicate entry '<값>'" 형태로 외부 거래 ID·멱등 키를 그대로 찍는다.
+    # 진단 정보(제약 이름, SQLState, 오류 코드)는 SqlFailureSummary가 값 없이 대신 남긴다
+    org.hibernate.orm.jdbc.error: "OFF"
+
 management:
   endpoints:
     web:

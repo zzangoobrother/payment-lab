@@ -19,6 +19,7 @@ public class AdminController {
 
     @GetMapping("/stats")
     public Stats stats() {
+        // authorize/inquire 호출 수는 메모리 카운터라 재시작하면 0부터 다시 세고, approvedCount는 DB에서 읽는다
         return new Stats(store.authorizeCalls(), store.approvedCount(), store.inquireCalls());
     }
 }

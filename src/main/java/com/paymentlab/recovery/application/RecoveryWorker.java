@@ -2,6 +2,7 @@ package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.shared.logging.SqlFailureSummary;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,8 +68,8 @@ public class RecoveryWorker {
             applier.apply(claimed, result);
         } catch (RuntimeException e) {
             // 실패한 작업은 선점된 채 남고 lease가 만료되면 다시 처리된다. 다음 작업으로 넘어간다
-            log.error("복구 작업 처리 실패: taskId={}, attemptId={}, exception={}",
-                    claimed.taskId(), claimed.attemptId(), e.getClass().getSimpleName());
+            log.error("복구 작업 처리 실패: taskId={}, attemptId={}, exception={}{}",
+                    claimed.taskId(), claimed.attemptId(), e.getClass().getSimpleName(), SqlFailureSummary.of(e));
         }
     }
 

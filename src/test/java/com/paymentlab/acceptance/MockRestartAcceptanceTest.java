@@ -8,13 +8,11 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
-import java.time.temporal.ChronoUnit;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.ArrayList;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -85,8 +83,10 @@ class MockRestartAcceptanceTest {
         }
     }
 
-    // IntegrationTest의 정적 접근자를 건드리면 공유 MySQL·Mock 컨테이너도 함께 시작된다(의도한 재사용)
-    /** IntegrationTest의 공유 Mock과 같은 이미지·설정이되 전용 DB를 쓰고 관리용 API는 켜지 않는다. */
+    /**
+     * IntegrationTest의 공유 Mock과 같은 이미지·설정이되 전용 DB를 쓰고 관리용 API는 켜지 않는다.
+     * IntegrationTest의 정적 접근자를 건드리면 공유 MySQL·Mock 컨테이너도 함께 시작된다(의도한 재사용).
+     */
     private GenericContainer<?> newMock() {
         Path mockDir = Path.of(System.getProperty("mockpg.dir"));
         return new GenericContainer<>(new ImageFromDockerfile()
@@ -117,16 +117,7 @@ class MockRestartAcceptanceTest {
         try (var connection = IntegrationTest.mockDbConnection(DATABASE);
                 var statement = connection.createStatement();
                 var rs = statement.executeQuery("SELECT * FROM mock_authorization")) {
-            List<Map<String, Object>> rows = new ArrayList<>();
-            int columns = rs.getMetaData().getColumnCount();
-            while (rs.next()) {
-                Map<String, Object> row = new LinkedHashMap<>();
-                for (int c = 1; c <= columns; c++) {
-                    row.put(rs.getMetaData().getColumnLabel(c), rs.getObject(c));
-                }
-                rows.add(row);
-            }
-            return rows;
+            return IntegrationTest.readRows(rs);
         }
     }
 

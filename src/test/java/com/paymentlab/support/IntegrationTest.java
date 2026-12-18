@@ -1,7 +1,14 @@
 package com.paymentlab.support;
 
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -77,9 +84,23 @@ public abstract class IntegrationTest {
      * 공유 MySQL의 다른 데이터베이스(예: Mock의 mockpg)에 root로 직접 연결한다. 호출자가 닫는다.
      * root 비밀번호가 {@code MYSQL.getPassword()}와 같다는 컨테이너 설정에 기대고 있다.
      */
-    public static java.sql.Connection mockDbConnection(String database) throws java.sql.SQLException {
+    public static Connection mockDbConnection(String database) throws SQLException {
         String url = MYSQL.getJdbcUrl().replaceFirst("/[^/?]+(\\?|$)", "/" + database + "$1");
-        return java.sql.DriverManager.getConnection(url, "root", MYSQL.getPassword());
+        return DriverManager.getConnection(url, "root", MYSQL.getPassword());
+    }
+
+    /** 결과 집합을 컬럼 라벨 순서를 유지하는 행 목록으로 읽는다(Mock DB 검증용). */
+    public static List<Map<String, Object>> readRows(ResultSet rs) throws SQLException {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        int columns = rs.getMetaData().getColumnCount();
+        while (rs.next()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            for (int c = 1; c <= columns; c++) {
+                row.put(rs.getMetaData().getColumnLabel(c), rs.getObject(c));
+            }
+            rows.add(row);
+        }
+        return rows;
     }
 
     @DynamicPropertySource

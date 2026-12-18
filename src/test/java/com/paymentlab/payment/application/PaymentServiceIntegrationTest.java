@@ -3,10 +3,10 @@ package com.paymentlab.payment.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -34,14 +34,14 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.IllegalTransactionStateException;
@@ -245,13 +245,13 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     }
 
     @Test
-    void failedEntryInsertRollsBackCompletion() {
+    void failedEntryInsertRollsBackCompletion(CapturedOutput output) {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
         testOrders.create("O-1002", Channel.ONLINE, 80_000);
-        doReturn(new GatewayResult.Approved("A-fixed")).when(gateway).authorize(any());
+        doReturn(new GatewayResult.Approved("EXT-DUP-SENTINEL-1")).when(gateway).authorize(any());
         paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
 
-        // 같은 외부 거래 ID로 두 번째 승인이 오면 source_ref(A:A-fixed) 유일 제약에 걸려 TX2가 롤백된다.
+        // 같은 외부 거래 ID로 두 번째 승인이 오면 source_ref(A:EXT-DUP-SENTINEL-1) 유일 제약에 걸려 TX2가 롤백된다.
         // 계약: 예외를 전파하지 않고 비최종 상태(PROCESSING)를 돌려준다(API는 202)
         PayOutcome outcome = paymentService.pay(command("K-2", "O-1002", 80_000, "token"));
         assertThat(outcome.created()).isTrue();
@@ -266,6 +266,8 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
                 secondPaymentId)).isEqualTo(1);
         // 원장 저장에서 실패해 작업 완료 처리 전에 롤백되므로 작업은 그대로다(작업 변경 롤백은 아래 별도 테스트가 고정)
         assertThat(taskStateOf(secondPaymentId)).isEqualTo("PENDING");
+        // 외부 거래 ID는 Hibernate 로그에도 남지 않아야 하고, 진단용 제약 이름은 남아야 한다
+        assertThat(output.getAll()).doesNotContain("EXT-DUP-SENTINEL-1").contains("uk_payment_entry_source_ref");
     }
 
     private static final String TASK_SNAPSHOT_SQL = """

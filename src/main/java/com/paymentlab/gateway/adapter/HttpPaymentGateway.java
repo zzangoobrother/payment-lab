@@ -138,7 +138,11 @@ public class HttpPaymentGateway implements PaymentGateway {
         boolean tooLarge = bytes.length > MAX_RESPONSE_BYTES;
         if (tooLarge) {
             // 콜백이 끝나면 응답 close()가 남은 본문을 drain하므로, 여기서 먼저 닫아 계속 오는 본문이나 정지한 서버를 기다리지 않게 한다
-            body.close();
+            try {
+                body.close();
+            } catch (IOException ignored) {
+                // 이미 크기 초과로 판정했으므로 정리 단계 오류로 사유를 바꾸지 않는다
+            }
         }
         return new RawResponse(res.getStatusCode().value(), res.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
                 tooLarge ? null : bytes, tooLarge);

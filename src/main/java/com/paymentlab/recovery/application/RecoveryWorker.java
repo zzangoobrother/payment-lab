@@ -1,0 +1,72 @@
+package com.paymentlab.recovery.application;
+
+import com.paymentlab.gateway.port.InquiryResult;
+import com.paymentlab.gateway.port.PaymentGateway;
+import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+/**
+ * 복구 작업자. 작업을 한 건씩 선점 -> 조회(트랜잭션 밖) -> 반영 순서로 처리한다.
+ * 여러 건을 한꺼번에 선점하면 앞 작업을 처리하는 동안 뒤 작업의 lease가 만료돼 중복 조회가 생긴다.
+ * 이 클래스에는 트랜잭션이 없다. 로그에는 ID·예외 클래스명만 남기고 메시지·금액·외부 값은 남기지 않는다.
+ */
+@Component
+public class RecoveryWorker {
+
+    private static final Logger log = LoggerFactory.getLogger(RecoveryWorker.class);
+
+    private final RecoveryClaimer claimer;
+    private final RecoveryApplier applier;
+    private final PaymentGateway gateway;
+    private final RecoveryProperties properties;
+
+    public RecoveryWorker(RecoveryClaimer claimer, RecoveryApplier applier, PaymentGateway gateway,
+            RecoveryProperties properties) {
+        this.claimer = claimer;
+        this.applier = applier;
+        this.gateway = gateway;
+        this.properties = properties;
+    }
+
+    /** @return 이번 실행에서 선점한 작업 수(처리에 실패한 작업 포함) */
+    public int runOnce(String owner) {
+        int claimedCount = 0;
+        while (claimedCount < properties.maxTasksPerRun()) {
+            Optional<ClaimedTask> next;
+            try {
+                next = claimer.claimNext(owner);
+            } catch (RuntimeException e) {
+                log.error("복구 작업 선점 실패, 이번 실행을 마칩니다: exception={}", e.getClass().getSimpleName());
+                return claimedCount;
+            }
+            if (next.isEmpty()) {
+                break;
+            }
+            ClaimedTask claimed = next.get();
+            claimedCount++;
+            // 선점 트랜잭션이 커밋된 뒤(프록시가 반환한 뒤)에 남긴다
+            claimed.alert().ifPresent(RecoveryWorker::logAlert);
+            process(claimed);
+        }
+        return claimedCount;
+    }
+
+    private void process(ClaimedTask claimed) {
+        try {
+            InquiryResult result = gateway.inquire(claimed.request());
+            applier.apply(claimed, result);
+        } catch (RuntimeException e) {
+            // 실패한 작업은 선점된 채 남고 lease가 만료되면 다시 처리된다. 다음 작업으로 넘어간다
+            log.error("복구 작업 처리 실패: taskId={}, attemptId={}, exception={}",
+                    claimed.taskId(), claimed.attemptId(), e.getClass().getSimpleName());
+        }
+    }
+
+    private static void logAlert(RecoveryAlert alert) {
+        log.warn("승인 결과가 장기 미확정입니다: paymentId={}, attemptId={}, retryCount={}, elapsed={}, lastOutcome={}",
+                alert.paymentId(), alert.attemptId(), alert.retryCount(), alert.elapsed(),
+                alert.lastOutcome() == null ? "NONE" : alert.lastOutcome().name());
+    }
+}

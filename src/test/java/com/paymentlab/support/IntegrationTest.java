@@ -10,6 +10,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.TestPropertySource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -21,7 +22,9 @@ import org.testcontainers.mysql.MySQLContainer;
  * MySQL과 Mock Gateway 컨테이너는 JVM당 한 번만 띄워 공유하고, 테스트마다 데이터를 비운다.
  */
 @SpringBootTest
-@Import({TestOrders.class, TestClockConfig.class})
+@Import({TestOrders.class, TestClockConfig.class, TestRecoveryConfig.class})
+// 통합 테스트에서는 스케줄러가 DB를 폴링하지 않도록 끄고, 필요한 테스트가 runOnce를 직접 부른다
+@TestPropertySource(properties = "payment.recovery.enabled=false")
 public abstract class IntegrationTest {
 
     private static final int MOCK_GATEWAY_PORT = 8090;

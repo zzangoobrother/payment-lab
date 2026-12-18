@@ -15,12 +15,23 @@
 - 코드 주석·문서·커밋 메시지는 한국어, 식별자는 영어. 모든 커밋 메시지 마지막 줄: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
 - Spring Boot 4.x·Jackson 3(`tools.jackson.*`)·Testcontainers 2.x API를 쓴다. 이름이 3.x 예제와 다르면 Context7이나 jar 메타데이터로 확인한다. Lombok 금지.
 - 결제사 호출(승인·조회)은 DB 트랜잭션 밖에서 한다. 호출 중 DB 락을 들고 있지 않는다.
-- 락 순서: Payment → Leg → Attempt → recovery_task. TX2와 작업자 반영이 같은 순서를 쓴다.
+- 락 순서: Payment → Leg → Attempt → recovery_task. TX2와 작업자 반영이 같은 순서를 쓴다. **작업자 선점 트랜잭션은 recovery_task만 잠근다.** 조회 요청과 알림에 필요한 Attempt·Leg·Payment는 잠금 없는 일반 SELECT로 읽는다(기존 `findForUpdateById` 재사용 금지). 선점자가 작업 행을 쥔 채 Attempt 잠금을 기다리면, Attempt를 잠그고 작업 행을 기다리는 TX2와 순환 대기가 생기기 때문이다.
 - 확정 근거는 검증을 통과한 APPROVED/DECLINED(금액 일치)와 `WINDOWED` 시도의 `NOT_FOUND_FINAL`뿐이다. 나머지(NOT_FOUND, PENDING, 조회 실패, 금액 불일치, `LEGACY`의 NOT_FOUND_FINAL)는 미확정이다. 복구 중 새 승인을 보내지 않는다.
 - 금액은 `Money`만. 시각은 주입된 `Clock`에서 트랜잭션마다 한 번 읽는다. Attempt `created_at`과 `requestedAt`은 마이크로초로 절삭한다.
 - authToken, 예외 메시지, 요청 본문, 결제사 응답 값(extTxId, declineCode, 금액)은 로그와 오류 응답에 남기지 않는다. 로그에는 ID, 상태, 사유 코드, 횟수, 경과 시간만 넣는다.
 - 스키마는 Flyway로만 바꾼다. 앱은 `V3`부터, V1·V2는 수정하지 않는다. Mock DB는 Mock 자체 Flyway로 관리한다.
 - 수치(설계 §5): 유효 기한 기본 5분, 만료 조건 `now - requestedAt > window`, SENDING lease 10초(기존), 조회 간격 5초 → 15초 → 1분 → 5분(상한), jitter ±20%, 장기 미확정 알림 30분.
+- 다음 조회 시각 (jitter는 **조회 후 재예약에만** 적용한다. 최초 예약 두 가지는 정확한 값이다):
+
+  | 기준 시점 | 다음 조회까지 |
+  |---|---|
+  | TX2 Unknown (`retry_count` 0 유지) | 5초 |
+  | TX2 미실행 (TX1이 만든 최초 예약) | SENDING lease 만료 = 생성 후 10초 |
+  | 조회 미확정 1회째 (증가 후 `retry_count` 1) | 15초 × jitter |
+  | 2회째 (`retry_count` 2) | 60초 × jitter |
+  | 3회째 이후 (`retry_count` ≥ 3) | 300초 × jitter (상한) |
+
+  결정적 테스트는 jitter 계수를 1.0으로 고정한다.
 - 빌드 명령은 프로젝트 루트(`/Users/choeseongang/IdeaProjects/payment-lab`)에서 `./gradlew`. 앱 집중 테스트는 `./gradlew :test --tests '...'`, Mock 테스트는 `./gradlew :mock-gateway:test --tests '...'`. Docker가 실행 중이어야 한다.
 
 ## Review Focus
@@ -29,7 +40,9 @@
 2. **조회 결과의 금액이 Attempt와 다를 때** → 원장도 FAILED도 만들지 않고 `AMOUNT_MISMATCH`로 남긴다. Task 7 `amountMismatchStaysUnknown`.
 3. **lease가 만료돼 다른 작업자가 확정한 뒤 이전 작업자의 결과가 도착할 때** → 상태·재예약 값·원장이 바뀌지 않는다. Task 7 `staleWorkerResultIsDiscarded`.
 4. **조회 응답이 깨졌거나(형식·타입·필드 충돌·잘못된 UTF-8) 너무 크거나 본문이 멈출 때** → 조회 실패로 미확정을 유지한다. Task 6.
-5. **기한 경계에서 같은 requestId로 승인과 조회가 동시에 올 때** → "조회는 NOT_FOUND_FINAL인데 승인은 APPROVED" 조합이 나오지 않는다. Task 2 `windowBoundaryRaceIsConsistent`.
+5. **기한 경계에서 같은 requestId로 승인과 조회가 동시에 올 때** → "조회는 NOT_FOUND_FINAL인데 승인은 APPROVED" 조합이 나오지 않는다. Task 2 `approvalRowWinsRace`, `notProcessedRowWinsRace`.
+
+계획 리뷰(`docs/superpowers/reviews/2026-12-18-phase2a-recovery-plan-review.md`)에서 추가로 고정한 실패 모드: 선점 버전이 커밋 버전과 어긋나 정상 반영이 거부됨(Task 7 H-1), 선점과 TX2의 교착(Task 7 H-2), LEGACY의 NOT_SENT 직접 전이(Task 4 M-2), 스케줄러가 실제로 돌지 않음(Task 7 M-4).
 
 ---
 
@@ -71,8 +84,8 @@ src/test/java/com/paymentlab/
 
 **Files:**
 - Modify: `mock-gateway/build.gradle.kts`, `mock-gateway/src/main/resources/application.yml`, `mock-gateway/src/main/java/com/mockpg/{AuthorizationStore,AuthorizationController,AdminController}.java`, `docker-compose.yml`
-- Modify (앱 최소 연결 — 커밋마다 전체 빌드가 통과하도록): `src/main/java/com/paymentlab/gateway/port/AuthorizationRequest.java`(requestedAt), `src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java`(`GatewayRequest`에 requestedAt), `src/main/java/com/paymentlab/payment/application/PaymentPreparation.java`(`requestedAt = attempt.createdAt()`), `src/test/java/com/paymentlab/support/{IntegrationTest,MockGatewayClient}.java`(공유 `Network`, Mock DB 환경 변수, `Stats.inquireCalls`)
-- Create: `mock-gateway/src/main/resources/db/migration/V1__mock_authorization.sql`, `mock-gateway/src/main/java/com/mockpg/MockClock.java`
+- Modify (앱 최소 연결 — 커밋마다 전체 빌드가 통과하도록): `src/main/java/com/paymentlab/gateway/port/AuthorizationRequest.java`(requestedAt), `src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java`(`GatewayRequest`에 requestedAt), `src/main/java/com/paymentlab/payment/domain/PaymentAttempt.java`(`createdAt()` 접근자 추가 — 현재 없음), `src/main/java/com/paymentlab/payment/application/PaymentPreparation.java:94`(`requestedAt = attempt.createdAt()`), `src/test/java/com/paymentlab/gateway/port/AuthorizationRequestTest.java:12`(생성자, 마스킹 검증에 requestedAt 포함), `src/test/java/com/paymentlab/gateway/adapter/HttpPaymentGatewayTest.java:36,241`(생성자 두 곳, 요청 본문에 requestedAt ISO-8601 단언), `src/test/java/com/paymentlab/support/{IntegrationTest,MockGatewayClient}.java`(공유 `Network`, Mock DB 환경 변수, `Stats.inquireCalls`). 구현 전 `grep -rn 'new AuthorizationRequest(' src`로 호출부를 다시 확인한다
+- Create: `mock-gateway/src/main/resources/db/migration/V1__mock_authorization.sql`, `mock-gateway/src/main/java/com/mockpg/MockClock.java`, `mock-gateway/src/main/java/com/mockpg/StoreHooks.java`(테스트 동기화 지점, 운영에서는 아무것도 하지 않는 기본 구현)
 - Test: `mock-gateway/src/test/java/com/mockpg/AuthorizationControllerTest.java`(기존 수정), `mock-gateway/src/test/java/com/mockpg/MockDatabaseTest.java`(Testcontainers MySQL 공용 기반)
 
 **Interfaces:**
@@ -103,7 +116,10 @@ src/test/java/com/paymentlab/
 
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew :mock-gateway:test` → 컴파일 실패 또는 위 테스트 실패
 
-- [ ] **Step 3: 구현** — `AuthorizationStore`는 JdbcTemplate으로 `INSERT`를 시도하고, 기본키 중복이면 기존 행을 다시 읽어 그 행으로 응답한다(설계 §5.1 "판정은 requestId 행 하나로"). 기한 밖이면 `NOT_PROCESSED` 행을 같은 방식으로 넣는다. 시각은 `MockClock`(기본 시스템 UTC, admin으로 고정 가능)에서 읽는다. `docker-compose.yml`의 `mock-gateway-a`에 compose MySQL `mockpg` 데이터베이스 연결(`jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true`, root 계정)과 `depends_on: mysql`을 넣는다.
+- [ ] **Step 3: 구현** — `AuthorizationStore`는 JdbcTemplate으로 `INSERT`를 시도하고, 기본키 중복이면 기존 행을 다시 읽어 그 행으로 응답한다(설계 §5.1 "판정은 requestId 행 하나로"). 기한 밖이면 `NOT_PROCESSED` 행을 같은 방식으로 넣는다. 시각은 `MockClock`(기본 시스템 UTC, admin으로 고정 가능)에서 읽는다.
+  - **트랜잭션 경계**: INSERT와 재조회는 각각 별도 문장으로, Spring 트랜잭션 없이 autocommit으로 실행한다. 먼저 들어간 INSERT가 커밋되기 전에 두 번째 INSERT가 오면 InnoDB는 두 번째를 기다리게 했다가 첫 번째 커밋 뒤 중복 키 오류를 낸다. 그 뒤의 재조회는 새 문장이므로 커밋된 행을 읽는다.
+  - **테스트 동기화 지점**: `StoreHooks`에 `beforeInsert(String requestId, String status)`를 두고 `AuthorizationStore`가 판정을 마친 뒤 INSERT 직전에 호출한다. 기본 빈은 아무것도 하지 않는다. Mock 테스트는 이 빈을 바꿔 끼워 요청을 멈추고 재개한다(Task 2).
+  - **compose**: `mysql`에 healthcheck(`mysqladmin ping -h localhost -uroot -proot`, interval 5s, retries 20)를 넣는다. `mock-gateway-a`에 `mockpg` 연결(`jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true`, root 계정)과 `depends_on: mysql: condition: service_healthy`를 넣는다. 단순 `depends_on`은 MySQL이 접속을 받을 준비가 됐는지까지 보장하지 않는다.
 
 - [ ] **Step 4: 통과 확인** — Run: `./gradlew :mock-gateway:test` → 전부 PASS. 이어서 `./gradlew test` → 앱 Phase 1 테스트 전체 PASS(앱 동작은 승인 요청에 requestedAt을 싣는 것만 바뀐다)
 
@@ -134,16 +150,23 @@ src/test/java/com/paymentlab/
 @Test void missingWithinWindowIsNotFoundAndWritesNothing()      // 행 수 0 유지
 @Test void missingAfterWindowIsNotFoundFinalAndBlocksAuthorize() // 이후 같은 requestId 승인 → 410
 @Test void windowBoundaryIsInclusive()                          // 서로 다른 requestId: 정확히 기한 → NOT_FOUND, +1μs → NOT_FOUND_FINAL
-@Test void windowBoundaryRaceIsConsistent()
-    // 같은 requestId로 승인과 조회를 CountDownLatch로 동시에 100회 반복(매회 새 requestId, 시계 = 기한 경계)
-    // 각 회차에서 (조회 NOT_FOUND_FINAL && 승인 200 APPROVED) 조합이 0회
+// 경합 테스트: StoreHooks로 두 요청을 INSERT 직전에 멈추고 재개 순서를 정해 먼저 커밋하는 쪽을 고정한다.
+//   1) 시계 = 기한 시각. 승인 요청이 기한 안 판정을 마치고 beforeInsert(APPROVED)에서 멈춘다
+//   2) 시계 = 기한 + 1μs. 같은 requestId·requestedAt 조회가 행 없음·기한 밖 판정 후 beforeInsert(NOT_PROCESSED)에서 멈춘다
+//   3) 아래 순서로 재개한다. 매 경우 새 requestId, 모든 대기는 5초 제한
+@Test void approvalRowWinsRace()
+    // 승인 먼저 재개·커밋 → 조회 재개(중복 키 → 재조회)
+    // 승인 200 APPROVED, 조회 APPROVED(같은 extTxId·금액), mock_authorization 행 1건 status=APPROVED
+@Test void notProcessedRowWinsRace()
+    // 조회 먼저 재개·커밋 → 승인 재개(중복 키 → 재조회)
+    // 승인 410, 조회 NOT_FOUND_FINAL, 행 1건 status=NOT_PROCESSED
 @Test void inquireCallsAreCounted()
 @Test void missingRequestedAtIs400()
 ```
 
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew :mock-gateway:test --tests '*InquiryControllerTest'` → 실패
 
-- [ ] **Step 3: 구현** — Task 1의 "INSERT 시도 → 중복이면 재조회" 경로를 그대로 쓴다. 조회와 승인이 같은 행을 두고 경합하면 먼저 들어간 행이 둘의 답이 된다.
+- [ ] **Step 3: 구현** — Task 1의 "INSERT 시도 → 중복이면 재조회" 경로와 `StoreHooks.beforeInsert`를 그대로 쓴다. 조회와 승인이 같은 행을 두고 경합하면 먼저 커밋된 행이 둘의 답이 된다.
 
 - [ ] **Step 4: 통과 확인** — 같은 명령 PASS, 이어서 `./gradlew :mock-gateway:test` 전체 PASS
 
@@ -203,7 +226,7 @@ src/test/java/com/paymentlab/
   - `enum AttemptStatus { SENDING, UNKNOWN, SUCCEEDED, REJECTED, NOT_SENT }`
   - `enum GatewayContract { LEGACY, WINDOWED }`, `enum FailureEvidence { GATEWAY_DECLINED, CONFIRMED_NOT_PROCESSED }`
   - `PaymentAttempt.authorizeSending(...)`는 `gatewayContract = WINDOWED`, `createdAt = now.truncatedTo(MICROS)`로 만든다. `gatewayContract() : GatewayContract`
-  - `PaymentAttempt.markNotSent(Instant now)` — SENDING/UNKNOWN에서만, 일정 비움
+  - `PaymentAttempt.markNotSent(Instant now)` — `gatewayContract == WINDOWED`이고 SENDING/UNKNOWN일 때만. LEGACY면 상태와 일정을 바꾸기 전에 `IllegalStateException`(작업자는 LEGACY의 NOT_FOUND_FINAL을 이 메서드로 보내지 않고 UNKNOWN 재예약으로 처리한다. 도메인은 이중 방어다)
   - `PaymentAttempt.rescheduleCheck(Instant now, Instant nextCheckAt)` — UNKNOWN에서만
   - `Payment.markFailed(FailureEvidence evidence, Instant now)`, `PaymentLeg.fail(FailureEvidence evidence)` — 근거 null이면 `IllegalArgumentException`. 근거 없는 기존 시그니처는 제거
   - `Payment.markUnknown(Instant now)`, `PaymentLeg.markUnknown()` — UNKNOWN에서 호출하면 상태 유지(멱등)
@@ -217,6 +240,7 @@ src/test/java/com/paymentlab/
 // PaymentAttemptTest
 @Test void newAttemptIsWindowedAndMicrosTruncated()   // now에 나노초 123456789 → createdAt 나노초 123456000
 @Test void notSentOnlyFromSendingOrUnknown()
+@Test void legacyAttemptCannotBeMarkedNotSent()       // LEGACY SENDING·UNKNOWN 각각 직접 호출 → 예외, 상태·leaseUntil·nextCheckAt 불변
 @Test void rescheduleOnlyFromUnknown()
 // PaymentTest / PaymentLegTest
 @Test void markFailedRequiresEvidence()              // null → IllegalArgumentException
@@ -256,7 +280,7 @@ src/test/java/com/paymentlab/
     - `notSent(Payment, PaymentLeg, PaymentAttempt, Instant now)` — markNotSent, fail(CONFIRMED_NOT_PROCESSED), markFailed(CONFIRMED_NOT_PROCESSED)
     - `unresolved(Payment, PaymentLeg, PaymentAttempt, Instant nextCheckAt, Instant now)` — SENDING이면 markUnknown, UNKNOWN이면 rescheduleCheck; Leg·Payment markUnknown
   - TX1: Attempt 저장 직후 `scheduleAuthorizationInquiry(attemptId, attempt.leaseUntil(), now)`. `requestedAt = attempt.createdAt()`은 Task 1에서 이미 연결됐고, Task 4의 마이크로초 절삭으로 DB 값과 같아진다(아래 `requestedAtEqualsStoredCreatedAt`이 고정)
-  - TX2: Approved/Declined → applier 후 `completeAuthorizationInquiry`; Unknown → `unresolved(..., now + 5s)` 후 `pullAuthorizationInquiryForward(attemptId, now + 5s, now)`
+  - TX2: Approved/Declined → applier 후 `completeAuthorizationInquiry`; Unknown → `unresolved(..., now + 5s)` 후 `pullAuthorizationInquiryForward(attemptId, now + 5s, now)`. 5s와 TX1의 10s(lease 만료)는 jitter 없는 정확한 값이다(Global Constraints 표)
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 
@@ -323,16 +347,22 @@ src/test/java/com/paymentlab/
 ### Task 7: 복구 작업자
 
 **Files:**
-- Create: `src/main/java/com/paymentlab/recovery/application/{RecoveryClaimer,ClaimedTask,RecoveryApplier,RecoveryBackoff,RecoveryJitter,RecoveryProperties,RecoveryWorker}.java`, `src/main/java/com/paymentlab/recovery/worker/RecoveryScheduler.java`
-- Modify: `src/main/resources/application.yml`(recovery 설정), `src/test/resources`(테스트에서 스케줄 끄기)
-- Test: `src/test/java/com/paymentlab/recovery/application/{RecoveryBackoffTest,RecoveryWorkerTest}.java`
+- Create: `src/main/java/com/paymentlab/recovery/application/{RecoveryClaimer,ClaimedTask,RecoveryAlert,RecoveryApplier,RecoveryBackoff,RecoveryJitter,RecoveryProperties,RecoveryWorker}.java`, `src/main/java/com/paymentlab/recovery/worker/{RecoveryScheduler,RecoverySchedulingConfig}.java`
+- Modify: `src/main/resources/application.yml`(`payment.recovery.*`), `src/test/java/com/paymentlab/support/IntegrationTest.java`(`payment.recovery.enabled=false`를 테스트 속성으로)
+- Test: `src/test/java/com/paymentlab/recovery/application/{RecoveryBackoffTest,RecoveryWorkerTest,RecoveryLockingTest}.java`, `src/test/java/com/paymentlab/recovery/worker/RecoverySchedulerTest.java`
 
 **Interfaces:**
 - Consumes: Task 4 `RecoveryTask`·`RecoveryTaskRepository.claimNextDue`, Task 5 `AttemptResultApplier`, Task 6 `PaymentGateway.inquire`
 - Produces:
-  - `RecoveryProperties`(`payment.recovery.*`): `enabled`(기본 true, 테스트 false), `poll-interval`(기본 1s), `max-tasks-per-run`(기본 10), `task-lease`(기본 30s), `alert-after`(30m)
-  - `RecoveryBackoff.nextDelay(int retryCountAfterIncrement) : Duration` — 기준 `[5s, 15s, 1m, 5m]`에서 `min(retryCount, 3)` 위치, `RecoveryJitter.factor()`(기본 0.8~1.2 균등, 테스트 빈은 1.0)를 곱한다
-  - `RecoveryClaimer.claimNext(String owner) : Optional<ClaimedTask>` — `@Transactional(READ_COMMITTED)`: `claimNextDue(now)`, `claim(owner, now + task-lease, now)`, 그리고 Attempt `created_at + alert-after <= now`이고 `alerted_at`이 비어 있으면 `markAlerted(now)`. 반환 `record ClaimedTask(long taskId, long attemptId, long version, String owner, boolean alertNow, InquiryRequest request)`. `alertNow`면 호출자가 **커밋 뒤** WARN을 남긴다(paymentId, attemptId, retryCount, 경과 분, lastOutcome)
+  - `RecoveryProperties`(`payment.recovery.*`, `@ConfigurationProperties` record, `RecoverySchedulingConfig`의 `@EnableConfigurationProperties`로 등록): `enabled`(기본 true, 통합 테스트 false), `poll-interval`(기본 1s), `max-tasks-per-run`(기본 10), `task-lease`(기본 30s), `alert-after`(30m)
+  - `RecoverySchedulingConfig` — `@EnableScheduling`을 여기에만 둔다(현재 앱에 없음). `@ConditionalOnProperty(name = "payment.recovery.enabled", havingValue = "true", matchIfMissing = true)`로 `RecoveryScheduler` 빈과 스케줄링을 함께 켠다. `RecoveryWorker`와 `RecoveryProperties`는 enabled와 무관하게 등록된다(테스트가 `runOnce`를 직접 부른다)
+  - `RecoveryBackoff.nextDelay(int retryCountAfterIncrement) : Duration` — `retryCount`가 1이면 15s, 2면 60s, 3 이상이면 300s에 `RecoveryJitter.factor()`(기본 0.8~1.2 균등, 테스트 빈은 1.0)를 곱한다. 최초 예약 5s·10s는 이 메서드를 쓰지 않는다(Global Constraints 표)
+  - `RecoveryClaimer.claimNext(String owner) : Optional<ClaimedTask>` — `@Transactional(READ_COMMITTED)`:
+    1. `claimNextDue(now)`로 작업 행만 잠근다
+    2. Attempt·Leg·Payment는 **잠금 없는** 조회로 읽는다(조회 요청 구성과 알림 판단용)
+    3. `claim(owner, now + task-lease, now)`. Attempt `created_at + alert-after <= now`이고 `alerted_at`이 비어 있으면 `markAlerted(now)`
+    4. 모든 변경 뒤 `entityManager.flush()`를 호출하고, **그 다음에** 엔티티의 `version()`을 읽어 반환 객체를 만든다. JPA `@Version`은 flush 때 증가하므로 flush 전에 읽으면 커밋된 행보다 1 작은 값이 담겨 자기 반영까지 거부된다. 버전을 수동으로 올리지 않는다
+  - 반환 `record ClaimedTask(long taskId, long attemptId, long version, String owner, InquiryRequest request, Optional<RecoveryAlert> alert)`, `record RecoveryAlert(long paymentId, long attemptId, int retryCount, Duration elapsed, RecoveryOutcome lastOutcome /* null 가능: 첫 조회 전 */)`. `alert`가 있으면 `RecoveryWorker`가 **선점 커밋 뒤** 별도 재조회 없이 WARN을 남긴다
   - `RecoveryApplier.apply(ClaimedTask claimed, InquiryResult result) : void` — `@Transactional(READ_COMMITTED)`: Payment → Leg → Attempt → task 잠금. task가 PENDING이고 `version == claimed.version()`이며 `leaseOwner == claimed.owner()`, Attempt가 SENDING/UNKNOWN, 소속·활성 시도 검사 통과일 때만 설계 §5.4 결과 표대로 반영한다. 아니면 아무것도 쓰지 않고 반환한다. `AMOUNT_MISMATCH`로 처음 바뀔 때 커밋 후 WARN(paymentId, attemptId만)
   - `RecoveryWorker.runOnce(String owner) : int` — 처리 건수 반환. 한 건씩 claim → `gateway.inquire`(TX 밖) → apply를 `max-tasks-per-run`까지 반복
   - `RecoveryScheduler` — `@Scheduled(fixedDelayString = "${payment.recovery.poll-interval}")`, `enabled=false`면 빈 등록 안 함. owner = `hostname:pid:UUID`
@@ -350,17 +380,39 @@ src/test/java/com/paymentlab/
 @Test void windowedNotFoundFinalBecomesNotSentAndFailed() // 같은 주문 새 결제 → 201
 @Test void notFoundWithinWindowStaysUnknown()           // retry 1, next_run_at = now + 15s, last_outcome NOT_FOUND
 @Test void inquiryFailureStaysUnknown()                 // 조회 Failed → INQUIRY_FAILED, 백오프
+@Test void claimedVersionMatchesCommittedDatabaseVersion()
+    // claimNext 반환 후 별도 트랜잭션에서 recovery_task.version 조회 == claimed.version()
+    // 알림이 함께 기록되는 경우(30분 경과 작업)도 같은 단언
+@Test void firstClaimCanApplyResultWithoutReclaim()     // 최초 선점 한 번으로 apply(Approved) → DONE, entry 1 (재선점 없이)
 @Test void legacyNotFoundFinalStaysUnknown()            // gateway_contract=LEGACY 행 → UNKNOWN, LEGACY_NOT_FOUND_FINAL, 원장 0, 같은 주문 새 결제 409
-@Test void amountMismatchStaysUnknown()                 // 조회 Approved(다른 금액) → UNKNOWN, AMOUNT_MISMATCH, 원장 0, 409 유지, WARN 1회(금액·extTxId 미포함), 두 번째 실행 WARN 추가 없음
+@Test void amountMismatchStaysUnknown()                 // @ParameterizedTest: 조회 Approved(다른 금액)와 Declined(다른 금액) 각각
+    // → UNKNOWN, AMOUNT_MISMATCH, 원장 0, FAILED 아님, 같은 주문 409, WARN 1회(금액·extTxId·declineCode 미포함), 두 번째 실행 WARN 추가 없음
 @Test void staleWorkerResultIsDiscarded()               // A claim → lease 만료로 시계 이동 → B claim·확정 → A apply(NotFound): DONE 유지, entry 1, retry·next_run_at 불변
 @Test void completionBeforeWorkerApplyWins()            // claim 후 TX2가 승인 확정 → 작업자 apply 무시, entry 1, DONE
 @Test void lateCompletionAfterWorkerUnknownIsIgnored()  // 작업자가 UNKNOWN으로 바꾼 뒤 TX2 Approved → 무시, 다음 runOnce로 PAID
 @Test void concurrentWorkersResolveEachTaskOnce()       // 작업 10개, runOnce 2개 동시 → inquireCalls 10, entry 10, 모두 DONE
-@Test void alertIsLoggedOnceEvenWhenApplyKeepsRollingBack() // 반영이 매번 실패(원장 source_ref 선점), 30분 경과 후 runOnce 3회 → WARN 1회, alerted_at 유지
+@Test void alertIsLoggedOnceEvenWhenApplyKeepsRollingBack()
+    // 반영이 매번 실패(원장 source_ref 선점), 30분 경과 후 runOnce 3회.
+    // 매 회 사이 시계를 task-lease(30s)보다 길게(31s) 옮겨 실제로 재선점되게 한다.
+    // 선점·반영 시도 3회를 spy 호출 수로 확인 → WARN 1회, alerted_at 첫 값 유지, lastOutcome null인 첫 알림도 로그 형식 정상
 @Test void claimSkipsTasksNotDueOrLeased()
+
+// RecoveryLockingTest extends IntegrationTest — 실제 MySQL 잠금 순서 검증, 모든 대기 10초 제한
+@Test void claimDoesNotDeadlockWithCompletionHoldingAttempt()
+    // TX2(applyResult)를 Attempt 잠금 직후 래치로 멈춤(작업 행은 아직 잠그지 않은 상태)
+    // 그동안 claimNext 실행 → 작업 행 선점과 조회 정보 읽기가 제한 시간 안에 커밋된다(Attempt 잠금을 기다리지 않음)
+    // TX2 재개 → 작업 행 대기 없이 완료(선점 커밋 후) → 승인 확정, 작업 DONE
+    // 이어서 선점자의 apply(NotFound) → 무시(version 불일치), entry 1, DONE 유지
+
+// RecoverySchedulerTest — 별도 컨텍스트
+@Test void schedulerBeanIsAbsentWhenDisabled()          // IntegrationTest 기본 컨텍스트: RecoveryScheduler 빈 없음
+@Test void schedulerAutomaticallyRecoversDueTask()
+    // @SpringBootTest(properties = {"payment.recovery.enabled=true", "payment.recovery.poll-interval=200ms"})
+    // + @DirtiesContext(AFTER_CLASS)로 종료 시 컨텍스트를 닫아 공유 DB를 계속 폴링하지 않게 한다
+    // 기한이 된 SENDING 작업 준비(Mock에 승인 존재), runOnce 직접 호출 없이 10초 안에 PAID, DONE, entry 1
 ```
 
-- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests 'com.paymentlab.recovery.application.*'` → 컴파일 실패
+- [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests 'com.paymentlab.recovery.*'` → 컴파일 실패
 
 - [ ] **Step 3: 구현** — 위 Interfaces 대로. 반영 검사 실패나 예외는 운영 로그에 ID와 사유만 남기고 다음 작업으로 넘어간다(한 작업의 실패가 실행 전체를 멈추지 않는다).
 
@@ -373,9 +425,9 @@ src/test/java/com/paymentlab/
 ### Task 8: 인수 테스트 T03·T04·확정 미처리, Mock 재시작, 문서
 
 **Files:**
-- Create: `src/test/java/com/paymentlab/acceptance/RecoveryAcceptanceTest.java`
-- Modify: `docs/spec/decisions.md`("Phase 2a" 절), `README.md`(로컬 실행: Mock DB, 시계 조정은 운영 프로필에서 꺼짐, 복구 설정)
-- Test: 위 파일
+- Create: `src/test/java/com/paymentlab/acceptance/RecoveryAcceptanceTest.java`, `src/test/java/com/paymentlab/acceptance/MockRestartAcceptanceTest.java`
+- Modify: `docs/spec/decisions.md`("Phase 2a" 절), `README.md`(로컬 실행: Mock DB, MySQL healthcheck, 시계 조정은 운영 프로필에서 꺼짐, 복구 설정)
+- Test: 위 두 파일
 
 **Interfaces:**
 - Consumes: Phase 1 결제 API(`POST`·`GET /v1/payments`), Task 7 `RecoveryWorker.runOnce`, Task 3 `TestTime`·`MockGatewayClient`
@@ -393,14 +445,21 @@ src/test/java/com/paymentlab/
     // gateway.authorize가 첫 호출에 예외(전송 전 중단) → 202 PROCESSING, Mock 행 없음
     // advance(10s) → runOnce → UNKNOWN(NOT_FOUND); advance(5m) → runOnce → GET FAILED
     // 같은 주문 다른 키 POST → 201 PAID; Mock에 원 requestId로 직접 승인 → 410
-@Test void mockRestartKeepsApprovalForInquiry()
-    // 승인 PAID 후 Mock 컨테이너 재시작(같은 DB) → 원 requestId 조회 = 같은 extTxId·금액, authorizeCalls 증가 없음
 ```
 
-- [ ] **Step 2: 실행** — Run: `./gradlew :test --tests '*RecoveryAcceptanceTest'` → 4 PASS. 5회 연속 확인: `for i in 1 2 3 4 5; do ./gradlew :test --tests '*RecoveryAcceptanceTest' --tests '*PaymentConcurrencyAcceptanceTest' --rerun-tasks -q || break; done`. 실패하면 테스트를 고치기 전에 앱 동작(락 순서, version 검사, 시계 동기화)을 먼저 조사한다
+`MockRestartAcceptanceTest`는 `IntegrationTest`의 공유 Mock을 건드리지 않는다. 공유 Mock을 재시작하면 매핑 포트가 바뀌어 기존 Spring 컨텍스트가 옛 주소를 쓰고, 메모리 통계와 Mock 시계도 초기화되기 때문이다. Spring 컨텍스트 없이 Testcontainers만 쓴다.
+
+```java
+@Test void mockRestartKeepsApprovalForInquiry()
+    // 공유 MySQL에 전용 데이터베이스 mockpg_restart를 쓰는 전용 Mock 컨테이너 A 시작 → 승인 1건(requestedAt = 현재)
+    // A 종료 → 같은 DB로 전용 Mock 컨테이너 B 시작 → B의 새 주소로 원 requestId 조회
+    // = APPROVED, 같은 extTxId와 금액; mockpg_restart.mock_authorization 행 1건; B의 authorizeCalls 0
+```
+
+- [ ] **Step 2: 실행** — Run: `./gradlew :test --tests '*RecoveryAcceptanceTest' --tests '*MockRestartAcceptanceTest'` → 4 PASS(RecoveryAcceptanceTest 3, MockRestartAcceptanceTest 1). 5회 연속 확인: `for i in 1 2 3 4 5; do ./gradlew :test --tests '*RecoveryAcceptanceTest' --tests '*MockRestartAcceptanceTest' --tests '*PaymentConcurrencyAcceptanceTest' --tests '*RecoveryLockingTest' --rerun-tasks -q || break; done`. 실패하면 테스트를 고치기 전에 앱 동작(락 순서, version 검사, 시계 동기화)을 먼저 조사한다
 
 - [ ] **Step 3: 문서** — `decisions.md`에 "Phase 2a" 절: 계약 버전(LEGACY/WINDOWED), 유효 기한과 만료 경계, Mock 판정 원자성, 금액 대조, 작업 lease와 중복 조회 범위, 알림 한계, FK(M-6) 2b 이월 사유. README에 Mock DB와 로컬 실행 순서 변경 반영
 
-- [ ] **Step 4: 전체 빌드** — Run: `./gradlew clean build` → BUILD SUCCESSFUL. 로컬 확인: `docker compose up -d --build` → `bootRun`(local) → 주문 삽입 → `curl` 결제 201 PAID → 정리(`docker compose down`, 볼륨 유지)
+- [ ] **Step 4: 전체 빌드** — Run: `./gradlew clean build` → BUILD SUCCESSFUL. 로컬 확인: 기존 볼륨은 보존하고, **빈 볼륨으로 최초 기동**을 따로 확인한다(`docker compose -p payment-lab-fresh up -d --build`처럼 다른 프로젝트 이름을 써서 새 볼륨으로 띄운다). MySQL healthcheck 통과 후 Mock이 Flyway로 `mockpg`를 만들고 승인 요청에 응답하는지 확인한다. 이어서 `bootRun`(local) → 주문 삽입 → `curl` 결제 201 PAID → 정리(`docker compose -p payment-lab-fresh down -v`로 확인용 볼륨만 지운다. 기본 프로젝트 볼륨은 유지)
 
 - [ ] **Step 5: 커밋** — `git commit -m "T03·T04·확정 미처리 인수 테스트와 Phase 2a 결정 기록"`

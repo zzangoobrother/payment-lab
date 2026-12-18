@@ -1,6 +1,5 @@
 package com.mockpg;
 
-import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -38,6 +37,13 @@ public class AuthorizationStore {
 
     public record Expired() implements Decision {
     }
+
+    /** 조회 결과. status는 APPROVED / DECLINED / NOT_FOUND / NOT_FOUND_FINAL 중 하나다. */
+    public record InquiryView(String requestId, String status, String extTxId, String declineCode, Long amount) {
+    }
+
+    static final String NOT_FOUND = "NOT_FOUND";
+    static final String NOT_FOUND_FINAL = "NOT_FOUND_FINAL";
 
     /** 같은 requestId에 다른 금액이 들어왔을 때 던진다. */
     public static class RequestIdConflictException extends RuntimeException {
@@ -87,6 +93,41 @@ public class AuthorizationStore {
         return new Recorded(new Result(row.requestId(), row.status(), row.extTxId(), row.declineCode()));
     }
 
+    /**
+     * requestId 행 하나로 조회 결과를 판정한다. 행이 없고 기한이 지났으면 NOT_PROCESSED 행을 넣어 확정하며,
+     * 승인과 경합해 중복 키가 나면 먼저 커밋된 행으로 답한다. 기한 안에 행이 없으면 아무것도 쓰지 않는다.
+     */
+    public InquiryView inquire(String requestId, Instant requestedAt) {
+        inquireCalls.incrementAndGet();
+        // 시각은 한 번만 읽어 만료 판정과 created_at에 같은 값을 쓴다
+        Instant now = clock.now();
+        Row row = findRow(requestId);
+        if (row == null) {
+            if (!isExpired(requestedAt, now)) {
+                return new InquiryView(requestId, NOT_FOUND, null, null, null);
+            }
+            hooks.beforeInsert(requestId, NOT_PROCESSED);
+            row = insertOrLoad(new Row(requestId, NOT_PROCESSED, null, null, null), requestedAt, now);
+        }
+        // 확정 미처리 응답에는 행에 금액이 있어도 싣지 않는다
+        if (NOT_PROCESSED.equals(row.status())) {
+            return new InquiryView(requestId, NOT_FOUND_FINAL, null, null, null);
+        }
+        return new InquiryView(requestId, row.status(), row.extTxId(), row.declineCode(), row.amount());
+    }
+
+    private Row findRow(String requestId) {
+        return jdbc.query("""
+                SELECT request_id, status, amount, ext_tx_id, decline_code
+                FROM mock_authorization WHERE request_id = ?
+                """, AuthorizationStore::mapRow, requestId).stream().findFirst().orElse(null);
+    }
+
+    private static Row mapRow(java.sql.ResultSet rs, int i) throws java.sql.SQLException {
+        return new Row(rs.getString("request_id"), rs.getString("status"),
+                rs.getObject("amount", Long.class), rs.getString("ext_tx_id"), rs.getString("decline_code"));
+    }
+
     /** 요청 시각으로부터 경과한 시간이 window를 넘으면 만료다(정확히 window면 유효). */
     boolean isExpired(Instant requestedAt, Instant now) {
         return Duration.between(requestedAt, now).compareTo(window) > 0;
@@ -115,16 +156,13 @@ public class AuthorizationStore {
             return jdbc.queryForObject("""
                     SELECT request_id, status, amount, ext_tx_id, decline_code
                     FROM mock_authorization WHERE request_id = ?
-                    """,
-                    (rs, i) -> new Row(rs.getString("request_id"), rs.getString("status"),
-                            rs.getObject("amount", Long.class), rs.getString("ext_tx_id"),
-                            rs.getString("decline_code")),
-                    candidate.requestId());
+                    """, AuthorizationStore::mapRow, candidate.requestId());
         }
     }
 
-    private static Timestamp utc(Instant instant) {
-        return Timestamp.valueOf(LocalDateTime.ofInstant(instant, ZoneOffset.UTC));
+    // JVM 기본 시간대를 거치지 않도록 UTC LocalDateTime을 그대로 바인딩한다
+    private static LocalDateTime utc(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneOffset.UTC);
     }
 
     public long authorizeCalls() {

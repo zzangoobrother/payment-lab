@@ -23,14 +23,21 @@ import com.paymentlab.gateway.port.InquiryResult.NotFoundFinal;
 import com.paymentlab.gateway.port.InquiryResult.Pending;
 import com.paymentlab.shared.money.Money;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -405,52 +412,132 @@ class HttpPaymentGatewayTest {
         assertThat(inquireJson(exact)).isEqualTo(new InquiryResult.Approved("A-1", Money.won(1)));
     }
 
-    /** 헤더만 보내고 본문을 멈추는 서버로 호출하고, 제한 시간 안에 반환되는지 확인한다. */
-    private <T> T callAgainstStalledBody(java.util.function.Function<HttpPaymentGateway, T> call) throws Exception {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            AtomicBoolean stop = new AtomicBoolean();
-            Thread serverThread = new Thread(() -> {
-                try (Socket client = socket.accept()) {
-                    // 요청 헤더 끝까지 읽은 뒤 응답 헤더와 본문 일부만 보내고 멈춘다(연결은 닫지 않는다)
-                    java.io.InputStream in = client.getInputStream();
-                    int matched = 0;
-                    while (matched < 4) {
-                        int b = in.read();
-                        if (b < 0) {
-                            return;
-                        }
-                        matched = (b == (matched % 2 == 0 ? '\r' : '\n')) ? matched + 1 : (b == '\r' ? 1 : 0);
+    /** 실제 소켓 서버 호출 결과. 서버가 응답 바이트를 flush한 뒤 호출이 끝났는지와 경과 시간을 함께 담는다. */
+    private record RawServerCall<T>(T result, long elapsedMillis, boolean flushedBeforeReturn) {}
+
+    /**
+     * 요청 헤더를 읽은 뒤 prefix를 그대로 보내고 flush한 다음, 호출이 반환될 때까지(최대 10초) 아무것도 보내지 않고
+     * 연결을 유지하는 서버로 운영용 RestClient를 호출한다. 서버 스레드의 예기치 않은 예외는 테스트 스레드로 전달한다.
+     */
+    private <T> RawServerCall<T> callAgainstRawServer(byte[] responseBytes, Duration readTimeout,
+            Function<HttpPaymentGateway, T> call) throws Exception {
+        AtomicReference<Throwable> serverError = new AtomicReference<>();
+        CountDownLatch flushed = new CountDownLatch(1);
+        CountDownLatch callReturned = new CountDownLatch(1);
+        AtomicBoolean stopping = new AtomicBoolean();
+        ServerSocket socket = new ServerSocket(0);
+        Thread serverThread = new Thread(() -> {
+            try (Socket client = socket.accept()) {
+                InputStream in = client.getInputStream();
+                int matched = 0;
+                while (matched < 4) {
+                    int b = in.read();
+                    if (b < 0) {
+                        return;
                     }
-                    java.io.OutputStream out = client.getOutputStream();
-                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n"
-                            + "{\"requestId\":\"r-1\"").getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                    while (!stop.get()) {
-                        Thread.sleep(50);
-                    }
-                } catch (IOException | InterruptedException ignored) {
-                    // 테스트 종료 시 소켓이 닫히며 끝난다
+                    matched = b == (matched % 2 == 0 ? '\r' : '\n') ? matched + 1 : (b == '\r' ? 1 : 0);
                 }
-            });
-            serverThread.setDaemon(true);
-            serverThread.start();
-            try {
-                RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
-                        URI.create("http://localhost:" + socket.getLocalPort()),
-                        Duration.ofMillis(300), Duration.ofMillis(300)));
-                HttpPaymentGateway stalled = new HttpPaymentGateway(Map.of("A", client));
-                return assertTimeoutPreemptively(Duration.ofSeconds(5), () -> call.apply(stalled));
-            } finally {
-                stop.set(true);
+                OutputStream out = client.getOutputStream();
+                out.write(responseBytes);
+                out.flush();
+                flushed.countDown();
+                callReturned.await(10, TimeUnit.SECONDS);
+            } catch (IOException | InterruptedException e) {
+                // 클라이언트가 먼저 연결을 끊거나 종료 중 소켓이 닫힌 경우만 의도된 종료다
+                if (!stopping.get() && !(e instanceof SocketException)) {
+                    serverError.set(e);
+                }
+            } catch (RuntimeException | Error e) {
+                serverError.set(e);
             }
+        });
+        serverThread.setDaemon(true);
+        serverThread.start();
+        try {
+            RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
+                    URI.create("http://localhost:" + socket.getLocalPort()), Duration.ofMillis(300), readTimeout));
+            HttpPaymentGateway gateway = new HttpPaymentGateway(Map.of("A", client));
+            long start = System.nanoTime();
+            T result = assertTimeoutPreemptively(Duration.ofSeconds(15), () -> call.apply(gateway));
+            long elapsed = (System.nanoTime() - start) / 1_000_000;
+            boolean flushedBefore = flushed.getCount() == 0;
+            return new RawServerCall<>(result, elapsed, flushedBefore);
+        } finally {
+            stopping.set(true);
+            callReturned.countDown();
+            socket.close();
+            serverThread.join(5_000);
+            assertThat(serverThread.isAlive()).as("서버 스레드 종료").isFalse();
+            assertThat(serverError.get()).as("서버 스레드 예외").isNull();
         }
+    }
+
+    private static byte[] httpResponse(int contentLength, byte[] bodyPrefix) {
+        byte[] head = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + contentLength
+                + "\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] all = new byte[head.length + bodyPrefix.length];
+        System.arraycopy(head, 0, all, 0, head.length);
+        System.arraycopy(bodyPrefix, 0, all, head.length, bodyPrefix.length);
+        return all;
     }
 
     @Test
     void bodyStallAfterHeadersIsTimedOut() throws Exception {
-        GatewayResult authorization = callAgainstStalledBody(g -> g.authorize(REQUEST));
-        assertUnknown(authorization, "COMMUNICATION_ERROR");
-        InquiryResult inquiry = callAgainstStalledBody(g -> g.inquire(INQUIRY));
-        assertThat(inquiry).isEqualTo(new Failed("COMMUNICATION_ERROR"));
+        byte[] response = httpResponse(1000, "{\"requestId\":".getBytes(StandardCharsets.UTF_8));
+        Duration readTimeout = Duration.ofMillis(500);
+
+        RawServerCall<GatewayResult> authorization =
+                callAgainstRawServer(response, readTimeout, g -> g.authorize(REQUEST));
+        assertThat(authorization.flushedBeforeReturn()).isTrue();
+        assertUnknown(authorization.result(), "COMMUNICATION_ERROR");
+        // 연결 단계 실패가 아니라 본문 읽기에서 timeout까지 기다렸음을 경과 시간으로 확인한다
+        assertThat(authorization.elapsedMillis()).isBetween(400L, 3000L);
+
+        RawServerCall<InquiryResult> inquiry = callAgainstRawServer(response, readTimeout, g -> g.inquire(INQUIRY));
+        assertThat(inquiry.flushedBeforeReturn()).isTrue();
+        assertThat(inquiry.result()).isEqualTo(new Failed("COMMUNICATION_ERROR"));
+        assertThat(inquiry.elapsedMillis()).isBetween(400L, 3000L);
+    }
+
+    @Test
+    void oversizedBodyWithStalledRemainderReturnsPromptly() throws Exception {
+        // 선언 길이는 매우 크고 실제로는 상한+1바이트만 보낸 뒤 멈춘다. 남은 본문을 drain하며 기다리면 안 된다
+        byte[] response = httpResponse(10_000_000, " ".repeat(HttpPaymentGateway.MAX_RESPONSE_BYTES + 1)
+                .getBytes(StandardCharsets.UTF_8));
+        Duration readTimeout = Duration.ofSeconds(5);
+
+        RawServerCall<GatewayResult> authorization =
+                callAgainstRawServer(response, readTimeout, g -> g.authorize(REQUEST));
+        assertThat(authorization.flushedBeforeReturn()).isTrue();
+        assertUnknown(authorization.result(), "RESPONSE_TOO_LARGE");
+        assertThat(authorization.elapsedMillis()).as("승인 경과(ms)").isLessThan(2000L);
+
+        RawServerCall<InquiryResult> inquiry = callAgainstRawServer(response, readTimeout, g -> g.inquire(INQUIRY));
+        assertThat(inquiry.flushedBeforeReturn()).isTrue();
+        assertThat(inquiry.result()).isEqualTo(new Failed("RESPONSE_TOO_LARGE"));
+        assertThat(inquiry.elapsedMillis()).as("조회 경과(ms)").isLessThan(2000L);
+    }
+
+    @Test
+    void oversizedBodyTakesPriorityOverStatusAndContentType() {
+        String big = " ".repeat(20 * 1024);
+        assertUnknown(call(json(HttpStatus.INTERNAL_SERVER_ERROR, big)), "RESPONSE_TOO_LARGE");
+        assertUnknown(call(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(big)), "RESPONSE_TOO_LARGE");
+        assertThat(inquire(json(HttpStatus.INTERNAL_SERVER_ERROR, big))).isEqualTo(new Failed("RESPONSE_TOO_LARGE"));
+        assertThat(inquire(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(big)))
+                .isEqualTo(new Failed("RESPONSE_TOO_LARGE"));
+    }
+
+    @Test
+    void unexpectedRuntimeExceptionPropagatesFromAuthorizeAndInquire() {
+        RestClient broken = RestClient.builder().baseUrl(BASE_URL)
+                .requestInterceptor((req, body, execution) -> {
+                    throw new IllegalStateException("버그");
+                })
+                .build();
+        HttpPaymentGateway buggy = new HttpPaymentGateway(Map.of("A", broken));
+
+        assertThatThrownBy(() -> buggy.authorize(REQUEST)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> buggy.inquire(INQUIRY)).isInstanceOf(IllegalStateException.class);
     }
 }

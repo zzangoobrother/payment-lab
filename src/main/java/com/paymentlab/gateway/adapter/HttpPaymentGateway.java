@@ -14,6 +14,7 @@ import com.paymentlab.gateway.port.InquiryResult.Pending;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.shared.money.Money;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -132,8 +133,13 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     private static RawResponse readRaw(RestClient.RequestHeadersSpec.ConvertibleClientHttpResponse res)
             throws IOException {
-        byte[] bytes = res.getBody().readNBytes(MAX_RESPONSE_BYTES + 1);
+        InputStream body = res.getBody();
+        byte[] bytes = body.readNBytes(MAX_RESPONSE_BYTES + 1);
         boolean tooLarge = bytes.length > MAX_RESPONSE_BYTES;
+        if (tooLarge) {
+            // 콜백이 끝나면 응답 close()가 남은 본문을 drain하므로, 여기서 먼저 닫아 계속 오는 본문이나 정지한 서버를 기다리지 않게 한다
+            body.close();
+        }
         return new RawResponse(res.getStatusCode().value(), res.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
                 tooLarge ? null : bytes, tooLarge);
     }
@@ -164,15 +170,16 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     /** 전송·인코딩·JSON 구조·문자열 필드 타입·requestId 일치까지 검증한다(status 해석은 호출자 몫). */
     private static Envelope parseEnvelope(String expectedRequestId, RawResponse raw) {
+        // 상한 초과가 최우선이다(이미 읽은 본문 크기로 판단하며 파싱하지 않는다)
+        if (raw.tooLarge()) {
+            return Envelope.failure(REASON_TOO_LARGE);
+        }
         // 200이 아닌 응답(3xx·4xx·5xx 포함)은 본문이 그럴듯해도 판정하지 않는다
         if (raw.statusCode() != 200) {
             return Envelope.failure(REASON_HTTP_STATUS);
         }
         if (!isJson(raw.contentType())) {
             return Envelope.failure(REASON_CONTENT_TYPE);
-        }
-        if (raw.tooLarge()) {
-            return Envelope.failure(REASON_TOO_LARGE);
         }
         String body = decodeUtf8(raw.bodyBytes());
         if (body == null) {
@@ -202,7 +209,7 @@ public class HttpPaymentGateway implements PaymentGateway {
         return new Envelope(null, root, text(root, "status"), text(root, "extTxId"), text(root, "declineCode"));
     }
 
-    /** APPROVED면 extTxId 검증 사유를, 아니면 null을 반환한다. 반대 필드(declineCode) 충돌은 호출 전에 확인한다. */
+    /** APPROVED 응답을 검증한다. declineCode 충돌과 extTxId 유효성을 직접 확인하며, 위반이 없으면 null을 반환한다. */
     private static String approvedViolation(Envelope e) {
         if (e.declineCode() != null) {
             return REASON_CONFLICT;

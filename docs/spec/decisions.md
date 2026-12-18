@@ -105,6 +105,7 @@
 | `INVALID_AMOUNT` | (조회 응답) APPROVED·DECLINED인데 amount가 없거나 null이거나, 정수가 아닌 JSON 숫자(80000.5·80000.0)·0 이하·long 범위 밖 |
 | `RESPONSE_TOO_LARGE` | 응답 본문이 16KiB(`MAX_RESPONSE_BYTES`)를 초과함. 상한+1바이트까지만 읽고 파싱하지 않는다(정확히 16KiB는 허용) |
 
+- 사유 우선순위(승인·조회 공통): `RESPONSE_TOO_LARGE` → `UNEXPECTED_HTTP_STATUS` → `INVALID_CONTENT_TYPE` → `INVALID_ENCODING` → `EMPTY_BODY` → `MALFORMED_BODY` → 필드 타입·requestId·status별 검증. 본문이 상한을 넘으면 HTTP 상태나 Content-Type과 무관하게 `RESPONSE_TOO_LARGE`다. 초과를 확인하면 응답 본문 스트림을 즉시 닫아, 남은 본문을 읽어 비우느라 서버가 보내는 만큼(또는 read timeout까지) 기다리지 않는다.
 - 조회 API(`inquire`)도 같은 사유 코드를 쓰되 `Unknown`이 아니라 `Failed(<사유>)`로 반환한다(조회 실패 → 미확정 유지). 조회 전용 규칙: amount가 숫자가 아닌 값(문자열·불리언·객체)이면 `INVALID_FIELD_TYPE`, 숫자지만 양의 정수가 아니면 `INVALID_AMOUNT`다. NOT_FOUND·NOT_FOUND_FINAL·PENDING에 null이 아닌 extTxId·declineCode·amount가 있으면 `CONFLICTING_RESULT_FIELDS`다. 필드가 없는 것과 JSON null은 같게 취급한다.
 
 - 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.

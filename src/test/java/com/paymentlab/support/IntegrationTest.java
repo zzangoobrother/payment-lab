@@ -73,6 +73,15 @@ public abstract class IntegrationTest {
         return NETWORK;
     }
 
+    /**
+     * 공유 MySQL의 다른 데이터베이스(예: Mock의 mockpg)에 root로 직접 연결한다. 호출자가 닫는다.
+     * root 비밀번호가 {@code MYSQL.getPassword()}와 같다는 컨테이너 설정에 기대고 있다.
+     */
+    public static java.sql.Connection mockDbConnection(String database) throws java.sql.SQLException {
+        String url = MYSQL.getJdbcUrl().replaceFirst("/[^/?]+(\\?|$)", "/" + database + "$1");
+        return java.sql.DriverManager.getConnection(url, "root", MYSQL.getPassword());
+    }
+
     @DynamicPropertySource
     static void gatewayProperties(DynamicPropertyRegistry registry) {
         registry.add("payment.gateway.providers.A.base-url", IntegrationTest::mockGatewayBaseUrl);

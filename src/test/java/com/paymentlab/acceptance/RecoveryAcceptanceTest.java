@@ -4,8 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.AuthorizationRequest;
+import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.recovery.application.RecoveryWorker;
@@ -16,7 +19,12 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import org.mockito.ArgumentCaptor;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -38,11 +46,15 @@ class RecoveryAcceptanceTest extends IntegrationTest {
 
     record Reply(int status, JsonNode json) {
         long paymentId() {
-            return json.get("paymentId").longValue();
+            JsonNode node = json.get("paymentId");
+            assertThat(node).as("paymentId 존재 (status=%d, body=%s)", status, json).isNotNull();
+            return node.longValue();
         }
 
         String paymentStatus() {
-            return json.get("status").stringValue();
+            JsonNode node = json.get("status");
+            assertThat(node).as("status 존재 (http=%d, body=%s)", status, json).isNotNull();
+            return node.stringValue();
         }
     }
 
@@ -100,6 +112,45 @@ class RecoveryAcceptanceTest extends IntegrationTest {
                 String.class, paymentId);
     }
 
+    private long attemptId(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ?""", Long.class, paymentId);
+    }
+
+    private long entryCount(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id
+                WHERE l.payment_id = ?""", Long.class, paymentId);
+    }
+
+    /**
+     * 복구로 PAID가 된 최종 상태를 한꺼번에 확인한다. 이어서 예약과 lease가 모두 지날 때까지 시계를 옮겨
+     * 다시 실행해도 아무것도 처리하지 않고 호출 수와 원장이 늘지 않는지 본다.
+     */
+    private void assertRecoveredToPaidAndQuiescent(long paymentId) throws Exception {
+        Reply recovered = get(paymentId);
+        assertThat(recovered.status()).isEqualTo(200);
+        assertThat(recovered.paymentStatus()).isEqualTo("PAID");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_leg WHERE payment_id = ?",
+                String.class, paymentId)).isEqualTo("APPROVED");
+        assertThat(attemptStatus(paymentId)).isEqualTo("SUCCEEDED");
+        assertThat(taskColumn(paymentId, "state")).isEqualTo("DONE");
+        assertThat(taskColumn(paymentId, "lease_owner")).isNull();
+        assertThat(taskColumn(paymentId, "lease_until")).isNull();
+        assertThat(entryCount(paymentId)).isEqualTo(1);
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+        assertThat(mockGateway.stats().inquireCalls()).isEqualTo(1);
+
+        // 작업 lease(기본 30초)보다 더 지난 시각에 다시 실행해도 처리할 작업이 없어야 한다
+        testTime.advance(Duration.ofSeconds(31 + 60));
+        assertThat(worker.runOnce(OWNER)).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+        assertThat(mockGateway.stats().inquireCalls()).isEqualTo(1);
+        assertThat(entryCount(paymentId)).isEqualTo(1);
+        assertThat(count("payment_entry")).isEqualTo(1);
+    }
+
     /** 응답 유실: Mock은 승인했지만 앱의 읽기 제한(기본 2초)보다 응답이 늦어(3초) 앱은 UNKNOWN을 본다. */
     @Test
     void t03_responseLostIsRecoveredToPaid() throws Exception {
@@ -117,12 +168,7 @@ class RecoveryAcceptanceTest extends IntegrationTest {
         testTime.advance(Duration.ofSeconds(5));
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);
 
-        Reply recovered = get(first.paymentId());
-        assertThat(recovered.status()).isEqualTo(200);
-        assertThat(recovered.paymentStatus()).isEqualTo("PAID");
-        assertThat(count("payment_entry")).isEqualTo(1);
-        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
-        assertThat(mockGateway.stats().inquireCalls()).isEqualTo(1);
+        assertRecoveredToPaidAndQuiescent(first.paymentId());
     }
 
     /** 반영 트랜잭션 실패: 승인은 끝났고 TX2만 실패했으므로 재승인 없이 조회만으로 복구한다. */
@@ -138,19 +184,28 @@ class RecoveryAcceptanceTest extends IntegrationTest {
 
         assertThat(first.status()).isEqualTo(202);
         assertThat(first.paymentStatus()).isEqualTo("PROCESSING");
-        assertThat(attemptStatus(first.paymentId())).isEqualTo("SENDING");
-        assertThat(taskColumn(first.paymentId(), "state")).isEqualTo("PENDING");
+        long paymentId = first.paymentId();
+        long attemptId = attemptId(paymentId);
+        assertThat(attemptStatus(paymentId)).isEqualTo("SENDING");
+        assertThat(taskColumn(paymentId, "state")).isEqualTo("PENDING");
         assertThat(count("payment_entry")).isZero();
+
+        // 승인 응답이 TX2(applyResult)까지 전달됐고, 거기서 실패했음을 확인한다(결제사 호출 단계 실패가 아님)
+        ArgumentCaptor<GatewayResult> captor = ArgumentCaptor.forClass(GatewayResult.class);
+        verify(completion, times(1)).applyResult(org.mockito.ArgumentMatchers.eq(attemptId), captor.capture());
+        assertThat(captor.getValue()).isInstanceOf(GatewayResult.Approved.class);
+        String approvedExtTxId = ((GatewayResult.Approved) captor.getValue()).extTxId();
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+        assertThat(mockGateway.stats().approvedCount()).isEqualTo(1);
+        assertThat(mockGateway.stats().inquireCalls()).isZero();
 
         // SENDING 작업의 lease는 생성 시각 + 10초
         testTime.advance(Duration.ofSeconds(10));
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);
 
-        Reply recovered = get(first.paymentId());
-        assertThat(recovered.paymentStatus()).isEqualTo("PAID");
-        assertThat(count("payment_entry")).isEqualTo(1);
-        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
-        assertThat(mockGateway.stats().approvedCount()).isEqualTo(1);
+        assertRecoveredToPaidAndQuiescent(paymentId);
+        assertThat(jdbcTemplate.queryForObject("SELECT ext_tx_id FROM payment_attempt WHERE id = ?",
+                String.class, attemptId)).isEqualTo(approvedExtTxId);
     }
 
     /** 전송 전 중단: 기한 안에서는 NOT_FOUND(UNKNOWN 유지), 기한을 넘기고 나서야 미처리로 확정해 재결제를 허용한다. */
@@ -179,7 +234,7 @@ class RecoveryAcceptanceTest extends IntegrationTest {
         assertThat(attemptStatus(paymentId)).isEqualTo("UNKNOWN");
         assertThat(taskColumn(paymentId, "last_outcome")).isEqualTo("NOT_FOUND");
         assertThat(taskColumn(paymentId, "state")).isEqualTo("PENDING");
-        assertThat(mockRowCount(original.get().merchantRequestId())).isZero();
+        assertThat(mockRows(original.get().merchantRequestId())).isEmpty();
         assertThat(get(paymentId).paymentStatus()).isEqualTo("UNKNOWN");
 
         // 5분을 더 옮기면 경과 5분 10초로 기한을 넘는다(정확히 같은 경계가 아니라 초과)
@@ -193,6 +248,12 @@ class RecoveryAcceptanceTest extends IntegrationTest {
         assertThat(taskColumn(paymentId, "state")).isEqualTo("DONE");
         assertThat(count("payment_entry")).isZero();
 
+        // 재결제와 늦은 승인 요청 전에, 조회가 판정(NOT_PROCESSED)을 Mock DB에 저장했음을 확인하고 행을 보관한다
+        String originalRequestId = original.get().merchantRequestId();
+        List<Map<String, Object>> tombstone = mockRows(originalRequestId);
+        assertThat(tombstone).hasSize(1);
+        assertThat(tombstone.get(0).get("status")).isEqualTo("NOT_PROCESSED");
+
         // 실패가 확정됐으므로 같은 주문을 다른 멱등 키로 다시 결제할 수 있다
         Reply retried = post("notsent-key-2", "O-8003", "mock-approve");
         assertThat(retried.status()).isEqualTo(201);
@@ -204,18 +265,27 @@ class RecoveryAcceptanceTest extends IntegrationTest {
         assertThat(mockGateway.authorizeStatus(request.merchantRequestId(), request.amount().value(),
                 "mock-approve", request.requestedAt())).isEqualTo(410);
         assertThat(count("payment_entry")).isEqualTo(1);
+        // 원 requestId의 판정은 그대로다(새 결제의 행은 request_id가 달라 포함되지 않는다)
+        assertThat(mockRows(originalRequestId)).isEqualTo(tombstone);
     }
 
-    /** Mock DB(mockpg)의 승인 기록 수. 앱 데이터소스와 같은 MySQL의 root로 읽는다. */
-    private long mockRowCount(String requestId) throws Exception {
-        String url = MYSQL.getJdbcUrl().replaceFirst("/[^/?]+(\\?|$)", "/mockpg$1");
-        try (var connection = java.sql.DriverManager.getConnection(url, "root", MYSQL.getPassword());
+    /** Mock DB(mockpg)에서 requestId의 행 전체(created_at 포함)를 읽는다. */
+    private List<Map<String, Object>> mockRows(String requestId) throws Exception {
+        try (var connection = mockDbConnection("mockpg");
                 var statement = connection.prepareStatement(
-                        "SELECT COUNT(*) FROM mock_authorization WHERE request_id = ?")) {
+                        "SELECT * FROM mock_authorization WHERE request_id = ?")) {
             statement.setString(1, requestId);
             try (var rs = statement.executeQuery()) {
-                rs.next();
-                return rs.getLong(1);
+                List<Map<String, Object>> rows = new ArrayList<>();
+                int columns = rs.getMetaData().getColumnCount();
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    for (int c = 1; c <= columns; c++) {
+                        row.put(rs.getMetaData().getColumnLabel(c), rs.getObject(c));
+                    }
+                    rows.add(row);
+                }
+                return rows;
             }
         }
     }

@@ -8,7 +8,11 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
-import java.sql.DriverManager;
+import java.time.temporal.ChronoUnit;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.ArrayList;
 import java.time.Duration;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
@@ -41,7 +45,7 @@ class MockRestartAcceptanceTest {
         GenericContainer<?> mockB = null;
         try {
             mockA.start();
-            Instant requestedAt = Instant.now();
+            Instant requestedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
             JsonNode approved = exchange(mockA, HttpRequest.newBuilder()
                     .uri(uri(mockA, "/v1/authorizations"))
                     .header("Content-Type", "application/json")
@@ -49,11 +53,18 @@ class MockRestartAcceptanceTest {
                             + AMOUNT + ",\"authToken\":\"mock-approve\",\"requestedAt\":\"" + requestedAt + "\"}")));
             assertThat(approved.get("status").stringValue()).isEqualTo("APPROVED");
             String extTxId = approved.get("extTxId").stringValue();
+            List<Map<String, Object>> snapshot = rows();
+            assertThat(snapshot).hasSize(1);
+            assertThat(snapshot.get(0)).containsEntry("request_id", REQUEST_ID)
+                    .containsEntry("status", "APPROVED").containsEntry("ext_tx_id", extTxId)
+                    .containsEntry("amount", AMOUNT);
 
             // A를 완전히 종료한 뒤 같은 DB로 B를 띄운다(포트·메모리 상태는 모두 새로 시작)
             mockA.stop();
+            assertThat(rows()).isEqualTo(snapshot);
             mockB = newMock();
             mockB.start();
+            assertThat(rows()).isEqualTo(snapshot);
 
             JsonNode inquiry = exchange(mockB, HttpRequest.newBuilder()
                     .uri(uri(mockB, "/v1/authorizations/" + REQUEST_ID + "?requestedAt=" + requestedAt)).GET());
@@ -64,7 +75,7 @@ class MockRestartAcceptanceTest {
             JsonNode stats = exchange(mockB, HttpRequest.newBuilder().uri(uri(mockB, "/admin/stats")).GET());
             assertThat(stats.get("authorizeCalls").longValue()).isZero();
             assertThat(stats.get("inquireCalls").longValue()).isEqualTo(1);
-            assertThat(rowCount()).isEqualTo(1);
+            assertThat(rows()).isEqualTo(snapshot);
         } finally {
             mockA.stop();
             if (mockB != null) {
@@ -74,6 +85,7 @@ class MockRestartAcceptanceTest {
         }
     }
 
+    // IntegrationTest의 정적 접근자를 건드리면 공유 MySQL·Mock 컨테이너도 함께 시작된다(의도한 재사용)
     /** IntegrationTest의 공유 Mock과 같은 이미지·설정이되 전용 DB를 쓰고 관리용 API는 켜지 않는다. */
     private GenericContainer<?> newMock() {
         Path mockDir = Path.of(System.getProperty("mockpg.dir"));
@@ -100,23 +112,26 @@ class MockRestartAcceptanceTest {
         return json.readTree(response.body());
     }
 
-    /** 공유 MySQL의 root로 접속한다(데이터베이스 이름은 기본 접속 대상을 바꿔 지정). */
-    private java.sql.Connection connect(String database) throws Exception {
-        String url = IntegrationTest.sharedMysql().getJdbcUrl().replaceFirst("/[^/?]+(\\?|$)", "/" + database + "$1");
-        return DriverManager.getConnection(url, "root", IntegrationTest.sharedMysql().getPassword());
-    }
-
-    private long rowCount() throws Exception {
-        try (var connection = connect(DATABASE);
+    /** 전용 DB의 승인 행 전체(created_at 포함). */
+    private List<Map<String, Object>> rows() throws Exception {
+        try (var connection = IntegrationTest.mockDbConnection(DATABASE);
                 var statement = connection.createStatement();
-                var rs = statement.executeQuery("SELECT COUNT(*) FROM mock_authorization")) {
-            rs.next();
-            return rs.getLong(1);
+                var rs = statement.executeQuery("SELECT * FROM mock_authorization")) {
+            List<Map<String, Object>> rows = new ArrayList<>();
+            int columns = rs.getMetaData().getColumnCount();
+            while (rs.next()) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (int c = 1; c <= columns; c++) {
+                    row.put(rs.getMetaData().getColumnLabel(c), rs.getObject(c));
+                }
+                rows.add(row);
+            }
+            return rows;
         }
     }
 
     private void dropDatabase() throws Exception {
-        try (var connection = connect("mysql"); var statement = connection.createStatement()) {
+        try (var connection = IntegrationTest.mockDbConnection("mysql"); var statement = connection.createStatement()) {
             statement.execute("DROP DATABASE IF EXISTS " + DATABASE);
         }
     }

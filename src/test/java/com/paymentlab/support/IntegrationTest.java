@@ -11,6 +11,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.mysql.MySQLContainer;
@@ -29,8 +30,12 @@ public abstract class IntegrationTest {
     private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
             "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
 
+    private static final Network NETWORK = Network.newNetwork();
+
     @ServiceConnection
-    protected static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7");
+    protected static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7")
+            .withNetwork(NETWORK)
+            .withNetworkAliases("mysql");
 
     static final GenericContainer<?> MOCK_GATEWAY;
 
@@ -42,7 +47,14 @@ public abstract class IntegrationTest {
         MOCK_GATEWAY = new GenericContainer<>(new ImageFromDockerfile()
                 .withFileFromPath("Dockerfile", mockDir.resolve("Dockerfile"))
                 .withFileFromPath("build/libs/mock-gateway.jar", mockDir.resolve("build/libs/mock-gateway.jar")))
+                .withNetwork(NETWORK)
                 .withExposedPorts(MOCK_GATEWAY_PORT)
+                .withEnv("MOCKPG_DB_URL", "jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true")
+                .withEnv("MOCKPG_DB_USERNAME", "root")
+                .withEnv("MOCKPG_DB_PASSWORD", MYSQL.getPassword())
+                .withEnv("MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED", "true")
+                // 임시: Phase 1 테스트가 앱 시계를 과거로 고정하므로 기한을 넉넉히 둔다. 시계 동기화 후 5m으로 바꾼다
+                .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "3650d")
                 .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));
         MOCK_GATEWAY.start();
     }

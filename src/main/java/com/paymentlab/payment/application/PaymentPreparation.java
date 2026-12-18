@@ -91,7 +91,8 @@ public class PaymentPreparation {
         idempotencyRequests.flush();
 
         return new PreparedPayment(payment.id(), true, attempt.id(),
-                new AuthorizationRequest(provider, merchantRequestId, spec.amount(), command.authToken()));
+                new AuthorizationRequest(provider, merchantRequestId, spec.amount(), command.authToken(),
+                        attempt.createdAt()));
     }
 
     /** 멱등 키 충돌로 TX1이 롤백된 뒤, 새 트랜잭션에서 먼저 처리된 결제를 찾는다. 없으면 NoSuchElementException. */

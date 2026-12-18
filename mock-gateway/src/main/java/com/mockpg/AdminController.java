@@ -10,7 +10,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/admin")
 public class AdminController {
 
-    public record Stats(long authorizeCalls, long approvedCount) {
+    public record Stats(long authorizeCalls, long approvedCount, long inquireCalls) {
     }
 
     private final AuthorizationStore store;
@@ -21,7 +21,7 @@ public class AdminController {
 
     @GetMapping("/stats")
     public Stats stats() {
-        return new Stats(store.authorizeCalls(), store.approvedCount());
+        return new Stats(store.authorizeCalls(), store.approvedCount(), store.inquireCalls());
     }
 
     @PostMapping("/reset")

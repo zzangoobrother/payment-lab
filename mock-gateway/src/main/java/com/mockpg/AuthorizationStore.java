@@ -1,19 +1,39 @@
 package com.mockpg;
 
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
-/** 승인 결과와 통계를 메모리에 보관한다. requestId 단위로 멱등하다. */
+/**
+ * 승인 판정을 DB(mock_authorization)에 기록한다. 판정은 requestId 행 하나로 결정되며 requestId 단위로 멱등하다.
+ * INSERT와 중복 키 뒤의 재조회는 트랜잭션 없이 각각 autocommit 문장으로 실행한다.
+ */
 @Component
 public class AuthorizationStore {
+
+    static final String APPROVED = "APPROVED";
+    static final String DECLINED = "DECLINED";
+    static final String NOT_PROCESSED = "NOT_PROCESSED";
 
     public record Result(String requestId, String status, String extTxId, String declineCode) {
     }
 
-    private record Entry(long amount, Result result) {
+    /** 판정 결과. 기한 안이면 Recorded, 기한이 지났거나 NOT_PROCESSED 행이 있으면 Expired다. */
+    public sealed interface Decision permits Recorded, Expired {
+    }
+
+    public record Recorded(Result result) implements Decision {
+    }
+
+    public record Expired() implements Decision {
     }
 
     /** 같은 requestId에 다른 금액이 들어왔을 때 던진다. */
@@ -23,43 +43,101 @@ public class AuthorizationStore {
         }
     }
 
-    private final String providerId;
-    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
-    private final AtomicLong authorizeCalls = new AtomicLong();
-
-    public AuthorizationStore(@Value("${mockpg.provider-id:A}") String providerId) {
-        this.providerId = providerId;
+    private record Row(String requestId, String status, Long amount, String extTxId, String declineCode) {
     }
 
-    /** 이미 처리한 requestId면 저장된 결과를 반환하고, 아니면 새로 판정해 저장한다. */
-    public Result authorize(String requestId, long amount, String authToken) {
+    private final JdbcTemplate jdbc;
+    private final MockClock clock;
+    private final StoreHooks hooks;
+    private final String providerId;
+    private final Duration window;
+    private final AtomicLong authorizeCalls = new AtomicLong();
+    private final AtomicLong inquireCalls = new AtomicLong();
+
+    public AuthorizationStore(JdbcTemplate jdbc, MockClock clock, StoreHooks hooks,
+            @Value("${mockpg.provider-id:A}") String providerId,
+            @Value("${mockpg.authorization-window:5m}") Duration window) {
+        this.jdbc = jdbc;
+        this.clock = clock;
+        this.hooks = hooks;
+        this.providerId = providerId;
+        this.window = window;
+    }
+
+    /** 이미 기록된 requestId면 저장된 행으로 응답하고, 아니면 새로 판정해 기록한다. */
+    public Decision authorize(String requestId, long amount, String authToken, Instant requestedAt) {
         authorizeCalls.incrementAndGet();
-        Entry entry = entries.computeIfAbsent(requestId, id -> new Entry(amount, decide(id, authToken)));
-        if (entry.amount() != amount) {
+        Row candidate = isExpired(requestedAt, clock.now())
+                ? new Row(requestId, NOT_PROCESSED, amount, null, null)
+                : decide(requestId, amount, authToken);
+        hooks.beforeInsert(requestId, candidate.status());
+        Row row = insertOrLoad(candidate, requestedAt);
+        if (row.amount() == null || row.amount() != amount) {
             throw new RequestIdConflictException(requestId);
         }
-        return entry.result();
+        if (NOT_PROCESSED.equals(row.status())) {
+            return new Expired();
+        }
+        return new Recorded(new Result(row.requestId(), row.status(), row.extTxId(), row.declineCode()));
+    }
+
+    /** 요청 시각으로부터 경과한 시간이 window를 넘으면 만료다(정확히 window면 유효). */
+    boolean isExpired(Instant requestedAt, Instant now) {
+        return Duration.between(requestedAt, now).compareTo(window) > 0;
     }
 
     // 재시작 후에도 기존 결제 원장의 외부 거래 ID를 재사용하지 않는다.
-    private Result decide(String requestId, String authToken) {
+    private Row decide(String requestId, long amount, String authToken) {
         if ("mock-decline".equals(authToken)) {
-            return new Result(requestId, "DECLINED", null, "CARD_DECLINED");
+            return new Row(requestId, DECLINED, amount, null, "CARD_DECLINED");
         }
-        String extTxId = providerId + "-" + UUID.randomUUID();
-        return new Result(requestId, "APPROVED", extTxId, null);
+        return new Row(requestId, APPROVED, amount, providerId + "-" + UUID.randomUUID(), null);
+    }
+
+    private Row insertOrLoad(Row candidate, Instant requestedAt) {
+        try {
+            jdbc.update("""
+                    INSERT INTO mock_authorization
+                        (request_id, status, amount, ext_tx_id, decline_code, requested_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    candidate.requestId(), candidate.status(), candidate.amount(), candidate.extTxId(),
+                    candidate.declineCode(), utc(requestedAt), utc(clock.now()));
+            return candidate;
+        } catch (DuplicateKeyException e) {
+            // 먼저 들어간 행이 커밋된 뒤의 새 문장이므로 그 행을 읽는다
+            return jdbc.queryForObject("""
+                    SELECT request_id, status, amount, ext_tx_id, decline_code
+                    FROM mock_authorization WHERE request_id = ?
+                    """,
+                    (rs, i) -> new Row(rs.getString("request_id"), rs.getString("status"),
+                            rs.getObject("amount", Long.class), rs.getString("ext_tx_id"),
+                            rs.getString("decline_code")),
+                    candidate.requestId());
+        }
+    }
+
+    private static Timestamp utc(Instant instant) {
+        return Timestamp.valueOf(LocalDateTime.ofInstant(instant, ZoneOffset.UTC));
     }
 
     public long authorizeCalls() {
         return authorizeCalls.get();
     }
 
+    public long inquireCalls() {
+        return inquireCalls.get();
+    }
+
     public long approvedCount() {
-        return entries.values().stream().filter(e -> "APPROVED".equals(e.result().status())).count();
+        Long count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM mock_authorization WHERE status = ?", Long.class, APPROVED);
+        return count == null ? 0 : count;
     }
 
     public void reset() {
-        entries.clear();
+        jdbc.update("DELETE FROM mock_authorization");
         authorizeCalls.set(0);
+        inquireCalls.set(0);
     }
 }

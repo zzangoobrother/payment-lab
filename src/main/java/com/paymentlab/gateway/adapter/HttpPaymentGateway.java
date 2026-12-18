@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,7 +74,8 @@ public class HttpPaymentGateway implements PaymentGateway {
                     .uri("/v1/authorizations")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(new GatewayRequest(
-                            request.merchantRequestId(), request.amount().value(), request.authToken()))
+                            request.merchantRequestId(), request.amount().value(), request.authToken(),
+                            request.requestedAt()))
                     .exchange((req, res) -> classify(
                             request,
                             res.getStatusCode().value(),
@@ -198,11 +200,11 @@ public class HttpPaymentGateway implements PaymentGateway {
     }
 
     /** HTTP 요청 본문. authToken 원문이 toString으로 새지 않도록 가린다. */
-    record GatewayRequest(String requestId, long amount, String authToken) {
+    record GatewayRequest(String requestId, long amount, String authToken, Instant requestedAt) {
 
         @Override
         public String toString() {
-            return "GatewayRequest[requestId=" + requestId + ", amount=" + amount + ", authToken=****]";
+            return "GatewayRequest[requestId=" + requestId + ", amount=" + amount + ", authToken=****, requestedAt=" + requestedAt + "]";
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.mockpg;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -17,10 +18,11 @@ public class AuthorizationController {
 
     private static final Pattern DELAY_TOKEN = Pattern.compile("mock-delay-(\\d+)");
 
-    public record AuthorizationRequest(String requestId, long amount, String authToken) {
+    public record AuthorizationRequest(String requestId, long amount, String authToken, Instant requestedAt) {
         @Override
         public String toString() {
-            return "AuthorizationRequest[requestId=%s, amount=%d, authToken=****]".formatted(requestId, amount);
+            return "AuthorizationRequest[requestId=%s, amount=%d, authToken=****, requestedAt=%s]"
+                    .formatted(requestId, amount, requestedAt);
         }
     }
 
@@ -31,15 +33,23 @@ public class AuthorizationController {
     }
 
     @PostMapping
-    public ResponseEntity<AuthorizationStore.Result> authorize(@RequestBody AuthorizationRequest request)
+    public ResponseEntity<?> authorize(@RequestBody AuthorizationRequest request)
             throws InterruptedException {
-        if (request.requestId() == null || request.requestId().isBlank() || request.amount() <= 0) {
+        if (request.requestId() == null || request.requestId().isBlank() || request.amount() <= 0
+                || request.requestedAt() == null) {
             return ResponseEntity.badRequest().build();
         }
         // 승인 결과를 먼저 저장한 뒤 지연시켜, 승인 후 응답 유실 상황을 재현한다
-        AuthorizationStore.Result result = store.authorize(request.requestId(), request.amount(), request.authToken());
-        sleepIfDelayToken(request.authToken());
-        return ResponseEntity.ok(result);
+        AuthorizationStore.Decision decision = store.authorize(
+                request.requestId(), request.amount(), request.authToken(), request.requestedAt());
+        return switch (decision) {
+            case AuthorizationStore.Recorded recorded -> {
+                sleepIfDelayToken(request.authToken());
+                yield ResponseEntity.ok(recorded.result());
+            }
+            case AuthorizationStore.Expired expired ->
+                    ResponseEntity.status(HttpStatus.GONE).body(Map.of("code", "AUTHORIZATION_WINDOW_EXPIRED"));
+        };
     }
 
     private void sleepIfDelayToken(String authToken) throws InterruptedException {

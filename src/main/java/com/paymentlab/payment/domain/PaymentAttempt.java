@@ -191,6 +191,10 @@ public class PaymentAttempt {
         return leaseUntil;
     }
 
+    public Instant createdAt() {
+        return createdAt;
+    }
+
     public Instant updatedAt() {
         return updatedAt;
     }

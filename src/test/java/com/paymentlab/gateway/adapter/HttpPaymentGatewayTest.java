@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
@@ -33,7 +34,8 @@ class HttpPaymentGatewayTest {
     private static final String BASE_URL = "http://pg-a.test";
     private static final String URL = BASE_URL + "/v1/authorizations";
     private static final AuthorizationRequest REQUEST =
-            new AuthorizationRequest("A", "r-1", Money.won(1000), "mock-token-1");
+            new AuthorizationRequest("A", "r-1", Money.won(1000), "mock-token-1",
+                    Instant.parse("2026-12-18T00:00:00Z"));
 
     private final RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
     private final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
@@ -229,6 +231,7 @@ class HttpPaymentGatewayTest {
                 .andExpect(jsonPath("$.requestId").value("r-1"))
                 .andExpect(jsonPath("$.amount").value(1000))
                 .andExpect(jsonPath("$.authToken").value("mock-token-1"))
+                .andExpect(jsonPath("$.requestedAt").value("2026-12-18T00:00:00Z"))
                 .andRespond(json(HttpStatus.OK, "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}"));
 
         gateway.authorize(REQUEST);
@@ -238,13 +241,13 @@ class HttpPaymentGatewayTest {
 
     @Test
     void unconfiguredProviderIsConfigurationBug() {
-        AuthorizationRequest other = new AuthorizationRequest("Z", "r-1", Money.won(1000), "t");
+        AuthorizationRequest other = new AuthorizationRequest("Z", "r-1", Money.won(1000), "t", Instant.parse("2026-12-18T00:00:00Z"));
         assertThatThrownBy(() -> gateway.authorize(other)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
     void gatewayRequestToStringMasksAuthToken() {
-        String text = new HttpPaymentGateway.GatewayRequest("r-1", 1000, "mock-token-1").toString();
+        String text = new HttpPaymentGateway.GatewayRequest("r-1", 1000, "mock-token-1", Instant.parse("2026-12-18T00:00:00Z")).toString();
 
         assertThat(text).doesNotContain("mock-token-1").contains("****").contains("r-1").contains("1000");
     }

@@ -1,5 +1,15 @@
 server:
   port: 8090
 
+spring:
+  datasource:
+    url: ${MOCKPG_DB_URL:jdbc:mysql://localhost:3306/mockpg?createDatabaseIfNotExist=true}
+    username: ${MOCKPG_DB_USERNAME:root}
+    password: ${MOCKPG_DB_PASSWORD:root}
+
 mockpg:
   provider-id: ${MOCKPG_PROVIDER_ID:A}
+  # 요청 시각으로부터 이 기간이 지난 승인 요청은 처리하지 않는다
+  authorization-window: 5m
+  admin:
+    clock-control-enabled: false

@@ -14,6 +14,10 @@ services:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_0900_ai_ci
       - --default-time-zone=+00:00
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      interval: 5s
+      retries: 20
     volumes:
       - mysql-data:/var/lib/mysql
 
@@ -24,6 +28,12 @@ services:
       - "8091:8090"
     environment:
       MOCKPG_PROVIDER_ID: A
+      MOCKPG_DB_URL: jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true
+      MOCKPG_DB_USERNAME: root
+      MOCKPG_DB_PASSWORD: root
+    depends_on:
+      mysql:
+        condition: service_healthy
 
 volumes:
   mysql-data:

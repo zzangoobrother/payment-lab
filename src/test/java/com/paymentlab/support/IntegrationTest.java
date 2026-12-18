@@ -28,7 +28,7 @@ public abstract class IntegrationTest {
 
     /** 외래키 의존 순서(자식 먼저)로 비운다. */
     private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
-            "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
+            "recovery_task", "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
 
     private static final Network NETWORK = Network.newNetwork();
 

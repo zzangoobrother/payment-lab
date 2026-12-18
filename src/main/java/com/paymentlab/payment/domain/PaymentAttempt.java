@@ -12,6 +12,7 @@ import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
@@ -64,6 +65,12 @@ public class PaymentAttempt {
     @Column(name = "next_check_at")
     private Instant nextCheckAt;
 
+    /** 컬럼 기본값 LEGACY는 V3 이전 행용이다. 엔티티는 항상 값을 명시해 저장한다. */
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(name = "gateway_contract", nullable = false, length = 16)
+    private GatewayContract gatewayContract;
+
     @Version
     private long version;
 
@@ -86,8 +93,11 @@ public class PaymentAttempt {
         this.status = AttemptStatus.SENDING;
         this.leaseUntil = now.plus(SENDING_LEASE);
         this.nextCheckAt = null;
-        this.createdAt = now;
-        this.updatedAt = now;
+        this.gatewayContract = GatewayContract.WINDOWED;
+        // 요청 시각 정밀도: DB DATETIME(6)과 같은 마이크로초로 맞춘다
+        Instant truncated = now.truncatedTo(ChronoUnit.MICROS);
+        this.createdAt = truncated;
+        this.updatedAt = truncated;
     }
 
     public static PaymentAttempt authorizeSending(long legId, String provider, String merchantRequestId,
@@ -125,6 +135,30 @@ public class PaymentAttempt {
         requireFrom(AttemptStatus.UNKNOWN, AttemptStatus.SENDING);
         this.status = AttemptStatus.UNKNOWN;
         this.leaseUntil = null;
+        this.nextCheckAt = nextCheckAt;
+        this.updatedAt = now;
+    }
+
+    /**
+     * 결제사에서 처리되지 않았음이 확정된 경우. WINDOWED 시도의 SENDING/UNKNOWN에서만 가능하다.
+     * LEGACY는 유효 기한을 보장하지 못하므로 상태·일정을 바꾸기 전에 거부한다.
+     */
+    public void markNotSent(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        if (gatewayContract != GatewayContract.WINDOWED) {
+            throw new IllegalStateException("WINDOWED가 아닌 Attempt는 NOT_SENT로 확정할 수 없습니다: " + gatewayContract);
+        }
+        requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
+        this.status = AttemptStatus.NOT_SENT;
+        this.updatedAt = now;
+        clearSchedule();
+    }
+
+    /** UNKNOWN 상태에서 다음 조회 시각만 다시 잡는다. */
+    public void rescheduleCheck(Instant now, Instant nextCheckAt) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        Objects.requireNonNull(nextCheckAt, "UNKNOWN에는 다음 조회 시각이 필요합니다");
+        requireFrom(AttemptStatus.UNKNOWN, AttemptStatus.UNKNOWN);
         this.nextCheckAt = nextCheckAt;
         this.updatedAt = now;
     }
@@ -189,6 +223,10 @@ public class PaymentAttempt {
 
     public Instant leaseUntil() {
         return leaseUntil;
+    }
+
+    public GatewayContract gatewayContract() {
+        return gatewayContract;
     }
 
     public Instant createdAt() {

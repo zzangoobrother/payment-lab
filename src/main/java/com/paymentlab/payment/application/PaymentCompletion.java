@@ -2,6 +2,7 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.payment.domain.AttemptStatus;
+import com.paymentlab.payment.domain.FailureEvidence;
 import com.paymentlab.payment.domain.LegStatus;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
@@ -86,8 +87,8 @@ public class PaymentCompletion {
             }
             case GatewayResult.Declined declined -> {
                 attempt.markRejected(now);
-                leg.fail();
-                payment.markFailed(now);
+                leg.fail(FailureEvidence.GATEWAY_DECLINED);
+                payment.markFailed(FailureEvidence.GATEWAY_DECLINED, now);
             }
             case GatewayResult.Unknown unknown -> {
                 attempt.markUnknown(now, now.plus(FIRST_CHECK_DELAY));

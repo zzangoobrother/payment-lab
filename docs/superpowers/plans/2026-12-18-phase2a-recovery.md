@@ -231,7 +231,7 @@ src/test/java/com/paymentlab/
   - `Payment.markFailed(FailureEvidence evidence, Instant now)`, `PaymentLeg.fail(FailureEvidence evidence)` — 근거 null이면 `IllegalArgumentException`. 근거 없는 기존 시그니처는 제거
   - `Payment.markUnknown(Instant now)`, `PaymentLeg.markUnknown()` — UNKNOWN에서 호출하면 상태 유지(멱등)
   - `enum RecoveryTaskState { PENDING, DONE }`, `enum RecoveryOutcome { NOT_FOUND, PENDING, INQUIRY_FAILED, AMOUNT_MISMATCH, LEGACY_NOT_FOUND_FINAL }`
-  - `RecoveryTask.inquireAuthorization(long attemptId, Instant nextRunAt, Instant now)`; `claim(String owner, Instant leaseUntil, Instant now)`, `complete(Instant now)`, `reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now)`(retryCount+1, lease 비움), `pullForward(Instant nextRunAt, Instant now)`(TX2 Unknown용, retryCount 유지), `markAlerted(Instant now)`; `version`은 JPA `@Version`
+  - `RecoveryTask.inquireAuthorization(long attemptId, Instant nextRunAt, Instant now)`; `claim(String owner, Instant leaseUntil, Instant now)`, `complete(Instant now)`, `reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now)`(retryCount+1, lease 비움), `scheduleAfterUnknown(Instant nextRunAt, Instant now)`(TX2 Unknown용, PENDING일 때 무조건 설정, retryCount 유지 — Task 4 리뷰에서 `pullForward`에서 개명), `markAlerted(Instant now) : boolean`(최초 기록이면 true, DONE 거부); `version`은 JPA `@Version`
   - `RecoveryTaskRepository`: `findByAttemptIdAndTaskType`, `findForUpdateById(long)`, `claimNextDue(Instant now) : Optional<RecoveryTask>`(native: `state='PENDING' AND next_run_at <= :now AND (lease_until IS NULL OR lease_until < :now) ORDER BY next_run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`)
 
 - [ ] **Step 1: 실패하는 테스트 작성**
@@ -247,7 +247,7 @@ src/test/java/com/paymentlab/
 @Test void markUnknownIsIdempotentFromUnknown()
 // RecoveryTaskTest
 @Test void rescheduleIncrementsRetryAndClearsLease()
-@Test void pullForwardKeepsRetryCount()
+@Test void scheduleAfterUnknownSetsEarlierOrLaterAndKeepsRetryCount()
 // V3MigrationTest — 같은 MySQL 컨테이너에 새 데이터베이스를 만들어 Flyway target=2까지 적용,
 //   SENDING·UNKNOWN·SUCCEEDED Attempt 삽입 후 V3 적용
 @Test void v3BackfillsTasksForUnresolvedLegacyAttempts() // SENDING·UNKNOWN만 작업 행, gateway_contract='LEGACY'
@@ -273,14 +273,14 @@ src/test/java/com/paymentlab/
 **Interfaces:**
 - Consumes: Task 4 도메인과 `RecoveryTask`
 - Produces:
-  - `interface RecoveryScheduling`(payment.application, 구현은 recovery.application의 `RecoveryTaskService`. payment가 recovery를 직접 의존하지 않게 한다): `scheduleAuthorizationInquiry(long attemptId, Instant nextRunAt, Instant now)`, `completeAuthorizationInquiry(long attemptId, Instant now)`, `pullAuthorizationInquiryForward(long attemptId, Instant nextRunAt, Instant now)`. 마지막 두 개는 작업 행을 `findForUpdateById`로 잠근 뒤 바꾼다(락 순서의 마지막)
+  - `interface RecoveryScheduling`(payment.application, 구현은 recovery.application의 `RecoveryTaskService`. payment가 recovery를 직접 의존하지 않게 한다): `scheduleAuthorizationInquiry(long attemptId, Instant nextRunAt, Instant now)`, `completeAuthorizationInquiry(long attemptId, Instant now)`, `scheduleAuthorizationInquiryAfterUnknown(long attemptId, Instant nextRunAt, Instant now)`. 마지막 두 개는 작업 행을 `findForUpdateById`로 잠근 뒤 바꾼다(락 순서의 마지막)
   - `AttemptResultApplier`(payment.application, 트랜잭션 없는 컴포넌트, 호출자가 Payment → Leg → Attempt를 잠근 상태에서 부른다):
     - `approve(Payment, PaymentLeg, PaymentAttempt, String extTxId, Instant now)` — markSucceeded, `saveAndFlush(PaymentEntry.authorized)`, approve, markPaid
     - `decline(Payment, PaymentLeg, PaymentAttempt, Instant now)` — markRejected, fail(GATEWAY_DECLINED), markFailed(GATEWAY_DECLINED)
     - `notSent(Payment, PaymentLeg, PaymentAttempt, Instant now)` — markNotSent, fail(CONFIRMED_NOT_PROCESSED), markFailed(CONFIRMED_NOT_PROCESSED)
     - `unresolved(Payment, PaymentLeg, PaymentAttempt, Instant nextCheckAt, Instant now)` — SENDING이면 markUnknown, UNKNOWN이면 rescheduleCheck; Leg·Payment markUnknown
   - TX1: Attempt 저장 직후 `scheduleAuthorizationInquiry(attemptId, attempt.leaseUntil(), now)`. `requestedAt = attempt.createdAt()`은 Task 1에서 이미 연결됐고, Task 4의 마이크로초 절삭으로 DB 값과 같아진다(아래 `requestedAtEqualsStoredCreatedAt`이 고정)
-  - TX2: Approved/Declined → applier 후 `completeAuthorizationInquiry`; Unknown → `unresolved(..., now + 5s)` 후 `pullAuthorizationInquiryForward(attemptId, now + 5s, now)`. 5s와 TX1의 10s(lease 만료)는 jitter 없는 정확한 값이다(Global Constraints 표)
+  - TX2: Approved/Declined → applier 후 `completeAuthorizationInquiry`; Unknown → `unresolved(..., now + 5s)` 후 `scheduleAuthorizationInquiryAfterUnknown(attemptId, now + 5s, now)`(Attempt `next_check_at`과 작업 `next_run_at`이 같은 값). 5s와 TX1의 10s(lease 만료)는 jitter 없는 정확한 값이다(Global Constraints 표)
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 
@@ -302,6 +302,28 @@ src/test/java/com/paymentlab/
 - [ ] **Step 5: 커밋** — `git commit -m "TX1·TX2에 복구 작업 생성·완료·재예약 연결과 결과 반영 공용화"`
 
 ---
+
+#### Task 5 착수 조건과 결정 사항 (Task 4 Codex 리뷰 `docs/superpowers/reviews/2026-12-18-phase2a-task4-review.md`)
+
+- **중간 버전 누락 점검 (M-1)**: V3는 적용 시점의 미확정 거래만 보정한다. Task 4 버전으로 결제를 받았다면 TX1이 작업을 만들지 않은 SENDING·UNKNOWN이 남을 수 있다. Task 4와 Task 5는 같은 배포 단위로 다루고, TX1의 작업 생성이 연결되기 전에는 결제 유입을 재개하지 않는다(README 배포 절차). 착수 시 아래 읽기 전용 SQL로 누락을 확인하고, 누락이 있으면 계약 버전을 보존한 채 누락된 `INQUIRE_AUTHORIZATION` 작업만 만드는 후속 마이그레이션(V4)을 검토한다. 적용 뒤 누락 0건, 기존 작업의 중복·변경 없음을 검증한다.
+
+  ```sql
+  SELECT a.id, a.status, a.gateway_contract
+  FROM payment_attempt a
+  LEFT JOIN recovery_task t
+    ON t.attempt_id = a.id AND t.task_type = 'INQUIRE_AUTHORIZATION'
+  WHERE a.status IN ('SENDING', 'UNKNOWN') AND t.id IS NULL;
+  ```
+
+- **늦은 TX2 Unknown과 이미 선점된 작업의 lease 정책 (Task 5에서 확정)**: 예) 10초에 작업자 A가 40초까지 선점하고, 11초에 TX2 Unknown이 16초로 재예약한다. 작업 version이 바뀌므로 A의 결과는 폐기된다. 남은 문제는 A의 lease를 둘지 여부다.
+
+  | 정책 | 영향 |
+  |---|---|
+  | 기존 lease 유지 | 중복 조회를 억제하지만, 예약 시각(16초)이 지나도 40초가 지나야 다시 선점된다 |
+  | **lease 해제 (컨트롤러 후보안)** | 예약 시각부터 다시 조회할 수 있다. A의 조회와 겹칠 수 있지만 조회는 읽기 전용이고, A의 늦은 결과는 version 검사로 폐기된다 |
+
+  후보안은 lease 해제다. 현재 도메인은 기존 lease를 유지하고 `RecoveryTaskTest.scheduleAfterUnknownKeepsExistingLease`가 이를 고정하므로, 해제로 확정하면 이 테스트도 함께 바꾼다. `next_check_at = now + 5s`가 "그 시각부터 선점 가능"을 뜻하게 되어 설계 §5.3의 불변식과 맞는다. Task 5에서 `scheduleAuthorizationInquiryAfterUnknown`의 lease 처리를 확정하고(해제하면 `RecoveryTask`에 해당 메서드나 인자를 추가), Task 7에서 재선점 가능 시각과 이전 작업자의 늦은 결과 폐기를 검증한다.
+- **근거와 Attempt 상태의 일치 (L 연계)**: `FailureEvidence` 인자 검사는 null 여부만 본다. 공용 결과 반영(`AttemptResultApplier`)에서 `GATEWAY_DECLINED`는 Attempt `REJECTED`와, `CONFIRMED_NOT_PROCESSED`는 `WINDOWED` Attempt의 `NOT_SENT`와만 함께 쓰이도록 고정하고 테스트한다(`notSent`가 LEGACY Attempt에 호출되면 도메인이 거부한다는 것도 단언).
 
 ### Task 6: 결제사 조회 포트와 HTTP 어댑터, 응답 크기 상한
 
@@ -360,12 +382,12 @@ src/test/java/com/paymentlab/
   - `RecoveryClaimer.claimNext(String owner) : Optional<ClaimedTask>` — `@Transactional(READ_COMMITTED)`:
     1. `claimNextDue(now)`로 작업 행만 잠근다
     2. Attempt·Leg·Payment는 **잠금 없는** 조회로 읽는다(조회 요청 구성과 알림 판단용)
-    3. `claim(owner, now + task-lease, now)`. Attempt `created_at + alert-after <= now`이고 `alerted_at`이 비어 있으면 `markAlerted(now)`
+    3. `claim(owner, now + task-lease, now)`. `claim`은 `nextRunAt <= now`, 기존 lease `< now`, 새 lease `> now`, owner 1~64자를 검사하므로(Task 4 리뷰 M-2·M-3), `claimNextDue`에 넘긴 것과 **같은 `now`**를 넘긴다. Attempt `created_at + alert-after <= now`이면 `markAlerted(now)`를 부르고, 반환값이 true(최초 기록)일 때만 알림 대상으로 표시한다(30분 경과 판단은 선점 서비스에 둔다)
     4. 모든 변경 뒤 `entityManager.flush()`를 호출하고, **그 다음에** 엔티티의 `version()`을 읽어 반환 객체를 만든다. JPA `@Version`은 flush 때 증가하므로 flush 전에 읽으면 커밋된 행보다 1 작은 값이 담겨 자기 반영까지 거부된다. 버전을 수동으로 올리지 않는다
   - 반환 `record ClaimedTask(long taskId, long attemptId, long version, String owner, InquiryRequest request, Optional<RecoveryAlert> alert)`, `record RecoveryAlert(long paymentId, long attemptId, int retryCount, Duration elapsed, RecoveryOutcome lastOutcome /* null 가능: 첫 조회 전 */)`. `alert`가 있으면 `RecoveryWorker`가 **선점 커밋 뒤** 별도 재조회 없이 WARN을 남긴다
   - `RecoveryApplier.apply(ClaimedTask claimed, InquiryResult result) : void` — `@Transactional(READ_COMMITTED)`: Payment → Leg → Attempt → task 잠금. task가 PENDING이고 `version == claimed.version()`이며 `leaseOwner == claimed.owner()`, Attempt가 SENDING/UNKNOWN, 소속·활성 시도 검사 통과일 때만 설계 §5.4 결과 표대로 반영한다. 아니면 아무것도 쓰지 않고 반환한다. `AMOUNT_MISMATCH`로 처음 바뀔 때 커밋 후 WARN(paymentId, attemptId만)
   - `RecoveryWorker.runOnce(String owner) : int` — 처리 건수 반환. 한 건씩 claim → `gateway.inquire`(TX 밖) → apply를 `max-tasks-per-run`까지 반복
-  - `RecoveryScheduler` — `@Scheduled(fixedDelayString = "${payment.recovery.poll-interval}")`, `enabled=false`면 빈 등록 안 함. owner = `hostname:pid:UUID`
+  - `RecoveryScheduler` — `@Scheduled(fixedDelayString = "${payment.recovery.poll-interval}")`, `enabled=false`면 빈 등록 안 함. owner = **UUID 문자열(36자)** — `lease_owner`는 64자 상한이라 `hostname:pid:UUID`는 넘칠 수 있다(Task 4 리뷰 M-2). 호스트명·PID가 필요하면 로그의 진단 정보로만 남긴다
 
 - [ ] **Step 1: 실패하는 테스트 작성** (`RecoveryWorkerTest extends IntegrationTest`. 상황은 결제 API·TX1 또는 테이블 직접 삽입과 `@MockitoSpyBean PaymentGateway`로 만든다. 시간은 `TestTime`)
 

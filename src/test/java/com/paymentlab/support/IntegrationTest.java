@@ -64,6 +64,7 @@ public abstract class IntegrationTest {
                 .withEnv("MOCKPG_DB_PASSWORD", MYSQL.getPassword())
                 .withEnv("MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED", "true")
                 .withEnv("MOCKPG_ADMIN_RESET_ENABLED", "true")
+                .withEnv("MOCKPG_ADMIN_FAULT_INJECTION_ENABLED", "true")
                 // 설계 유효 기한. 테스트마다 앱·Mock 시계를 TestTime으로 동기화한다
                 .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "5m")
                 .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));

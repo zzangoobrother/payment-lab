@@ -7,6 +7,8 @@ import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
@@ -76,7 +78,10 @@ public class CancelPreparation {
             case CANCELING, CANCELED -> {
                 // 새 시도를 만들지 않는다. 같은 키 재생이 같은 응답을 받도록 멱등 행만 남긴다
                 saveIdempotencyRow(command, channel, payloadHash, paymentId, now);
-                yield new PreparedCancel(paymentId, false, null, null);
+                // 응답은 잠금을 쥔 지금의 상태로 정한다. 커밋 뒤에 다시 조회하면 첫 요청의 완료가 섞여 들어온다
+                yield PreparedCancel.observed(paymentId, lockedView(payment),
+                        payment.status() == PaymentStatus.CANCELED ? CancelResultKind.CANCELED
+                                : CancelResultKind.IN_PROGRESS);
             }
             default -> throw new PaymentException(PaymentErrorCode.PAYMENT_NOT_CANCELABLE,
                     "취소할 수 없는 상태의 결제입니다: " + payment.status());
@@ -104,23 +109,29 @@ public class CancelPreparation {
         PaymentLeg leg = legs.findForUpdateById(paymentLegs.getFirst().id()).orElseThrow();
 
         long legId = leg.id();
-        String originalExtTxId = attempts.findAuthorizationExtTxIdByLegId(legId)
-                .orElseThrow(() -> new IllegalStateException("승인 원장이 없습니다: legId=" + legId));
-        String provider = attempts.findAuthorizationProviderByLegId(legId)
+        AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
                 .orElseThrow(() -> new IllegalStateException("승인 원장이 없습니다: legId=" + legId));
         int attemptNo = attempts.maxAttemptNo(legId, "CANCEL") + 1;
         String merchantRequestId = UUID.randomUUID().toString();
         PaymentAttempt attempt = attempts.save(
-                PaymentAttempt.cancelSending(legId, attemptNo, provider, merchantRequestId, leg.amount(), now));
+                PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(), merchantRequestId, leg.amount(), now));
         leg.startCancel(attempt.id());
         payment.startCancel(now);
         // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
         recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_CANCELLATION, attempt.leaseUntil(), now);
         saveIdempotencyRow(command, channel, payloadHash, paymentId, now);
 
-        return new PreparedCancel(paymentId, true, attempt.id(),
-                new CancellationRequest(provider, merchantRequestId, originalExtTxId, leg.amount(),
+        return PreparedCancel.started(paymentId, attempt.id(),
+                new CancellationRequest(reference.provider(), merchantRequestId, reference.extTxId(), leg.amount(),
                         attempt.createdAt()));
+    }
+
+    /** Payment 잠금을 쥔 채 잠근 Payment와 새로 읽은 Leg로 응답 본문을 만든다. */
+    private PaymentView lockedView(Payment payment) {
+        List<LegView> legViews = legs.findByPaymentIdOrderByIdAsc(payment.id()).stream()
+                .map(leg -> new LegView(leg.method(), leg.amount(), leg.status()))
+                .toList();
+        return new PaymentView(payment.id(), payment.status(), payment.amount(), legViews, payment.updatedAt());
     }
 
     private void saveIdempotencyRow(CancelCommand command, Channel channel, String payloadHash, long paymentId,
@@ -141,7 +152,7 @@ public class CancelPreparation {
             throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED,
                     "같은 멱등 키가 다른 요청 내용으로 사용되었습니다");
         }
-        return new PreparedCancel(row.paymentId(), false, null, null);
+        return PreparedCancel.replay(row.paymentId());
     }
 
     private static PaymentException notFound(long paymentId) {

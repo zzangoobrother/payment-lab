@@ -94,10 +94,11 @@ public class CancelCompletion {
         // Attempt의 next_check_at과 작업의 next_run_at은 같은 값이어야 한다
         Instant nextCheckAt = now.plus(PaymentCompletion.FIRST_CHECK_DELAY);
         applier.cancelUnresolved(payment, leg, attempt, nextCheckAt, now);
-        recovery.scheduleInquiryAfterUnknown(attempt.id(), TASK_TYPE, nextCheckAt, now);
         if (amountMismatch) {
+            // 콜백은 커밋될 때만 실행되므로 작업 갱신보다 먼저 등록해도, 이후 단계가 실패해 롤백되면 남지 않는다
             warnAfterCommit(payment.id(), attempt.id());
         }
+        recovery.scheduleInquiryAfterUnknown(attempt.id(), TASK_TYPE, nextCheckAt, now);
     }
 
     /** 커밋이 확정된 뒤에만 남긴다. 금액·외부 거래 ID는 로그에 넣지 않는다. */

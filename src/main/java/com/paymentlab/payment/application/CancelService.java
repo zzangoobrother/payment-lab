@@ -25,19 +25,23 @@ public class CancelService {
     private final CancelCompletion completion;
     private final PaymentGateway gateway;
     private final PaymentQuery query;
+    private final CancelHooks hooks;
 
     public CancelService(CancelPreparation preparation, CancelCompletion completion, PaymentGateway gateway,
-            PaymentQuery query) {
+            PaymentQuery query,
+            CancelHooks hooks) {
         this.preparation = preparation;
         this.completion = completion;
         this.gateway = gateway;
         this.query = query;
+        this.hooks = hooks;
     }
 
     @Transactional(propagation = Propagation.NEVER)
     public CancelOutcome cancel(CancelCommand command) {
         PreparedCancel prepared = IdempotentPrepare.run(() -> preparation.prepare(command),
                 () -> preparation.findExisting(command));
+        hooks.afterPrepare(prepared.paymentId());
         // TX2가 반영한 종류. 호출자 자신의 결과이므로 응답 직전에 다른 요청이 끼어들어도 바뀌지 않는다
         Optional<CancelResultKind> applied = Optional.empty();
         if (prepared.ownedByCaller()) {
@@ -51,6 +55,10 @@ public class CancelService {
                         prepared.paymentId(), prepared.cancelAttemptId(), e.getClass().getName(),
                         SqlFailureSummary.of(e));
             }
+        }
+        if (!prepared.ownedByCaller() && prepared.lockTimeKind() != null) {
+            // 새 키가 진행·완료된 취소를 만났다: 잠금 시점의 본문과 종류를 그대로 돌려준다
+            return new CancelOutcome(prepared.lockTimeView(), prepared.lockTimeKind());
         }
         PaymentView view = query.view(prepared.paymentId());
         // TX2가 반영하지 못했거나(예외·무시) 재생·진행 중 요청이면 지금의 결제 상태를 따른다

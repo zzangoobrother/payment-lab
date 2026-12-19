@@ -12,4 +12,8 @@ public class CancelHooks {
     /** {@code findChannelById} 직후, Payment 잠금 전에 호출된다. */
     public void afterChannelRead(long paymentId) {
     }
+
+    /** TX1이 커밋돼 {@code prepare}가 반환된 직후, 응답을 만들기 전에 호출된다. */
+    public void afterPrepare(long paymentId) {
+    }
 }

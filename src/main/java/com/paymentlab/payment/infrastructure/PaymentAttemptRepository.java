@@ -18,17 +18,12 @@ public interface PaymentAttemptRepository extends JpaRepository<PaymentAttempt, 
     @Query("select e.legId from PaymentAttempt e where e.id = :id")
     Optional<Long> findLegIdById(@Param("id") long id);
 
-    /** 승인 원장(AUTHORIZE)에 기록된 Attempt의 결제사 거래 ID. 취소 요청의 원거래 ID로 쓴다. */
+    /** 승인 원장(AUTHORIZE)에 기록된 Attempt의 결제사와 거래 ID를 한 번에 읽는다. 승인은 확정 뒤 바뀌지 않는다. */
     @Query("""
-            select a.extTxId from PaymentAttempt a join PaymentEntry e on e.attemptId = a.id
+            select new com.paymentlab.payment.infrastructure.AuthorizationReference(a.provider, a.extTxId)
+            from PaymentAttempt a join PaymentEntry e on e.attemptId = a.id
             where e.legId = :legId and e.action = 'AUTHORIZE'""")
-    Optional<String> findAuthorizationExtTxIdByLegId(@Param("legId") long legId);
-
-    /** 승인 원장의 Attempt가 쓴 결제사. 취소는 승인한 결제사로 보낸다. */
-    @Query("""
-            select a.provider from PaymentAttempt a join PaymentEntry e on e.attemptId = a.id
-            where e.legId = :legId and e.action = 'AUTHORIZE'""")
-    Optional<String> findAuthorizationProviderByLegId(@Param("legId") long legId);
+    Optional<AuthorizationReference> findAuthorizationReferenceByLegId(@Param("legId") long legId);
 
     /** Leg의 해당 operation 시도 중 가장 큰 번호. 시도가 없으면 0. */
     @Query("select coalesce(max(a.attemptNo), 0) from PaymentAttempt a where a.legId = :legId and a.operation = :operation")

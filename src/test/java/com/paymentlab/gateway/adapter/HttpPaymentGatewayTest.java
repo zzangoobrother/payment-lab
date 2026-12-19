@@ -11,6 +11,10 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 
 import com.paymentlab.gateway.port.AuthorizationRequest;
+import com.paymentlab.gateway.port.CancelResult;
+import com.paymentlab.gateway.port.CancellationInquiryRequest;
+import com.paymentlab.gateway.port.CancellationInquiryResult;
+import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
@@ -539,5 +543,208 @@ class HttpPaymentGatewayTest {
 
         assertThatThrownBy(() -> buggy.authorize(REQUEST)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> buggy.inquire(INQUIRY)).isInstanceOf(IllegalStateException.class);
+    }
+
+    // ---- 취소·취소 조회 ----
+
+    private static final String CANCEL_URL = BASE_URL + "/v1/cancellations";
+    private static final CancellationRequest CANCEL =
+            new CancellationRequest("A", "c-1", "A-000001", Money.won(1000), Instant.parse("2026-12-18T00:00:00Z"));
+    private static final CancellationInquiryRequest CANCEL_INQUIRY =
+            new CancellationInquiryRequest("A", "c-1", "A-000001", Instant.parse("2026-12-18T00:00:00.123456Z"));
+
+    private CancelResult cancel(DefaultResponseCreator response) {
+        RestClient.Builder b = RestClient.builder().baseUrl(BASE_URL);
+        MockRestServiceServer s = MockRestServiceServer.bindTo(b).build();
+        s.expect(requestTo(CANCEL_URL)).andRespond(response);
+        return new HttpPaymentGateway(Map.of("A", b.build())).cancel(CANCEL);
+    }
+
+    private CancelResult cancelJson(String body) {
+        return cancel(json(HttpStatus.OK, body));
+    }
+
+    private CancellationInquiryResult inquireCancel(DefaultResponseCreator response) {
+        RestClient.Builder b = RestClient.builder().baseUrl(BASE_URL);
+        MockRestServiceServer s = MockRestServiceServer.bindTo(b).build();
+        s.expect(method(HttpMethod.GET)).andRespond(response);
+        return new HttpPaymentGateway(Map.of("A", b.build())).inquireCancellation(CANCEL_INQUIRY);
+    }
+
+    private CancellationInquiryResult inquireCancelJson(String body) {
+        return inquireCancel(json(HttpStatus.OK, body));
+    }
+
+    @Test
+    void cancelCanceledIsParsed() {
+        server.expect(requestTo(CANCEL_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.cancelRequestId").value("c-1"))
+                .andExpect(jsonPath("$.originalExtTxId").value("A-000001"))
+                .andExpect(jsonPath("$.amount").value(1000))
+                .andExpect(jsonPath("$.requestedAt").value("2026-12-18T00:00:00Z"))
+                .andRespond(json(HttpStatus.OK, "{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\","
+                        + "\"cancelExtTxId\":\"AC-1\",\"rejectCode\":null,\"amount\":1000}"));
+
+        assertThat(gateway.cancel(CANCEL)).isEqualTo(new CancelResult.Canceled("AC-1", Money.won(1000)));
+
+        server.verify();
+    }
+
+    @Test
+    void cancelRejectedRequiresAmount() {
+        String head = "{\"cancelRequestId\":\"c-1\",\"status\":\"REJECTED\",\"rejectCode\":\"TEST_REJECT\"";
+        assertThat(cancelJson(head + ",\"amount\":1000}"))
+                .isEqualTo(new CancelResult.Rejected("TEST_REJECT", Money.won(1000)));
+        for (String amount : new String[] {"", ",\"amount\":null", ",\"amount\":0", ",\"amount\":-5",
+                ",\"amount\":10.5", ",\"amount\":1000.0", ",\"amount\":\"1000\"", ",\"amount\":true"}) {
+            assertThat(cancelJson(head + amount + "}")).as("amount=%s", amount).isInstanceOf(CancelResult.Unknown.class);
+        }
+        assertThat(cancelJson(head + ",\"amount\":0}")).isEqualTo(new CancelResult.Unknown("INVALID_AMOUNT"));
+        assertThat(cancelJson(head + ",\"amount\":\"1000\"}"))
+                .isEqualTo(new CancelResult.Unknown("INVALID_FIELD_TYPE"));
+    }
+
+    @Test
+    void cancelNon200IsUnknown() {
+        for (HttpStatus status : new HttpStatus[] {HttpStatus.ACCEPTED, HttpStatus.CONFLICT, HttpStatus.GONE,
+                HttpStatus.SERVICE_UNAVAILABLE, HttpStatus.BAD_REQUEST}) {
+            assertThat(cancel(json(status, "{\"cancelRequestId\":\"c-1\",\"status\":\"PENDING\"}")))
+                    .as("status=%s", status).isEqualTo(new CancelResult.Unknown("UNEXPECTED_HTTP_STATUS"));
+        }
+    }
+
+    @Test
+    void cancelTimeoutIsUnknown() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
+                    URI.create("http://localhost:" + socket.getLocalPort()),
+                    Duration.ofMillis(300), Duration.ofMillis(200)));
+
+            assertThat(new HttpPaymentGateway(Map.of("A", client)).cancel(CANCEL))
+                    .isEqualTo(new CancelResult.Unknown("COMMUNICATION_ERROR"));
+        }
+    }
+
+    @Test
+    void cancelRequestIdMismatchIsUnknown() {
+        assertThat(cancelJson("{\"cancelRequestId\":\"c-2\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"AC-1\",\"amount\":1000}"))
+                .isEqualTo(new CancelResult.Unknown("REQUEST_ID_MISMATCH"));
+        assertThat(cancelJson("{\"status\":\"CANCELED\",\"cancelExtTxId\":\"AC-1\",\"amount\":1000}"))
+                .isEqualTo(new CancelResult.Unknown("REQUEST_ID_MISMATCH"));
+    }
+
+    @Test
+    void cancelCanceledWithoutExtTxIdIsUnknown() {
+        String head = "{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"amount\":1000";
+        for (String ext : new String[] {"", ",\"cancelExtTxId\":null", ",\"cancelExtTxId\":\"  \""}) {
+            assertThat(cancelJson(head + ext + "}")).as("ext=%s", ext)
+                    .isEqualTo(new CancelResult.Unknown("INVALID_EXT_TX_ID"));
+        }
+        assertThat(cancelJson(head + ",\"cancelExtTxId\":5}"))
+                .isEqualTo(new CancelResult.Unknown("INVALID_FIELD_TYPE"));
+        assertThat(cancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"AC-1\"}"))
+                .isEqualTo(new CancelResult.Unknown("INVALID_AMOUNT"));
+    }
+
+    @Test
+    void cancelStrictValidationFailuresAreUnknown() {
+        String ok = "{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"AC-1\",\"amount\":1}";
+        assertThat(cancelJson("{\"cancelRequestId\":\"c-1\",\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\"}"))
+                .isEqualTo(new CancelResult.Unknown("MALFORMED_BODY"));
+        assertThat(cancel(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(ok)))
+                .isEqualTo(new CancelResult.Unknown("INVALID_CONTENT_TYPE"));
+        assertThat(cancel(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON)
+                .body(bytes("{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"A", new int[] {0xC3, 0x28}, "\"}"))))
+                .isEqualTo(new CancelResult.Unknown("INVALID_ENCODING"));
+        assertThat(cancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"PENDING\"}"))
+                .isEqualTo(new CancelResult.Unknown("UNKNOWN_STATUS_VALUE"));
+        assertThat(cancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"AC-1\",\"rejectCode\":\"X\",\"amount\":1}"))
+                .isEqualTo(new CancelResult.Unknown("CONFLICTING_RESULT_FIELDS"));
+        String tooLarge = ok + " ".repeat(HttpPaymentGateway.MAX_RESPONSE_BYTES + 1 - ok.length());
+        assertThat(cancelJson(tooLarge)).isEqualTo(new CancelResult.Unknown("RESPONSE_TOO_LARGE"));
+    }
+
+    @Test
+    void cancelUnconfiguredProviderIsConfigurationBug() {
+        CancellationRequest other = new CancellationRequest("Z", "c-1", "A-1", Money.won(1), Instant.now());
+        assertThatThrownBy(() -> gateway.cancel(other)).isInstanceOf(IllegalStateException.class);
+        CancellationInquiryRequest otherInquiry = new CancellationInquiryRequest("Z", "c-1", "A-1", Instant.now());
+        assertThatThrownBy(() -> gateway.inquireCancellation(otherInquiry)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void inquireCancellationMapsAllStatuses() {
+        String head = "{\"cancelRequestId\":\"c-1\",\"status\":\"";
+        assertThat(inquireCancelJson(head + "CANCELED\",\"cancelExtTxId\":\"AC-1\",\"amount\":1000}"))
+                .isEqualTo(new CancellationInquiryResult.Canceled("AC-1", Money.won(1000)));
+        assertThat(inquireCancelJson(head + "REJECTED\",\"rejectCode\":\"TEST_REJECT\",\"amount\":1000}"))
+                .isEqualTo(new CancellationInquiryResult.Rejected("TEST_REJECT", Money.won(1000)));
+        assertThat(inquireCancelJson(head + "NOT_FOUND\",\"amount\":null,\"cancelExtTxId\":null,\"rejectCode\":null}"))
+                .isEqualTo(new CancellationInquiryResult.NotFound());
+        assertThat(inquireCancelJson(head + "NOT_FOUND_FINAL\"}"))
+                .isEqualTo(new CancellationInquiryResult.NotFoundFinal());
+        assertThat(inquireCancelJson(head + "PENDING\"}")).isEqualTo(new CancellationInquiryResult.Pending());
+        assertThat(inquireCancelJson(head + "CONFLICT\"}")).isEqualTo(new CancellationInquiryResult.Conflict());
+    }
+
+    @Test
+    void inquireCancellationSendsRequestedAtAndOriginalExtTxId() {
+        RestClient.Builder b = RestClient.builder().baseUrl(BASE_URL);
+        MockRestServiceServer s = MockRestServiceServer.bindTo(b).build();
+        s.expect(method(HttpMethod.GET))
+                .andExpect(requestTo(org.hamcrest.Matchers.startsWith(CANCEL_URL + "/c-1?")))
+                .andExpect(r -> assertThat(java.net.URLDecoder.decode(r.getURI().getRawQuery(), StandardCharsets.UTF_8))
+                        .isEqualTo("requestedAt=2026-12-18T00:00:00.123456Z&originalExtTxId=A-000001"))
+                .andRespond(json(HttpStatus.OK, "{\"cancelRequestId\":\"c-1\",\"status\":\"NOT_FOUND\"}"));
+
+        assertThat(new HttpPaymentGateway(Map.of("A", b.build())).inquireCancellation(CANCEL_INQUIRY))
+                .isEqualTo(new CancellationInquiryResult.NotFound());
+
+        s.verify();
+    }
+
+    @Test
+    void inquireCancellationValidationFailuresAreFailed() throws Exception {
+        String ok = "{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"AC-1\",\"amount\":1}";
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"NOT_FOUND\",\"status\":\"NOT_FOUND\"}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("MALFORMED_BODY"));
+        assertThat(inquireCancel(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(ok)))
+                .isEqualTo(new CancellationInquiryResult.Failed("INVALID_CONTENT_TYPE"));
+        assertThat(inquireCancel(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON)
+                .body(bytes("{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"A", new int[] {0xFF}, "\"}"))))
+                .isEqualTo(new CancellationInquiryResult.Failed("INVALID_ENCODING"));
+        String tooLarge = ok + " ".repeat(HttpPaymentGateway.MAX_RESPONSE_BYTES + 1 - ok.length());
+        assertThat(inquireCancelJson(tooLarge)).isEqualTo(new CancellationInquiryResult.Failed("RESPONSE_TOO_LARGE"));
+        assertThat(inquireCancel(json(HttpStatus.BAD_REQUEST, "{}")))
+                .isEqualTo(new CancellationInquiryResult.Failed("UNEXPECTED_HTTP_STATUS"));
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-2\",\"status\":\"NOT_FOUND\"}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("REQUEST_ID_MISMATCH"));
+        // 필수 필드 누락·타입 오류는 Failed
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"amount\":1}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("INVALID_EXT_TX_ID"));
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"REJECTED\",\"rejectCode\":\"X\",\"amount\":\"1\"}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("INVALID_FIELD_TYPE"));
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"REJECTED\",\"rejectCode\":\"X\"}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("INVALID_AMOUNT"));
+        // 2a 조회와 같은 규칙: 비확정 상태에 확정 근거 필드가 있으면 충돌이다
+        for (String status : new String[] {"NOT_FOUND", "NOT_FOUND_FINAL", "PENDING", "CONFLICT"}) {
+            assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"" + status + "\",\"amount\":1}"))
+                    .as(status).isEqualTo(new CancellationInquiryResult.Failed("CONFLICTING_RESULT_FIELDS"));
+        }
+        // 본문 정지
+        byte[] stalled = httpResponse(1000, "{\"cancelRequestId\":".getBytes(StandardCharsets.UTF_8));
+        RawServerCall<CancellationInquiryResult> call =
+                callAgainstRawServer(stalled, Duration.ofMillis(500), g -> g.inquireCancellation(CANCEL_INQUIRY));
+        assertThat(call.result()).isEqualTo(new CancellationInquiryResult.Failed("COMMUNICATION_ERROR"));
+    }
+
+    @Test
+    void unknownStatusIsFailed() {
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\",\"status\":\"WHATEVER\"}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("UNKNOWN_STATUS_VALUE"));
+        assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\"}"))
+                .isEqualTo(new CancellationInquiryResult.Failed("UNKNOWN_STATUS_VALUE"));
     }
 }

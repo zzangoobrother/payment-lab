@@ -108,6 +108,8 @@
 - 사유 우선순위(승인·조회 공통): `RESPONSE_TOO_LARGE` → `UNEXPECTED_HTTP_STATUS` → `INVALID_CONTENT_TYPE` → `INVALID_ENCODING` → `EMPTY_BODY` → `MALFORMED_BODY` → 필드 타입·requestId·status별 검증. 본문이 상한을 넘으면 HTTP 상태나 Content-Type과 무관하게 `RESPONSE_TOO_LARGE`다. 초과를 확인하면 응답 본문 스트림을 즉시 닫아, 남은 본문을 읽어 비우느라 서버가 보내는 만큼(또는 read timeout까지) 기다리지 않는다.
 - 조회 API(`inquire`)도 같은 사유 코드를 쓰되 `Unknown`이 아니라 `Failed(<사유>)`로 반환한다(조회 실패 → 미확정 유지). 조회 전용 규칙: amount가 숫자가 아닌 값(문자열·불리언·객체)이면 `INVALID_FIELD_TYPE`, 숫자지만 양의 정수가 아니면 `INVALID_AMOUNT`다. NOT_FOUND·NOT_FOUND_FINAL·PENDING에 null이 아닌 extTxId·declineCode·amount가 있으면 `CONFLICTING_RESULT_FIELDS`다. 필드가 없는 것과 JSON null은 같게 취급한다.
 
+- 취소(`cancel`)·취소 조회(`inquireCancellation`)도 같은 사유 코드를 재사용한다(새 코드 없음). 취소는 `Unknown`, 취소 조회는 `Failed`로 반환한다. 요청 ID 필드는 `cancelRequestId`이며 `cancelRequestId`·`status`·`cancelExtTxId`·`rejectCode`가 문자열이 아니면 `INVALID_FIELD_TYPE`이다. 상태별 규칙: `CANCELED`는 비어 있지 않은(64자 이하) `cancelExtTxId`(`INVALID_EXT_TX_ID`)와 양의 정수 `amount`, `REJECTED`는 비어 있지 않은 `rejectCode`(`INVALID_DECLINE_CODE`)와 양의 정수 `amount`가 필수이며 반대 근거 필드가 있으면 `CONFLICTING_RESULT_FIELDS`다. 취소 조회의 `NOT_FOUND`·`NOT_FOUND_FINAL`·`PENDING`·`CONFLICT`에 null이 아닌 `cancelExtTxId`·`rejectCode`·`amount`가 있으면 `CONFLICTING_RESULT_FIELDS`다(2a 조회와 같은 규칙). 취소 응답에서 200 본문의 상태가 `CANCELED`·`REJECTED`가 아니면 `UNKNOWN_STATUS_VALUE`이며, 202·409·410·503·400은 `UNEXPECTED_HTTP_STATUS`다.
+
 - 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.
 
 ### Phase 1 최종 리뷰 반영 (2026-12-17)

@@ -1,6 +1,10 @@
 package com.paymentlab.gateway.adapter;
 
 import com.paymentlab.gateway.port.AuthorizationRequest;
+import com.paymentlab.gateway.port.CancelResult;
+import com.paymentlab.gateway.port.CancellationInquiryRequest;
+import com.paymentlab.gateway.port.CancellationInquiryResult;
+import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
@@ -20,6 +24,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -119,6 +124,62 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
     }
 
+    @Override
+    public CancelResult cancel(CancellationRequest request) {
+        RestClient client = clientFor(request.provider());
+        try {
+            CancelResult result = client.post()
+                    .uri("/v1/cancellations")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(new CancelWireRequest(request.merchantRequestId(), request.originalExtTxId(),
+                            request.amount().value(), request.requestedAt()))
+                    .exchange((req, res) -> classifyCancel(request, readRaw(res)));
+            if (result instanceof CancelResult.Unknown unknown) {
+                log.warn("결제사 취소 응답 확정 불가 requestId={} result=UNKNOWN reason={}",
+                        request.merchantRequestId(), unknown.reason());
+            } else {
+                log.info("결제사 취소 응답 requestId={} result={}",
+                        request.merchantRequestId(), result.getClass().getSimpleName());
+            }
+            return result;
+        } catch (RestClientException e) {
+            log.warn("결제사 취소 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
+                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
+            return new CancelResult.Unknown(REASON_COMMUNICATION);
+        } catch (RuntimeException e) {
+            log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
+                    request.merchantRequestId(), e.getClass().getSimpleName());
+            throw e;
+        }
+    }
+
+    @Override
+    public CancellationInquiryResult inquireCancellation(CancellationInquiryRequest request) {
+        RestClient client = clientFor(request.provider());
+        try {
+            CancellationInquiryResult result = client.get()
+                    .uri("/v1/cancellations/{cancelRequestId}?requestedAt={requestedAt}&originalExtTxId={originalExtTxId}",
+                            request.merchantRequestId(), request.requestedAt().toString(), request.originalExtTxId())
+                    .exchange((req, res) -> classifyCancelInquiry(request, readRaw(res)));
+            if (result instanceof CancellationInquiryResult.Failed failed) {
+                log.warn("결제사 취소 조회 응답 확정 불가 requestId={} result=FAILED reason={}",
+                        request.merchantRequestId(), failed.reason());
+            } else {
+                log.info("결제사 취소 조회 응답 requestId={} result={}",
+                        request.merchantRequestId(), result.getClass().getSimpleName());
+            }
+            return result;
+        } catch (RestClientException e) {
+            log.warn("결제사 취소 조회 실패 requestId={} result=FAILED reason={} exception={}",
+                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
+            return new CancellationInquiryResult.Failed(REASON_COMMUNICATION);
+        } catch (RuntimeException e) {
+            log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
+                    request.merchantRequestId(), e.getClass().getSimpleName());
+            throw e;
+        }
+    }
+
     private RestClient clientFor(String provider) {
         RestClient client = clientsByProvider.get(provider);
         if (client == null) {
@@ -174,6 +235,13 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     /** 전송·인코딩·JSON 구조·문자열 필드 타입·requestId 일치까지 검증한다(status 해석은 호출자 몫). */
     private static Envelope parseEnvelope(String expectedRequestId, RawResponse raw) {
+        return parseEnvelope("requestId", List.of("requestId", "status", "extTxId", "declineCode"),
+                expectedRequestId, raw);
+    }
+
+    /** 요청 ID 필드명과 문자열이어야 하는 필드 목록만 다르고 나머지 검증은 승인·조회·취소가 공유한다. */
+    private static Envelope parseEnvelope(String idField, List<String> stringFields, String expectedRequestId,
+            RawResponse raw) {
         // 상한 초과가 최우선이다(이미 읽은 본문 크기로 판단하며 파싱하지 않는다)
         if (raw.tooLarge()) {
             return Envelope.failure(REASON_TOO_LARGE);
@@ -201,13 +269,13 @@ public class HttpPaymentGateway implements PaymentGateway {
         if (root == null || !root.isObject()) {
             return Envelope.failure(REASON_MALFORMED_BODY);
         }
-        for (String field : new String[] {"requestId", "status", "extTxId", "declineCode"}) {
+        for (String field : stringFields) {
             JsonNode node = root.get(field);
             if (node != null && !node.isNull() && !node.isString()) {
                 return Envelope.failure(REASON_FIELD_TYPE);
             }
         }
-        if (!expectedRequestId.equals(text(root, "requestId"))) {
+        if (!expectedRequestId.equals(text(root, idField))) {
             return Envelope.failure(REASON_REQUEST_ID);
         }
         return new Envelope(null, root, text(root, "status"), text(root, "extTxId"), text(root, "declineCode"));
@@ -289,6 +357,91 @@ public class HttpPaymentGateway implements PaymentGateway {
         };
     }
 
+    private static final List<String> CANCEL_STRING_FIELDS =
+            List.of("cancelRequestId", "status", "cancelExtTxId", "rejectCode");
+
+    /** 취소·취소 조회 응답의 검증 결과. 실패면 reason, 확정 상태면 필드가 채워지고 비확정 상태면 둘 다 null이다. */
+    private record CancelBody(String reason, String status, String cancelExtTxId, String rejectCode, Money amount) {
+
+        static CancelBody failure(String reason) {
+            return new CancelBody(reason, null, null, null, null);
+        }
+    }
+
+    /**
+     * 취소 응답 공통 검증. CANCELED는 cancelExtTxId·amount, REJECTED는 rejectCode·amount가 필수이며 반대 근거 필드가 있으면 충돌이다.
+     * 비확정 상태(allowedNonFinal)는 근거 필드가 하나라도 null이 아니면 충돌이다(2a 조회와 같은 규칙).
+     */
+    private static CancelBody parseCancelBody(String expectedRequestId, RawResponse raw, List<String> allowedNonFinal) {
+        Envelope e = parseEnvelope("cancelRequestId", CANCEL_STRING_FIELDS, expectedRequestId, raw);
+        if (e.reason() != null) {
+            return CancelBody.failure(e.reason());
+        }
+        String cancelExtTxId = text(e.root(), "cancelExtTxId");
+        String rejectCode = text(e.root(), "rejectCode");
+        JsonNode amountNode = e.root().get("amount");
+        boolean hasAmount = amountNode != null && !amountNode.isNull();
+        if ("CANCELED".equals(e.status())) {
+            if (rejectCode != null) {
+                return CancelBody.failure(REASON_CONFLICT);
+            }
+            if (cancelExtTxId == null || cancelExtTxId.isBlank() || cancelExtTxId.length() > MAX_EXT_TX_ID_LENGTH) {
+                return CancelBody.failure(REASON_EXT_TX_ID);
+            }
+        } else if ("REJECTED".equals(e.status())) {
+            if (cancelExtTxId != null) {
+                return CancelBody.failure(REASON_CONFLICT);
+            }
+            if (rejectCode == null || rejectCode.isBlank()) {
+                return CancelBody.failure(REASON_DECLINE_CODE);
+            }
+        } else if (e.status() != null && allowedNonFinal.contains(e.status())) {
+            if (cancelExtTxId != null || rejectCode != null || hasAmount) {
+                return CancelBody.failure(REASON_CONFLICT);
+            }
+            return new CancelBody(null, e.status(), null, null, null);
+        } else {
+            return CancelBody.failure(REASON_UNKNOWN_STATUS);
+        }
+        if (!hasAmount) {
+            return CancelBody.failure(REASON_AMOUNT);
+        }
+        if (!amountNode.isNumber()) {
+            return CancelBody.failure(REASON_FIELD_TYPE);
+        }
+        if (!amountNode.isIntegralNumber() || !amountNode.canConvertToLong() || amountNode.longValue() <= 0) {
+            return CancelBody.failure(REASON_AMOUNT);
+        }
+        return new CancelBody(null, e.status(), cancelExtTxId, rejectCode, Money.won(amountNode.longValue()));
+    }
+
+    private CancelResult classifyCancel(CancellationRequest request, RawResponse raw) {
+        // 취소 응답은 확정 상태(CANCELED·REJECTED)만 허용한다. 202 PENDING 등은 200이 아니므로 이미 걸러진다
+        CancelBody b = parseCancelBody(request.merchantRequestId(), raw, List.of());
+        if (b.reason() != null) {
+            return new CancelResult.Unknown(b.reason());
+        }
+        return "CANCELED".equals(b.status())
+                ? new CancelResult.Canceled(b.cancelExtTxId(), b.amount())
+                : new CancelResult.Rejected(b.rejectCode(), b.amount());
+    }
+
+    private CancellationInquiryResult classifyCancelInquiry(CancellationInquiryRequest request, RawResponse raw) {
+        CancelBody b = parseCancelBody(request.merchantRequestId(), raw,
+                List.of("NOT_FOUND", "NOT_FOUND_FINAL", "PENDING", "CONFLICT"));
+        if (b.reason() != null) {
+            return new CancellationInquiryResult.Failed(b.reason());
+        }
+        return switch (b.status()) {
+            case "CANCELED" -> new CancellationInquiryResult.Canceled(b.cancelExtTxId(), b.amount());
+            case "REJECTED" -> new CancellationInquiryResult.Rejected(b.rejectCode(), b.amount());
+            case "NOT_FOUND" -> new CancellationInquiryResult.NotFound();
+            case "NOT_FOUND_FINAL" -> new CancellationInquiryResult.NotFoundFinal();
+            case "PENDING" -> new CancellationInquiryResult.Pending();
+            default -> new CancellationInquiryResult.Conflict();
+        };
+    }
+
     /** amount는 양의 JSON 정수(long 범위)만 허용한다. 누락·null은 INVALID_AMOUNT, 숫자가 아니면 INVALID_FIELD_TYPE. */
     private static InquiryResult amountOrFailure(JsonNode root, Function<Money, InquiryResult> onValid) {
         JsonNode node = root.get("amount");
@@ -354,4 +507,7 @@ public class HttpPaymentGateway implements PaymentGateway {
             return "GatewayRequest[requestId=" + requestId + ", amount=" + amount + ", authToken=****, requestedAt=" + requestedAt + "]";
         }
     }
+
+    /** 취소 HTTP 요청 본문. */
+    record CancelWireRequest(String cancelRequestId, String originalExtTxId, long amount, Instant requestedAt) {}
 }

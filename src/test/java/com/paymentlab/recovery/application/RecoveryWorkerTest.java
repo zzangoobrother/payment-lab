@@ -515,6 +515,8 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         assertThat(countOccurrences(output.getAll(), "장기 미확정")).isEqualTo(1);
         String alertLine = output.getAll().lines().filter(l -> l.contains("장기 미확정")).findFirst().orElseThrow();
         assertThat(alertLine).contains("lastOutcome=NONE");
+        // 알림 문구에 작업 유형(승인)이 드러난다
+        assertThat(alertLine).contains("승인 결과가 장기 미확정입니다");
         // Hibernate 제약 위반 로그를 포함한 전체 출력에 외부 거래 ID가 남지 않아야 한다
         assertThat(output.getAll()).doesNotContain(approved.extTxId());
         assertThat(taskRow(s.attemptId()).get("alerted_at")).isEqualTo(firstAlertedAt);

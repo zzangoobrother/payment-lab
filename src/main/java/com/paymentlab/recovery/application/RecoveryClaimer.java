@@ -1,6 +1,7 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.payment.domain.PaymentAttempt;
+import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.recovery.domain.RecoveryTask;
@@ -76,7 +77,7 @@ public class RecoveryClaimer {
         // 반영 트랜잭션의 롤백과 무관하게, 선점 트랜잭션에서 최초 한 번만 기록한다
         Optional<RecoveryAlert> alert = Optional.empty();
         if (!attempt.createdAt().plus(properties.alertAfter()).isAfter(now) && task.markAlerted(now)) {
-            alert = Optional.of(new RecoveryAlert(paymentId, attempt.id(), task.retryCount(),
+            alert = Optional.of(new RecoveryAlert(task.taskType(), paymentId, attempt.id(), task.retryCount(),
                     Duration.between(attempt.createdAt(), now), task.lastOutcome()));
         }
 
@@ -84,8 +85,12 @@ public class RecoveryClaimer {
         entityManager.flush();
         long version = task.version();
 
-        // 승인 작업은 원거래 외부 거래 ID가 없다
+        // 취소 작업만 원거래 외부 거래 ID가 필요하다. 승인 원장이 확정된 뒤에만 취소가 시작되므로 잠금 없이 읽는다
+        String originalExtTxId = "CANCEL".equals(attempt.operation())
+                ? attempts.findAuthorizationReferenceByLegId(attempt.legId()).map(AuthorizationReference::extTxId)
+                        .orElse(null)
+                : null;
         return Optional.of(new ClaimedTask(task.id(), attempt.id(), task.taskType(), attempt.operation(), version,
-                owner, attempt.provider(), attempt.merchantRequestId(), attempt.createdAt(), null, alert));
+                owner, attempt.provider(), attempt.merchantRequestId(), attempt.createdAt(), originalExtTxId, alert));
     }
 }

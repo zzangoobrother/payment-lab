@@ -14,10 +14,12 @@ import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.RecoveryScenarios;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +62,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     RecoveryScheduling recoveryScheduling;
     @Autowired
     PlatformTransactionManager transactionManager;
+    @Autowired
+    RecoveryWorker recoveryWorker;
 
     private CancelOutcome cancel(String key, long paymentId) {
         return cancelService.cancel(new CancelCommand(key, paymentId));
@@ -347,6 +351,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         long paymentId = paidPayment("O-6021");
         mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "HOLD", 0);
         String cancelRequestId = null;
+        boolean released = false;
         try {
             CancelOutcome a = cancel("c-A", paymentId);
             cancelRequestId = jdbcTemplate.queryForObject(

@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.logging.SqlFailureSummary;
 import java.util.HashSet;
 import java.util.List;
@@ -98,8 +99,14 @@ public class RecoveryWorker {
     }
 
     private static void logAlert(RecoveryAlert alert) {
-        log.warn("승인 결과가 장기 미확정입니다: paymentId={}, attemptId={}, retryCount={}, elapsed={}, lastOutcome={}",
-                alert.paymentId(), alert.attemptId(), alert.retryCount(), alert.elapsed(),
+        // 유형을 모르면 승인으로 단정하지 않고 중립 문구를 쓴다
+        String subject = switch (alert.taskType()) {
+            case RecoveryTask.INQUIRE_AUTHORIZATION -> "승인";
+            case RecoveryTask.INQUIRE_CANCELLATION -> "취소";
+            default -> "복구 대상";
+        };
+        log.warn("{} 결과가 장기 미확정입니다: paymentId={}, attemptId={}, retryCount={}, elapsed={}, lastOutcome={}",
+                subject, alert.paymentId(), alert.attemptId(), alert.retryCount(), alert.elapsed(),
                 alert.lastOutcome() == null ? "NONE" : alert.lastOutcome().name());
     }
 }

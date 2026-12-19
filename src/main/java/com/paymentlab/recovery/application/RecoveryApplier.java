@@ -8,15 +8,10 @@ import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentStatus;
-import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
-import com.paymentlab.payment.infrastructure.PaymentLegRepository;
-import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.recovery.domain.RecoveryOutcome;
 import com.paymentlab.recovery.domain.RecoveryTask;
-import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,27 +32,17 @@ public class RecoveryApplier {
 
     private static final Logger log = LoggerFactory.getLogger(RecoveryApplier.class);
 
-    /** 정상 경로에서는 생길 수 없는 폐기 사유. WARN으로 남긴다. */
-    private static final Set<String> INVARIANT_VIOLATIONS = Set.of("TASK_ATTEMPT_MISMATCH", "REQUEST_MISMATCH");
-
     /** 승인 조회 결과를 반영할 수 있는 Payment·Leg 상태. */
     private static final Set<PaymentStatus> OPEN_PAYMENT = Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN);
     private static final Set<LegStatus> OPEN_LEG = Set.of(LegStatus.PROCESSING, LegStatus.UNKNOWN);
 
-    private final PaymentRepository payments;
-    private final PaymentLegRepository legs;
-    private final PaymentAttemptRepository attempts;
-    private final RecoveryTaskRepository tasks;
+    private final RecoveryLocker locker;
     private final AttemptResultApplier applier;
     private final RecoveryBackoff backoff;
     private final Clock clock;
 
-    public RecoveryApplier(PaymentRepository payments, PaymentLegRepository legs, PaymentAttemptRepository attempts,
-            RecoveryTaskRepository tasks, AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock) {
-        this.payments = payments;
-        this.legs = legs;
-        this.attempts = attempts;
-        this.tasks = tasks;
+    public RecoveryApplier(RecoveryLocker locker, AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock) {
+        this.locker = locker;
         this.applier = applier;
         this.backoff = backoff;
         this.clock = clock;
@@ -65,29 +50,16 @@ public class RecoveryApplier {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void apply(ClaimedTask claimed, InquiryResult result) {
-        long attemptId = claimed.attemptId();
-        // 엔티티를 영속성 컨텍스트에 올리지 않도록 상위 ID만 스칼라로 조회한다
-        long legId = attempts.findLegIdById(attemptId)
-                .orElseThrow(() -> new NoSuchElementException("Attempt를 찾을 수 없습니다: " + attemptId));
-        long paymentId = legs.findPaymentIdById(legId)
-                .orElseThrow(() -> new NoSuchElementException("Leg를 찾을 수 없습니다: " + legId));
-
-        Payment payment = payments.findForUpdateById(paymentId).orElseThrow();
-        PaymentLeg leg = legs.findForUpdateById(legId).orElseThrow();
-        PaymentAttempt attempt = attempts.findForUpdateById(attemptId).orElseThrow();
-        RecoveryTask task = tasks.findForUpdateById(claimed.taskId()).orElseThrow();
+        RecoveryLocker.Locked locked = locker.lock(claimed);
+        Payment payment = locked.payment();
+        PaymentLeg leg = locked.leg();
+        PaymentAttempt attempt = locked.attempt();
+        RecoveryTask task = locked.task();
 
         String discardReason = RecoveryGuard.discardReason(claimed, payment, leg, attempt, task,
                 OPEN_PAYMENT, OPEN_LEG);
         if (discardReason != null) {
-            if (INVARIANT_VIOLATIONS.contains(discardReason)) {
-                // 정상 경로에서는 생길 수 없는 작업·Attempt·요청 불일치라 운영 확인이 필요하다
-                log.warn("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}",
-                        claimed.taskId(), attemptId, discardReason);
-            } else {
-                log.info("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}",
-                        claimed.taskId(), attemptId, discardReason);
-            }
+            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), discardReason);
             return;
         }
 

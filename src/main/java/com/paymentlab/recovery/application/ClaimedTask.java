@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.gateway.port.CancellationInquiryRequest;
 import com.paymentlab.gateway.port.InquiryRequest;
 import java.time.Instant;
 import java.util.Optional;
@@ -16,5 +17,13 @@ public record ClaimedTask(long taskId, long attemptId, String taskType, String o
     /** 승인 조회 요청을 구성한다. */
     public InquiryRequest authorizationInquiry() {
         return new InquiryRequest(provider, merchantRequestId, requestedAt);
+    }
+
+    /** 취소 조회 요청을 구성한다. 취소 작업에서만 의미가 있고, 원거래 외부 거래 ID가 없으면 만들 수 없다. */
+    public CancellationInquiryRequest cancellationInquiry() {
+        if (originalExtTxId == null) {
+            throw new IllegalStateException("원거래 외부 거래 ID가 없어 취소 조회를 만들 수 없습니다: taskId=" + taskId);
+        }
+        return new CancellationInquiryRequest(provider, merchantRequestId, originalExtTxId, requestedAt);
     }
 }

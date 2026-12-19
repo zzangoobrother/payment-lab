@@ -9,6 +9,7 @@ import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.recovery.domain.RecoveryTaskState;
 import java.util.Set;
+import org.slf4j.Logger;
 
 /** 반영 전 공통 검사. 작업 유형마다 달라지는 Payment·Leg 허용 상태만 인자로 받는다. */
 final class RecoveryGuard {
@@ -48,5 +49,19 @@ final class RecoveryGuard {
             return "PAYMENT_OR_LEG_NOT_OPEN";
         }
         return null;
+    }
+
+    /** 정상 경로에서는 생길 수 없는 폐기 사유. WARN으로 남긴다. */
+    private static final Set<String> INVARIANT_VIOLATIONS = Set.of("TASK_ATTEMPT_MISMATCH", "REQUEST_MISMATCH");
+
+    /** 폐기 사유를 남긴다. 불변식 위반은 운영 확인이 필요해 WARN, 정상 경합은 INFO다. */
+    static void logDiscard(Logger log, long taskId, long attemptId, String discardReason) {
+        if (INVARIANT_VIOLATIONS.contains(discardReason)) {
+            log.warn("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}", taskId, attemptId,
+                    discardReason);
+        } else {
+            log.info("복구 결과를 반영하지 않고 버립니다: taskId={}, attemptId={}, reason={}", taskId, attemptId,
+                    discardReason);
+        }
     }
 }

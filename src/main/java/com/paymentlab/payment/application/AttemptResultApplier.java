@@ -86,6 +86,17 @@ public class AttemptResultApplier {
         payment.restorePaid(CancelEvidence.GATEWAY_CANCEL_REJECTED, now);
     }
 
+    /**
+     * 결제사가 취소 요청을 처리하지 않았음이 확정됐다(WINDOWED 기한 만료). 취소 Attempt는 NOT_SENT가 되고
+     * 결제는 PAID로 돌아가 새 취소가 가능하다. LEGACY Attempt는 도메인이 상태 변경 전에 거부한다.
+     */
+    public void cancelNotProcessed(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
+        requireConsistent(payment, leg, attempt);
+        attempt.markNotSent(now);
+        leg.restoreApproved(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED);
+        payment.restorePaid(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED, now);
+    }
+
     /** 취소 결과를 아직 확정하지 못했다. Attempt만 UNKNOWN으로 옮기고 Leg·Payment는 CANCELING을 유지한다. */
     public void cancelUnresolved(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant nextCheckAt,
             Instant now) {

@@ -15,6 +15,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -359,17 +360,15 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
     @Test
     void sameIdCancelAndInquiryRaceIsConsistent() throws Exception {
         String ext = approve("i13", 1000);
-        // 기한 경계(정확히 window)에서 취소와 조회가 같은 id로 겹친다
+        // 기한 경계(정확히 window)에서 POST가 판정 시각을 읽고 원거래 잠금을 쥔 채 멈춘다
         setClock(REQUESTED_AT.plus(WINDOW));
         CountDownLatch cancelLocked = new CountDownLatch(1);
         CountDownLatch proceed = new CountDownLatch(1);
         doAnswer(invocation -> {
             cancelLocked.countDown();
-            proceed.await(10, TimeUnit.SECONDS);
+            assertThat(proceed.await(10, TimeUnit.SECONDS)).isTrue();
             return null;
         }).when(hooks).afterOriginalLocked(eq("icZ"));
-        // 조회는 취소가 잠금을 쥔 동안 기한을 넘긴 시각에 들어온다: 시계는 고정이므로 requestedAt을 더 과거로 준다
-        String staleAt = REQUESTED_AT.minusSeconds(1).toString();
 
         try {
             Future<MvcResult> c = executor.submit(() -> mockMvc.perform(post("/v1/cancellations")
@@ -377,9 +376,10 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
                             {"cancelRequestId":"icZ","originalExtTxId":"%s","amount":1000,"requestedAt":"%s"}
                             """.formatted(ext, REQUESTED_AT))).andReturn());
             assertThat(cancelLocked.await(5, TimeUnit.SECONDS)).isTrue();
-            Future<MvcResult> q = executor.submit(() -> mockMvc.perform(get("/v1/cancellations/icZ")
-                    .param("requestedAt", staleAt).param("originalExtTxId", ext)).andReturn());
-            Thread.sleep(300);
+            // 시계를 1마이크로초 넘기면 같은 requestedAt의 조회는 기한 뒤가 되어 잠금 경로로 들어간다
+            setClock(REQUESTED_AT.plus(WINDOW).plusNanos(1_000));
+            Future<MvcResult> q = executor.submit(() -> inquire("icZ", ext));
+            awaitInnodbLockWait();
             assertThat(q.isDone()).isFalse();
             proceed.countDown();
 
@@ -387,12 +387,104 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
             MvcResult qr = q.get(10, TimeUnit.SECONDS);
             // 먼저 들어간 취소 행이 두 응답을 모두 결정한다
             assertThat(cr.getResponse().getStatus()).isEqualTo(200);
-            assertThat(json(cr)).contains("CANCELED");
+            assertThat(qr.getResponse().getStatus()).isEqualTo(200);
+            assertThat(json(cr)).contains("\"status\":\"CANCELED\"");
             assertThat(json(qr)).contains("\"status\":\"CANCELED\"");
+            String cancelExt = jdbcTemplate.queryForObject(
+                    "SELECT cancel_ext_tx_id FROM mock_cancellation WHERE cancel_request_id = 'icZ'", String.class);
+            assertThat(json(cr)).contains(cancelExt);
+            assertThat(json(qr)).contains(cancelExt);
             assertThat(rowStatus("icZ")).isEqualTo("CANCELED");
             assertThat(rowCount()).isEqualTo(1);
         } finally {
             proceed.countDown();
         }
+    }
+
+    @Test
+    void inquiryWinsRaceAgainstDelayedCancel() throws Exception {
+        String ext = approve("i14", 1000);
+        // 기한 안에서 시작한 POST가 잠금 직전에 멈추고, 그 사이 같은 id의 조회가 기한 뒤에 tombstone을 쓴다
+        AtomicInteger beforeCalls = new AtomicInteger();
+        AtomicInteger afterCalls = new AtomicInteger();
+        CountDownLatch postAtLock = new CountDownLatch(1);
+        CountDownLatch releasePost = new CountDownLatch(1);
+        CountDownLatch inquiryLocked = new CountDownLatch(1);
+        CountDownLatch releaseInquiry = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            if (beforeCalls.getAndIncrement() == 0) {
+                postAtLock.countDown();
+                assertThat(releasePost.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            return null;
+        }).when(hooks).beforeOriginalLock(eq("icW"));
+        doAnswer(invocation -> {
+            // POST는 잠금 전에 멈춰 있으므로 첫 호출은 조회의 것이다
+            if (afterCalls.getAndIncrement() == 0) {
+                inquiryLocked.countDown();
+                assertThat(releaseInquiry.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            return null;
+        }).when(hooks).afterOriginalLocked(eq("icW"));
+
+        try {
+            Future<MvcResult> post = executor.submit(() -> cancel("icW", ext, 1000));
+            assertThat(postAtLock.await(5, TimeUnit.SECONDS)).isTrue();
+            setClock(AFTER_WINDOW);
+            Future<MvcResult> inquiry = executor.submit(() -> inquire("icW", ext));
+            assertThat(inquiryLocked.await(5, TimeUnit.SECONDS)).isTrue();
+            releasePost.countDown();
+            awaitInnodbLockWait();
+            assertThat(post.isDone()).isFalse();
+            releaseInquiry.countDown();
+
+            MvcResult ir = inquiry.get(10, TimeUnit.SECONDS);
+            MvcResult pr = post.get(10, TimeUnit.SECONDS);
+            assertThat(ir.getResponse().getStatus()).isEqualTo(200);
+            assertThat(json(ir)).contains("\"status\":\"NOT_FOUND_FINAL\"");
+            assertThat(pr.getResponse().getStatus()).isEqualTo(410);
+            assertThat(json(pr)).contains("CANCELLATION_WINDOW_EXPIRED");
+            assertThat(rowStatus("icW")).isEqualTo("NOT_PROCESSED");
+            assertThat(rowCount()).isEqualTo(1);
+            mockMvc.perform(get("/admin/stats")).andExpect(jsonPath("$.canceledCount").value(0));
+        } finally {
+            releasePost.countDown();
+            releaseInquiry.countDown();
+        }
+    }
+
+    @Test
+    void repeatedQueryParametersAre400AndWriteNothing() throws Exception {
+        approve("i15", 1000);
+        // 합쳐진 값도 64자 이하가 되도록 짧은 원거래 ID로 바꾼다
+        String ext = "E1";
+        String other = "E2";
+        jdbcTemplate.update("UPDATE mock_authorization SET ext_tx_id = ? WHERE request_id = 'i15'", ext);
+        cancel("ic15a", ext, 1000);
+        setClock(AFTER_WINDOW);
+        String at = REQUESTED_AT.toString();
+        long calls = inquireCalls();
+
+        mockMvc.perform(get("/v1/cancellations/ic15").param("requestedAt", at)
+                .param("originalExtTxId", ext, other)).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic15").param("requestedAt", at)
+                .param("originalExtTxId", ext, ext)).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic15").param("requestedAt", at, at)
+                .param("originalExtTxId", ext)).andExpect(status().isBadRequest());
+
+        assertThat(inquireCalls()).isEqualTo(calls);
+        assertThat(rowStatus("ic15")).isNull();
+        // 이어서 정상 조회하면 이미 취소된 원거래라 CONFLICT이고 CONFLICTED 행 하나만 남는다
+        assertThat(json(inquire("ic15", ext))).contains("\"status\":\"CONFLICT\"");
+        assertThat(rowStatus("ic15")).isEqualTo("CONFLICTED");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM mock_cancellation WHERE cancel_request_id = 'ic15'", Long.class)).isEqualTo(1);
+    }
+
+    private long inquireCalls() throws Exception {
+        String body = mockMvc.perform(get("/admin/stats")).andReturn().getResponse().getContentAsString();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"cancelInquireCalls\":(\\d+)").matcher(body);
+        assertThat(m.find()).isTrue();
+        return Long.parseLong(m.group(1));
     }
 }

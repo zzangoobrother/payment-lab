@@ -1,5 +1,6 @@
 package com.mockpg;
 
+import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
@@ -28,7 +29,12 @@ public class CancellationInquiryController {
 
     @GetMapping("/{cancelRequestId}")
     public ResponseEntity<CancellationStore.CancelView> inquire(@PathVariable String cancelRequestId,
-            @RequestParam String requestedAt, @RequestParam String originalExtTxId) {
+            @RequestParam String requestedAt, @RequestParam String originalExtTxId,
+            HttpServletRequest request) {
+        // 반복된 파라미터는 Spring이 쉼표로 합치므로, 합쳐진 값이 잘못된 행을 만들기 전에 원본 요청에서 걸러낸다
+        if (!exactlyOnce(request, "requestedAt") || !exactlyOnce(request, "originalExtTxId")) {
+            return ResponseEntity.badRequest().build();
+        }
         Instant parsed = RequestedAtParser.parseOrNull(requestedAt);
         if (parsed == null || !validId(cancelRequestId) || !validId(originalExtTxId)) {
             return ResponseEntity.badRequest().build();
@@ -45,6 +51,11 @@ public class CancellationInquiryController {
     @RequestMapping(value = "/{cancelRequestId}", method = RequestMethod.HEAD)
     public ResponseEntity<Void> rejectHead() {
         return ResponseEntity.status(405).header(HttpHeaders.ALLOW, HttpMethod.GET.name()).build();
+    }
+
+    private static boolean exactlyOnce(HttpServletRequest request, String name) {
+        String[] values = request.getParameterValues(name);
+        return values != null && values.length == 1;
     }
 
     private static boolean validId(String id) {

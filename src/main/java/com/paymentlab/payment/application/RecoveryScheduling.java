@@ -9,7 +9,13 @@ import java.time.Instant;
  */
 public interface RecoveryScheduling {
 
-    /** TX1: 조회 작업을 PENDING으로 만든다. taskType은 {@code RecoveryTask.INQUIRE_*} 상수다. */
+    /** 승인 조회 작업 유형. 값은 recovery 쪽 {@code RecoveryTask.INQUIRE_AUTHORIZATION}과 같아야 한다(단위 테스트로 고정). */
+    String INQUIRE_AUTHORIZATION = "INQUIRE_AUTHORIZATION";
+
+    /** 취소 조회 작업 유형. 값은 recovery 쪽 {@code RecoveryTask.INQUIRE_CANCELLATION}과 같아야 한다(단위 테스트로 고정). */
+    String INQUIRE_CANCELLATION = "INQUIRE_CANCELLATION";
+
+    /** TX1: 조회 작업을 PENDING으로 만든다. taskType은 위의 {@code INQUIRE_*} 상수다. */
     void scheduleInquiry(long attemptId, String taskType, Instant nextRunAt, Instant now);
 
     /** TX2: 결과가 확정되어 더 조회할 필요가 없으므로 작업을 DONE으로 닫는다. */

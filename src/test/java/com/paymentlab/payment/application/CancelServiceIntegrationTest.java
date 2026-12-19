@@ -47,6 +47,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     CancelCompletion cancelCompletion;
     @MockitoSpyBean
     CancelHooks hooks;
+    @MockitoSpyBean
+    PaymentQuery query;
 
     private CancelOutcome cancel(String key, long paymentId) {
         return cancelService.cancel(new CancelCommand(key, paymentId));
@@ -435,6 +437,48 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         }
         assertThat(cancelAttempts(paymentId)).hasSize(1);
         assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void rejectedResponseIsNotChangedByLaterCancel() throws Exception {
+        long paymentId = paidPayment("O-6030");
+        String extTxId = authorizationExtTxId(paymentId);
+        mockGateway.armCancellationFault(extTxId, "REJECT", 0);
+        CountDownLatch aAtView = new CountDownLatch(1);
+        CountDownLatch aResume = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        // 준비(결제 생성)가 끝난 뒤에 건다: 이후 첫 view 조회는 A의 TX2 커밋 직후의 조회다
+        doAnswer(invocation -> {
+            if (first.getAndSet(false)) {
+                aAtView.countDown();
+                if (!aResume.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("재개 대기 시간 초과");
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(query).view(anyLong());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<CancelOutcome> a = executor.submit(() -> cancel("c-A", paymentId));
+            // A의 거절 TX2가 커밋됐고 응답을 만들기 직전이다
+            assertThat(aAtView.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+            // B(새 키)가 새 취소를 시작해 호출 중(미확정)으로 남긴다
+            mockGateway.armCancellationFault(extTxId, "DELAY_AFTER_SAVE", OVER_READ_TIMEOUT_MILLIS);
+            CancelOutcome b = cancel("c-B", paymentId);
+            assertThat(b.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+            assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+
+            aResume.countDown();
+
+            // A는 자신의 결과(거절)를 받는다. 현재 상태(CANCELING)로 정하면 IN_PROGRESS가 된다
+            assertThat(a.get(WAIT_SECONDS, TimeUnit.SECONDS).kind()).isEqualTo(CancelResultKind.REJECTED);
+        } finally {
+            aResume.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(cancelAttempts(paymentId)).hasSize(2);
     }
 
     @Test

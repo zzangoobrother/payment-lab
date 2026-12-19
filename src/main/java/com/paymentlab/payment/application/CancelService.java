@@ -4,7 +4,7 @@ import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.shared.logging.SqlFailureSummary;
-import java.util.NoSuchElementException;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -36,11 +36,14 @@ public class CancelService {
 
     @Transactional(propagation = Propagation.NEVER)
     public CancelOutcome cancel(CancelCommand command) {
-        PreparedCancel prepared = prepare(command);
+        PreparedCancel prepared = IdempotentPrepare.run(() -> preparation.prepare(command),
+                () -> preparation.findExisting(command));
+        // TX2가 반영한 종류. 호출자 자신의 결과이므로 응답 직전에 다른 요청이 끼어들어도 바뀌지 않는다
+        Optional<CancelResultKind> applied = Optional.empty();
         if (prepared.ownedByCaller()) {
             try {
                 CancelResult result = gateway.cancel(prepared.request());
-                completion.applyResult(prepared.cancelAttemptId(), result);
+                applied = completion.applyResult(prepared.cancelAttemptId(), result);
             } catch (RuntimeException e) {
                 // TX1은 이미 커밋됐다. 결제는 CANCELING(취소 Attempt는 SENDING)으로 남으므로 500 대신 202로 응답하고,
                 // 복구는 작업자가 맡는다. 예외 메시지는 요청 값을 담을 수 있어 타입만 남긴다
@@ -49,25 +52,9 @@ public class CancelService {
                         SqlFailureSummary.of(e));
             }
         }
-        // 응답은 호출 결과가 아니라 지금의 결제 상태를 따른다(재생·동시 요청과 같은 규칙)
         PaymentView view = query.view(prepared.paymentId());
-        return new CancelOutcome(view, kindOf(view.status()));
-    }
-
-    private PreparedCancel prepare(CancelCommand command) {
-        try {
-            return preparation.prepare(command);
-        } catch (RuntimeException e) {
-            if (!PaymentService.isIdempotencyConflict(e)) {
-                throw e;
-            }
-            // 동시 요청이 먼저 커밋했다. 롤백된 TX1과 별개의 새 트랜잭션에서 먼저 처리된 취소를 조회한다
-            try {
-                return preparation.findExisting(command);
-            } catch (NoSuchElementException missing) {
-                throw e;
-            }
-        }
+        // TX2가 반영하지 못했거나(예외·무시) 재생·진행 중 요청이면 지금의 결제 상태를 따른다
+        return new CancelOutcome(view, applied.orElseGet(() -> kindOf(view.status())));
     }
 
     /** PAID는 취소가 이뤄지지 않았다는 뜻이다(이 키의 시도가 거절·미처리로 닫혔다). */

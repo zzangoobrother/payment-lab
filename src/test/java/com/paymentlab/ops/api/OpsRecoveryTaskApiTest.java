@@ -439,12 +439,8 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
             response = tx.execute(status -> {
                 taskRepository.findForUpdateById(taskId).orElseThrow();
                 java.util.concurrent.Future<ResultActions> future = executor.submit(() -> retry(taskId));
-                try {
-                    // 요청이 잠금 대기에 들어가도록 충분히 기다린 뒤 시계를 옮긴다
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+                // 요청 스레드가 recovery_task 행 잠금을 실제로 기다릴 때까지 폴링한 뒤 시계를 옮긴다
+                awaitRecoveryTaskLockWait();
                 clock.set(instant);
                 return future;
             });
@@ -452,6 +448,38 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    /** 다른 트랜잭션이 recovery_task 행 잠금을 기다리는 상태가 될 때까지 기다린다. 고정 sleep이 아니라 상태 폴링이다. */
+    private void awaitRecoveryTaskLockWait() {
+        String sql = """
+                SELECT COUNT(*)
+                FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.data_locks req ON req.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+                JOIN performance_schema.data_locks blk ON blk.ENGINE_LOCK_ID = w.BLOCKING_ENGINE_LOCK_ID
+                WHERE req.OBJECT_SCHEMA = DATABASE() AND req.OBJECT_NAME = 'recovery_task'
+                  AND blk.OBJECT_SCHEMA = req.OBJECT_SCHEMA AND blk.OBJECT_NAME = req.OBJECT_NAME
+                  AND blk.INDEX_NAME <=> req.INDEX_NAME AND blk.LOCK_DATA <=> req.LOCK_DATA
+                """;
+        // performance_schema 조회에는 권한이 필요하므로 root 계정으로 별도 연결한다
+        org.springframework.jdbc.core.JdbcTemplate rootJdbc = new org.springframework.jdbc.core.JdbcTemplate(
+                new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                        MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            Integer waits = rootJdbc.queryForObject(sql, Integer.class);
+            if (waits != null && waits > 0) {
+                return;
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("잠금 대기 폴링 중 인터럽트되었다", e);
+            }
+        }
+        throw new AssertionError("5초 안에 recovery_task 행의 InnoDB 잠금 대기가 관측되지 않았다"
+                + "(재시도 요청이 findForUpdateById에 도달하지 못했거나 잠금이 걸리지 않았다)");
     }
 
     private void assertUnauthorized(MockHttpServletRequestBuilder request) throws Exception {

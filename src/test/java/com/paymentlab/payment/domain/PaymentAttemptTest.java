@@ -256,6 +256,16 @@ class PaymentAttemptTest {
     }
 
     @Test
+    void cancelSendingRejectsNonPositiveAttemptNo() {
+        assertThatThrownBy(() -> PaymentAttempt.cancelSending(10L, 0, "A", "mr", Money.won(1), NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PaymentAttempt.cancelSending(10L, -1, "A", "mr", Money.won(1), NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(PaymentAttempt.cancelSending(10L, 1, "A", "mr", Money.won(1), NOW).attemptNo()).isEqualTo(1);
+        assertThat(PaymentAttempt.cancelSending(10L, 2, "A", "mr", Money.won(1), NOW).attemptNo()).isEqualTo(2);
+    }
+
+    @Test
     void cancelSourceRefHasCancelPrefix() {
         PaymentAttempt cancel = PaymentAttempt.cancelSending(10L, 2, "A", "mr-c1", Money.won(80000), NOW);
         cancel.markSucceeded("cx-1", NOW);

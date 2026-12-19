@@ -155,6 +155,18 @@ class PaymentTest {
     }
 
     @Test
+    void markPaidRejectsNonAuthorizeAttempt() {
+        // 다른 근거는 모두 정상이고 Attempt의 operation만 CANCEL로 바꾼다
+        Evidence ev = new Evidence();
+        ReflectionTestUtils.setField(ev.attempt, "operation", "CANCEL");
+        assertThatThrownBy(() -> ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(5)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("승인 근거 불일치(I-02): AUTHORIZE Attempt가 아닙니다");
+        assertThat(ev.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
+        assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
+    }
+
+    @Test
     void rejectsMismatchedSourceRef() {
         Evidence ev = new Evidence();
         ev.entry = PaymentEntry.authorized(succeededAttempt(10L, 100L, 80000, "tx-other"), NOW);

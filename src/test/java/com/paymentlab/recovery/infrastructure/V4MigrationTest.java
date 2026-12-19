@@ -13,7 +13,7 @@ import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 
-/** 공유 MySQL 컨테이너에 새 데이터베이스를 만들어 V3까지 적용한 뒤 V4 스키마를 검증한다. */
+/** 공유 MySQL 컨테이너에 새 데이터베이스를 만들어 V3까지 적용한 뒤 V4까지만 적용해 V4 스키마를 검증한다(이후 버전의 영향을 받지 않는다). */
 class V4MigrationTest extends IntegrationTest {
 
     private static final int MYSQL_ER_DUP_ENTRY = 1062;
@@ -39,7 +39,7 @@ class V4MigrationTest extends IntegrationTest {
         return config.load();
     }
 
-    /** 새 DB를 만들고 V3까지 적용한 상태에서 before를 실행하고, V4를 적용한 뒤 after를 실행한다. */
+    /** 새 DB를 만들고 V3까지 적용한 상태에서 before를 실행하고, V4까지 적용한 뒤 after를 실행한다. */
     private void withMigratedDb(DbBody before, DbBody after) throws Exception {
         String db = "v4_migration_" + UUID.randomUUID().toString().replace("-", "");
         String password = MYSQL.getPassword();
@@ -53,7 +53,7 @@ class V4MigrationTest extends IntegrationTest {
             try (Connection c = DriverManager.getConnection(url, USER, password); Statement st = c.createStatement()) {
                 before.run(c, st);
             }
-            flyway(url, null).migrate();
+            flyway(url, "4").migrate();
             try (Connection c = DriverManager.getConnection(url, USER, password); Statement st = c.createStatement()) {
                 after.run(c, st);
             }

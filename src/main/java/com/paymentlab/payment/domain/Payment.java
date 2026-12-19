@@ -110,7 +110,7 @@ public class Payment {
      */
     public void markPaid(PaymentLeg leg, PaymentAttempt attempt, PaymentEntry entry, Instant now) {
         requireTransition(Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN), PaymentStatus.PAID);
-        requireLedgerEvidence(leg, attempt, entry, LegStatus.APPROVED, null, PaymentAttempt.AUTHORIZE,
+        requireLedgerEvidence(leg, attempt, entry, LegStatus.APPROVED, PaymentAttempt.AUTHORIZE,
                 "승인 근거 불일치(I-02): ");
         this.status = PaymentStatus.PAID;
         this.updatedAt = now;
@@ -126,7 +126,7 @@ public class Payment {
     public void markCanceled(PaymentLeg leg, PaymentAttempt cancelAttempt, PaymentEntry cancelEntry, Instant now) {
         requireTransition(Set.of(PaymentStatus.CANCELING), PaymentStatus.CANCELED);
         requireLedgerEvidence(leg, cancelAttempt, cancelEntry, LegStatus.CANCELED, PaymentAttempt.CANCEL,
-                PaymentAttempt.CANCEL, "취소 근거 불일치(I-03): ");
+                "취소 근거 불일치(I-03): ");
         this.status = PaymentStatus.CANCELED;
         this.updatedAt = now;
     }
@@ -162,20 +162,17 @@ public class Payment {
 
     /**
      * 승인·취소 확정이 공유하는 근거 검사. 검사 순서와 메시지는 호출 종류와 무관하게 같다.
-     * attemptOperation이 null이면 Attempt operation은 검사하지 않는다(기존 승인 경로의 동작 유지).
+     * operation은 Attempt의 operation과 Entry의 action이 모두 같아야 하는 값이다(AUTHORIZE 또는 CANCEL).
      */
     private void requireLedgerEvidence(PaymentLeg leg, PaymentAttempt attempt, PaymentEntry entry,
-            LegStatus expectedLegStatus, String attemptOperation, String entryAction, String prefix) {
+            LegStatus expectedLegStatus, String operation, String prefix) {
         requireEvidence(sameId(leg.paymentId(), id), "Leg가 이 Payment 소속이 아닙니다", prefix);
         requireEvidence(leg.status() == expectedLegStatus, "Leg가 " + expectedLegStatus + "가 아닙니다", prefix);
         requireEvidence(sameId(leg.activeAttemptId(), attempt.id()), "활성 Attempt가 일치하지 않습니다", prefix);
         requireEvidence(sameId(attempt.legId(), leg.id()), "Attempt가 이 Leg 소속이 아닙니다", prefix);
         requireEvidence(attempt.status() == AttemptStatus.SUCCEEDED, "Attempt가 SUCCEEDED가 아닙니다", prefix);
-        if (attemptOperation != null) {
-            requireEvidence(attemptOperation.equals(attempt.operation()),
-                    attemptOperation + " Attempt가 아닙니다", prefix);
-        }
-        requireEvidence(entryAction.equals(entry.action()), entryAction + " Entry가 아닙니다", prefix);
+        requireEvidence(operation.equals(attempt.operation()), operation + " Attempt가 아닙니다", prefix);
+        requireEvidence(operation.equals(entry.action()), operation + " Entry가 아닙니다", prefix);
         requireEvidence(sameId(entry.legId(), leg.id()), "Entry의 Leg가 일치하지 않습니다", prefix);
         requireEvidence(sameId(entry.attemptId(), attempt.id()), "Entry의 Attempt가 일치하지 않습니다", prefix);
         requireEvidence(entry.sourceRef().equals(attempt.sourceRef()), "Entry의 sourceRef가 Attempt와 다릅니다", prefix);

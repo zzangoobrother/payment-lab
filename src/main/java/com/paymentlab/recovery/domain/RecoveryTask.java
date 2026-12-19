@@ -193,7 +193,11 @@ public class RecoveryTask {
         return false;
     }
 
-    /** 운영자가 외부 사실을 확인해 격리된 작업을 직접 마무리한다. 격리 이력(parked_at, last_failure)은 남긴다. */
+    /**
+     * 격리 이후 늦게 도착한 TX2가 유효한 확정 결과를 반영할 때 작업을 완료한다.
+     * 격리 이력(parked_at, last_failure)은 유지한다.
+     * 운영자 재시도는 retryNow를 사용한다.
+     */
     public void completeFromParked(Instant now) {
         Objects.requireNonNull(now, "now가 필요합니다");
         if (state != RecoveryTaskState.PARKED) {

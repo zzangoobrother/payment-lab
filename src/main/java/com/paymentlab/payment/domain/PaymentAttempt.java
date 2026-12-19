@@ -117,6 +117,9 @@ public class PaymentAttempt {
         if (amount == null || !amount.isPositive()) {
             throw new IllegalArgumentException("Attempt 금액은 0보다 커야 합니다");
         }
+        if (attemptNo < 1) {
+            throw new IllegalArgumentException("Attempt 번호는 1 이상이어야 합니다");
+        }
         return new PaymentAttempt(legId, CANCEL, attemptNo, provider, merchantRequestId, amount, now);
     }
 

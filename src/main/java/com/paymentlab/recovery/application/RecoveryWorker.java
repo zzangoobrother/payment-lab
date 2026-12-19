@@ -1,12 +1,13 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.shared.logging.SqlFailureSummary;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -24,13 +25,15 @@ public class RecoveryWorker {
     private static final Logger log = LoggerFactory.getLogger(RecoveryWorker.class);
 
     private final RecoveryClaimer claimer;
-    private final Map<String, RecoveryHandler<?>> handlers = new HashMap<>();
+    private final Map<String, RecoveryHandler<?>> handlers;
     private final RecoveryProperties properties;
 
     public RecoveryWorker(RecoveryClaimer claimer, List<RecoveryHandler<?>> handlers,
             RecoveryProperties properties) {
         this.claimer = claimer;
-        handlers.forEach(handler -> this.handlers.put(handler.taskType(), handler));
+        // 같은 작업 유형의 처리기가 둘 이상이면 기동 시점에 IllegalStateException으로 실패한다
+        this.handlers = handlers.stream()
+                .collect(Collectors.toUnmodifiableMap(RecoveryHandler::taskType, Function.identity()));
         this.properties = properties;
     }
 

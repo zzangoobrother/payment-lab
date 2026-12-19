@@ -391,6 +391,74 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         mockMvc.perform(authed(get(BASE).param("state", "PENDING", "PARKED", "DONE"))).andExpect(status().isOk());
     }
 
+    private ResultActions listWithParam(String name, String value) throws Exception {
+        return mockMvc.perform(authed(get(BASE).param(name, value)));
+    }
+
+    private void assertInvalidRequest(ResultActions result) throws Exception {
+        result.andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+    }
+
+    /** M-1: 마이크로초보다 정밀한 경계는 마이크로초로 올림해 비교하고, 결과는 원본 경계와 같아야 한다. */
+    @Test
+    void nanosecondBoundariesAreRoundedUpToMicros() throws Exception {
+        Instant t = Instant.parse("2026-12-16T01:00:00Z");
+        Instant tPlus1us = t.plus(Duration.ofNanos(1_000));
+        Sending first = prepareSending("O-N1", "token");
+        Sending second = prepareSending("O-N2", "token");
+        jdbcTemplate.update("UPDATE recovery_task SET created_at = ? WHERE attempt_id = ?", utc(t),
+                first.attemptId());
+        jdbcTemplate.update("UPDATE recovery_task SET created_at = ? WHERE attempt_id = ?", utc(tPlus1us),
+                second.attemptId());
+        long a = taskId(first);
+        long b = taskId(second);
+
+        assertThat(ids(listWithParam("from", "2026-12-16T01:00:00.000000001Z"))).containsExactly(b);
+        assertThat(ids(listWithParam("to", "2026-12-16T01:00:00.000000001Z"))).containsExactly(a);
+        assertThat(ids(listWithParam("from", t.toString()))).containsExactly(a, b);
+        assertThat(ids(listWithParam("to", tPlus1us.toString()))).containsExactly(a);
+        mockMvc.perform(authed(get(BASE).param("from", t.toString()).param("to", t.toString())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty());
+        // 올림하면 같아지지만 원본 기준으로 from이 to보다 뒤이므로 400이다
+        assertInvalidRequest(mockMvc.perform(authed(get(BASE)
+                .param("from", "2026-12-16T01:00:00.000000002Z")
+                .param("to", "2026-12-16T01:00:00.000000001Z"))));
+    }
+
+    /** M-2: DATETIME(6) 범위 안은 200, 올림 후 포함해 밖이면 조회 전에 400. */
+    @Test
+    void datesOutsideDatetimeRangeAre400() throws Exception {
+        for (String name : List.of("from", "to")) {
+            listWithParam(name, "1000-01-01T00:00:00Z").andExpect(status().isOk());
+            listWithParam(name, "9999-12-31T23:59:59.999999Z").andExpect(status().isOk());
+            for (String outOfRange : List.of("0999-12-31T23:59:59.999999Z", "9999-12-31T23:59:59.9999991Z",
+                    "+10000-01-01T00:00:00Z")) {
+                assertInvalidRequest(listWithParam(name, outOfRange));
+            }
+        }
+    }
+
+    /** L-1: 명시적 빈 state/outcome은 400이고, 생략하면 필터가 없다. */
+    @Test
+    void explicitEmptyStateOrOutcomeIs400() throws Exception {
+        Sending[] t = mixedTasks();
+        long a = taskId(t[0]);
+        long b = taskId(t[1]);
+        long c = taskId(t[2]);
+        long d = taskId(t[3]);
+
+        assertInvalidRequest(listWithParam("state", ""));
+        assertInvalidRequest(listWithParam("state", "  "));
+        assertInvalidRequest(listWithParam("outcome", ""));
+        assertInvalidRequest(listWithParam("outcome", " "));
+        assertInvalidRequest(mockMvc.perform(authed(get(BASE).param("state", "PENDING", ""))));
+        assertInvalidRequest(mockMvc.perform(authed(get(BASE).param("state", "", "PENDING"))));
+        assertThat(ids(list(""))).containsExactly(a, b, c, d);
+        assertThat(ids(listWithParam("outcome", "PENDING"))).containsExactly(d);
+        assertThat(ids(mockMvc.perform(authed(get(BASE).param("state", "PARKED", "DONE")))))
+                .containsExactly(b, c);
+    }
+
     @Test
     void pageOffsetBeyondIntRangeIs400() throws Exception {
         list("page=2147483647").andExpect(status().isBadRequest())

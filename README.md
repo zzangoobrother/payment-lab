@@ -177,6 +177,12 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
   -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
 ```
 
+목록 조회 입력 규칙은 다음과 같다.
+
+- `from`/`to`는 UTC ISO-8601이며 `from` 이상 `to` 미만이다. 마이크로초보다 정밀한 값은 마이크로초로 올림해 비교한다(저장 정밀도가 마이크로초라 결과는 원본 경계와 같다).
+- 허용 범위는 `1000-01-01T00:00:00Z` ~ `9999-12-31T23:59:59.999999Z`(올림 후 기준)이고, 밖이면 400 `INVALID_REQUEST`다. `from`이 `to`보다 뒤여도 400이다.
+- `state`/`outcome`을 생략하면 필터 없음이고, 빈 값(`state=`)으로 보내면 400이다.
+
 재시도는 결제사 **조회만 다시 예약**한다. 승인이나 취소를 다시 보내지 않고 운영자가 결과를 정하지도 않는다. 응답은 PARKED·PENDING(유효한 lease 없음) 200, 유효한 lease가 있으면 409 `TASK_IN_PROGRESS`, DONE이면 409 `TASK_DONE`, 없는 작업은 404다. 작업을 바꾼 요청은 `ops_audit_log`에 운영자 ID와 전후 상태를 한 행으로 남긴다.
 
 ### 격리(PARKED) 작업 점검 절차

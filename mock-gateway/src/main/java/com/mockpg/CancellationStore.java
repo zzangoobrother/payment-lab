@@ -65,6 +65,17 @@ public class CancellationStore {
     public record Dropped() implements CancelDecision {
     }
 
+    /** 조회의 originalExtTxId가 저장된 행의 원거래와 다르다(컨트롤러가 400으로 바꾼다). */
+    public static class OriginalMismatchException extends RuntimeException {
+        public OriginalMismatchException() {
+            super("원거래 불일치");
+        }
+    }
+
+    static final String NOT_FOUND = "NOT_FOUND";
+    static final String NOT_FOUND_FINAL = "NOT_FOUND_FINAL";
+    static final String CONFLICT = "CONFLICT";
+
     private record Row(String cancelRequestId, String originalExtTxId, String status, Long amount,
             String cancelExtTxId, String rejectCode) {
         CancelView view() {
@@ -84,6 +95,7 @@ public class CancellationStore {
     private final Duration window;
     // 호출 카운터는 메모리에만 있어 재시작하면 초기화된다(canceledCount는 DB에서 읽는다)
     private final AtomicLong cancelCalls = new AtomicLong();
+    private final AtomicLong cancelInquireCalls = new AtomicLong();
 
     public CancellationStore(JdbcTemplate jdbc, PlatformTransactionManager txManager, MockClock clock,
             StoreHooks hooks, CancellationFaults faults,
@@ -104,6 +116,52 @@ public class CancellationStore {
         // 시각은 한 번만 읽어 기한 판정과 저장 시각에 같은 값을 쓴다
         Instant now = clock.now();
         return tx.execute(status -> decide(cancelRequestId, originalExtTxId, amount, requestedAt, now));
+    }
+
+    /**
+     * 취소 조회. 행이 있으면 잠금 없이 저장된 판정을 돌려주고, 기한 안의 미기록은 아무것도 쓰지 않는다.
+     * 기한이 지난 미기록만 원거래 잠금 아래에서 CONFLICTED 또는 NOT_PROCESSED(tombstone)로 고정한다.
+     */
+    public CancelView inquire(String cancelRequestId, String originalExtTxId, Instant requestedAt) {
+        cancelInquireCalls.incrementAndGet();
+        Instant now = clock.now();
+        Row existing = findRow(cancelRequestId, false);
+        if (existing != null) {
+            return inquiryView(existing, originalExtTxId);
+        }
+        if (!isExpired(requestedAt, now)) {
+            return new CancelView(cancelRequestId, NOT_FOUND, null, null, null);
+        }
+        return tx.execute(status -> {
+            hooks.beforeOriginalLock(cancelRequestId);
+            Original original = lockOriginal(originalExtTxId);
+            hooks.afterOriginalLocked(cancelRequestId);
+            // 잠금을 기다리는 사이 들어간 요청이 있을 수 있다
+            Row again = findRow(cancelRequestId, false);
+            if (again != null) {
+                return inquiryView(again, originalExtTxId);
+            }
+            String canonicalId = canonicalId(original, originalExtTxId);
+            String rowStatus = hasOtherCanceled(canonicalId, cancelRequestId) ? CONFLICTED : NOT_PROCESSED;
+            Row stored = insertOrLoad(new Row(cancelRequestId, canonicalId, rowStatus, null, null, null),
+                    requestedAt, now);
+            return inquiryView(stored, originalExtTxId);
+        });
+    }
+
+    private CancelView inquiryView(Row row, String originalExtTxId) {
+        if (!row.originalExtTxId().equals(originalExtTxId)) {
+            throw new OriginalMismatchException();
+        }
+        String shown = switch (row.status()) {
+            case NOT_PROCESSED -> NOT_FOUND_FINAL;
+            case CONFLICTED -> CONFLICT;
+            default -> row.status();
+        };
+        if (NOT_FOUND_FINAL.equals(shown) || CONFLICT.equals(shown)) {
+            return new CancelView(row.cancelRequestId(), shown, null, null, row.amount());
+        }
+        return new CancelView(row.cancelRequestId(), shown, row.cancelExtTxId(), row.rejectCode(), row.amount());
     }
 
     private CancelDecision decide(String cancelRequestId, String originalExtTxId, long amount, Instant requestedAt,
@@ -287,6 +345,10 @@ public class CancellationStore {
         return cancelCalls.get();
     }
 
+    public long cancelInquireCalls() {
+        return cancelInquireCalls.get();
+    }
+
     public long canceledCount() {
         Long count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM mock_cancellation WHERE status = ?", Long.class, CANCELED);
@@ -297,5 +359,6 @@ public class CancellationStore {
         jdbc.update("DELETE FROM mock_cancellation");
         faults.clear();
         cancelCalls.set(0);
+        cancelInquireCalls.set(0);
     }
 }

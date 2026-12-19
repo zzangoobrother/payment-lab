@@ -1,0 +1,351 @@
+package com.mockpg;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+@TestPropertySource(properties = {"mockpg.admin.clock-control-enabled=true", "mockpg.admin.reset-enabled=true",
+        "mockpg.admin.fault-injection-enabled=true"})
+class CancellationInquiryControllerTest extends MockDatabaseTest {
+
+    private static final Instant REQUESTED_AT = Instant.parse("2026-12-18T00:00:00Z");
+    private static final Duration WINDOW = Duration.ofMinutes(5);
+    private static final Instant AFTER_WINDOW = REQUESTED_AT.plus(WINDOW).plusNanos(1_000);
+
+    @Autowired
+    MockMvc mockMvc;
+
+    @Autowired
+    JdbcTemplate jdbcTemplate;
+
+    @MockitoSpyBean
+    StoreHooks hooks;
+
+    private ExecutorService executor;
+
+    @BeforeEach
+    void reset() throws Exception {
+        executor = Executors.newFixedThreadPool(2);
+        mockMvc.perform(delete("/admin/clock")).andExpect(status().isNoContent());
+        mockMvc.perform(post("/admin/reset")).andExpect(status().isNoContent());
+        setClock(REQUESTED_AT);
+    }
+
+    @AfterEach
+    void shutdown() {
+        executor.shutdownNow();
+    }
+
+    private void setClock(Instant instant) throws Exception {
+        mockMvc.perform(put("/admin/clock").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"instant\":\"%s\"}".formatted(instant))).andExpect(status().isNoContent());
+    }
+
+    private String approve(String requestId, long amount) throws Exception {
+        mockMvc.perform(post("/v1/authorizations").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"requestId":"%s","amount":%d,"authToken":"tok","requestedAt":"%s"}
+                        """.formatted(requestId, amount, REQUESTED_AT))).andExpect(status().isOk());
+        return jdbcTemplate.queryForObject(
+                "SELECT ext_tx_id FROM mock_authorization WHERE request_id = ?", String.class, requestId);
+    }
+
+    private MvcResult cancel(String cancelRequestId, String originalExtTxId, long amount) throws Exception {
+        return mockMvc.perform(post("/v1/cancellations").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"cancelRequestId":"%s","originalExtTxId":"%s","amount":%d,"requestedAt":"%s"}
+                        """.formatted(cancelRequestId, originalExtTxId, amount, REQUESTED_AT))).andReturn();
+    }
+
+    private MvcResult inquire(String cancelRequestId, String originalExtTxId) throws Exception {
+        return mockMvc.perform(get("/v1/cancellations/{id}", cancelRequestId)
+                .param("requestedAt", REQUESTED_AT.toString()).param("originalExtTxId", originalExtTxId))
+                .andReturn();
+    }
+
+    private void fault(String originalExtTxId, String action) throws Exception {
+        mockMvc.perform(post("/admin/cancellation-faults").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"originalExtTxId":"%s","action":"%s","delayMillis":0}
+                        """.formatted(originalExtTxId, action))).andExpect(status().isNoContent());
+    }
+
+    private String rowStatus(String cancelRequestId) {
+        return jdbcTemplate.queryForList(
+                "SELECT status FROM mock_cancellation WHERE cancel_request_id = ?", String.class, cancelRequestId)
+                .stream().findFirst().orElse(null);
+    }
+
+    private long rowCount() {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mock_cancellation", Long.class);
+    }
+
+    private static String json(MvcResult result) throws Exception {
+        return result.getResponse().getContentAsString();
+    }
+
+    @Test
+    void canceledRowIsReturnedWithAmount() throws Exception {
+        String ext = approve("i1", 1200);
+        cancel("ic1", ext, 1200);
+        String cancelExt = jdbcTemplate.queryForObject(
+                "SELECT cancel_ext_tx_id FROM mock_cancellation WHERE cancel_request_id = 'ic1'", String.class);
+
+        MvcResult result = inquire("ic1", ext);
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(result.getResponse().getHeader("Cache-Control")).contains("no-store");
+        assertThat(json(result)).contains("\"status\":\"CANCELED\"", "\"amount\":1200", cancelExt);
+        mockMvc.perform(get("/admin/stats")).andExpect(jsonPath("$.cancelInquireCalls").value(1));
+    }
+
+    @Test
+    void rejectedRowIsReturnedWithAmount() throws Exception {
+        String ext = approve("i2", 1000);
+        cancel("ic2", ext, 400);
+
+        MvcResult result = inquire("ic2", ext);
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(json(result)).contains("\"status\":\"REJECTED\"", "AMOUNT_NOT_FULL", "\"amount\":400");
+    }
+
+    @Test
+    void missingWithinWindowIsNotFoundAndWritesNothing() throws Exception {
+        String ext = approve("i3", 1000);
+        setClock(REQUESTED_AT.plus(WINDOW));
+
+        MvcResult result = inquire("ic3", ext);
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(json(result)).contains("\"status\":\"NOT_FOUND\"");
+        assertThat(rowCount()).isZero();
+    }
+
+    @Test
+    void missingAfterWindowIsNotFoundFinalTombstone() throws Exception {
+        String ext = approve("i4", 1000);
+        setClock(AFTER_WINDOW);
+
+        MvcResult result = inquire("ic4", ext);
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(json(result)).contains("\"status\":\"NOT_FOUND_FINAL\"");
+        assertThat(rowStatus("ic4")).isEqualTo("NOT_PROCESSED");
+        assertThat(cancel("ic4", ext, 1000).getResponse().getStatus()).isEqualTo(410);
+        assertThat(inquire("ic4", ext).getResponse().getContentAsString()).contains("NOT_FOUND_FINAL");
+    }
+
+    @Test
+    void postAfterInquiryCreatedRowsFollowsReplayRules() throws Exception {
+        String ext = approve("i5", 1000);
+        String other = approve("i5b", 1000);
+        cancel("ic5c", ext, 1000);
+        setClock(AFTER_WINDOW);
+        inquire("ic5t", other);
+        inquire("ic5x", ext);
+        assertThat(rowStatus("ic5t")).isEqualTo("NOT_PROCESSED");
+        assertThat(rowStatus("ic5x")).isEqualTo("CONFLICTED");
+
+        MvcResult expired = cancel("ic5t", other, 1000);
+        MvcResult conflicted = cancel("ic5x", ext, 1000);
+        MvcResult differentOriginal = cancel("ic5t", ext, 1000);
+
+        assertThat(expired.getResponse().getStatus()).isEqualTo(410);
+        assertThat(conflicted.getResponse().getStatus()).isEqualTo(409);
+        assertThat(json(conflicted)).contains("ALREADY_CANCELED");
+        assertThat(differentOriginal.getResponse().getStatus()).isEqualTo(409);
+        assertThat(json(differentOriginal)).contains("REQUEST_ID_CONFLICT");
+        assertThat(rowStatus("ic5t")).isEqualTo("NOT_PROCESSED");
+        assertThat(rowStatus("ic5x")).isEqualTo("CONFLICTED");
+        assertThat(rowCount()).isEqualTo(3);
+    }
+
+    @Test
+    void missingAfterWindowWithCanceledOriginalIsConflict() throws Exception {
+        String ext = approve("i6", 1000);
+        cancel("ic6a", ext, 1000);
+        setClock(AFTER_WINDOW);
+
+        MvcResult result = inquire("ic6b", ext);
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(json(result)).contains("\"status\":\"CONFLICT\"");
+        assertThat(rowStatus("ic6b")).isEqualTo("CONFLICTED");
+    }
+
+    @Test
+    void conflictedRowIsConflict() throws Exception {
+        String ext = approve("i7", 1000);
+        cancel("ic7a", ext, 1000);
+        assertThat(cancel("ic7b", ext, 1000).getResponse().getStatus()).isEqualTo(409);
+
+        assertThat(json(inquire("ic7b", ext))).contains("\"status\":\"CONFLICT\"");
+    }
+
+    @Test
+    void heldRowStaysPendingAfterWindow() throws Exception {
+        String ext = approve("i8", 1000);
+        fault(ext, "HOLD");
+        assertThat(cancel("ic8", ext, 1000).getResponse().getStatus()).isEqualTo(202);
+        setClock(AFTER_WINDOW);
+
+        assertThat(json(inquire("ic8", ext))).contains("\"status\":\"PENDING\"");
+        assertThat(rowStatus("ic8")).isEqualTo("PENDING");
+
+        mockMvc.perform(post("/admin/cancellation-faults/release").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"cancelRequestId\":\"ic8\"}")).andExpect(status().isOk());
+        assertThat(json(inquire("ic8", ext))).contains("\"status\":\"CANCELED\"");
+    }
+
+    @Test
+    void originalMismatchIs400() throws Exception {
+        String ext = approve("i9", 1000);
+        String other = approve("i9b", 1000);
+        cancel("ic9", ext, 1000);
+
+        assertThat(inquire("ic9", other).getResponse().getStatus()).isEqualTo(400);
+        // tombstone 행도 같은 규칙이다
+        setClock(AFTER_WINDOW);
+        inquire("ic9t", other);
+        assertThat(inquire("ic9t", ext).getResponse().getStatus()).isEqualTo(400);
+    }
+
+    @Test
+    void missingParametersAre400() throws Exception {
+        String ext = approve("i10", 1000);
+        String at = REQUESTED_AT.toString();
+        mockMvc.perform(get("/v1/cancellations/ic10").param("originalExtTxId", ext)).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic10").param("requestedAt", "").param("originalExtTxId", ext))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic10").param("requestedAt", "1766016000000")
+                .param("originalExtTxId", ext)).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic10").param("requestedAt", at)).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic10").param("requestedAt", at).param("originalExtTxId", ""))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(get("/v1/cancellations/ic10").param("requestedAt", at).param("originalExtTxId", " "))
+                .andExpect(status().isBadRequest());
+        assertThat(rowCount()).isZero();
+    }
+
+    @Test
+    void headIs405() throws Exception {
+        String ext = approve("i11", 1000);
+        setClock(AFTER_WINDOW);
+
+        mockMvc.perform(head("/v1/cancellations/ic11").param("requestedAt", REQUESTED_AT.toString())
+                .param("originalExtTxId", ext)).andExpect(status().isMethodNotAllowed())
+                .andExpect(header().string("Allow", "GET"));
+        assertThat(rowCount()).isZero();
+    }
+
+    @Test
+    void tombstoneAndCancelOfOtherIdRaceIsConsistent() throws Exception {
+        String ext = approve("i12", 1000);
+        CountDownLatch xLocked = new CountDownLatch(1);
+        CountDownLatch yAttempting = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            xLocked.countDown();
+            proceed.await(10, TimeUnit.SECONDS);
+            return null;
+        }).when(hooks).afterOriginalLocked(eq("icX"));
+        doAnswer(invocation -> {
+            yAttempting.countDown();
+            return null;
+        }).when(hooks).beforeOriginalLock(eq("icY"));
+        // X의 요청 시각은 현재(기한 안), Y의 조회는 기한 뒤라 시계를 옮기지 않고 requestedAt을 과거로 준다
+        setClock(AFTER_WINDOW);
+        String freshAt = AFTER_WINDOW.toString();
+
+        try {
+            Future<MvcResult> x = executor.submit(() -> mockMvc.perform(post("/v1/cancellations")
+                    .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"cancelRequestId":"icX","originalExtTxId":"%s","amount":1000,"requestedAt":"%s"}
+                            """.formatted(ext, freshAt))).andReturn());
+            assertThat(xLocked.await(5, TimeUnit.SECONDS)).isTrue();
+            Future<MvcResult> y = executor.submit(() -> inquire("icY", ext));
+            assertThat(yAttempting.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(y.isDone()).isFalse();
+            proceed.countDown();
+
+            MvcResult xr = x.get(10, TimeUnit.SECONDS);
+            MvcResult yr = y.get(10, TimeUnit.SECONDS);
+            String xStatus = rowStatus("icX");
+            String yBody = json(yr);
+            assertThat(xr.getResponse().getStatus()).isEqualTo(200);
+            assertThat(xStatus).isEqualTo("CANCELED");
+            // X가 먼저 잠금을 쥐었으므로 Y는 X의 취소를 보고 CONFLICT가 된다
+            assertThat(yBody).contains("\"status\":\"CONFLICT\"");
+            assertThat(rowStatus("icY")).isEqualTo("CONFLICTED");
+        } finally {
+            proceed.countDown();
+        }
+    }
+
+    @Test
+    void sameIdCancelAndInquiryRaceIsConsistent() throws Exception {
+        String ext = approve("i13", 1000);
+        // 기한 경계(정확히 window)에서 취소와 조회가 같은 id로 겹친다
+        setClock(REQUESTED_AT.plus(WINDOW));
+        CountDownLatch cancelLocked = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            cancelLocked.countDown();
+            proceed.await(10, TimeUnit.SECONDS);
+            return null;
+        }).when(hooks).afterOriginalLocked(eq("icZ"));
+        // 조회는 취소가 잠금을 쥔 동안 기한을 넘긴 시각에 들어온다: 시계는 고정이므로 requestedAt을 더 과거로 준다
+        String staleAt = REQUESTED_AT.minusSeconds(1).toString();
+
+        try {
+            Future<MvcResult> c = executor.submit(() -> mockMvc.perform(post("/v1/cancellations")
+                    .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"cancelRequestId":"icZ","originalExtTxId":"%s","amount":1000,"requestedAt":"%s"}
+                            """.formatted(ext, REQUESTED_AT))).andReturn());
+            assertThat(cancelLocked.await(5, TimeUnit.SECONDS)).isTrue();
+            Future<MvcResult> q = executor.submit(() -> mockMvc.perform(get("/v1/cancellations/icZ")
+                    .param("requestedAt", staleAt).param("originalExtTxId", ext)).andReturn());
+            Thread.sleep(300);
+            assertThat(q.isDone()).isFalse();
+            proceed.countDown();
+
+            MvcResult cr = c.get(10, TimeUnit.SECONDS);
+            MvcResult qr = q.get(10, TimeUnit.SECONDS);
+            // 먼저 들어간 취소 행이 두 응답을 모두 결정한다
+            assertThat(cr.getResponse().getStatus()).isEqualTo(200);
+            assertThat(json(cr)).contains("CANCELED");
+            assertThat(json(qr)).contains("\"status\":\"CANCELED\"");
+            assertThat(rowStatus("icZ")).isEqualTo("CANCELED");
+            assertThat(rowCount()).isEqualTo(1);
+        } finally {
+            proceed.countDown();
+        }
+    }
+}

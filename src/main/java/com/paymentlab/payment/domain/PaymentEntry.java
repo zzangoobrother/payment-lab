@@ -50,8 +50,9 @@ public class PaymentEntry {
 
     /** 저장된 SUCCEEDED 시도로만 만든다. sourceRef는 시도에서 파생되며 호출자가 지정할 수 없다. */
     public static PaymentEntry authorized(PaymentAttempt attempt, Instant now) {
-        if (attempt.id() == null || attempt.status() != AttemptStatus.SUCCEEDED) {
-            throw new IllegalStateException("저장된 SUCCEEDED Attempt만 원장에 기록할 수 있습니다");
+        if (attempt.id() == null || attempt.status() != AttemptStatus.SUCCEEDED
+                || !PaymentAttempt.AUTHORIZE.equals(attempt.operation())) {
+            throw new IllegalStateException("저장된 SUCCEEDED 승인 Attempt만 승인 원장에 기록할 수 있습니다");
         }
         return new PaymentEntry(attempt.legId(), attempt.id(), PaymentAttempt.AUTHORIZE, attempt.amount(),
                 attempt.sourceRef(), now);

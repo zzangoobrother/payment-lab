@@ -73,4 +73,12 @@ class PaymentEntryTest {
         authorize.markSucceeded("tx-1", NOW);
         assertThatThrownBy(() -> PaymentEntry.canceled(authorize, NOW)).isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void authorizedEntryOnlyFromAuthorizeAttempt() {
+        PaymentAttempt cancel = PaymentAttempt.cancelSending(10L, 2, "A", "mr-c1", Money.won(80000), NOW);
+        ReflectionTestUtils.setField(cancel, "id", 200L);
+        cancel.markSucceeded("cx-1", NOW);
+        assertThatThrownBy(() -> PaymentEntry.authorized(cancel, NOW)).isInstanceOf(IllegalStateException.class);
+    }
 }

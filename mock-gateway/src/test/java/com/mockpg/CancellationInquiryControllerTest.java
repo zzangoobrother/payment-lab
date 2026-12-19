@@ -284,11 +284,21 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
         assertThat(rowCount()).isZero();
     }
 
+    /** Y가 원거래 행(mock_authorization) 잠금을 X의 같은 레코드 잠금 때문에 기다리는 상태가 될 때까지 기다린다. */
     private void awaitInnodbLockWait() throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        String sql = """
+                SELECT COUNT(*)
+                FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.data_locks req ON req.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+                JOIN performance_schema.data_locks blk ON blk.ENGINE_LOCK_ID = w.BLOCKING_ENGINE_LOCK_ID
+                WHERE req.OBJECT_SCHEMA = DATABASE() AND req.OBJECT_NAME = 'mock_authorization'
+                  AND blk.OBJECT_SCHEMA = req.OBJECT_SCHEMA AND blk.OBJECT_NAME = req.OBJECT_NAME
+                  AND blk.INDEX_NAME <=> req.INDEX_NAME AND blk.LOCK_DATA <=> req.LOCK_DATA
+                """;
         try (java.sql.Connection admin = adminConnection(); java.sql.Statement st = admin.createStatement()) {
             while (System.nanoTime() < deadline) {
-                try (java.sql.ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM performance_schema.data_lock_waits")) {
+                try (java.sql.ResultSet rs = st.executeQuery(sql)) {
                     rs.next();
                     if (rs.getLong(1) > 0) {
                         return;
@@ -297,7 +307,7 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
                 Thread.sleep(20);
             }
         }
-        throw new AssertionError("InnoDB 잠금 대기가 관측되지 않았다");
+        throw new AssertionError("5초 안에 mock_authorization 원거래 행의 InnoDB 잠금 대기가 관측되지 않았다");
     }
 
     @Test

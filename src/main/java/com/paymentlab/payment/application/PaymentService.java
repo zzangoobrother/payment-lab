@@ -2,6 +2,7 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.shared.logging.SqlFailureSummary;
 import java.util.NoSuchElementException;
 import org.hibernate.exception.ConstraintViolationException;
 import org.slf4j.Logger;
@@ -48,8 +49,8 @@ public class PaymentService {
         } catch (RuntimeException e) {
             // TX1은 이미 커밋됐다. 결제는 비최종(PROCESSING/SENDING)으로 남으므로 500 대신 현재 상태를 202로 돌려주고,
             // 복구는 Phase 2가 맡는다. 예외 메시지는 요청 값을 담을 수 있어 타입만 남긴다
-            log.error("결제사 호출 또는 결과 반영 실패, 비최종 상태로 응답합니다: paymentId={}, attemptId={}, exception={}",
-                    prepared.paymentId(), prepared.attemptId(), e.getClass().getName());
+            log.error("결제사 호출 또는 결과 반영 실패, 비최종 상태로 응답합니다: paymentId={}, attemptId={}, exception={}{}",
+                    prepared.paymentId(), prepared.attemptId(), e.getClass().getName(), SqlFailureSummary.of(e));
         }
         return new PayOutcome(query.view(prepared.paymentId()), true);
     }

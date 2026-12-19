@@ -5,14 +5,23 @@ import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
 import com.paymentlab.gateway.port.GatewayResult.Unknown;
+import com.paymentlab.gateway.port.InquiryRequest;
+import com.paymentlab.gateway.port.InquiryResult;
+import com.paymentlab.gateway.port.InquiryResult.Failed;
+import com.paymentlab.gateway.port.InquiryResult.NotFound;
+import com.paymentlab.gateway.port.InquiryResult.NotFoundFinal;
+import com.paymentlab.gateway.port.InquiryResult.Pending;
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.shared.money.Money;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
@@ -27,9 +36,10 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Mock Gateway 계약(POST /v1/authorizations)을 호출하는 어댑터.
+ * Mock Gateway 계약(POST /v1/authorizations, 결과 조회 GET /v1/authorizations/{requestId})을 호출하는 어댑터.
  * 상태 코드, Content-Type, 본문을 메시지 변환기에 맡기지 않고 직접 검증하며,
- * HTTP 200과 검증된 APPROVED/DECLINED 본문만 확정 결과로 취급한다. 나머지는 모두 사유가 붙은 Unknown이다.
+ * HTTP 200과 검증된 APPROVED/DECLINED 본문만 확정 결과로 취급한다. 나머지는 모두 사유가 붙은 Unknown이다(조회는 Failed).
+ * 응답 본문은 MAX_RESPONSE_BYTES+1바이트까지만 읽고, 초과하면 파싱하지 않고 거부한다.
  * 로그에는 요청 ID, 사유, 예외 타입만 남긴다(본문·예외 메시지·authToken 금지).
  */
 public class HttpPaymentGateway implements PaymentGateway {
@@ -46,7 +56,11 @@ public class HttpPaymentGateway implements PaymentGateway {
     static final String REASON_DECLINE_CODE = "INVALID_DECLINE_CODE";
     static final String REASON_ENCODING = "INVALID_ENCODING";
     static final String REASON_CONFLICT = "CONFLICTING_RESULT_FIELDS";
+    static final String REASON_AMOUNT = "INVALID_AMOUNT";
+    static final String REASON_TOO_LARGE = "RESPONSE_TOO_LARGE";
 
+    /** 응답 본문 읽기 상한. 이보다 크면 파싱하지 않고 거부한다. */
+    static final int MAX_RESPONSE_BYTES = 16 * 1024;
     private static final int MAX_EXT_TX_ID_LENGTH = 64;
     private static final Logger log = LoggerFactory.getLogger(HttpPaymentGateway.class);
 
@@ -64,11 +78,7 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     @Override
     public GatewayResult authorize(AuthorizationRequest request) {
-        RestClient client = clientsByProvider.get(request.provider());
-        if (client == null) {
-            // 설정 오류는 장애 분류 대상이 아니라 버그이므로 전파한다
-            throw new IllegalStateException("결제사 클라이언트가 설정되지 않았습니다: " + request.provider());
-        }
+        RestClient client = clientFor(request.provider());
         try {
             GatewayResult result = client.post()
                     .uri("/v1/authorizations")
@@ -76,11 +86,7 @@ public class HttpPaymentGateway implements PaymentGateway {
                     .body(new GatewayRequest(
                             request.merchantRequestId(), request.amount().value(), request.authToken(),
                             request.requestedAt()))
-                    .exchange((req, res) -> classify(
-                            request,
-                            res.getStatusCode().value(),
-                            res.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
-                            decodeUtf8(res.getBody().readAllBytes())));
+                    .exchange((req, res) -> classify(request, readRaw(res)));
             return logged(request, result);
         } catch (RestClientException e) {
             log.warn("결제사 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
@@ -91,6 +97,55 @@ public class HttpPaymentGateway implements PaymentGateway {
                     request.merchantRequestId(), e.getClass().getSimpleName());
             throw e;
         }
+    }
+
+    @Override
+    public InquiryResult inquire(InquiryRequest request) {
+        RestClient client = clientFor(request.provider());
+        try {
+            InquiryResult result = client.get()
+                    .uri("/v1/authorizations/{requestId}?requestedAt={requestedAt}",
+                            request.merchantRequestId(), request.requestedAt().toString())
+                    .exchange((req, res) -> classifyInquiry(request, readRaw(res)));
+            return loggedInquiry(request, result);
+        } catch (RestClientException e) {
+            log.warn("결제사 조회 실패 requestId={} result=FAILED reason={} exception={}",
+                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
+            return new Failed(REASON_COMMUNICATION);
+        } catch (RuntimeException e) {
+            log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
+                    request.merchantRequestId(), e.getClass().getSimpleName());
+            throw e;
+        }
+    }
+
+    private RestClient clientFor(String provider) {
+        RestClient client = clientsByProvider.get(provider);
+        if (client == null) {
+            // 설정 오류는 장애 분류 대상이 아니라 버그이므로 전파한다
+            throw new IllegalStateException("결제사 클라이언트가 설정되지 않았습니다: " + provider);
+        }
+        return client;
+    }
+
+    /** 응답 원문. 본문은 상한+1바이트까지만 읽으며, 상한을 넘으면 bodyBytes 대신 tooLarge만 표시한다. */
+    private record RawResponse(int statusCode, String contentType, byte[] bodyBytes, boolean tooLarge) {}
+
+    private static RawResponse readRaw(RestClient.RequestHeadersSpec.ConvertibleClientHttpResponse res)
+            throws IOException {
+        InputStream body = res.getBody();
+        byte[] bytes = body.readNBytes(MAX_RESPONSE_BYTES + 1);
+        boolean tooLarge = bytes.length > MAX_RESPONSE_BYTES;
+        if (tooLarge) {
+            // 콜백이 끝나면 응답 close()가 남은 본문을 drain하므로, 여기서 먼저 닫아 계속 오는 본문이나 정지한 서버를 기다리지 않게 한다
+            try {
+                body.close();
+            } catch (IOException ignored) {
+                // 이미 크기 초과로 판정했으므로 정리 단계 오류로 사유를 바꾸지 않는다
+            }
+        }
+        return new RawResponse(res.getStatusCode().value(), res.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
+                tooLarge ? null : bytes, tooLarge);
     }
 
     /**
@@ -109,63 +164,144 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
     }
 
-    private GatewayResult classify(AuthorizationRequest request, int statusCode, String contentType, String body)
-            throws IOException {
+    /** 승인·조회가 함께 쓰는 검증 결과. 실패면 reason, 성공이면 문자열 필드가 채워진다. */
+    private record Envelope(String reason, JsonNode root, String status, String extTxId, String declineCode) {
+
+        static Envelope failure(String reason) {
+            return new Envelope(reason, null, null, null, null);
+        }
+    }
+
+    /** 전송·인코딩·JSON 구조·문자열 필드 타입·requestId 일치까지 검증한다(status 해석은 호출자 몫). */
+    private static Envelope parseEnvelope(String expectedRequestId, RawResponse raw) {
+        // 상한 초과가 최우선이다(이미 읽은 본문 크기로 판단하며 파싱하지 않는다)
+        if (raw.tooLarge()) {
+            return Envelope.failure(REASON_TOO_LARGE);
+        }
         // 200이 아닌 응답(3xx·4xx·5xx 포함)은 본문이 그럴듯해도 판정하지 않는다
-        if (statusCode != 200) {
-            return new Unknown(REASON_HTTP_STATUS);
+        if (raw.statusCode() != 200) {
+            return Envelope.failure(REASON_HTTP_STATUS);
         }
-        if (!isJson(contentType)) {
-            return new Unknown(REASON_CONTENT_TYPE);
+        if (!isJson(raw.contentType())) {
+            return Envelope.failure(REASON_CONTENT_TYPE);
         }
+        String body = decodeUtf8(raw.bodyBytes());
         if (body == null) {
-            return new Unknown(REASON_ENCODING);
+            return Envelope.failure(REASON_ENCODING);
         }
         if (body.isBlank()) {
-            return new Unknown(REASON_EMPTY_BODY);
+            return Envelope.failure(REASON_EMPTY_BODY);
         }
         JsonNode root;
         try {
             root = STRICT_JSON.readTree(body);
         } catch (JacksonException e) {
-            return new Unknown(REASON_MALFORMED_BODY);
+            return Envelope.failure(REASON_MALFORMED_BODY);
         }
         if (root == null || !root.isObject()) {
-            return new Unknown(REASON_MALFORMED_BODY);
+            return Envelope.failure(REASON_MALFORMED_BODY);
         }
         for (String field : new String[] {"requestId", "status", "extTxId", "declineCode"}) {
             JsonNode node = root.get(field);
             if (node != null && !node.isNull() && !node.isString()) {
-                return new Unknown(REASON_FIELD_TYPE);
+                return Envelope.failure(REASON_FIELD_TYPE);
             }
         }
-        String requestId = text(root, "requestId");
-        String status = text(root, "status");
-        String extTxId = text(root, "extTxId");
-        String declineCode = text(root, "declineCode");
+        if (!expectedRequestId.equals(text(root, "requestId"))) {
+            return Envelope.failure(REASON_REQUEST_ID);
+        }
+        return new Envelope(null, root, text(root, "status"), text(root, "extTxId"), text(root, "declineCode"));
+    }
 
-        if (!request.merchantRequestId().equals(requestId)) {
-            return new Unknown(REASON_REQUEST_ID);
+    /** APPROVED 응답을 검증한다. declineCode 충돌과 extTxId 유효성을 직접 확인하며, 위반이 없으면 null을 반환한다. */
+    private static String approvedViolation(Envelope e) {
+        if (e.declineCode() != null) {
+            return REASON_CONFLICT;
         }
-        if ("APPROVED".equals(status)) {
-            if (declineCode != null) {
-                return new Unknown(REASON_CONFLICT);
-            }
-            if (extTxId == null || extTxId.isBlank() || extTxId.length() > MAX_EXT_TX_ID_LENGTH) {
-                return new Unknown(REASON_EXT_TX_ID);
-            }
-            return new Approved(extTxId);
+        if (e.extTxId() == null || e.extTxId().isBlank() || e.extTxId().length() > MAX_EXT_TX_ID_LENGTH) {
+            return REASON_EXT_TX_ID;
         }
-        if ("DECLINED".equals(status)) {
-            if (extTxId != null) {
-                return new Unknown(REASON_CONFLICT);
-            }
-            if (declineCode == null || declineCode.isBlank()) {
-                return new Unknown(REASON_DECLINE_CODE);
-            }
-            return new Declined(declineCode);
+        return null;
+    }
+
+    private static String declinedViolation(Envelope e) {
+        if (e.extTxId() != null) {
+            return REASON_CONFLICT;
+        }
+        if (e.declineCode() == null || e.declineCode().isBlank()) {
+            return REASON_DECLINE_CODE;
+        }
+        return null;
+    }
+
+    private GatewayResult classify(AuthorizationRequest request, RawResponse raw) {
+        Envelope e = parseEnvelope(request.merchantRequestId(), raw);
+        if (e.reason() != null) {
+            return new Unknown(e.reason());
+        }
+        if ("APPROVED".equals(e.status())) {
+            String violation = approvedViolation(e);
+            return violation != null ? new Unknown(violation) : new Approved(e.extTxId());
+        }
+        if ("DECLINED".equals(e.status())) {
+            String violation = declinedViolation(e);
+            return violation != null ? new Unknown(violation) : new Declined(e.declineCode());
         }
         return new Unknown(REASON_UNKNOWN_STATUS);
+    }
+
+    private InquiryResult classifyInquiry(InquiryRequest request, RawResponse raw) {
+        Envelope e = parseEnvelope(request.merchantRequestId(), raw);
+        if (e.reason() != null) {
+            return new Failed(e.reason());
+        }
+        if (e.status() == null) {
+            return new Failed(REASON_UNKNOWN_STATUS);
+        }
+        return switch (e.status()) {
+            case "APPROVED" -> {
+                String violation = approvedViolation(e);
+                if (violation != null) {
+                    yield new Failed(violation);
+                }
+                yield amountOrFailure(e.root(), amount -> new InquiryResult.Approved(e.extTxId(), amount));
+            }
+            case "DECLINED" -> {
+                String violation = declinedViolation(e);
+                if (violation != null) {
+                    yield new Failed(violation);
+                }
+                yield amountOrFailure(e.root(), amount -> new InquiryResult.Declined(e.declineCode(), amount));
+            }
+            case "NOT_FOUND", "NOT_FOUND_FINAL", "PENDING" -> {
+                JsonNode amount = e.root().get("amount");
+                boolean hasAmount = amount != null && !amount.isNull();
+                if (e.extTxId() != null || e.declineCode() != null || hasAmount) {
+                    yield new Failed(REASON_CONFLICT);
+                }
+                yield switch (e.status()) {
+                    case "NOT_FOUND" -> new NotFound();
+                    case "NOT_FOUND_FINAL" -> new NotFoundFinal();
+                    default -> new Pending();
+                };
+            }
+            default -> new Failed(REASON_UNKNOWN_STATUS);
+        };
+    }
+
+    /** amount는 양의 JSON 정수(long 범위)만 허용한다. 누락·null은 INVALID_AMOUNT, 숫자가 아니면 INVALID_FIELD_TYPE. */
+    private static InquiryResult amountOrFailure(JsonNode root, Function<Money, InquiryResult> onValid) {
+        JsonNode node = root.get("amount");
+        if (node == null || node.isNull()) {
+            return new Failed(REASON_AMOUNT);
+        }
+        if (!node.isNumber()) {
+            return new Failed(REASON_FIELD_TYPE);
+        }
+        if (!node.isIntegralNumber() || !node.canConvertToLong() || node.longValue() <= 0) {
+            return new Failed(REASON_AMOUNT);
+        }
+        return onValid.apply(Money.won(node.longValue()));
     }
 
     /** 헤더 해석 예외는 여기서만 좁게 처리한다. */
@@ -194,6 +330,17 @@ public class HttpPaymentGateway implements PaymentGateway {
                     request.merchantRequestId(), unknown.reason());
         } else {
             log.info("결제사 응답 requestId={} result={}",
+                    request.merchantRequestId(), result.getClass().getSimpleName());
+        }
+        return result;
+    }
+
+    private InquiryResult loggedInquiry(InquiryRequest request, InquiryResult result) {
+        if (result instanceof Failed failed) {
+            log.warn("결제사 조회 응답 확정 불가 requestId={} result=FAILED reason={}",
+                    request.merchantRequestId(), failed.reason());
+        } else {
+            log.info("결제사 조회 응답 requestId={} result={}",
                     request.merchantRequestId(), result.getClass().getSimpleName());
         }
         return result;

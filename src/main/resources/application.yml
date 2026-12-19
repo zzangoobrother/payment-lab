@@ -26,6 +26,20 @@ spring:
 payment:
   gateway:
     default-provider: A
+  recovery:
+    # 테스트(IntegrationTest)에서는 false로 두고 RecoveryWorker.runOnce를 직접 호출한다
+    enabled: true
+    poll-interval: 1s
+    max-tasks-per-run: 10
+    # 조회 최대 시간(connect + read timeout)과 반영 트랜잭션 시간에 여유를 둔 값
+    task-lease: 30s
+    alert-after: 30m
+
+logging:
+  level:
+    # Hibernate 7은 SQL 예외를 이 카테고리로 남기며 "Duplicate entry '<값>'" 형태로 외부 거래 ID·멱등 키를 그대로 찍는다.
+    # 진단 정보(제약 이름, SQLState, 오류 코드)는 SqlFailureSummary가 값 없이 대신 남긴다
+    org.hibernate.orm.jdbc.error: "OFF"
 
 management:
   endpoints:

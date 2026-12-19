@@ -96,12 +96,17 @@
 | `INVALID_ENCODING` | 본문이 올바른 UTF-8이 아님(잘못된 바이트를 대체 문자로 바꾸지 않고 거부) |
 | `EMPTY_BODY` | 본문이 비어 있음 |
 | `MALFORMED_BODY` | JSON이 아니거나 객체가 아니거나 중복 키가 있음 |
-| `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값 |
+| `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값, 또는 (조회 응답) amount가 숫자가 아닌 값 |
 | `REQUEST_ID_MISMATCH` | requestId 누락 또는 요청 ID와 정확히 일치하지 않음 |
-| `UNKNOWN_STATUS_VALUE` | status가 없거나 APPROVED·DECLINED가 아님 |
+| `UNKNOWN_STATUS_VALUE` | status가 없거나 허용 값이 아님(승인: APPROVED·DECLINED, 조회: APPROVED·DECLINED·NOT_FOUND·NOT_FOUND_FINAL·PENDING) |
 | `INVALID_EXT_TX_ID` | APPROVED인데 extTxId가 없거나 공백이거나 64자 초과 |
 | `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백 |
 | `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |
+| `INVALID_AMOUNT` | (조회 응답) APPROVED·DECLINED인데 amount가 없거나 null이거나, 정수가 아닌 JSON 숫자(80000.5·80000.0)·0 이하·long 범위 밖 |
+| `RESPONSE_TOO_LARGE` | 응답 본문이 16KiB(`MAX_RESPONSE_BYTES`)를 초과함. 상한+1바이트까지만 읽고 파싱하지 않는다(정확히 16KiB는 허용) |
+
+- 사유 우선순위(승인·조회 공통): `RESPONSE_TOO_LARGE` → `UNEXPECTED_HTTP_STATUS` → `INVALID_CONTENT_TYPE` → `INVALID_ENCODING` → `EMPTY_BODY` → `MALFORMED_BODY` → 필드 타입·requestId·status별 검증. 본문이 상한을 넘으면 HTTP 상태나 Content-Type과 무관하게 `RESPONSE_TOO_LARGE`다. 초과를 확인하면 응답 본문 스트림을 즉시 닫아, 남은 본문을 읽어 비우느라 서버가 보내는 만큼(또는 read timeout까지) 기다리지 않는다.
+- 조회 API(`inquire`)도 같은 사유 코드를 쓰되 `Unknown`이 아니라 `Failed(<사유>)`로 반환한다(조회 실패 → 미확정 유지). 조회 전용 규칙: amount가 숫자가 아닌 값(문자열·불리언·객체)이면 `INVALID_FIELD_TYPE`, 숫자지만 양의 정수가 아니면 `INVALID_AMOUNT`다. NOT_FOUND·NOT_FOUND_FINAL·PENDING에 null이 아닌 extTxId·declineCode·amount가 있으면 `CONFLICTING_RESULT_FIELDS`다. 필드가 없는 것과 JSON null은 같게 취급한다.
 
 - 미등록 결제사 같은 설정 오류와 어댑터 내부 버그는 계속 예외로 전파한다. Content-Type 해석 오류처럼 응답 내용에서 비롯된 예외만 Unknown으로 좁게 처리한다. 로그에는 요청 ID, 사유, 예외 타입만 남기고 응답 본문과 예외 메시지는 남기지 않는다.
 
@@ -109,10 +114,35 @@
 
 - **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2에서 런타임 예외가 발생하면 현재 결제 상태를 재조회한다. 조회에 성공하면 기존 HTTP 상태 코드 정책을 적용한다. 신규 결제가 비최종 상태이면 202, 이미 최종 상태로 커밋됐다면 201을 반환한다. DB 장애 등으로 재조회까지 실패하면 5xx가 발생할 수 있다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
 - **P-2 UNKNOWN→FAILED 전이**: 도메인의 `Payment.markFailed`, `PaymentLeg.fail`, `PaymentAttempt.markRejected`는 Phase 1에서 UNKNOWN 상태에서 도달할 수 없다(결제사의 명시적 DECLINED만 PROCESSING에서 FAILED로 보낸다). Phase 2에서는 "원 결제사 조회로 거절이 확정될 때만" 허용하도록 시그니처에 근거 인자를 추가해 바꾼다.
-- **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장하며, Phase 2 V3에서 재검토한다.
+- **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장한다. 2a V3에서도 추가하지 않고 2b 이후로 이월한다(아래 "Phase 2a 복구 결정" 참고).
 - **기동 시 설정 검증**: `payment.gateway.default-provider`에 해당하는 `providers` 항목이 없으면 기동이 실패한다(TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).
 - **입력 길이 상한**: `orderRef` 64자(`orders.order_ref`와 동일), `authToken` 512자(Mock Gateway는 길이를 제한하지 않아 정한 값).
 - **Phase 2 착수 조건**
   - `payment_attempt (status, lease_until)` 인덱스를 V3로 추가한다(복구 대상 조회용).
   - 결제사 응답 본문 크기 상한을 둔다.
   - 복구 작업자는 TX2와 같은 Payment→Leg→Attempt 락 순서와 SENDING/UNKNOWN 상태 검사를 사용한다.
+
+### Phase 2a 복구 결정 (2026-12-19)
+
+설계 문서: `docs/superpowers/specs/2026-12-18-phase2a-recovery-design.md`
+
+- **계약 버전**: `payment_attempt.gateway_contract`는 `LEGACY`(V3 적용 전에 있던 Attempt, 컬럼 기본값)와 `WINDOWED`(V3 이후 TX1이 명시)로 나눈다. `NOT_FOUND_FINAL`은 `WINDOWED`에서만 확정 미처리(NOT_SENT, FAILED, 근거 `CONFIRMED_NOT_PROCESSED`)이고, `LEGACY`에서는 미확정을 유지하며 `last_outcome = LEGACY_NOT_FOUND_FINAL`로 남긴다. Phase 1 Mock은 기록을 메모리에만 둬서, 재시작 뒤 새 DB에 기록이 없다는 사실이 승인이 없었다는 증거가 아니기 때문이다. 기존 데이터는 보존하고 V3가 기존 SENDING/UNKNOWN Attempt에 작업만 만든다. 배포는 중단 배포다(README "배포 순서").
+- **유효 기한과 만료 경계**: Mock `authorization-window`(기본 5분)가 유효 기한이다. 만료 조건은 `now - requestedAt > window`이므로 정확히 기한과 같은 시각은 유효하고 1μs 뒤부터 만료다. 승인과 조회가 같은 `requestedAt`(TX1이 마이크로초로 절삭해 저장한 Attempt `created_at`)과 Mock 시계를 쓴다. 승인 요청은 requestId 행 하나로 판정하며 **이미 저장된 판정이 우선**한다. 동시 요청은 먼저 저장된 판정을 재사용한다(Task 8 Codex 리뷰 L-3).
+
+  | 승인 요청의 조건 | 응답과 저장 동작 |
+  |---|---|
+  | 만료, 기존 행 없음 | 410 `AUTHORIZATION_WINDOW_EXPIRED`, `NOT_PROCESSED` 저장 |
+  | 만료, 기존 APPROVED·DECLINED와 같은 금액 | 200, 기존 판정 반환(새로 저장하지 않음) |
+  | 만료, 기존 APPROVED·DECLINED와 다른 금액 | 409 `REQUEST_ID_CONFLICT`, 기존 판정 유지 |
+  | 기존 `NOT_PROCESSED`(만료 여부·금액 무관) | 410, 기존 판정 유지. 조회가 먼저 미처리를 확정했다면 기한 안의 요청도 처리하지 않는다 |
+- **Mock 판정 원자성**: 판정은 `mockpg.mock_authorization`의 requestId 행 하나로 확정한다(`APPROVED`/`DECLINED`/`NOT_PROCESSED`). 기한 밖 승인과 기한 밖 조회는 `NOT_PROCESSED` 행을 넣고, 유일 제약에 걸리면 먼저 들어간 행을 다시 읽어 답한다. 그래서 승인과 조회가 경계에서 경합해도 "조회는 확정 미처리, 승인은 APPROVED"가 나오지 않는다. 기한 안에 행이 없으면 아무것도 쓰지 않는다(`NOT_FOUND`). Mock 재시작 뒤에도 같은 DB의 기록으로 조회에 답한다(`MockRestartAcceptanceTest`).
+- **금액 대조**: 조회의 `APPROVED`/`DECLINED`는 원 요청 금액을 싣고, 작업자가 잠근 Attempt 금액과 비교한다. 다르면 아무것도 확정하지 않고 UNKNOWN을 유지하며 `last_outcome = AMOUNT_MISMATCH`로 기록한다. 같은 requestId에 다른 금액이면 Mock이 409를 주는데, extTxId만 믿으면 결제사에만 있는 다른 금액의 거래를 이 결제로 기록할 수 있기 때문이다. WARN은 다른 값에서 이 값으로 바뀔 때마다 한 번 남기고(정책 B), 금액과 extTxId는 로그에 넣지 않는다. 작업 생애 최초 1회만 남기려면 영속 필드가 필요해 택하지 않았다.
+- **조회 사유 코드**: 조회 응답 검증은 승인 응답과 같은 엄격 규칙이며 사유 코드는 Task 4 표를 따른다. 조회에서는 `Unknown`이 아니라 `Failed(<사유>)`이고 미확정 유지다. 조회 전용으로 amount 관련 `INVALID_AMOUNT`, `INVALID_FIELD_TYPE`, NOT_FOUND 계열에 근거 필드가 있을 때 `CONFLICTING_RESULT_FIELDS`가 있다.
+- **작업 lease와 중복 조회 범위**: 작업자는 한 건씩 선점 → 조회(트랜잭션 밖) → 반영하고, `runOnce`는 `Propagation.NEVER`로 상위 트랜잭션 합류를 거부한다. lease가 유효하면 정상 경합에서 외부 조회는 작업당 한 번이다. 중복 조회는 (1) 작업자가 멈춰 lease가 자연 만료된 경우, (2) TX2 Unknown이 선점을 해제해 `now + 5s`부터 다시 선점되는 경우에만 허용한다. 조회는 새 승인을 만들지 않고 Mock 판정이 requestId 행 하나로 고정되며, 늦은 작업자의 결과는 반영 단계의 version·lease_owner 검사에서 버려진다. 기동 시 결제사 connect + read timeout 최댓값이 작업 lease 이상이면 WARN을 남긴다(기동 실패 아님). 한 실행 안에서 한 작업은 최대 한 번만 선점한다(이번 실행에서 선점한 작업 ID를 후보 선택 단계에서 제외). 반영이 실패한 작업은 재예약되지 않아 lease가 끝나면 다시 첫 후보가 되는데, 잠금 대기(InnoDB 기본 50초)가 lease(30초)보다 길면 같은 실행의 처리 한도를 그 작업이 모두 써서 다른 결제의 복구를 막았기 때문이다(Codex 최종 리뷰 M-1, 수정 전 한 실행에서 10회 선점 재현). 한계: 실행 단위 제외이므로 `max-tasks-per-run=1`이면 실행 사이의 공정성은 없고, 계속 실패하는 가장 오래된 작업이 다음 실행에서 먼저 재시도된다. 실패 작업의 재예약·격리는 2b에서 다룬다.
+- **lease 주기 재조회 한계**: 반영 트랜잭션이 매번 롤백되거나 반영 검사에서 계속 버려지는 PENDING 작업은 재예약되지 않아 5분 상한 백오프가 아니라 작업 lease가 끝날 때마다 다시 조회된다. 불변식 위반으로 폐기한 경우는 WARN을 남긴다. 이런 작업은 30분 알림으로 드러나고 운영 조치는 2b 운영 API에서 다룬다.
+- **알림 한계**: 30분 초과 알림은 선점 트랜잭션에서 `alerted_at`을 기록한 뒤 커밋 후 운영 로그 WARN 한 번이다. 기록 직후 로그를 쓰기 전에 프로세스가 종료되면 그 로그는 남지 않는다(다시 남기지 않는다). 지표 기반 감시는 Phase 5에서 보완한다. 로그에는 paymentId, attemptId, retryCount, 경과 시간, `last_outcome`만 넣는다.
+- **M-6 FK 이월**: `idempotency_request.payment_id`, `orders.active_payment_id`의 FK는 2a에서 추가하지 않고 2b 이후로 넘긴다. 2a의 V3는 복구 스키마에 집중하며, FK 추가는 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향을 따로 확인해야 하기 때문이다.
+- **관리용 API**: Mock의 `POST /admin/reset`과 `PUT/DELETE /admin/clock`은 기본 꺼짐(404)이며 테스트 환경에서만 켠다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
+- **SQL 오류 로그와 민감값(최종 리뷰 반영)**: 원장 유일 제약(`source_ref`)이 위반되면 Hibernate가 `Duplicate entry 'A:<extTxId>'`를 남긴다. 작업자 경로에서는 반영 롤백 뒤 재예약이 없어 lease마다 반복된다. Hibernate 7은 이 로그를 클래스 이름(`SqlExceptionHelper`)이 아니라 카테고리 `org.hibernate.orm.jdbc.error`로 남기므로, `application.yml` 공통 섹션에서 이 카테고리를 끈다(멱등 키 중복 줄도 함께 사라진다). 대신 `SqlFailureSummary`가 원인 체인에서 제약 이름, SQLState, 벤더 오류 코드만 뽑는다(예외 메시지는 읽지 않는다). 다만 Hibernate의 MySQL 추출기는 제약 이름을 오류 메시지의 문자열 구간에서 잘라 내므로, 중복된 값 안에 `' for key '...` 같은 문자열이 있으면 그 값이 제약 이름으로 나온다(실제 MySQL에서 멱등 키 `x' for key 'SENTINEL-CN`으로 재현, Codex 최종 리뷰 M-2). 그래서 마이그레이션에 정의된 제약 이름과 정확히 일치하거나 그 제약의 테이블 접두사(`<table>.`)만 붙은 경우에만 정규 이름을 출력하고, 그 외는 `constraint=UNKNOWN`이다. 마이그레이션에 제약을 추가하면 허용 목록도 갱신해야 하며 대조 테스트가 이를 강제한다. 결제 서비스의 멱등 충돌 판정은 로그용 정규화와 무관하게 기존 방식을 유지한다. 이 요약은 결제 경로(`PaymentService.pay`)의 오류 로그와 작업자의 선점 실패·작업 처리 실패 로그에 붙는다. SQLWarning 카테고리 `org.hibernate.orm.jdbc.warn`는 이번 문제와 무관해 켜 둔다.
+- **승인 기록 보존 전제(Codex 최종 리뷰 L-2)**: `WINDOWED`의 확정 미처리 판정은 결제사 승인 기록이 끊김 없이 보존된다는 전제 위에 있다. Mock DB가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제 승인을 찾지 못하고 `NOT_PROCESSED`를 저장한다. 앱은 이를 FAILED로 확정하고 재결제를 허용하므로 이중 승인이 될 수 있다. 빈 DB 자동 생성은 최초 기동 편의 기능이지 기록 복구가 아니다. 유실이나 복원이 의심되면 작업자와 신규 결제를 멈추고 기록을 대조한 뒤 재개한다(README "결제사 승인 기록 보존 전제"). 잘못 확정된 건의 정정은 2b 범위다.
+- **선점 실패와 반영 실패의 구분(Codex 최종 리뷰 L-1)**: 반영 실패는 선점이 커밋된 뒤라 그 작업만 lease 뒤에 다시 시도된다. 선점 실패는 선점 트랜잭션이 롤백돼 lease·`alerted_at`이 남지 않고 그 실행이 끝난다. 원인이 특정 행이면 다음 폴링에서도 같은 첫 행에서 실패해 뒤의 작업과 30분 알림이 함께 밀린다. DB 전체 장애에서도 이전 실행이 끝난 뒤 폴링 간격(fixedDelay)마다 한 번씩만 시도하고 즉시 반복하지 않는다. 운영자는 연속된 선점 실패 로그와 기한이 지난 PENDING 작업 적체(README "복구 작업 점검"의 SQL)를 함께 본다. 문제 행 식별·격리는 2b 운영 기능, 연속 실패·적체 감시는 Phase 5 후속 후보다.

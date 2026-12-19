@@ -3,6 +3,7 @@ package com.paymentlab.recovery.infrastructure;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import jakarta.persistence.LockModeType;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
@@ -29,4 +30,14 @@ public interface RecoveryTaskRepository extends JpaRepository<RecoveryTask, Long
             + " AND (lease_until IS NULL OR lease_until < :now)"
             + " ORDER BY next_run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED", nativeQuery = true)
     Optional<RecoveryTask> claimNextDue(@Param("now") Instant now);
+
+    /**
+     * {@link #claimNextDue}와 같되 {@code excludedIds}의 작업은 후보에서 뺀다. 네이티브 쿼리는 빈 IN 목록을 받을 수 없으므로
+     * 호출자는 목록이 비어 있지 않을 때만 이 메서드를 쓴다.
+     */
+    @Query(value = "SELECT * FROM recovery_task WHERE state = 'PENDING' AND next_run_at <= :now"
+            + " AND (lease_until IS NULL OR lease_until < :now) AND id NOT IN (:excludedIds)"
+            + " ORDER BY next_run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED", nativeQuery = true)
+    Optional<RecoveryTask> claimNextDueExcluding(@Param("now") Instant now,
+            @Param("excludedIds") Collection<Long> excludedIds);
 }

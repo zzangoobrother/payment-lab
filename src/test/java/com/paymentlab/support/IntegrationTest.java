@@ -31,8 +31,11 @@ import org.testcontainers.mysql.MySQLContainer;
 @SpringBootTest
 @Import({TestOrders.class, TestClockConfig.class, TestRecoveryConfig.class})
 // 통합 테스트에서는 스케줄러가 DB를 폴링하지 않도록 끄고, 필요한 테스트가 runOnce를 직접 부른다
-@TestPropertySource(properties = "payment.recovery.enabled=false")
+@TestPropertySource(properties = {"payment.recovery.enabled=false", "payment.ops.token=" + IntegrationTest.OPS_TOKEN})
 public abstract class IntegrationTest {
+
+    /** 운영 API 테스트가 쓰는 토큰. */
+    public static final String OPS_TOKEN = "test-ops-token";
 
     private static final int MOCK_GATEWAY_PORT = 8090;
 

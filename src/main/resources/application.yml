@@ -37,6 +37,10 @@ payment:
     # 연속 반영 실패(앱 쪽 결함)가 이 횟수에 닿으면 작업을 PARKED로 격리한다. 결제사 미확정은 세지 않는다
     max-apply-failures: 3
 
+  ops:
+    # 운영 API 인증 토큰. 비어 있으면 운영 API 전체가 401이다. 값은 환경 변수로만 주입한다
+    token: ${PAYMENT_OPS_TOKEN:}
+
 logging:
   level:
     # Hibernate 7은 SQL 예외를 이 카테고리로 남기며 "Duplicate entry '<값>'" 형태로 외부 거래 ID·멱등 키를 그대로 찍는다.

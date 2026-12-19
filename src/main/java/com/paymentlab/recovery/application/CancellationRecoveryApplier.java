@@ -8,6 +8,8 @@ import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.payment.infrastructure.AuthorizationReference;
+import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.recovery.domain.RecoveryOutcome;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.money.Money;
@@ -37,13 +39,15 @@ public class CancellationRecoveryApplier {
     private static final Set<LegStatus> OPEN_LEG = Set.of(LegStatus.CANCELING);
 
     private final RecoveryLocker locker;
+    private final PaymentAttemptRepository attempts;
     private final AttemptResultApplier applier;
     private final RecoveryBackoff backoff;
     private final Clock clock;
 
-    public CancellationRecoveryApplier(RecoveryLocker locker, AttemptResultApplier applier,
-            RecoveryBackoff backoff, Clock clock) {
+    public CancellationRecoveryApplier(RecoveryLocker locker, PaymentAttemptRepository attempts,
+            AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock) {
         this.locker = locker;
+        this.attempts = attempts;
         this.applier = applier;
         this.backoff = backoff;
         this.clock = clock;
@@ -61,6 +65,12 @@ public class CancellationRecoveryApplier {
                 OPEN_PAYMENT, OPEN_LEG);
         if (discardReason != null) {
             RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), discardReason);
+            return;
+        }
+
+        // 선점 뒤 원장 참조나 승인 거래 ID가 바뀌었다면 다른 원거래의 조회 결과로 확정하지 않는다
+        if (!originalExtTxIdUnchanged(claimed, leg)) {
+            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), "REQUEST_MISMATCH");
             return;
         }
 
@@ -103,6 +113,14 @@ public class CancellationRecoveryApplier {
             case CancellationInquiryResult.Failed ignored ->
                     reschedule(RecoveryOutcome.INQUIRY_FAILED, payment, leg, attempt, task, now);
         }
+    }
+
+    /** 반영 시점에 다시 읽은 원거래 외부 거래 ID가 선점 때 값과 같은지. 승인 Attempt는 따로 잠그지 않는다. */
+    private boolean originalExtTxIdUnchanged(ClaimedTask claimed, PaymentLeg leg) {
+        return attempts.findAuthorizationReferenceByLegId(leg.id())
+                .map(AuthorizationReference::extTxId)
+                .map(current -> current.equals(claimed.originalExtTxId()))
+                .orElse(false);
     }
 
     private static boolean matches(Money resultAmount, PaymentAttempt attempt) {

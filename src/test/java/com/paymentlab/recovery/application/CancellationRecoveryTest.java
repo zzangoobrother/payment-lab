@@ -1,6 +1,7 @@
 package com.paymentlab.recovery.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -36,6 +37,9 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 취소 조회 처리기(CANCELING 복구)와 취소 충돌 경고. 취소를 TX1까지만 진행하고(PreparedCancel) 결제사 호출을 직접
@@ -56,6 +60,8 @@ class CancellationRecoveryTest extends RecoveryScenarios {
     CancelService cancelService;
     @Autowired
     CancellationInquiryHandler handler;
+    @Autowired
+    PlatformTransactionManager transactionManager;
 
     /** 취소 TX1만 끝낸 상태(결제사 호출 전 중단). */
     private record PreparedCancelState(long paymentId, PreparedCancel prepared) {
@@ -298,6 +304,28 @@ class CancellationRecoveryTest extends RecoveryScenarios {
     }
 
     @Test
+    void inquiryRejectedAmountMismatchKeepsCanceling() throws Exception {
+        long paymentId = paidPayment("O-7014");
+        long attemptId = unknownCancelAttempt(paymentId, "C-rej-mismatch");
+        // 거절 기록이지만 요청과 다른 양의 금액이다
+        updateMockCancellation("UPDATE mock_cancellation SET status = 'REJECTED', reject_code = 'TEST_REJECT', "
+                + "cancel_ext_tx_id = NULL, amount = ? WHERE cancel_request_id = ?", 79_123L,
+                merchantRequestId(attemptId));
+        testTime.advance(Duration.ofSeconds(10));
+
+        worker.runOnce(OWNER);
+
+        Map<String, Object> task = taskRow(attemptId);
+        assertThat(task.get("state")).isEqualTo("PENDING");
+        assertThat(task.get("last_outcome")).isEqualTo("AMOUNT_MISMATCH");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(legStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(attemptStatus(attemptId)).isEqualTo("UNKNOWN");
+        assertThat(cancelEntries()).isZero();
+    }
+
+    @Test
     void inquiryPendingAndFailedKeepCanceling() {
         PreparedCancelState pending = prepareCancel("O-7007");
         // HOLD로 멈춘 취소는 결제사 기록이 PENDING이다. 앱은 read timeout으로 응답을 받지 못한다
@@ -367,6 +395,138 @@ class CancellationRecoveryTest extends RecoveryScenarios {
         assertThat(before.get("retry_count")).isEqualTo(0);
         assertThat(paymentStatus(s.paymentId())).isEqualTo("CANCELED");
         assertThat(cancelEntries()).isEqualTo(1);
+    }
+
+    @Test
+    void staleCancelResultIsDiscardedWhileNewOwnerIsPending(CapturedOutput output) {
+        PreparedCancelState s = prepareCanceledAtGateway("O-7015");
+        testTime.advance(Duration.ofSeconds(10));
+        ClaimedTask a = claimer.claimNext("worker-a").orElseThrow();
+        CancellationInquiryResult resultOfA = handler.inquire(a);
+        assertThat(resultOfA).isInstanceOf(CancellationInquiryResult.Canceled.class);
+        // A의 lease(30s)가 만료되고 B가 재선점한다. B는 아직 반영하지 않았다
+        testTime.advance(Duration.ofSeconds(31));
+        ClaimedTask b = claimer.claimNext("worker-b").orElseThrow();
+        assertThat(b.version()).isNotEqualTo(a.version());
+        Map<String, Object> before = taskRow(s.attemptId());
+        assertThat(before.get("state")).isEqualTo("PENDING");
+        assertThat(before.get("lease_owner")).isEqualTo("worker-b");
+
+        handler.apply(a, resultOfA);
+
+        assertThat(output.getAll()).contains("reason=VERSION_CHANGED");
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+        assertThat(paymentStatus(s.paymentId())).isEqualTo("CANCELING");
+        assertThat(legStatus(s.paymentId())).isEqualTo("CANCELING");
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
+        assertThat(cancelEntries()).isZero();
+
+        // version은 같고 owner만 다른 선점 값은 OWNER_CHANGED로 막힌다
+        ClaimedTask otherOwner = new ClaimedTask(b.taskId(), b.attemptId(), b.taskType(), b.operation(),
+                b.version(), "worker-x", b.provider(), b.merchantRequestId(), b.requestedAt(),
+                b.originalExtTxId(), b.alert());
+
+        handler.apply(otherOwner, resultOfA);
+
+        assertThat(output.getAll()).contains("reason=OWNER_CHANGED");
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+        assertThat(cancelEntries()).isZero();
+
+        // 유효한 B의 결과는 정상 반영된다
+        handler.apply(b, handler.inquire(b));
+
+        assertThat(paymentStatus(s.paymentId())).isEqualTo("CANCELED");
+        assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("DONE");
+        assertThat(cancelEntries()).isEqualTo(1);
+    }
+
+    @Test
+    void originalExtTxIdMismatchDiscardsCancellationResult(CapturedOutput output) {
+        PreparedCancelState s = prepareCanceledAtGateway("O-7016");
+        testTime.advance(Duration.ofSeconds(10));
+        ClaimedTask claimed = claimer.claimNext(OWNER).orElseThrow();
+        CancellationInquiryResult result = handler.inquire(claimed);
+        assertThat(result).isInstanceOf(CancellationInquiryResult.Canceled.class);
+        String originalId = authorizationExtTxId(s.paymentId());
+        String changedId = "CHANGED-EXT-SENTINEL-7016";
+        // 선점 뒤 원장이 가리키는 승인 Attempt의 거래 ID만 바뀐다(취소 Attempt와 작업은 그대로)
+        long authorizationAttemptId = jdbcTemplate.queryForObject("""
+                SELECT a.id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ? AND a.operation = 'AUTHORIZE'""", Long.class, s.paymentId());
+        assertThat(jdbcTemplate.update("UPDATE payment_attempt SET ext_tx_id = ? WHERE id = ?", changedId,
+                authorizationAttemptId)).isEqualTo(1);
+        Map<String, Object> before = taskRow(s.attemptId());
+        int logOffset = output.getAll().length();
+
+        handler.apply(claimed, result);
+
+        String newLog = output.getAll().substring(logOffset);
+        assertThat(newLog).contains("reason=REQUEST_MISMATCH");
+        assertThat(newLog).doesNotContain(originalId, changedId);
+        assertThat(paymentStatus(s.paymentId())).isEqualTo("CANCELING");
+        assertThat(legStatus(s.paymentId())).isEqualTo("CANCELING");
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
+        assertThat(cancelEntries()).isZero();
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+        assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("PENDING");
+    }
+
+    @Test
+    void conflictWarnsAgainOnReentryAfterOtherOutcome(CapturedOutput output) {
+        PreparedCancelState s = prepareCancel("O-7017");
+        assertThat(mockGateway.cancelStatus("OTHER-CANCEL-7017", authorizationExtTxId(s.paymentId()), AMOUNT,
+                testTime.now())).isEqualTo(200);
+        testTime.advance(Duration.ofMinutes(6));
+        String warn = "취소 조회 충돌";
+
+        worker.runOnce(OWNER);
+        assertThat(taskRow(s.attemptId()).get("last_outcome")).isEqualTo("CANCEL_CONFLICT");
+        assertThat(countOccurrences(output.getAll(), warn)).isEqualTo(1);
+
+        testTime.advance(Duration.ofMinutes(6));
+        worker.runOnce(OWNER);
+        assertThat(taskRow(s.attemptId()).get("last_outcome")).isEqualTo("CANCEL_CONFLICT");
+        assertThat(countOccurrences(output.getAll(), warn)).isEqualTo(1);
+
+        testTime.advance(Duration.ofMinutes(6));
+        doReturn(new CancellationInquiryResult.Failed("timeout")).doCallRealMethod().when(gateway)
+                .inquireCancellation(any());
+        worker.runOnce(OWNER);
+        assertThat(taskRow(s.attemptId()).get("last_outcome")).isEqualTo("INQUIRY_FAILED");
+        assertThat(countOccurrences(output.getAll(), warn)).isEqualTo(1);
+
+        testTime.advance(Duration.ofMinutes(6));
+        worker.runOnce(OWNER);
+        assertThat(taskRow(s.attemptId()).get("last_outcome")).isEqualTo("CANCEL_CONFLICT");
+        assertThat(countOccurrences(output.getAll(), warn)).isEqualTo(2);
+        assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("PENDING");
+        assertThat(taskRow(s.attemptId()).get("apply_failure_count")).isEqualTo(0);
+    }
+
+    @Test
+    void conflictWarnIsNotLoggedWhenTransactionRollsBack(CapturedOutput output) {
+        PreparedCancelState s = prepareCancel("O-7018");
+        assertThat(mockGateway.cancelStatus("OTHER-CANCEL-7018", authorizationExtTxId(s.paymentId()), AMOUNT,
+                testTime.now())).isEqualTo(200);
+        testTime.advance(Duration.ofMinutes(6));
+        ClaimedTask claimed = claimer.claimNext(OWNER).orElseThrow();
+        CancellationInquiryResult result = handler.inquire(claimed);
+        assertThat(result).isInstanceOf(CancellationInquiryResult.Conflict.class);
+        Map<String, Object> before = taskRow(s.attemptId());
+        TransactionTemplate outer = new TransactionTemplate(transactionManager);
+
+        // 반영기는 바깥 트랜잭션에 합류한다. 충돌 재예약과 afterCommit 등록이 끝난 뒤 바깥에서 롤백시킨다
+        assertThatThrownBy(() -> outer.executeWithoutResult(status -> {
+            int before0 = TransactionSynchronizationManager.getSynchronizations().size();
+            handler.apply(claimed, result);
+            // 콜백이 실제로 등록된 뒤에만 롤백시켜, 롤백 시 WARN이 남지 않는다는 검증이 의미를 갖는다
+            assertThat(TransactionSynchronizationManager.getSynchronizations().size()).isGreaterThan(before0);
+            throw new IllegalStateException("롤백 유도");
+        })).isInstanceOf(IllegalStateException.class);
+
+        assertThat(countOccurrences(output.getAll(), "취소 조회 충돌")).isZero();
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
     }
 
     @Test

@@ -42,7 +42,12 @@
 | 결제 생성, 결과가 비최종 상태(PROCESSING/UNKNOWN/RECOVERING) | 202 |
 | 같은 Idempotency-Key 재요청 | 현재 상태가 최종이면 200, 비최종이면 202 |
 | 같은 Idempotency-Key에 다른 내용 | 409 |
-| 취소 | 완료 200, 처리 중 202, 미확정 결제에 대한 취소 409 (PDF 그대로) |
+| 취소(`POST /v1/payments/{id}/cancel`), 결과가 CANCELED이거나 이미 CANCELED | 200 |
+| 취소, 처리 중(CANCELING): 결제사 미확정(`Unknown`·금액 불일치), 이미 진행 중인 취소를 만남 | 202 |
+| 취소, 결제사가 거절(`Rejected`). 같은 키 재요청이 거절·미처리로 PAID에 돌아온 것을 볼 때도 같다(다시 취소하려면 새 키) | 422 `CANCEL_REJECTED` (본문에 결제사 거절 코드는 넣지 않는다) |
+| 취소, PROCESSING·UNKNOWN·FAILED 결제 (PDF "미확정 결제에 대한 취소 409") | 409 `PAYMENT_NOT_CANCELABLE` |
+| 취소, POINT Leg를 포함한 결제 (Phase 3) | 409 `CANCEL_NOT_SUPPORTED` |
+| 취소, 같은 Idempotency-Key에 다른 paymentId | 409 `IDEMPOTENCY_KEY_REUSED` |
 
 ### 테스트 시나리오 T08 분할 (PDF p.19 보완)
 - T08a 카드 단독 결제의 취소 응답 유실 → CANCELING, 조회 후 CANCELED. Phase 2.
@@ -146,5 +151,39 @@
 - **M-6 FK 이월**: `idempotency_request.payment_id`, `orders.active_payment_id`의 FK는 2a에서 추가하지 않고 2b 이후로 넘긴다. 2a의 V3는 복구 스키마에 집중하며, FK 추가는 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향을 따로 확인해야 하기 때문이다.
 - **관리용 API**: Mock의 `POST /admin/reset`과 `PUT/DELETE /admin/clock`은 기본 꺼짐(404)이며 테스트 환경에서만 켠다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
 - **SQL 오류 로그와 민감값(최종 리뷰 반영)**: 원장 유일 제약(`source_ref`)이 위반되면 Hibernate가 `Duplicate entry 'A:<extTxId>'`를 남긴다. 작업자 경로에서는 반영 롤백 뒤 재예약이 없어 lease마다 반복된다. Hibernate 7은 이 로그를 클래스 이름(`SqlExceptionHelper`)이 아니라 카테고리 `org.hibernate.orm.jdbc.error`로 남기므로, `application.yml` 공통 섹션에서 이 카테고리를 끈다(멱등 키 중복 줄도 함께 사라진다). 대신 `SqlFailureSummary`가 원인 체인에서 제약 이름, SQLState, 벤더 오류 코드만 뽑는다(예외 메시지는 읽지 않는다). 다만 Hibernate의 MySQL 추출기는 제약 이름을 오류 메시지의 문자열 구간에서 잘라 내므로, 중복된 값 안에 `' for key '...` 같은 문자열이 있으면 그 값이 제약 이름으로 나온다(실제 MySQL에서 멱등 키 `x' for key 'SENTINEL-CN`으로 재현, Codex 최종 리뷰 M-2). 그래서 마이그레이션에 정의된 제약 이름과 정확히 일치하거나 그 제약의 테이블 접두사(`<table>.`)만 붙은 경우에만 정규 이름을 출력하고, 그 외는 `constraint=UNKNOWN`이다. 마이그레이션에 제약을 추가하면 허용 목록도 갱신해야 하며 대조 테스트가 이를 강제한다. 결제 서비스의 멱등 충돌 판정은 로그용 정규화와 무관하게 기존 방식을 유지한다. 이 요약은 결제 경로(`PaymentService.pay`)의 오류 로그와 작업자의 선점 실패·작업 처리 실패 로그에 붙는다. SQLWarning 카테고리 `org.hibernate.orm.jdbc.warn`는 이번 문제와 무관해 켜 둔다.
-- **승인 기록 보존 전제(Codex 최종 리뷰 L-2)**: `WINDOWED`의 확정 미처리 판정은 결제사 승인 기록이 끊김 없이 보존된다는 전제 위에 있다. Mock DB가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제 승인을 찾지 못하고 `NOT_PROCESSED`를 저장한다. 앱은 이를 FAILED로 확정하고 재결제를 허용하므로 이중 승인이 될 수 있다. 빈 DB 자동 생성은 최초 기동 편의 기능이지 기록 복구가 아니다. 유실이나 복원이 의심되면 작업자와 신규 결제를 멈추고 기록을 대조한 뒤 재개한다(README "결제사 승인 기록 보존 전제"). 잘못 확정된 건의 정정은 2b 범위다.
+- **승인 기록 보존 전제(Codex 최종 리뷰 L-2)**: `WINDOWED`의 확정 미처리 판정은 결제사 승인 기록이 끊김 없이 보존된다는 전제 위에 있다. Mock DB가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제 승인을 찾지 못하고 `NOT_PROCESSED`를 저장한다. 앱은 이를 FAILED로 확정하고 재결제를 허용하므로 이중 승인이 될 수 있다. 빈 DB 자동 생성은 최초 기동 편의 기능이지 기록 복구가 아니다. 유실이나 복원이 의심되면 작업자와 신규 결제를 멈추고 기록을 대조한 뒤 재개한다(README "결제사 승인 기록 보존 전제"). 잘못 확정된 건의 정정은 2b에서 다루지 않고 Phase 4 대사로 이월했다.
 - **선점 실패와 반영 실패의 구분(Codex 최종 리뷰 L-1)**: 반영 실패는 선점이 커밋된 뒤라 그 작업만 lease 뒤에 다시 시도된다. 선점 실패는 선점 트랜잭션이 롤백돼 lease·`alerted_at`이 남지 않고 그 실행이 끝난다. 원인이 특정 행이면 다음 폴링에서도 같은 첫 행에서 실패해 뒤의 작업과 30분 알림이 함께 밀린다. DB 전체 장애에서도 이전 실행이 끝난 뒤 폴링 간격(fixedDelay)마다 한 번씩만 시도하고 즉시 반복하지 않는다. 운영자는 연속된 선점 실패 로그와 기한이 지난 PENDING 작업 적체(README "복구 작업 점검"의 SQL)를 함께 본다. 문제 행 식별·격리는 2b 운영 기능, 연속 실패·적체 감시는 Phase 5 후속 후보다.
+
+### Phase 2b 취소 결정 (2026-12-19)
+
+설계 문서: `docs/superpowers/specs/2026-12-19-phase2b-cancel-design.md`. 취소 응답 코드는 위 "HTTP 응답 코드" 표에 합쳤고, 결제사 응답 검증 사유 코드는 Phase 2a의 사유 표를 그대로 쓴다(새 코드 없음).
+
+- **Leg 활성 시도의 의미 확장(5.2)**: `payment_leg.active_attempt_id`는 "그 Leg에서 마지막으로 시작한 외부 호출"이다. 취소 TX1이 새 취소 Attempt로 바꾸고, 거절·미처리로 닫혀도 되돌리지 않는다. TX2와 작업자의 "활성 시도" 검사를 취소에도 그대로 쓰기 위해서다. 승인 Attempt는 AUTHORIZE 원장의 `attempt_id`로 찾는다.
+- **원장 `U(leg_id, action)`(5.2)**: V4가 `payment_entry`에 `(leg_id, action)` 유일 제약을 더해 Leg당 AUTHORIZE 1건과 CANCEL 1건을 넘기지 못하게 한다(I-03 2차 방어선). 부분 취소·포인트 원장(Phase 3)에서 맞지 않으면 그때 바꾼다.
+- **CANCELED 주문의 재결제 금지(5.2)**: CANCELED 결제는 주문의 활성 결제로 남아 같은 주문의 새 결제는 409다. 확정 원장을 가진 결제가 한 주문에 여럿 생기면 Phase 4 대사가 복잡해지기 때문이다. 다시 결제하려면 새 주문을 만든다.
+- **`ALREADY_CANCELED`는 Unknown, `CONFLICTED` 행으로 고정(5.1, 리뷰 H-1)**: 원거래가 다른 취소 ID로 이미 취소됐으면 Mock은 409 `ALREADY_CANCELED`를 주고 요청 ID 행을 `CONFLICTED`로 저장한다. 앱은 이 응답을 확정으로 보지 않고 Unknown으로 둔다. Mock은 원거래를 잠그고 충돌을 기한 판정보다 먼저 검사하며, 조회 요청에는 `originalExtTxId`가 실려 기한 뒤에도 `NOT_FOUND_FINAL`이 아니라 `CONFLICT`가 나온다. 그래야 다른 곳에서 이미 취소된 건이 "미처리 확정 → PAID 복귀"로 잘못 돌아가지 않는다. `CONFLICT`는 CANCELING을 유지하고 `last_outcome = CANCEL_CONFLICT`로 남기며 그 상태에 들어올 때 WARN을 한 번 남긴다. 앱과 결제사 기록이 어긋난 것이라 격리하지 않고 운영자가 대조한다(README "CONFLICT 건 운영자 대조").
+- **거절 응답의 금액 계약 통일(5.1, 리뷰 M-4)**: 취소 응답·취소 조회의 `REJECTED`도 `CANCELED`처럼 양의 정수 `amount`를 싣고, 앱은 취소 Attempt 금액과 대조한다. 다르면 확정하지 않고 UNKNOWN을 유지한다. 비어 있지 않은 `rejectCode`도 필수다(없거나 공백이면 `INVALID_DECLINE_CODE`).
+- **PARKED 작업에 늦게 도착한 TX2(5.3, 리뷰 H-2)**: 확정 결과(금액 일치한 성공·거절)는 도메인 전이와 원장을 기록하고 같은 트랜잭션에서 작업을 DONE으로 바꾼다. `apply_failure_count`는 0으로 돌리고 `parked_at`·`last_failure`는 이력으로 남긴다. Unknown·금액 불일치는 작업을 PARKED로 두고 `next_run_at`·`retry_count`를 바꾸지 않으며 자동 재예약하지 않는다. DONE 작업에 도달한 TX2는 아무것도 바꾸지 않는다.
+- **작업 유형과 operation 일치 검사(5.5, 리뷰 M-2)**: `INQUIRE_AUTHORIZATION`은 AUTHORIZE, `INQUIRE_CANCELLATION`은 CANCEL Attempt에만 쓸 수 있다. 어긋나면 조회 전에 `TASK_OPERATION_MISMATCH`로 버리고 반영 실패로 센다(승인 조회가 취소 Attempt를 확정하는 일을 막는다). 알 수 없는 작업 유형도 반영 실패다.
+- **동시 취소의 보장 범위(5.3, 리뷰 M-1)**: 진행 중(SENDING/UNKNOWN)인 취소 Attempt는 결제당 최대 1개다. 키가 다른 두 요청은 Payment 잠금으로 직렬화되고 응답은 경로에 따라 정해진다. 직접 시작한 요청은 자기 TX2 결과, 새 키가 이미 CANCELING·CANCELED를 만나면 잠금을 얻은 시점의 상태(202·200), 같은 키 재요청은 현재 상태다. 첫 요청이 거절·미처리로 PAID에 돌아간 뒤라면 두 번째는 새 취소로 진행한다.
+- **취소 API의 scope와 소유자 확인 부재(5.3)**: 멱등 행의 `client_scope`는 대상 결제의 channel, payload 해시는 paymentId다(본문이 없다). 지금은 `GET /v1/payments/{id}`에도 소유자 확인이 없어 취소도 같은 수준이며, paymentId만 알면 취소할 수 있다. 인증을 도입할 때 조회와 취소를 함께 막는다.
+- **조회 예외를 반영 실패로 세는 이유(5.6)**: 어댑터는 timeout·연결 실패·4xx/5xx·검증 실패를 모두 `Failed`로 바꿔 돌려주므로, 조회가 예외를 던지면 결제사 상태가 아니라 앱 쪽 결함이다. 그래서 `INQUIRY_EXCEPTION`으로 센다.
+- **반영 실패의 범위와 격리(5.6)**: 반영 트랜잭션 롤백(`APPLY_ROLLBACK`), 불변식 폐기(`TASK_ATTEMPT_MISMATCH`, `TASK_OPERATION_MISMATCH`, `REQUEST_MISMATCH`, `MEMBERSHIP_MISMATCH`, `ATTEMPT_RESOLVED`, `PAYMENT_OR_LEG_NOT_OPEN`, 알 수 없는 유형), 조회 예외가 반영 실패다. `VERSION_CHANGED`·`OWNER_CHANGED`·`TASK_NOT_PENDING` 같은 정상 경합과 결제사 미해결(NOT_FOUND, PENDING, Failed, CONFLICT, AMOUNT_MISMATCH)은 세지 않고 격리하지 않는다. `RecoveryFailureRecorder`가 별도 짧은 트랜잭션에서 횟수와 사유를 기록하고 5초 → 15초 백오프로 재예약하며 3회(`max-apply-failures`)에 PARKED로 격리한다. 격리는 작업 행만 바꿔 Payment·Leg·Attempt는 격리 시점 상태 그대로 남는다. 반영 트랜잭션이 커밋되면(확정이든 재예약이든) 횟수는 0이 된다.
+- **Attempt `next_check_at`은 재예약·운영 재시도에서 바꾸지 않는다(5.6, 5.7)**: Attempt를 잠그면 락 순서(Payment → Leg → Attempt → 작업)를 지켜야 하고 반영이 실패하는 원인이 그 잠금일 수 있다. 스케줄 기준은 작업 행이며 `next_check_at`은 UNKNOWN의 CHECK 제약만 만족하면 된다.
+- **운영 토큰 인증(5.7)**: `/v1/ops/**`는 `X-Ops-Token`(`payment.ops.token`, 환경 변수 `PAYMENT_OPS_TOKEN`)을 상수 시간 비교하고, 운영자 식별 `X-Operator-Id`(1~64자, 영숫자·`-`·`_`)도 받는다. 없거나 틀리면 401이고, 토큰 설정이 비어 있으면 운영 API 전체가 401이다(설정 누락 시 열리지 않는다). 토큰은 로그에 남기지 않는다. 재시도는 조회만 예약하며 승인·취소를 다시 보내거나 운영자가 결과를 정하지 않는다(PDF p.6). 변경한 경우에만 같은 트랜잭션에서 `ops_audit_log` 한 행을 쓴다.
+
+**구현 중 확정한 규칙(설계 문서에 없던 것)**
+
+- **취소 거절은 `rejectCode`가 필수**: 취소 응답·취소 조회의 `REJECTED`에 비어 있지 않은 `rejectCode`가 없으면 거절로 인정하지 않고 사유를 붙인 Unknown(조회는 `Failed`)이다.
+- **취소 원장 `source_ref` 형식**: `CANCEL:<provider>:<cancelExtTxId>`다(설계 문서의 `<provider>:CANCEL:<id>`를 바꿨다). 결제사 이름은 `^[A-Za-z0-9_-]{1,16}$`를 따라야 하고 `CANCEL`은 예약어라 결제사 이름으로 쓸 수 없다. 승인 `source_ref`(`<provider>:<extTxId>`)와 접두어로 구분돼 충돌하지 않는다.
+- **반영 실패 백오프는 증가 전의 횟수를 쓴다**: 첫 실패는 5초, 둘째는 15초이며 셋째에서 격리한다.
+- **재시도 시각은 MICROS로 절삭한다**: `DATETIME(6)` 저장과 응답·감사 로그의 시각이 어긋나지 않게 한다.
+- **취소 응답은 경로별로 정한다**: 직접 시작한 요청은 자기 TX2 결과, 새 키가 CANCELING·CANCELED를 만나면 잠금 시점의 상태, 같은 키 재요청은 현재 상태다(위 "동시 취소의 보장 범위").
+- **운영 헤더는 각각 정확히 한 번**: `X-Ops-Token`과 `X-Operator-Id`가 중복되면 인증 실패(401)다.
+- **`HOLD`와 장애 주입은 테스트 전용**: Mock의 `/admin/cancellation-faults`(`DELAY_AFTER_SAVE`, `REJECT`, `HOLD`, `DROP_BEFORE_SAVE`)는 `MOCKPG_ADMIN_FAULT_INJECTION_ENABLED=true`일 때만 열리고 기본은 꺼짐(404)이다.
+
+**이월 (설계 9절)**
+
+- **잘못 확정된 건의 정정**: 결제사 기록 유실로 FAILED가 된 실제 승인 같은 건을 바로잡는 기능. 확정 원장은 수정하지 않고 별도 조정으로 기록한다는 I-06과 함께 설계해야 하며, 이런 건을 발견하는 Phase 4 대사에서 다시 본다.
+- **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다.
+- **선점 실패 행 식별·적체 감시**: Phase 5.

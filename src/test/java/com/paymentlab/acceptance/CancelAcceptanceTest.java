@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -344,22 +345,42 @@ class CancelAcceptanceTest extends IntegrationTest {
         long attemptId = cancelAttemptId(paymentId);
         long taskId = count("SELECT id FROM recovery_task WHERE attempt_id = ?", attemptId);
 
-        // 결제사는 CANCELED를 알려 주지만 반영이 계속 롤백되게 한다(원인 주입)
+        // 결제사는 CANCELED를 알려 주지만 반영이 계속 롤백되게 한다(원인 주입).
+        // 실제 메서드를 먼저 실행해 원장 INSERT까지 끝낸 뒤 같은 트랜잭션에서 실패시킨다.
+        // 스텁 등록은 TransactionTemplate 안에서 한다: AttemptResultApplier가 MANDATORY 프록시라 등록 중 호출도 트랜잭션을 요구한다
+        List<Long> cancelEntriesSeenInsideTx = new CopyOnWriteArrayList<>();
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> doAnswer(invocation -> {
+            invocation.callRealMethod();
+            // JdbcTemplate은 진행 중인 JPA 트랜잭션의 연결을 쓰므로 방금 flush된 INSERT가 보인다
+            cancelEntriesSeenInsideTx.add(count("""
+                    SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id
+                    WHERE l.payment_id = ? AND e.action = 'CANCEL'""", paymentId));
             throw new IllegalStateException("apply-boom");
         }).when(applier).cancel(any(), any(), any(PaymentAttempt.class), any(), any(Instant.class)));
 
         testTime.advance(Duration.ofSeconds(10));
+        String[] expectedTaskStates = {"PENDING", "PENDING", "PARKED"};
         for (int i = 0; i < 3; i++) {
             assertThat(worker.runOnce(OWNER)).isEqualTo(1);
+            // 롤백 뒤 DB를 다시 읽어 확인한다: 상태 전이와 원장이 모두 되돌려졌다
+            assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+            assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_leg WHERE payment_id = ?",
+                    String.class, paymentId)).isEqualTo("CANCELING");
+            assertThat(cancelAttemptStatus(paymentId)).isEqualTo("UNKNOWN");
+            assertThat(count("""
+                    SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id
+                    WHERE l.payment_id = ? AND e.action = 'CANCEL'""", paymentId)).isZero();
             Map<String, Object> row = task(attemptId);
+            assertThat(row.get("apply_failure_count")).isEqualTo(i + 1);
+            assertThat(row.get("state")).isEqualTo(expectedTaskStates[i]);
             if (i < 2) {
-                assertThat(row.get("state")).isEqualTo("PENDING");
                 testTime.set(Instant.parse(jdbcTemplate.queryForObject(
                         "SELECT DATE_FORMAT(next_run_at, '%Y-%m-%dT%H:%i:%sZ') FROM recovery_task WHERE id = ?",
                         String.class, taskId)));
             }
         }
+        // 매회 트랜잭션 안에서는 원장이 실제로 저장돼 있었다(롤백이 없었다면 밖에서도 보였을 값)
+        assertThat(cancelEntriesSeenInsideTx).containsExactly(1L, 1L, 1L);
 
         Map<String, Object> parked = task(attemptId);
         assertThat(parked.get("state")).isEqualTo("PARKED");

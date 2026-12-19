@@ -339,6 +339,36 @@ class PaymentTest {
         CancelEvidence_ entryAmount = new CancelEvidence_();
         entryAmount.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 70000, "cx-1"), NOW);
         assertNotCanceled(entryAmount);
+
+        // 아래는 조건 하나만 어긋난 경우다. 다른 조건은 모두 맞추고 검사 줄마다 따로 걸리게 한다
+        // Leg가 다른 Payment 소속
+        CancelEvidence_ foreignLeg = new CancelEvidence_();
+        foreignLeg.leg = withId(PaymentLeg.start(999L, PaymentMethod.CARD, Money.won(80000)), 10L);
+        foreignLeg.leg.assignActiveAttempt(100L);
+        foreignLeg.leg.approve();
+        foreignLeg.leg.startCancel(200L);
+        foreignLeg.leg.markCanceled();
+        assertNotCanceled(foreignLeg);
+
+        // 취소 Attempt가 다른 Leg 소속(Entry는 같은 sourceRef로 맞춘 올바른 Leg의 것)
+        CancelEvidence_ attemptOtherLeg = new CancelEvidence_();
+        attemptOtherLeg.attempt = canceledAttempt(11L, 200L, 80000, "cx-1");
+        assertNotCanceled(attemptOtherLeg);
+
+        // Entry가 다른 Leg 소속
+        CancelEvidence_ entryOtherLeg = new CancelEvidence_();
+        entryOtherLeg.entry = PaymentEntry.canceled(canceledAttempt(11L, 200L, 80000, "cx-1"), NOW);
+        assertNotCanceled(entryOtherLeg);
+
+        // Entry가 다른 Attempt 소속
+        CancelEvidence_ entryOtherAttempt = new CancelEvidence_();
+        entryOtherAttempt.entry = PaymentEntry.canceled(canceledAttempt(10L, 201L, 80000, "cx-1"), NOW);
+        assertNotCanceled(entryOtherAttempt);
+
+        // Attempt 금액만 다름(Entry는 80000)
+        CancelEvidence_ onlyAttemptAmount = new CancelEvidence_();
+        onlyAttemptAmount.attempt = canceledAttempt(10L, 200L, 70000, "cx-1");
+        assertNotCanceled(onlyAttemptAmount);
     }
 
     @Test

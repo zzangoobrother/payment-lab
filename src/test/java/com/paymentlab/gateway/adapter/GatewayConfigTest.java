@@ -116,7 +116,8 @@ class GatewayConfigTest {
 
     @Test
     void providerNameRejectsColonAndReservedWord() {
-        // 바인더는 콜론이 든 맵 키를 조용히 버리므로, 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다
+        // TestPropertyValues가 "키=값"을 나눌 때 첫 ':' 또는 첫 '=' 중 앞의 것을 구분자로 써서
+        // 키가 "...providers[A"에서 잘린다. 그래서 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다
         GatewayProperties.Provider provider = new GatewayProperties.Provider(
                 java.net.URI.create("https://pg.example.com"), null, null);
         assertThatThrownBy(() -> new GatewayProperties("A", java.util.Map.of("A", provider, "A:B", provider)))

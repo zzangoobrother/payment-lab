@@ -23,6 +23,7 @@ import org.hibernate.type.SqlTypes;
 public class PaymentAttempt {
 
     static final String AUTHORIZE = "AUTHORIZE";
+    static final String CANCEL = "CANCEL";
 
     private static final int MAX_EXT_TX_ID_LENGTH = 64;
 
@@ -83,10 +84,11 @@ public class PaymentAttempt {
     protected PaymentAttempt() {
     }
 
-    private PaymentAttempt(long legId, String provider, String merchantRequestId, Money amount, Instant now) {
+    private PaymentAttempt(long legId, String operation, int attemptNo, String provider, String merchantRequestId,
+            Money amount, Instant now) {
         this.legId = legId;
-        this.operation = AUTHORIZE;
-        this.attemptNo = 1;
+        this.operation = operation;
+        this.attemptNo = attemptNo;
         this.provider = provider;
         this.merchantRequestId = merchantRequestId;
         this.amount = amount;
@@ -106,7 +108,16 @@ public class PaymentAttempt {
         if (amount == null || !amount.isPositive()) {
             throw new IllegalArgumentException("Attempt 금액은 0보다 커야 합니다");
         }
-        return new PaymentAttempt(legId, provider, merchantRequestId, amount, now);
+        return new PaymentAttempt(legId, AUTHORIZE, 1, provider, merchantRequestId, amount, now);
+    }
+
+    /** 취소 요청 시도. 승인과 같은 WINDOWED 계약·SENDING lease로 시작한다. */
+    public static PaymentAttempt cancelSending(long legId, int attemptNo, String provider,
+            String merchantRequestId, Money amount, Instant now) {
+        if (amount == null || !amount.isPositive()) {
+            throw new IllegalArgumentException("Attempt 금액은 0보다 커야 합니다");
+        }
+        return new PaymentAttempt(legId, CANCEL, attemptNo, provider, merchantRequestId, amount, now);
     }
 
     public void markSucceeded(String extTxId, Instant now) {
@@ -178,10 +189,17 @@ public class PaymentAttempt {
         throw new IllegalStateException("Attempt 상태 전이 불가: " + status + " -> " + to);
     }
 
-    /** 원장 참조. 성공한 외부 거래만 제공하며 같은 외부 거래는 항상 같은 문자열이다. */
+    /**
+     * 원장 참조. 성공한 외부 거래만 제공하며 같은 외부 거래는 항상 같은 문자열이다.
+     * 취소는 "CANCEL:" 접두사를 붙여 승인과 구분한다. 결제사 이름에는 콜론과 예약어 CANCEL을 금지하므로
+     * 두 형식이 같은 문자열이 될 수 없다.
+     */
     public String sourceRef() {
         if (status != AttemptStatus.SUCCEEDED) {
             throw new IllegalStateException("SUCCEEDED가 아닌 Attempt에는 sourceRef가 없습니다: " + status);
+        }
+        if (CANCEL.equals(operation)) {
+            return CANCEL + ":" + provider + ":" + extTxId;
         }
         return provider + ":" + extTxId;
     }

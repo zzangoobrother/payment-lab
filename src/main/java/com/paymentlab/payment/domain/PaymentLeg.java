@@ -92,6 +92,27 @@ public class PaymentLeg {
         this.status = LegStatus.UNKNOWN;
     }
 
+    /** 취소를 시작한다. 활성 Attempt를 취소 Attempt로 바꾼다. */
+    public void startCancel(long cancelAttemptId) {
+        requireStatus(LegStatus.CANCELING, LegStatus.APPROVED);
+        this.status = LegStatus.CANCELING;
+        this.activeAttemptId = cancelAttemptId;
+    }
+
+    public void markCanceled() {
+        requireStatus(LegStatus.CANCELED, LegStatus.CANCELING);
+        this.status = LegStatus.CANCELED;
+    }
+
+    /** 취소가 이뤄지지 않았음이 확정되면 APPROVED로 되돌린다. 활성 Attempt는 취소 Attempt 그대로 둔다. */
+    public void restoreApproved(CancelEvidence evidence) {
+        if (evidence == null) {
+            throw new IllegalArgumentException("취소 복원에는 근거가 필요합니다");
+        }
+        requireStatus(LegStatus.APPROVED, LegStatus.CANCELING);
+        this.status = LegStatus.APPROVED;
+    }
+
     private void requireStatus(LegStatus to, LegStatus... allowedFrom) {
         for (LegStatus allowed : allowedFrom) {
             if (status == allowed) {

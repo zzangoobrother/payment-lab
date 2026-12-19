@@ -192,4 +192,178 @@ class PaymentTest {
         // 이미 UNKNOWN이면 상태와 갱신 시각 모두 그대로 둔다
         assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
     }
+
+    /** 취소 근거 한 벌: PAID였던 Payment가 CANCELING이고, Leg는 CANCELED, 취소 Attempt·Entry는 성공 상태다. */
+    private static final class CancelEvidence_ {
+        Payment payment;
+        PaymentLeg leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(80000)), 10L);
+        PaymentAttempt attempt;
+        PaymentEntry entry;
+
+        CancelEvidence_() {
+            Evidence paid = new Evidence();
+            payment = paid.payment;
+            payment.markPaid(paid.leg, paid.attempt, paid.entry, NOW);
+            payment.startCancel(NOW);
+            attempt = canceledAttempt(10L, 200L, 80000, "cx-1");
+            leg.assignActiveAttempt(100L);
+            leg.approve();
+            leg.startCancel(200L);
+            leg.markCanceled();
+            entry = PaymentEntry.canceled(attempt, NOW);
+        }
+    }
+
+    private static PaymentAttempt canceledAttempt(long legId, long id, long amount, String txId) {
+        PaymentAttempt attempt = withId(
+                PaymentAttempt.cancelSending(legId, 2, "MOCKPG", "mr-c", Money.won(amount), NOW), id);
+        attempt.markSucceeded(txId, NOW);
+        return attempt;
+    }
+
+    private static Payment paidPayment() {
+        Evidence ev = new Evidence();
+        ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW);
+        return ev.payment;
+    }
+
+    @Test
+    void paidCanStartCancel() {
+        Payment payment = paidPayment();
+        payment.startCancel(NOW.plusSeconds(3));
+        assertThat(payment.status()).isEqualTo(PaymentStatus.CANCELING);
+        assertThat(payment.updatedAt()).isEqualTo(NOW.plusSeconds(3));
+    }
+
+    @Test
+    void onlyPaidCanStartCancel() {
+        Payment processing = startPayment(80000, 80000);
+        assertThatThrownBy(() -> processing.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(processing.status()).isEqualTo(PaymentStatus.PROCESSING);
+
+        Payment unknown = startPayment(80000, 80000);
+        unknown.markUnknown(NOW);
+        assertThatThrownBy(() -> unknown.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(unknown.status()).isEqualTo(PaymentStatus.UNKNOWN);
+
+        Payment failed = startPayment(80000, 80000);
+        failed.markFailed(FailureEvidence.GATEWAY_DECLINED, NOW);
+        assertThatThrownBy(() -> failed.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(failed.status()).isEqualTo(PaymentStatus.FAILED);
+
+        Payment canceling = paidPayment();
+        canceling.startCancel(NOW);
+        assertThatThrownBy(() -> canceling.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(canceling.status()).isEqualTo(PaymentStatus.CANCELING);
+
+        CancelEvidence_ done = new CancelEvidence_();
+        done.payment.markCanceled(done.leg, done.attempt, done.entry, NOW);
+        assertThatThrownBy(() -> done.payment.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(done.payment.status()).isEqualTo(PaymentStatus.CANCELED);
+    }
+
+    @Test
+    void markCanceledSucceedsWithFullEvidence() {
+        CancelEvidence_ ev = new CancelEvidence_();
+        ev.payment.markCanceled(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(9));
+        assertThat(ev.payment.status()).isEqualTo(PaymentStatus.CANCELED);
+        assertThat(ev.payment.updatedAt()).isEqualTo(NOW.plusSeconds(9));
+    }
+
+    private static void assertNotCanceled(CancelEvidence_ ev) {
+        assertThatThrownBy(() -> ev.payment.markCanceled(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(9)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(ev.payment.status()).isEqualTo(PaymentStatus.CANCELING);
+        assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
+    }
+
+    private static PaymentLeg legWith(long amount, boolean canceled, Long activeAttemptId) {
+        PaymentLeg leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(amount)), 10L);
+        leg.assignActiveAttempt(100L);
+        leg.approve();
+        if (canceled) {
+            leg.startCancel(activeAttemptId);
+            leg.markCanceled();
+        }
+        return leg;
+    }
+
+    @Test
+    void markCanceledRequiresEvidence() {
+        // Payment가 CANCELING이 아님
+        Evidence notCanceling = new Evidence();
+        assertThatThrownBy(() -> notCanceling.payment.markCanceled(notCanceling.leg, notCanceling.attempt,
+                notCanceling.entry, NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(notCanceling.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
+
+        // Leg가 CANCELED가 아님(CANCELING)
+        CancelEvidence_ legNotCanceled = new CancelEvidence_();
+        legNotCanceled.leg = legWith(80000, false, null);
+        legNotCanceled.leg.startCancel(200L);
+        assertNotCanceled(legNotCanceled);
+
+        // Leg의 활성 Attempt가 취소 Attempt가 아님
+        CancelEvidence_ otherActive = new CancelEvidence_();
+        otherActive.leg = legWith(80000, true, 555L);
+        assertNotCanceled(otherActive);
+
+        // Attempt가 SUCCEEDED가 아님
+        CancelEvidence_ notSucceeded = new CancelEvidence_();
+        notSucceeded.attempt = withId(
+                PaymentAttempt.cancelSending(10L, 2, "MOCKPG", "mr-c", Money.won(80000), NOW), 200L);
+        assertNotCanceled(notSucceeded);
+
+        // Attempt operation이 CANCEL이 아님(승인 Attempt)
+        CancelEvidence_ authorizeAttempt = new CancelEvidence_();
+        authorizeAttempt.attempt = succeededAttempt(10L, 200L, 80000, "cx-1");
+        assertNotCanceled(authorizeAttempt);
+
+        // Entry action이 CANCEL이 아님(승인 Entry)
+        CancelEvidence_ authorizeEntry = new CancelEvidence_();
+        authorizeEntry.entry = PaymentEntry.authorized(succeededAttempt(10L, 200L, 80000, "cx-1"), NOW);
+        assertNotCanceled(authorizeEntry);
+
+        // Entry sourceRef가 Attempt와 다름
+        CancelEvidence_ otherRef = new CancelEvidence_();
+        otherRef.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 80000, "cx-other"), NOW);
+        assertNotCanceled(otherRef);
+
+        // 금액 불일치: Leg, Attempt, Entry 각각
+        CancelEvidence_ legAmount = new CancelEvidence_();
+        legAmount.leg = legWith(70000, true, 200L);
+        assertNotCanceled(legAmount);
+        CancelEvidence_ attemptAmount = new CancelEvidence_();
+        attemptAmount.attempt = canceledAttempt(10L, 200L, 70000, "cx-1");
+        attemptAmount.entry = PaymentEntry.canceled(attemptAmount.attempt, NOW);
+        assertNotCanceled(attemptAmount);
+        CancelEvidence_ entryAmount = new CancelEvidence_();
+        entryAmount.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 70000, "cx-1"), NOW);
+        assertNotCanceled(entryAmount);
+    }
+
+    @Test
+    void restorePaidRequiresEvidence() {
+        Payment canceling = paidPayment();
+        canceling.startCancel(NOW);
+        assertThatThrownBy(() -> canceling.restorePaid(null, NOW.plusSeconds(1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(canceling.status()).isEqualTo(PaymentStatus.CANCELING);
+
+        canceling.restorePaid(com.paymentlab.payment.domain.CancelEvidence.GATEWAY_CANCEL_REJECTED,
+                NOW.plusSeconds(2));
+        assertThat(canceling.status()).isEqualTo(PaymentStatus.PAID);
+        assertThat(canceling.updatedAt()).isEqualTo(NOW.plusSeconds(2));
+
+        Payment paid = paidPayment();
+        assertThatThrownBy(() -> paid.restorePaid(
+                com.paymentlab.payment.domain.CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED, NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(paid.status()).isEqualTo(PaymentStatus.PAID);
+    }
+
+    @Test
+    void canceledIsFinal() {
+        assertThat(PaymentStatus.CANCELED.isFinal()).isTrue();
+        assertThat(PaymentStatus.CANCELING.isFinal()).isFalse();
+    }
 }

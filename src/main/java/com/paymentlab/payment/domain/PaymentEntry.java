@@ -57,6 +57,16 @@ public class PaymentEntry {
                 attempt.sourceRef(), now);
     }
 
+    /** 저장된 SUCCEEDED 취소 시도로만 만든다. 승인 시도는 거부한다. */
+    public static PaymentEntry canceled(PaymentAttempt cancelAttempt, Instant now) {
+        if (cancelAttempt.id() == null || cancelAttempt.status() != AttemptStatus.SUCCEEDED
+                || !PaymentAttempt.CANCEL.equals(cancelAttempt.operation())) {
+            throw new IllegalStateException("저장된 SUCCEEDED 취소 Attempt만 취소 원장에 기록할 수 있습니다");
+        }
+        return new PaymentEntry(cancelAttempt.legId(), cancelAttempt.id(), PaymentAttempt.CANCEL,
+                cancelAttempt.amount(), cancelAttempt.sourceRef(), now);
+    }
+
     public Long id() {
         return id;
     }

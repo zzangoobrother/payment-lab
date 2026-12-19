@@ -6,5 +6,6 @@ public enum RecoveryOutcome {
     PENDING,
     INQUIRY_FAILED,
     AMOUNT_MISMATCH,
-    LEGACY_NOT_FOUND_FINAL
+    LEGACY_NOT_FOUND_FINAL,
+    CANCEL_CONFLICT
 }

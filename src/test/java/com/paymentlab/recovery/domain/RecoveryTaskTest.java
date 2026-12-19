@@ -209,4 +209,175 @@ class RecoveryTaskTest {
         assertThat(task.updatedAt()).isEqualTo(now.plusSeconds(5));
         assertThat(task.alertedAt()).isNull();
     }
+
+    private static RecoveryTask claimed() {
+        RecoveryTask task = task();
+        task.claim("w", NOW.plusSeconds(100), NOW.plusSeconds(30));
+        return task;
+    }
+
+    @Test
+    void inquireCancellationUsesCancelTaskType() {
+        RecoveryTask task = RecoveryTask.inquireCancellation(9L, NOW.plusSeconds(5), NOW);
+        assertThat(task.taskType()).isEqualTo(RecoveryTask.INQUIRE_CANCELLATION).isEqualTo("INQUIRE_CANCELLATION");
+        assertThat(task.attemptId()).isEqualTo(9L);
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.PENDING);
+        assertThat(task.applyFailureCount()).isZero();
+        assertThat(task.lastFailure()).isNull();
+        assertThat(task.parkedAt()).isNull();
+    }
+
+    @Test
+    void applyFailureReschedulesUntilLimitThenParks() {
+        RecoveryTask task = claimed();
+        task.reschedule(RecoveryOutcome.PENDING, NOW.plusSeconds(31), NOW.plusSeconds(30));
+        assertThat(task.retryCount()).isEqualTo(1);
+        task.claim("w", NOW.plusSeconds(100), NOW.plusSeconds(31));
+
+        Instant t1 = NOW.plusSeconds(40);
+        assertThat(task.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(50), t1)).isFalse();
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.PENDING);
+        assertThat(task.applyFailureCount()).isEqualTo(1);
+        assertThat(task.lastFailure()).isEqualTo(ApplyFailure.APPLY_ROLLBACK);
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(50));
+        assertThat(task.leaseOwner()).isNull();
+        assertThat(task.leaseUntil()).isNull();
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.updatedAt()).isEqualTo(t1);
+
+        task.claim("w", NOW.plusSeconds(200), NOW.plusSeconds(50));
+        Instant t2 = NOW.plusSeconds(60);
+        assertThat(task.recordApplyFailure(ApplyFailure.INQUIRY_EXCEPTION, 3, NOW.plusSeconds(70), t2)).isFalse();
+        assertThat(task.applyFailureCount()).isEqualTo(2);
+        assertThat(task.lastFailure()).isEqualTo(ApplyFailure.INQUIRY_EXCEPTION);
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(70));
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.parkedAt()).isNull();
+
+        task.claim("w", NOW.plusSeconds(300), NOW.plusSeconds(70));
+        Instant t3 = NOW.plusSeconds(80);
+        assertThat(task.recordApplyFailure(ApplyFailure.REQUEST_MISMATCH, 3, NOW.plusSeconds(90), t3)).isTrue();
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.PARKED);
+        assertThat(task.applyFailureCount()).isEqualTo(3);
+        assertThat(task.lastFailure()).isEqualTo(ApplyFailure.REQUEST_MISMATCH);
+        assertThat(task.parkedAt()).isEqualTo(t3);
+        assertThat(task.leaseOwner()).isNull();
+        assertThat(task.leaseUntil()).isNull();
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.updatedAt()).isEqualTo(t3);
+    }
+
+    @Test
+    void recordApplyFailureRequiresPending() {
+        RecoveryTask task = claimed();
+        task.complete(NOW.plusSeconds(40));
+        assertThatThrownBy(() -> task.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW, NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(task.applyFailureCount()).isZero();
+        assertThat(task.lastFailure()).isNull();
+    }
+
+    @Test
+    void completeAndRescheduleResetFailureCount() {
+        RecoveryTask task = claimed();
+        task.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(40), NOW.plusSeconds(35));
+        assertThat(task.applyFailureCount()).isEqualTo(1);
+        task.claim("w", NOW.plusSeconds(200), NOW.plusSeconds(40));
+        task.reschedule(RecoveryOutcome.PENDING, NOW.plusSeconds(60), NOW.plusSeconds(41));
+        assertThat(task.applyFailureCount()).isZero();
+
+        task.claim("w", NOW.plusSeconds(200), NOW.plusSeconds(60));
+        task.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(70), NOW.plusSeconds(61));
+        task.claim("w", NOW.plusSeconds(200), NOW.plusSeconds(70));
+        task.complete(NOW.plusSeconds(71));
+        assertThat(task.applyFailureCount()).isZero();
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.DONE);
+    }
+
+    @Test
+    void scheduleAfterUnknownKeepsFailureCount() {
+        RecoveryTask task = claimed();
+        task.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(40), NOW.plusSeconds(35));
+        task.scheduleAfterUnknown(NOW.plusSeconds(90), NOW.plusSeconds(45));
+        assertThat(task.applyFailureCount()).isEqualTo(1);
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(90));
+    }
+
+    private static RecoveryTask parked() {
+        RecoveryTask task = claimed();
+        task.recordApplyFailure(ApplyFailure.MEMBERSHIP_MISMATCH, 1, NOW.plusSeconds(50), NOW.plusSeconds(40));
+        return task;
+    }
+
+    @Test
+    void parkedIsNotClaimable() {
+        RecoveryTask task = parked();
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.PARKED);
+        assertThatThrownBy(() -> task.claim("w2", NOW.plusSeconds(300), NOW.plusSeconds(100)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(task.leaseOwner()).isNull();
+    }
+
+    @Test
+    void completeFromParkedKeepsHistory() {
+        RecoveryTask task = parked();
+        Instant parkedAt = task.parkedAt();
+        Instant t = NOW.plusSeconds(500);
+        task.completeFromParked(t);
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.DONE);
+        assertThat(task.applyFailureCount()).isZero();
+        assertThat(task.parkedAt()).isEqualTo(parkedAt);
+        assertThat(task.lastFailure()).isEqualTo(ApplyFailure.MEMBERSHIP_MISMATCH);
+        assertThat(task.updatedAt()).isEqualTo(t);
+
+        assertThatThrownBy(() -> task().completeFromParked(NOW)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void retryNowFromParkedAndPending() {
+        RecoveryTask task = parked();
+        Instant t = NOW.plusSeconds(500);
+        RecoveryTask.RetryResult fromParked = task.retryNow(t);
+        assertThat(fromParked.before()).isEqualTo(RecoveryTaskState.PARKED);
+        assertThat(fromParked.changed()).isTrue();
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.PENDING);
+        assertThat(task.applyFailureCount()).isZero();
+        assertThat(task.parkedAt()).isNull();
+        assertThat(task.nextRunAt()).isEqualTo(t);
+        assertThat(task.updatedAt()).isEqualTo(t);
+
+        // 이미 next_run_at이 now인 PENDING은 아무것도 바꾸지 않는다
+        RecoveryTask.RetryResult again = task.retryNow(t);
+        assertThat(again.before()).isEqualTo(RecoveryTaskState.PENDING);
+        assertThat(again.changed()).isFalse();
+        assertThat(task.updatedAt()).isEqualTo(t);
+
+        // lease 없는 미래 PENDING
+        RecoveryTask future = task();
+        Instant now = NOW.plusSeconds(1);
+        RecoveryTask.RetryResult pending = future.retryNow(now);
+        assertThat(pending.before()).isEqualTo(RecoveryTaskState.PENDING);
+        assertThat(pending.changed()).isTrue();
+        assertThat(future.nextRunAt()).isEqualTo(now);
+
+        // 만료된 lease가 있는 PENDING
+        RecoveryTask expired = claimed();
+        Instant later = NOW.plusSeconds(500);
+        assertThat(expired.retryNow(later).changed()).isTrue();
+        assertThat(expired.nextRunAt()).isEqualTo(later);
+    }
+
+    @Test
+    void retryNowRejectsLeasedAndDone() {
+        RecoveryTask leased = claimed();
+        Instant before = leased.nextRunAt();
+        assertThatThrownBy(() -> leased.retryNow(NOW.plusSeconds(50))).isInstanceOf(IllegalStateException.class);
+        assertThat(leased.nextRunAt()).isEqualTo(before);
+        assertThat(leased.leaseOwner()).isEqualTo("w");
+
+        RecoveryTask done = claimed();
+        done.complete(NOW.plusSeconds(40));
+        assertThatThrownBy(() -> done.retryNow(NOW.plusSeconds(50))).isInstanceOf(IllegalStateException.class);
+        assertThat(done.state()).isEqualTo(RecoveryTaskState.DONE);
+    }
 }

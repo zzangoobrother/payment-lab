@@ -125,6 +125,42 @@ public class Payment {
         this.updatedAt = now;
     }
 
+    public void startCancel(Instant now) {
+        requireTransition(Set.of(PaymentStatus.PAID), PaymentStatus.CANCELING);
+        this.status = PaymentStatus.CANCELING;
+        this.updatedAt = now;
+    }
+
+    /** 전액 취소 근거를 검사한 뒤 CANCELED로 전이한다. 하나라도 어긋나면 상태를 바꾸지 않는다. */
+    public void markCanceled(PaymentLeg leg, PaymentAttempt cancelAttempt, PaymentEntry cancelEntry, Instant now) {
+        requireTransition(Set.of(PaymentStatus.CANCELING), PaymentStatus.CANCELED);
+        requireEvidence(sameId(leg.paymentId(), id), "Leg가 이 Payment 소속이 아닙니다");
+        requireEvidence(leg.status() == LegStatus.CANCELED, "Leg가 CANCELED가 아닙니다");
+        requireEvidence(sameId(leg.activeAttemptId(), cancelAttempt.id()), "활성 Attempt가 취소 Attempt와 다릅니다");
+        requireEvidence(sameId(cancelAttempt.legId(), leg.id()), "Attempt가 이 Leg 소속이 아닙니다");
+        requireEvidence(cancelAttempt.status() == AttemptStatus.SUCCEEDED, "Attempt가 SUCCEEDED가 아닙니다");
+        requireEvidence(PaymentAttempt.CANCEL.equals(cancelAttempt.operation()), "CANCEL Attempt가 아닙니다");
+        requireEvidence(PaymentAttempt.CANCEL.equals(cancelEntry.action()), "CANCEL Entry가 아닙니다");
+        requireEvidence(sameId(cancelEntry.legId(), leg.id()), "Entry의 Leg가 일치하지 않습니다");
+        requireEvidence(sameId(cancelEntry.attemptId(), cancelAttempt.id()), "Entry의 Attempt가 일치하지 않습니다");
+        requireEvidence(cancelEntry.sourceRef().equals(cancelAttempt.sourceRef()),
+                "Entry의 sourceRef가 Attempt와 다릅니다");
+        requireEvidence(amount.equals(leg.amount()) && amount.equals(cancelAttempt.amount())
+                && amount.equals(cancelEntry.amount()), "Payment·Leg·Attempt·Entry 금액이 모두 같지 않습니다");
+        this.status = PaymentStatus.CANCELED;
+        this.updatedAt = now;
+    }
+
+    /** 취소가 이뤄지지 않았음이 확정되면 PAID로 되돌린다. */
+    public void restorePaid(CancelEvidence evidence, Instant now) {
+        if (evidence == null) {
+            throw new IllegalArgumentException("취소 복원에는 근거가 필요합니다");
+        }
+        requireTransition(Set.of(PaymentStatus.CANCELING), PaymentStatus.PAID);
+        this.status = PaymentStatus.PAID;
+        this.updatedAt = now;
+    }
+
     public void markFailed(FailureEvidence evidence, Instant now) {
         if (evidence == null) {
             throw new IllegalArgumentException("실패 확정에는 근거가 필요합니다");

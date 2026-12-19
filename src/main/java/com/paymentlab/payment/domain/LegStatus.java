@@ -5,5 +5,7 @@ public enum LegStatus {
     PROCESSING,
     UNKNOWN,
     APPROVED,
-    FAILED
+    FAILED,
+    CANCELING,
+    CANCELED
 }

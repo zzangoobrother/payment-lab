@@ -1,6 +1,7 @@
 package com.paymentlab.gateway.adapter;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -111,5 +112,26 @@ class GatewayConfigTest {
                     "payment.gateway.providers.A.read-timeout=" + bad),
                     "payment.gateway.providers.A.read-timeout");
         }
+    }
+
+    @Test
+    void providerNameRejectsColonAndReservedWord() {
+        // 바인더는 콜론이 든 맵 키를 조용히 버리므로, 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다
+        GatewayProperties.Provider provider = new GatewayProperties.Provider(
+                java.net.URI.create("https://pg.example.com"), null, null);
+        assertThatThrownBy(() -> new GatewayProperties("A", java.util.Map.of("A", provider, "A:B", provider)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payment.gateway.providers");
+        assertFailsWith(runner.withPropertyValues(URL_A,
+                "payment.gateway.providers.cancel.base-url=https://pg.example.com"),
+                "payment.gateway.providers");
+        assertFailsWith(runner.withPropertyValues(URL_A,
+                "payment.gateway.providers.CANCEL.base-url=https://pg.example.com"),
+                "payment.gateway.providers");
+        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=A:B", URL_A),
+                "payment.gateway.default-provider");
+        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=Cancel", URL_A),
+                "payment.gateway.default-provider");
+        runner.withPropertyValues(URL_A).run(context -> assertThat(context).hasNotFailed());
     }
 }

@@ -46,4 +46,31 @@ class PaymentEntryTest {
         assertThatThrownBy(() -> PaymentEntry.authorized(attempt, NOW))
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void canceledEntryOnlyFromSucceededCancelAttempt() {
+        PaymentAttempt cancel = PaymentAttempt.cancelSending(10L, 2, "A", "mr-c1", Money.won(80000), NOW);
+        ReflectionTestUtils.setField(cancel, "id", 200L);
+        // 아직 SENDING
+        assertThatThrownBy(() -> PaymentEntry.canceled(cancel, NOW)).isInstanceOf(IllegalStateException.class);
+        cancel.markSucceeded("cx-1", NOW);
+
+        PaymentEntry entry = PaymentEntry.canceled(cancel, NOW);
+        assertThat(entry.action()).isEqualTo("CANCEL");
+        assertThat(entry.sourceRef()).isEqualTo("CANCEL:A:cx-1");
+        assertThat(entry.legId()).isEqualTo(10L);
+        assertThat(entry.attemptId()).isEqualTo(200L);
+        assertThat(entry.amount()).isEqualTo(Money.won(80000));
+
+        // 저장되지 않은(id 없는) 취소 Attempt
+        PaymentAttempt unsaved = PaymentAttempt.cancelSending(10L, 2, "A", "mr-c2", Money.won(80000), NOW);
+        unsaved.markSucceeded("cx-2", NOW);
+        assertThatThrownBy(() -> PaymentEntry.canceled(unsaved, NOW)).isInstanceOf(IllegalStateException.class);
+
+        // 승인 Attempt
+        PaymentAttempt authorize = sending();
+        ReflectionTestUtils.setField(authorize, "id", 100L);
+        authorize.markSucceeded("tx-1", NOW);
+        assertThatThrownBy(() -> PaymentEntry.canceled(authorize, NOW)).isInstanceOf(IllegalStateException.class);
+    }
 }

@@ -355,14 +355,15 @@ class CancellationControllerTest extends MockDatabaseTest {
     @Test
     void faultIsNotConsumedByReplayOfExistingRow() throws Exception {
         String ext = approve("o18", 1000);
-        cancel("c18", ext, 1000);
+        // 부분 금액으로 c18을 REJECTED(AMOUNT_NOT_FULL)로 확정한다(원거래는 취소되지 않음)
+        assertThat(json(cancel("c18", ext, 400))).contains("AMOUNT_NOT_FULL");
         fault(ext, "REJECT", 0);
 
         // 같은 id 재요청은 예약을 소비하지 않고 저장된 판정을 돌려준다
-        assertThat(json(cancel("c18", ext, 1000))).contains("CANCELED");
-        // 새 id가 예약을 소비한다(이미 취소된 원거래라 충돌이 우선이지만 예약은 꺼내진다)
-        assertThat(cancel("c18b", ext, 1000).getResponse().getStatus()).isEqualTo(409);
-        assertThat(cancel("c18c", ext, 1000).getResponse().getStatus()).isEqualTo(409);
+        assertThat(json(cancel("c18", ext, 400))).contains("AMOUNT_NOT_FULL");
+        // 새 id가 예약을 소비한다
+        assertThat(json(cancel("c18b", ext, 1000))).contains("TEST_REJECT");
+        assertThat(json(cancel("c18c", ext, 1000))).contains("CANCELED");
     }
 
     @Test

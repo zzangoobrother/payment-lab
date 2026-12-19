@@ -72,7 +72,7 @@ public class CancellationStore {
         }
     }
 
-    private record Original(String status, long amount) {
+    private record Original(String extTxId, String status, long amount) {
     }
 
     private final JdbcTemplate jdbc;
@@ -125,17 +125,19 @@ public class CancellationStore {
             return replay(existing, originalExtTxId, amount);
         }
 
+        // 이후의 비교·저장은 요청 문자열이 아니라 잠근 승인 행의 ext_tx_id를 쓴다(행이 없으면 요청 문자열)
+        String canonicalId = canonicalId(original, originalExtTxId);
         Row row;
-        if (hasOtherCanceled(originalExtTxId, cancelRequestId)) {
-            row = new Row(cancelRequestId, originalExtTxId, CONFLICTED, amount, null, null);
+        if (hasOtherCanceled(canonicalId, cancelRequestId)) {
+            row = new Row(cancelRequestId, canonicalId, CONFLICTED, amount, null, null);
         } else if (isExpired(requestedAt, now)) {
-            row = new Row(cancelRequestId, originalExtTxId, NOT_PROCESSED, amount, null, null);
+            row = new Row(cancelRequestId, canonicalId, NOT_PROCESSED, amount, null, null);
         } else if (fault != null && fault.action() == CancellationFaults.Action.REJECT) {
-            row = new Row(cancelRequestId, originalExtTxId, REJECTED, amount, null, TEST_REJECT);
+            row = new Row(cancelRequestId, canonicalId, REJECTED, amount, null, TEST_REJECT);
         } else if (fault != null && fault.action() == CancellationFaults.Action.HOLD) {
-            row = new Row(cancelRequestId, originalExtTxId, PENDING, amount, null, null);
+            row = new Row(cancelRequestId, canonicalId, PENDING, amount, null, null);
         } else {
-            row = judge(cancelRequestId, originalExtTxId, amount, original);
+            row = judge(cancelRequestId, canonicalId, amount, original);
         }
         Row stored = insertOrLoad(row, requestedAt, now);
         if (stored != row) {
@@ -204,9 +206,10 @@ public class CancellationStore {
             if (!PENDING.equals(row.status())) {
                 return row.view();
             }
-            Row decided = hasOtherCanceled(row.originalExtTxId(), cancelRequestId)
-                    ? new Row(cancelRequestId, row.originalExtTxId(), CONFLICTED, row.amount(), null, null)
-                    : judge(cancelRequestId, row.originalExtTxId(), row.amount(), original);
+            String canonicalId = canonicalId(original, row.originalExtTxId());
+            Row decided = hasOtherCanceled(canonicalId, cancelRequestId)
+                    ? new Row(cancelRequestId, canonicalId, CONFLICTED, row.amount(), null, null)
+                    : judge(cancelRequestId, canonicalId, row.amount(), original);
             jdbc.update("""
                     UPDATE mock_cancellation
                     SET status = ?, cancel_ext_tx_id = ?, reject_code = ?, updated_at = ?
@@ -217,10 +220,14 @@ public class CancellationStore {
         });
     }
 
+    private static String canonicalId(Original original, String requested) {
+        return original != null ? original.extTxId() : requested;
+    }
+
     private Original lockOriginal(String originalExtTxId) {
         return jdbc.query("""
-                SELECT status, amount FROM mock_authorization WHERE ext_tx_id = ? FOR UPDATE
-                """, (rs, i) -> new Original(rs.getString("status"), rs.getLong("amount")), originalExtTxId)
+                SELECT ext_tx_id, status, amount FROM mock_authorization WHERE ext_tx_id = ? FOR UPDATE
+                """, (rs, i) -> new Original(rs.getString("ext_tx_id"), rs.getString("status"), rs.getLong("amount")), originalExtTxId)
                 .stream().findFirst().orElse(null);
     }
 

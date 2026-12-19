@@ -442,6 +442,48 @@ class RecoveryParkingTest extends RecoveryScenarios {
     }
 
     @Test
+    void recorderAfterTx2UnknownLeavesTheTaskPendingUntouched(CapturedOutput output) throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        authorizeAtGateway(s);
+        testTime.advance(Duration.ofSeconds(10));
+        // 워커 반영만 한 번 롤백된다
+        AtomicBoolean failed = new AtomicBoolean();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> doAnswer(invocation -> {
+            if (failed.compareAndSet(false, true)) {
+                throw new IllegalStateException("apply-boom");
+            }
+            return invocation.callRealMethod();
+        }).when(applier).approve(any(), any(), any(), any(), any()));
+        // 기록기가 작업 행을 잠그기 전에 TX2가 미확정(Unknown)을 커밋한다. 작업은 PENDING으로 남지만
+        // version이 올라가고 lease가 비워진다. PENDING 검사만으로는 기록기를 막지 못하고 version·owner 검사가 막아야 한다
+        ExecutorService tx2Thread = Executors.newSingleThreadExecutor();
+        Instant tx2Time = testTime.now();
+        try {
+            doAnswer(invocation -> {
+                tx2Thread.submit(() -> paymentCompletion.applyResult(s.attemptId(),
+                        new GatewayResult.Unknown("timeout"))).get(20, TimeUnit.SECONDS);
+                return invocation.callRealMethod();
+            }).when(failureRecorder).record(any(), any());
+
+            worker.runOnce(OWNER);
+        } finally {
+            tx2Thread.shutdownNow();
+        }
+
+        verify(failureRecorder).record(any(), any());
+        Map<String, Object> task = taskRow(s.attemptId());
+        assertThat(task.get("state")).isEqualTo("PENDING");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        assertThat(task.get("last_failure")).isNull();
+        assertThat(task.get("parked_at")).isNull();
+        assertThat(task.get("lease_owner")).isNull();
+        assertThat(task.get("lease_until")).isNull();
+        // next_run_at은 TX2가 정한 값(첫 확인 5초 뒤)이고 기록기의 백오프로 덮이지 않았다
+        assertThat(nextRunAt(s.attemptId())).isEqualTo(tx2Time.plusSeconds(5).toString());
+        assertThat(output.getAll()).doesNotContain(PARK_WARN);
+    }
+
+    @Test
     void recorderFailureFallsBackToLeaseExpiry(CapturedOutput output) {
         Sending s = approvedAtGatewayWithFailingApply("O-1");
         // 첫 반영과 첫 기록에만 실패를 주입한다. 이후에는 두 장애 모두 해제된다
@@ -522,7 +564,9 @@ class RecoveryParkingTest extends RecoveryScenarios {
         assertThat(paymentStatus(b.paymentId())).isEqualTo("PROCESSING");
         assertFailureRecorded(a.attemptId(), 1, "APPLY_ROLLBACK");
 
-        // 둘째 실행: A는 아직 때가 아니므로 B가 처리된다
+        // 둘째 실행 전에 A의 lease가 만료되도록 시계를 옮긴다. 기록기가 A를 5초 뒤로 재예약했다면 A의 next_run_at이
+        // B보다 늦어 B가 먼저 선점된다. 재예약이 없으면 A가 더 오래된 next_run_at으로 다시 선점되어 B는 처리되지 않는다
+        testTime.advance(properties.taskLease().plusSeconds(1));
         assertThat(singleWorker.runOnce(OWNER)).isEqualTo(1);
 
         assertThat(paymentStatus(b.paymentId())).isEqualTo("PAID");

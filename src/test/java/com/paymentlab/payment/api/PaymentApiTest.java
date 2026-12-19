@@ -432,6 +432,42 @@ class PaymentApiTest extends IntegrationTest {
     }
 
     @Test
+    void duplicateIdempotencyKeyHeadersOnPayAre400AndCreateNothing() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        for (String[] keys : new String[][] {{"dup-k", "dup-k"}, {"dup-a", "dup-b"}}) {
+            mockMvc.perform(post("/v1/payments").contentType(MediaType.APPLICATION_JSON)
+                    .content(cardBody("mock-approve")).header("Idempotency-Key", keys[0])
+                    .header("Idempotency-Key", keys[1]))
+                    .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+        }
+
+        assertThat(paymentCount()).isZero();
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM idempotency_request", Long.class)).isZero();
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payment_attempt", Long.class)).isZero();
+    }
+
+    @Test
+    void duplicateIdempotencyKeyHeadersOnCancelAre400AndCreateNothing() throws Exception {
+        long paymentId = paidPaymentId("O-7006");
+        long attempts = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payment_attempt", Long.class);
+
+        for (String[] keys : new String[][] {{"dup-k", "dup-k"}, {"dup-a", "dup-b"}}) {
+            mockMvc.perform(post("/v1/payments/" + paymentId + "/cancel").header("Idempotency-Key", keys[0])
+                    .header("Idempotency-Key", keys[1]))
+                    .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+        }
+
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM idempotency_request WHERE operation = 'CANCEL_PAYMENT'", Long.class))
+                .isZero();
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payment_attempt", Long.class))
+                .isEqualTo(attempts);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment WHERE id = ?", String.class, paymentId))
+                .isEqualTo("PAID");
+    }
+
+    @Test
     void cancelUnknownPaymentIs404WithoutIdempotencyRow() throws Exception {
         cancel("c-1", "999999").andExpect(problem(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND"));
 

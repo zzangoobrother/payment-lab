@@ -180,6 +180,9 @@
 - **재시도 시각은 MICROS로 절삭한다**: `DATETIME(6)` 저장과 응답·감사 로그의 시각이 어긋나지 않게 한다.
 - **취소 응답은 경로별로 정한다**: 직접 시작한 요청은 자기 TX2 결과, 새 키가 CANCELING·CANCELED를 만나면 잠금 시점의 상태, 같은 키 재요청은 현재 상태다(위 "동시 취소의 보장 범위").
 - **운영 헤더는 각각 정확히 한 번**: `X-Ops-Token`과 `X-Operator-Id`가 중복되면 인증 실패(401)다.
+- **존재하지 않는 운영 경로(최종 리뷰 F-1)**: 인증이 라우팅보다 먼저라 `/v1/ops/**`의 없는 경로도 토큰이 없으면 401(`OPS_UNAUTHORIZED`), 유효한 토큰이면 404다. 매칭 컨트롤러가 없으면 컨트롤러 예외 처리기가 동작하지 않아 인터셉터가 401 ProblemDetail을 직접 쓴다(본문은 컨트롤러 경로와 같은 공용 생성 지점을 쓰고 토큰은 담지 않는다). 이전에는 이 경우 500이 나갔다.
+- **`Idempotency-Key` 중복 헤더(최종 리뷰 F-5)**: 결제 생성·취소에서 `Idempotency-Key`가 두 번 이상 오면 값이 같아도 400 `INVALID_REQUEST`로 거절하고 아무것도 만들지 않는다(String 바인딩은 중복 값을 `a,b`로 합쳐 다른 키로 처리하기 때문). 누락·공백은 `IDEMPOTENCY_KEY_REQUIRED`, 100자 초과는 `INVALID_REQUEST`로 기존과 같다.
+- **운영 응답 `paymentId`(최종 리뷰 F-6)**: 작업의 소속 결제를 찾지 못하면 `paymentId`는 `null`이다(이전에는 0). 외래 키로 평소에는 생기지 않는다.
 - **`HOLD`와 장애 주입은 테스트 전용**: Mock의 `/admin/cancellation-faults`(`DELAY_AFTER_SAVE`, `REJECT`, `HOLD`, `DROP_BEFORE_SAVE`)는 `MOCKPG_ADMIN_FAULT_INJECTION_ENABLED=true`일 때만 열리고 기본은 꺼짐(404)이다.
 
 **이월 (설계 9절)**

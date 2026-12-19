@@ -77,7 +77,7 @@ curl -i -X POST http://localhost:8080/v1/payments/1/cancel -H 'Idempotency-Key: 
 | 202 | 처리 중(`status: CANCELING`). 결제사 응답이 유실됐거나 아직 확정되지 않았다. 복구 작업자가 조회로 확정하므로 취소를 다시 보내지 말고 `GET /v1/payments/{id}`로 확인한다 |
 | 422 `CANCEL_REJECTED` | 결제사가 거절했다. 또는 거절·미처리 확정으로 PAID에 돌아온 결제를 같은 취소 키로 다시 요청한 경우다(항상 결제사의 명시적 거절은 아니다). 새 취소에는 새 키를 쓴다 |
 | 400 `IDEMPOTENCY_KEY_REQUIRED` | `Idempotency-Key` 누락 또는 공백 |
-| 400 `INVALID_REQUEST` | 숫자로 변환할 수 없는 paymentId, 또는 100자 초과 `Idempotency-Key` |
+| 400 `INVALID_REQUEST` | 숫자로 변환할 수 없는 paymentId, 100자 초과 `Idempotency-Key`, 또는 `Idempotency-Key` 헤더를 두 번 이상 보낸 경우 |
 | 404 `PAYMENT_NOT_FOUND` | 대상 결제 없음 |
 | 409 `IDEMPOTENCY_KEY_REUSED` | 같은 channel의 취소 키를 다른 paymentId에 사용 |
 | 409 `PAYMENT_NOT_CANCELABLE` | PROCESSING·UNKNOWN·FAILED 결제 |
@@ -163,7 +163,7 @@ WHERE state = 'PENDING' AND next_run_at <= UTC_TIMESTAMP(6);
 
 ## 운영 API
 
-복구 작업 조회와 재시도를 위한 API다. 모든 요청에 `X-Ops-Token`(`payment.ops.token`과 같은 값)과 `X-Operator-Id`(1~64자, 영숫자·`-`·`_`) 헤더가 정확히 한 번씩 있어야 하며, 없거나 틀리면 401이다. 토큰은 환경 변수 `PAYMENT_OPS_TOKEN`으로만 주입한다. **토큰이 비어 있으면 운영 API 전체가 401이라 사실상 꺼진다**(설정 누락 시 열리지 않는다).
+복구 작업 조회와 재시도를 위한 API다. 모든 요청에 `X-Ops-Token`(`payment.ops.token`과 같은 값)과 `X-Operator-Id`(1~64자, 영숫자·`-`·`_`) 헤더가 정확히 한 번씩 있어야 하며, 없거나 틀리면 401이다. 존재하지 않는 `/v1/ops/**` 경로도 인증이 먼저라서 토큰이 없으면 401, 유효한 토큰이면 404다. 토큰은 환경 변수 `PAYMENT_OPS_TOKEN`으로만 주입한다. **토큰이 비어 있으면 운영 API 전체가 401이라 사실상 꺼진다**(설정 누락 시 열리지 않는다).
 
 ```bash
 export PAYMENT_OPS_TOKEN='<충분히 긴 임의 문자열>'   # 앱 기동 전에 설정한다

@@ -102,7 +102,7 @@ public class OpsRecoveryTaskService {
 
     private static RecoveryTaskView toView(RecoveryTask task, Long paymentId) {
         return new RecoveryTaskView(task.id(), task.taskType(), task.state().name(),
-                paymentId == null ? 0L : paymentId, task.attemptId(), task.retryCount(), task.applyFailureCount(),
+                paymentId, task.attemptId(), task.retryCount(), task.applyFailureCount(),
                 task.lastOutcome() == null ? null : task.lastOutcome().name(),
                 task.lastFailure() == null ? null : task.lastFailure().name(),
                 task.nextRunAt(), task.leaseUntil(), task.alertedAt(), task.parkedAt(), task.createdAt(),

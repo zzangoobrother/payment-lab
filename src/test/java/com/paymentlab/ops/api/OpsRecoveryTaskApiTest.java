@@ -482,6 +482,60 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
                 + "(재시도 요청이 findForUpdateById에 도달하지 못했거나 잠금이 걸리지 않았다)");
     }
 
+    // ---- 최종 리뷰 수정 회귀 (F-1) ----
+
+    @Test
+    void unknownOpsPathWithoutTokenIs401NotServerError(CapturedOutput output) throws Exception {
+        var unknown = mockMvc.perform(get("/v1/ops/nope")).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("OPS_UNAUTHORIZED"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .contentTypeCompatibleWith(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON))
+                .andReturn().getResponse();
+        var known = mockMvc.perform(get(BASE)).andExpect(status().isUnauthorized()).andReturn().getResponse();
+
+        // 기존 컨트롤러 경로의 401과 같은 형태(instance를 뺀 모든 필드)여야 한다
+        java.util.Map<String, Object> unknownBody = new java.util.TreeMap<>(
+                com.jayway.jsonpath.JsonPath.<Map<String, Object>>read(unknown.getContentAsString(), "$"));
+        java.util.Map<String, Object> knownBody = new java.util.TreeMap<>(
+                com.jayway.jsonpath.JsonPath.<Map<String, Object>>read(known.getContentAsString(), "$"));
+        unknownBody.remove("instance");
+        knownBody.remove("instance");
+        assertThat(unknownBody).isEqualTo(knownBody);
+        assertThat(unknown.getContentType()).isEqualTo(known.getContentType());
+        assertThat(unknown.getContentAsString()).doesNotContain(OPS_TOKEN);
+        assertThat(output.getAll()).doesNotContain("ERROR");
+    }
+
+    @Test
+    void unknownOpsPathWithValidTokenIs404() throws Exception {
+        mockMvc.perform(authed(get("/v1/ops/nope"))).andExpect(status().isNotFound());
+    }
+
+    // ---- 최종 리뷰 수정 회귀 (F-6) ----
+
+    @Test
+    void taskWithoutResolvablePaymentShowsNullPaymentId() throws Exception {
+        Sending s = prepareSending("O-NP", "token");
+        // FK로 막혀 실제로는 생기지 않는 상태를 같은 연결에서 FK 검사를 잠시 끄고 만든다
+        jdbcTemplate.execute((java.sql.Connection connection) -> {
+            try (java.sql.Statement statement = connection.createStatement()) {
+                statement.execute("SET FOREIGN_KEY_CHECKS = 0");
+                try {
+                    statement.executeUpdate("UPDATE payment_attempt SET leg_id = 999999999 WHERE id = " + s.attemptId());
+                } finally {
+                    statement.execute("SET FOREIGN_KEY_CHECKS = 1");
+                }
+            }
+            return null;
+        });
+
+        list("").andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].taskId").value(taskId(s)))
+                .andExpect(jsonPath("$.items[0].paymentId").value(org.hamcrest.Matchers.nullValue()));
+        retry(taskId(s)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.paymentId").value(org.hamcrest.Matchers.nullValue()));
+    }
+
     private void assertUnauthorized(MockHttpServletRequestBuilder request) throws Exception {
         mockMvc.perform(request).andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("OPS_UNAUTHORIZED"));

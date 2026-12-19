@@ -1,0 +1,40 @@
+package com.paymentlab.ops.api;
+
+import com.paymentlab.ops.application.OpsErrorCode;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+
+/**
+ * 운영 API 오류 응답의 공용 생성 지점. 컨트롤러 예외 처리기와 인증 인터셉터가 같은 본문을 만들도록 한다.
+ * 요청 값과 예외 원문은 본문에 넣지 않는다.
+ */
+final class OpsProblems {
+
+    private OpsProblems() {
+    }
+
+    static ProblemDetail body(OpsErrorCode code) {
+        ProblemDetail body = ProblemDetail.forStatusAndDetail(statusOf(code), detailOf(code));
+        body.setProperty("code", code.name());
+        return body;
+    }
+
+    static HttpStatus statusOf(OpsErrorCode code) {
+        return switch (code) {
+            case OPS_UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
+            case INVALID_REQUEST -> HttpStatus.BAD_REQUEST;
+            case TASK_NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case TASK_IN_PROGRESS, TASK_DONE -> HttpStatus.CONFLICT;
+        };
+    }
+
+    static String detailOf(OpsErrorCode code) {
+        return switch (code) {
+            case OPS_UNAUTHORIZED -> "운영 API 인증에 실패했습니다";
+            case INVALID_REQUEST -> "요청 형식이 올바르지 않습니다";
+            case TASK_NOT_FOUND -> "복구 작업을 찾을 수 없습니다";
+            case TASK_IN_PROGRESS -> "처리 중인 복구 작업은 재시도할 수 없습니다";
+            case TASK_DONE -> "이미 완료된 복구 작업입니다";
+        };
+    }
+}

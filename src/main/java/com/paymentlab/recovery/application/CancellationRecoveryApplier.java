@@ -98,7 +98,8 @@ public class CancellationRecoveryApplier {
             }
             case CancellationInquiryResult.NotFoundFinal ignored -> {
                 if (attempt.gatewayContract() != GatewayContract.WINDOWED) {
-                    // 유효 기한을 보장하지 못하는 계약에서는 확정 미처리로 보지 않는다
+                    // 취소 Attempt는 항상 WINDOWED 계약으로 만들어지므로 현재는 도달하지 않는 방어 분기다.
+                    // 계약 구성이 바뀌어도 유효 기한을 보장하지 못하는 계약에서는 확정 미처리로 보지 않는다
                     reschedule(RecoveryOutcome.LEGACY_NOT_FOUND_FINAL, payment, leg, attempt, task, now);
                     return Optional.empty();
                 }

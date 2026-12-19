@@ -176,7 +176,7 @@ PDF p.6의 `inquire(requestId)`에 2a처럼 `requestedAt`을 더하고, 2b에서
 - 이유: TX2와 작업자의 "활성 시도" 검사를 취소에도 그대로 쓸 수 있다. 승인 Attempt는 PAID가 된 시점에 이미 확정됐으므로 활성 시도에서 빠져도 복구 대상이 아니다.
 - 승인 Attempt는 AUTHORIZE 원장의 `attempt_id`로 계속 찾을 수 있다. 취소 요청에 필요한 원거래 ID(`originalExtTxId`)는 이 승인 Attempt의 `ext_tx_id`에서 읽는다.
 
-**원장.** `PaymentEntry`에 `CANCEL` 항목을 더한다. 금액은 취소 Attempt 금액(= 승인 금액), `attempt_id`는 취소 Attempt, `source_ref`는 `<provider>:CANCEL:<cancelExtTxId>`다(승인 원장과 같은 형식에서 구분자만 다르게 한다. 정확한 형식은 기존 승인 `source_ref`를 따른다).
+**원장.** `PaymentEntry`에 `CANCEL` 항목을 더한다. 금액은 취소 Attempt 금액(= 승인 금액), `attempt_id`는 취소 Attempt, `source_ref`는 `CANCEL:<provider>:<cancelExtTxId>`다(접두어 `CANCEL:`로 승인 `source_ref`(`<provider>:<extTxId>`)와 구분한다. 계획 리뷰 M-4에서 확정했고 `docs/spec/decisions.md`의 "취소 원장 `source_ref` 형식"이 근거다).
 - **I-03(누적 취소액 ≤ 승인액)**: 도메인 검사(Leg가 CANCELING이고 취소 Attempt 금액 = Leg 금액)와 DB 제약 둘로 지킨다. V4에 `U(leg_id, action)`을 추가한다. MVP는 전액 취소만 지원하고 Leg당 확정 승인도 하나라서, Leg당 AUTHORIZE 1건과 CANCEL 1건을 넘는 원장이 생길 수 없다. 부분 취소나 포인트 원장(Phase 3)에서 이 제약이 맞지 않으면 그때 바꾼다. (설계자 결정)
 - CANCELED Payment는 순결제액 0이다(I-03): AUTHORIZE 합 − CANCEL 합 = 0.
 

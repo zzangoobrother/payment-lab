@@ -1,16 +1,20 @@
 package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.OpsErrorCode;
-import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.ops.application.OpsProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
+import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
 import org.springframework.web.servlet.HandlerInterceptor;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * /v1/ops/** 인증. X-Ops-Token을 설정값과 상수 시간으로 비교하고 X-Operator-Id 형식을 검사한다.
@@ -25,8 +29,10 @@ public class OpsAuthInterceptor implements HandlerInterceptor {
     private static final Pattern OPERATOR_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
     private final byte[] expectedToken;
+    private final JsonMapper jsonMapper;
 
-    public OpsAuthInterceptor(OpsProperties properties) {
+    public OpsAuthInterceptor(OpsProperties properties, JsonMapper jsonMapper) {
+        this.jsonMapper = jsonMapper;
         this.expectedToken = properties.token() == null ? new byte[0]
                 : properties.token().getBytes(StandardCharsets.UTF_8);
     }
@@ -41,10 +47,23 @@ public class OpsAuthInterceptor implements HandlerInterceptor {
                 && MessageDigest.isEqual(expectedToken, token.getBytes(StandardCharsets.UTF_8));
         boolean operatorValid = operatorId != null && OPERATOR_ID.matcher(operatorId).matches();
         if (!tokenMatches || !operatorValid) {
-            throw new OpsException(OpsErrorCode.OPS_UNAUTHORIZED);
+            // 매칭 컨트롤러가 없는 경로(정적 리소스 핸들러)에서는 컨트롤러 예외 처리기가 동작하지 않으므로 직접 401을 쓴다
+            writeUnauthorized(response);
+            return false;
         }
         request.setAttribute(OPERATOR_ATTRIBUTE, operatorId);
         return true;
+    }
+
+    private void writeUnauthorized(HttpServletResponse response) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.OPS_UNAUTHORIZED);
+        response.setStatus(body.getStatus());
+        response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
+        try {
+            jsonMapper.writeValue(response.getOutputStream(), body);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     /** 헤더 값이 정확히 하나일 때만 그 값을, 없거나 여러 개면 null을 돌려준다. */

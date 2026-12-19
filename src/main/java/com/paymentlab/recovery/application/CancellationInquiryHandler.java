@@ -2,7 +2,9 @@ package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancellationInquiryResult;
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.recovery.domain.RecoveryTask;
+import java.util.Optional;
 import org.springframework.stereotype.Component;
 
 /** 취소 결과 조회 작업(INQUIRE_CANCELLATION) 처리기. 반영은 {@link CancellationRecoveryApplier}에 위임한다. */
@@ -28,7 +30,7 @@ public class CancellationInquiryHandler implements RecoveryHandler<CancellationI
     }
 
     @Override
-    public void apply(ClaimedTask claimed, CancellationInquiryResult result) {
-        applier.apply(claimed, result);
+    public Optional<ApplyFailure> apply(ClaimedTask claimed, CancellationInquiryResult result) {
+        return applier.apply(claimed, result);
     }
 }

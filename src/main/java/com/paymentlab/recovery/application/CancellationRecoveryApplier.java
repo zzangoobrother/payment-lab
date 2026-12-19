@@ -10,11 +10,13 @@ import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.recovery.domain.RecoveryOutcome;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.money.Money;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +29,7 @@ import org.springframework.transaction.annotation.Transactional;
  * {@link RecoveryGuard}), Payment·Leg는 CANCELING이어야 한다. 확정 전이는 TX2(CancelCompletion)와 같은
  * {@link AttemptResultApplier} 메서드를 쓴다. 다만 이 경로는 AttemptLocker를 쓰지 않는다. AttemptLocker는
  * SENDING만 허용하고 작업의 version·lease_owner를 보지 않기 때문에, 복구는 UNKNOWN까지 받는 자기 검사를 쓴다.
- * 설계 5.5 "취소 조회 반영" 표를 따른다. 반영 실패 재예약과 격리(5.6)는 이 클래스의 범위가 아니다.
+ * 설계 5.5 "취소 조회 반영" 표를 따른다. 불변식 위반으로 결과를 버리면 사유를 돌려주고, 재예약·격리 기록(5.6)은 작업자가 반영 트랜잭션이 끝난 뒤 {@link RecoveryFailureRecorder}로 한다.
  */
 @Component
 public class CancellationRecoveryApplier {
@@ -54,24 +56,26 @@ public class CancellationRecoveryApplier {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void apply(ClaimedTask claimed, CancellationInquiryResult result) {
+    public Optional<ApplyFailure> apply(ClaimedTask claimed, CancellationInquiryResult result) {
         RecoveryLocker.Locked locked = locker.lock(claimed);
         Payment payment = locked.payment();
         PaymentLeg leg = locked.leg();
         PaymentAttempt attempt = locked.attempt();
         RecoveryTask task = locked.task();
 
-        String discardReason = RecoveryGuard.discardReason(claimed, payment, leg, attempt, task,
+        Optional<RecoveryGuard.Discard> discard = RecoveryGuard.check(claimed, payment, leg, attempt, task,
                 OPEN_PAYMENT, OPEN_LEG);
-        if (discardReason != null) {
-            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), discardReason);
-            return;
+        if (discard.isPresent()) {
+            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), discard.get());
+            return discard.get().failure();
         }
 
         // 선점 뒤 원장 참조나 승인 거래 ID가 바뀌었다면 다른 원거래의 조회 결과로 확정하지 않는다
         if (!originalExtTxIdUnchanged(claimed, leg)) {
-            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), "REQUEST_MISMATCH");
-            return;
+            // 불변식 위반이므로 실패로 돌려주어 작업자가 기록기로 남기게 한다
+            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(),
+                    RecoveryGuard.Discard.failure(ApplyFailure.REQUEST_MISMATCH));
+            return Optional.of(ApplyFailure.REQUEST_MISMATCH);
         }
 
         Instant now = clock.instant();
@@ -79,7 +83,7 @@ public class CancellationRecoveryApplier {
             case CancellationInquiryResult.Canceled canceled -> {
                 if (!matches(canceled.amount(), attempt)) {
                     amountMismatch(payment, leg, attempt, task, now);
-                    return;
+                    return Optional.empty();
                 }
                 applier.cancel(payment, leg, attempt, canceled.cancelExtTxId(), now);
                 task.complete(now);
@@ -87,7 +91,7 @@ public class CancellationRecoveryApplier {
             case CancellationInquiryResult.Rejected rejected -> {
                 if (!matches(rejected.amount(), attempt)) {
                     amountMismatch(payment, leg, attempt, task, now);
-                    return;
+                    return Optional.empty();
                 }
                 applier.cancelRejected(payment, leg, attempt, now);
                 task.complete(now);
@@ -96,7 +100,7 @@ public class CancellationRecoveryApplier {
                 if (attempt.gatewayContract() != GatewayContract.WINDOWED) {
                     // 유효 기한을 보장하지 못하는 계약에서는 확정 미처리로 보지 않는다
                     reschedule(RecoveryOutcome.LEGACY_NOT_FOUND_FINAL, payment, leg, attempt, task, now);
-                    return;
+                    return Optional.empty();
                 }
                 applier.cancelNotProcessed(payment, leg, attempt, now);
                 task.complete(now);
@@ -113,6 +117,7 @@ public class CancellationRecoveryApplier {
             case CancellationInquiryResult.Failed ignored ->
                     reschedule(RecoveryOutcome.INQUIRY_FAILED, payment, leg, attempt, task, now);
         }
+        return Optional.empty();
     }
 
     /** 반영 시점에 다시 읽은 원거래 외부 거래 ID가 선점 때 값과 같은지. 승인 Attempt는 따로 잠그지 않는다. */

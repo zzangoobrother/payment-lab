@@ -8,10 +8,12 @@ import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.recovery.domain.RecoveryOutcome;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,18 +49,18 @@ public class RecoveryApplier {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void apply(ClaimedTask claimed, InquiryResult result) {
+    public Optional<ApplyFailure> apply(ClaimedTask claimed, InquiryResult result) {
         RecoveryLocker.Locked locked = locker.lock(claimed);
         Payment payment = locked.payment();
         PaymentLeg leg = locked.leg();
         PaymentAttempt attempt = locked.attempt();
         RecoveryTask task = locked.task();
 
-        String discardReason = RecoveryGuard.discardReason(claimed, payment, leg, attempt, task,
+        Optional<RecoveryGuard.Discard> discard = RecoveryGuard.check(claimed, payment, leg, attempt, task,
                 OPEN_PAYMENT, OPEN_LEG);
-        if (discardReason != null) {
-            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), discardReason);
-            return;
+        if (discard.isPresent()) {
+            RecoveryGuard.logDiscard(log, claimed.taskId(), claimed.attemptId(), discard.get());
+            return discard.get().failure();
         }
 
         Instant now = clock.instant();
@@ -66,7 +68,7 @@ public class RecoveryApplier {
             case InquiryResult.Approved approved -> {
                 if (!approved.amount().equals(attempt.amount())) {
                     amountMismatch(payment, leg, attempt, task, now);
-                    return;
+                    return Optional.empty();
                 }
                 applier.approve(payment, leg, attempt, approved.extTxId(), now);
                 task.complete(now);
@@ -74,7 +76,7 @@ public class RecoveryApplier {
             case InquiryResult.Declined declined -> {
                 if (!declined.amount().equals(attempt.amount())) {
                     amountMismatch(payment, leg, attempt, task, now);
-                    return;
+                    return Optional.empty();
                 }
                 applier.decline(payment, leg, attempt, now);
                 task.complete(now);
@@ -83,7 +85,7 @@ public class RecoveryApplier {
                 if (attempt.gatewayContract() != GatewayContract.WINDOWED) {
                     // 유효 기한을 보장하지 못하는 계약에서는 확정 미처리로 보지 않는다
                     reschedule(RecoveryOutcome.LEGACY_NOT_FOUND_FINAL, payment, leg, attempt, task, now);
-                    return;
+                    return Optional.empty();
                 }
                 applier.notSent(payment, leg, attempt, now);
                 task.complete(now);
@@ -95,6 +97,7 @@ public class RecoveryApplier {
             case InquiryResult.Failed ignored ->
                     reschedule(RecoveryOutcome.INQUIRY_FAILED, payment, leg, attempt, task, now);
         }
+        return Optional.empty();
     }
 
     private void amountMismatch(Payment payment, PaymentLeg leg, PaymentAttempt attempt, RecoveryTask task,

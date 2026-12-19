@@ -2,6 +2,7 @@ package com.paymentlab.recovery.application;
 
 import com.paymentlab.payment.application.RecoveryScheduling;
 import com.paymentlab.recovery.domain.RecoveryTask;
+import com.paymentlab.recovery.domain.RecoveryTaskState;
 import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
 import java.time.Instant;
 import org.springframework.stereotype.Service;
@@ -32,13 +33,24 @@ public class RecoveryTaskService implements RecoveryScheduling {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void completeInquiry(long attemptId, String taskType, Instant now) {
-        lockTask(attemptId, taskType).complete(now);
+        RecoveryTask task = lockTask(attemptId, taskType);
+        // 격리된(PARKED) 작업에 늦게 도착한 확정 결과는 같은 트랜잭션에서 작업을 완료한다. 이미 DONE이면 바꾸지 않는다
+        switch (task.state()) {
+            case PENDING -> task.complete(now);
+            case PARKED -> task.completeFromParked(now);
+            case DONE -> {
+            }
+        }
     }
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void scheduleInquiryAfterUnknown(long attemptId, String taskType, Instant nextRunAt, Instant now) {
-        lockTask(attemptId, taskType).scheduleAfterUnknown(nextRunAt, now);
+        RecoveryTask task = lockTask(attemptId, taskType);
+        // PARKED는 자동으로 재예약하지 않고(운영자 몫), DONE은 바꿀 것이 없다. Attempt만 UNKNOWN으로 남는다
+        if (task.state() == RecoveryTaskState.PENDING) {
+            task.scheduleAfterUnknown(nextRunAt, now);
+        }
     }
 
     /** 작업 행을 마지막 순서로 잠근다. 영속성 컨텍스트에 먼저 올리지 않도록 ID만 스칼라로 찾는다. */

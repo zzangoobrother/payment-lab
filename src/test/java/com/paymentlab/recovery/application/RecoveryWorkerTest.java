@@ -505,11 +505,17 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         worker.runOnce(OWNER);
         Object firstAlertedAt = taskRow(s.attemptId()).get("alerted_at");
         assertThat(firstAlertedAt).isNotNull();
-        testTime.advance(Duration.ofSeconds(31));
+        // 2b: 반영 실패는 lease 만료가 아니라 재예약 백오프(5초 -> 15초)에 따라 다시 선점된다
+        testTime.set(Instant.parse(nextRunAt(s.attemptId())));
         worker.runOnce(OWNER);
-        testTime.advance(Duration.ofSeconds(31));
+        testTime.set(Instant.parse(nextRunAt(s.attemptId())));
         worker.runOnce(OWNER);
 
+        // 3회째 실패에서 격리되어 더 선점되지 않는다
+        assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("PARKED");
+        assertThat(taskRow(s.attemptId()).get("apply_failure_count")).isEqualTo(3);
+        testTime.advance(Duration.ofMinutes(10));
+        assertThat(worker.runOnce(OWNER)).isZero();
         verify(gateway, times(3)).inquire(any());
         verify(applier, times(3)).approve(any(), any(), any(), any(), any());
         assertThat(countOccurrences(output.getAll(), "장기 미확정")).isEqualTo(1);
@@ -558,6 +564,12 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         assertThat(paymentStatus(a.paymentId())).isEqualTo("PROCESSING");
         assertThat(count("SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON e.leg_id = l.id"
                 + " WHERE l.payment_id = ?", a.paymentId())).isZero();
+        // 2b: 실패한 A는 lease 만료를 기다리지 않고 실패 기록과 함께 5초 백오프로 재예약된다
+        Map<String, Object> failedA = taskRow(a.attemptId());
+        assertThat(failedA.get("state")).isEqualTo("PENDING");
+        assertThat(failedA.get("apply_failure_count")).isEqualTo(1);
+        assertThat(failedA.get("lease_owner")).isNull();
+        assertThat(nextRunAt(a.attemptId())).isEqualTo(testTime.now().plusSeconds(5).toString());
 
         // 장애가 풀리고 A의 lease가 끝나면 다음 실행에서 A도 복구된다
         failA.set(false);
@@ -620,7 +632,10 @@ class RecoveryWorkerTest extends RecoveryScenarios {
 
         assertThat(processed).isEqualTo(2);
         assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE state = 'DONE'")).isEqualTo(1);
-        assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE lease_owner IS NOT NULL")).isEqualTo(1);
+        // 2b: 조회 예외는 INQUIRY_EXCEPTION 반영 실패로 기록·재예약되므로 lease가 남지 않는다(2a는 선점된 채 남았다)
+        assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE lease_owner IS NOT NULL")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE state = 'PENDING' AND apply_failure_count = 1"
+                + " AND last_failure = 'INQUIRY_EXCEPTION'")).isEqualTo(1);
         assertThat(output.getAll()).contains("IllegalStateException").doesNotContain("boom-sentinel");
     }
 

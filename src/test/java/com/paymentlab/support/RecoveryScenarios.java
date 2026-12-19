@@ -13,6 +13,7 @@ import com.paymentlab.payment.application.PreparedPayment;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.recovery.application.RecoveryClaimer;
+import com.paymentlab.recovery.application.RecoveryFailureRecorder;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import java.util.List;
@@ -34,6 +35,8 @@ public abstract class RecoveryScenarios extends IntegrationTest {
     protected AttemptResultApplier applier;
     @MockitoSpyBean
     protected RecoveryClaimer claimer;
+    @MockitoSpyBean
+    protected RecoveryFailureRecorder failureRecorder;
     @Autowired
     protected PaymentPreparation preparation;
     @Autowired

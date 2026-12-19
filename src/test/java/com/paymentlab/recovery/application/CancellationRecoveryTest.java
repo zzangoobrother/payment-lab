@@ -16,6 +16,7 @@ import com.paymentlab.payment.application.CancelPreparation;
 import com.paymentlab.payment.application.CancelResultKind;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PreparedCancel;
+import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.support.RecoveryScenarios;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -24,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -458,8 +460,10 @@ class CancellationRecoveryTest extends RecoveryScenarios {
         Map<String, Object> before = taskRow(s.attemptId());
         int logOffset = output.getAll().length();
 
-        handler.apply(claimed, result);
+        Optional<ApplyFailure> failure = handler.apply(claimed, result);
 
+        // 반영 단계는 REQUEST_MISMATCH를 실패 사유로 돌려주고, 작업자가 반영 트랜잭션 뒤에 기록기로 기록한다
+        assertThat(failure).contains(ApplyFailure.REQUEST_MISMATCH);
         String newLog = output.getAll().substring(logOffset);
         assertThat(newLog).contains("reason=REQUEST_MISMATCH");
         assertThat(newLog).doesNotContain(originalId, changedId);
@@ -469,6 +473,14 @@ class CancellationRecoveryTest extends RecoveryScenarios {
         assertThat(cancelEntries()).isZero();
         assertThat(taskRow(s.attemptId())).isEqualTo(before);
         assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("PENDING");
+
+        failureRecorder.record(claimed, failure.orElseThrow());
+
+        Map<String, Object> recorded = taskRow(s.attemptId());
+        assertThat(recorded.get("apply_failure_count")).isEqualTo(1);
+        assertThat(recorded.get("last_failure")).isEqualTo("REQUEST_MISMATCH");
+        assertThat(recorded.get("state")).isEqualTo("PENDING");
+        assertThat(output.getAll().substring(logOffset)).doesNotContain(originalId, changedId);
     }
 
     @Test

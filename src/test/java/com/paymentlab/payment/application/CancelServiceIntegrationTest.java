@@ -214,6 +214,59 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         assertThat(output.getAll()).doesNotContain("cx-secret").doesNotContain("rj-secret");
     }
 
+    /** TX1 뒤 요청 스레드가 지연되는 동안 작업이 PARKED가 된 상황을 만든다(실제 격리 경로는 RecoveryParkingTest가 검증한다). */
+    private void parkPendingTaskDuringGatewayCall(java.util.concurrent.atomic.AtomicReference<Map<String, Object>> parked) {
+        doAnswer(invocation -> {
+            jdbcTemplate.update("""
+                    UPDATE recovery_task SET state = 'PARKED', parked_at = NOW(6), apply_failure_count = 3,
+                        last_failure = 'APPLY_ROLLBACK' WHERE state = 'PENDING'""");
+            parked.set(jdbcTemplate.queryForMap("SELECT * FROM recovery_task WHERE state = 'PARKED'"));
+            return invocation.callRealMethod();
+        }).when(gateway).cancel(any());
+    }
+
+    @Test
+    void lateTx2SuccessCompletesParkedTask() {
+        long paymentId = paidPayment("O-6030");
+        parkPendingTaskDuringGatewayCall(new java.util.concurrent.atomic.AtomicReference<>());
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        // 확정 결과의 응답(200)이고 CANCEL 원장 1건이 남는다
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+        assertThat(cancelEntries(paymentId)).isEqualTo(1);
+        Map<String, Object> task = taskRow(cancelAttemptId(paymentId));
+        assertThat(task.get("state")).isEqualTo("DONE");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        // 격리 이력은 남는다
+        assertThat(task.get("parked_at")).isNotNull();
+        assertThat(task.get("last_failure")).isEqualTo("APPLY_ROLLBACK");
+    }
+
+    @Test
+    void lateTx2UnknownKeepsParked() {
+        long paymentId = paidPayment("O-6031");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "DELAY_AFTER_SAVE",
+                OVER_READ_TIMEOUT_MILLIS);
+        java.util.concurrent.atomic.AtomicReference<Map<String, Object>> parked =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        parkPendingTaskDuringGatewayCall(parked);
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        // 미확정 응답(202)이고 Attempt는 UNKNOWN + next_check_at, 작업은 PARKED 그대로다
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        long attemptId = cancelAttemptId(paymentId);
+        assertThat(attemptStatus(attemptId)).isEqualTo("UNKNOWN");
+        assertThat(jdbcTemplate.queryForMap("SELECT * FROM payment_attempt WHERE id = ?", attemptId)
+                .get("next_check_at")).isNotNull();
+        assertThat(cancelEntries(paymentId)).isZero();
+        assertThat(taskRow(attemptId)).isEqualTo(parked.get());
+        assertThat(parked.get().get("state")).isEqualTo("PARKED");
+    }
+
     @Test
     void tx2FailureLeavesSending() {
         long paymentId = paidPayment("O-6008");

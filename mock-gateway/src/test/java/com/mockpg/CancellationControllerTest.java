@@ -13,6 +13,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -266,26 +267,150 @@ class CancellationControllerTest extends MockDatabaseTest {
     void concurrentCancelsOfSameOriginalCanceledOnce() throws Exception {
         String ext = approve("o13", 1000);
         CountDownLatch firstLocked = new CountDownLatch(1);
+        CountDownLatch secondAttempting = new CountDownLatch(1);
         CountDownLatch proceed = new CountDownLatch(1);
         doAnswer(invocation -> {
             firstLocked.countDown();
             proceed.await(10, TimeUnit.SECONDS);
             return null;
         }).when(hooks).afterOriginalLocked(eq("c13a"));
+        doAnswer(invocation -> {
+            secondAttempting.countDown();
+            return null;
+        }).when(hooks).beforeOriginalLock(eq("c13b"));
 
-        Future<MvcResult> first = executor.submit(() -> cancel("c13a", ext, 1000));
-        assertThat(firstLocked.await(5, TimeUnit.SECONDS)).isTrue();
-        Future<MvcResult> second = executor.submit(() -> cancel("c13b", ext, 1000));
-        // 첫 요청이 원거래를 잠그고 있는 동안 두 번째는 잠금에서 기다린다
-        Thread.sleep(500);
-        assertThat(second.isDone()).isFalse();
-        proceed.countDown();
+        try {
+            Future<MvcResult> first = executor.submit(() -> cancel("c13a", ext, 1000));
+            assertThat(firstLocked.await(5, TimeUnit.SECONDS)).isTrue();
+            Future<MvcResult> second = executor.submit(() -> cancel("c13b", ext, 1000));
+            // 두 번째 요청이 원거래 잠금 시도 지점에 도달했고, 첫 요청이 잠금을 쥔 동안 끝나지 않는다
+            assertThat(secondAttempting.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(rowStatus("c13a")).isNull();
+            assertThat(second.isDone()).isFalse();
+            proceed.countDown();
 
-        List<Integer> statuses = List.of(first.get(10, TimeUnit.SECONDS).getResponse().getStatus(),
-                second.get(10, TimeUnit.SECONDS).getResponse().getStatus());
-        assertThat(statuses).containsExactlyInAnyOrder(200, 409);
-        assertThat(rowStatus("c13a")).isEqualTo("CANCELED");
-        assertThat(rowStatus("c13b")).isEqualTo("CONFLICTED");
+            assertThat(first.get(10, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(200);
+            assertThat(second.get(10, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(409);
+            assertThat(rowStatus("c13a")).isEqualTo("CANCELED");
+            assertThat(rowStatus("c13b")).isEqualTo("CONFLICTED");
+        } finally {
+            proceed.countDown();
+        }
+    }
+
+    /** 같은 id의 두 요청을 겹쳐, 먼저 잠금을 잡은 쪽이 예약을 소비하고 나중 쪽은 그 판정을 재생하게 한다. */
+    private List<MvcResult> overlapSameId(String cancelRequestId, String ext) throws Exception {
+        AtomicBoolean firstCall = new AtomicBoolean(true);
+        CountDownLatch firstAtLock = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            if (firstCall.getAndSet(false)) {
+                firstAtLock.countDown();
+                proceed.await(10, TimeUnit.SECONDS);
+            }
+            return null;
+        }).when(hooks).beforeOriginalLock(eq(cancelRequestId));
+        try {
+            Future<MvcResult> a = executor.submit(() -> cancel(cancelRequestId, ext, 1000));
+            assertThat(firstAtLock.await(5, TimeUnit.SECONDS)).isTrue();
+            // 첫 요청이 잠금 직전에 멈춘 사이 두 번째 요청이 끝까지 처리된다
+            MvcResult b = cancel(cancelRequestId, ext, 1000);
+            proceed.countDown();
+            return List.of(a.get(10, TimeUnit.SECONDS), b);
+        } finally {
+            proceed.countDown();
+        }
+    }
+
+    @Test
+    void overlappingSameIdRequestsApplyRejectFaultOnce() throws Exception {
+        String ext = approve("o20", 1000);
+        fault(ext, "REJECT", 0);
+
+        List<MvcResult> results = overlapSameId("c20", ext);
+
+        for (MvcResult r : results) {
+            assertThat(r.getResponse().getStatus()).isEqualTo(200);
+            assertThat(json(r)).contains("REJECTED", "TEST_REJECT");
+        }
+        assertThat(rowCount()).isEqualTo(1);
+        // 예약은 한 번만 소비됐으므로 새 id는 정상 취소된다
+        assertThat(json(cancel("c20-next", ext, 1000))).contains("CANCELED");
+    }
+
+    @Test
+    void overlappingSameIdRequestsApplyHoldFaultOnce() throws Exception {
+        String ext = approve("o21", 1000);
+        fault(ext, "HOLD", 0);
+
+        List<MvcResult> results = overlapSameId("c21", ext);
+
+        for (MvcResult r : results) {
+            assertThat(r.getResponse().getStatus()).isEqualTo(202);
+        }
+        assertThat(rowCount()).isEqualTo(1);
+        assertThat(rowStatus("c21")).isEqualTo("PENDING");
+        assertThat(json(cancel("c21-next", ext, 1000))).contains("CANCELED");
+    }
+
+    @Test
+    void strictAmountValidation() throws Exception {
+        String ext = approve("o22", 1000);
+        List<String> amounts = List.of("1000.9", "\"1000\"", "true", "null", "[1000]", "99999999999999999999",
+                "1000.0", "1e3");
+        for (String amount : amounts) {
+            assertThat(rawCancel("""
+                    {"cancelRequestId":"c22","originalExtTxId":"%s","amount":%s,"requestedAt":"%s"}
+                    """.formatted(ext, amount, REQUESTED_AT)).getResponse().getStatus())
+                    .as("amount=%s", amount).isEqualTo(400);
+        }
+        // 중복 키는 값이 덮어써지기 전에 거부한다
+        List<String> duplicates = List.of(
+                """
+                {"cancelRequestId":"c22","originalExtTxId":"%s","amount":999,"amount":1000,"requestedAt":"%s"}
+                """,
+                """
+                {"cancelRequestId":"c22","cancelRequestId":"c22x","originalExtTxId":"%s","amount":1000,"requestedAt":"%s"}
+                """,
+                """
+                {"cancelRequestId":"c22","originalExtTxId":"%s","amount":1000,"requestedAt":"%s","requestedAt":"%s"}
+                """);
+        for (String template : duplicates) {
+            String body = template.contains("\"requestedAt\":\"%s\",\"requestedAt\"")
+                    ? template.formatted(ext, REQUESTED_AT, REQUESTED_AT) : template.formatted(ext, REQUESTED_AT);
+            assertThat(rawCancel(body).getResponse().getStatus()).as(body).isEqualTo(400);
+        }
+        assertThat(rawCancel("not json").getResponse().getStatus()).isEqualTo(400);
+        assertThat(rawCancel("""
+                {"cancelRequestId":1,"originalExtTxId":"%s","amount":1000,"requestedAt":"%s"}
+                """.formatted(ext, REQUESTED_AT)).getResponse().getStatus()).isEqualTo(400);
+        assertThat(rowCount()).isZero();
+        // 정상 정수 요청은 그대로 성공한다
+        assertThat(cancel("c22", ext, 1000).getResponse().getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void faultArmingValidatesInput() throws Exception {
+        String ext = approve("o23", 1000);
+        assertThat(armStatus(ext, "DELAY_AFTER_SAVE", 60_000)).isEqualTo(204);
+        mockMvc.perform(post("/admin/reset")).andExpect(status().isNoContent());
+        assertThat(armStatus(ext, "DELAY_AFTER_SAVE", 60_001)).isEqualTo(400);
+        assertThat(armStatus(ext, "DELAY_AFTER_SAVE", -1)).isEqualTo(400);
+        assertThat(armStatus("a".repeat(64), "REJECT", 0)).isEqualTo(204);
+        assertThat(armStatus("a".repeat(65), "REJECT", 0)).isEqualTo(400);
+        assertThat(armStatus(ext, "UNKNOWN", 0)).isEqualTo(400);
+    }
+
+    private int armStatus(String originalExtTxId, String action, long delayMillis) throws Exception {
+        return mockMvc.perform(post("/admin/cancellation-faults").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"originalExtTxId":"%s","action":"%s","delayMillis":%d}
+                        """.formatted(originalExtTxId, action, delayMillis))).andReturn().getResponse().getStatus();
+    }
+
+    private MvcResult rawCancel(String body) throws Exception {
+        return mockMvc.perform(post("/v1/cancellations").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andReturn();
     }
 
     @Test

@@ -13,6 +13,10 @@ public class StoreHooks {
     public void beforeInsert(String requestId, String status) {
     }
 
+    /** 취소 판정에서 원거래 행 잠금을 시도하기 직전에 호출된다. */
+    public void beforeOriginalLock(String cancelRequestId) {
+    }
+
     /** 취소 판정에서 원거래 행을 잠근 직후에 호출된다. */
     public void afterOriginalLocked(String cancelRequestId) {
     }

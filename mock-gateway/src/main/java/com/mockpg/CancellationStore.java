@@ -112,11 +112,7 @@ public class CancellationStore {
         if (existing != null) {
             return replay(existing, originalExtTxId, amount);
         }
-        // 같은 id 행이 없을 때만 예약을 소비한다. 원거래 잠금 전에 꺼낸다
-        CancellationFaults.Fault fault = faults.take(originalExtTxId);
-        if (fault != null && fault.action() == CancellationFaults.Action.DROP_BEFORE_SAVE) {
-            return new Dropped();
-        }
+        hooks.beforeOriginalLock(cancelRequestId);
         Original original = lockOriginal(originalExtTxId);
         hooks.afterOriginalLocked(cancelRequestId);
         // 잠금을 기다리는 사이 같은 id 요청이 들어갔을 수 있다
@@ -124,7 +120,11 @@ public class CancellationStore {
         if (existing != null) {
             return replay(existing, originalExtTxId, amount);
         }
-
+        // 신규 판정일 때만 예약을 소비한다. 기존 행 재생은 예약을 건드리지 않는다
+        CancellationFaults.Fault fault = faults.take(originalExtTxId);
+        if (fault != null && fault.action() == CancellationFaults.Action.DROP_BEFORE_SAVE) {
+            return new Dropped();
+        }
         // 이후의 비교·저장은 요청 문자열이 아니라 잠근 승인 행의 ext_tx_id를 쓴다(행이 없으면 요청 문자열)
         String canonicalId = canonicalId(original, originalExtTxId);
         Row row;

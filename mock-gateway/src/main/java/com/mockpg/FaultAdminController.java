@@ -18,6 +18,9 @@ import org.springframework.web.bind.annotation.RestController;
 @ConditionalOnProperty(name = "mockpg.admin.fault-injection-enabled", havingValue = "true")
 public class FaultAdminController {
 
+    /** 응답 지연 상한. 설정 실수로 요청 스레드가 오래 묶이지 않게 한다. */
+    static final long MAX_DELAY_MILLIS = 60_000;
+
     public record FaultRequest(String originalExtTxId, String action, long delayMillis) {
     }
 
@@ -35,7 +38,9 @@ public class FaultAdminController {
     @PostMapping
     public ResponseEntity<Void> arm(@RequestBody FaultRequest request) {
         if (request.originalExtTxId() == null || request.originalExtTxId().isBlank()
-                || request.action() == null || request.delayMillis() < 0) {
+                || request.originalExtTxId().length() > AuthorizationStore.REQUEST_ID_MAX_LENGTH
+                || request.action() == null
+                || request.delayMillis() < 0 || request.delayMillis() > MAX_DELAY_MILLIS) {
             return ResponseEntity.badRequest().build();
         }
         CancellationFaults.Action action;

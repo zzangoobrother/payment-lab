@@ -17,7 +17,7 @@ import java.util.Set;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -46,12 +46,18 @@ public class OpsRecoveryTaskController {
             @RequestParam(name = "to", required = false) String to,
             @RequestParam(name = "page", defaultValue = "0") int page,
             @RequestParam(name = "size", defaultValue = "20") int size) {
-        if (page < 0 || size < 1 || size > MAX_PAGE_SIZE || (type != null && !TASK_TYPES.contains(type))) {
+        // offset(page * size)은 JPA가 받는 int 범위를 넘을 수 없다. 곱셈 전에 long으로 올린다
+        if (page < 0 || size < 1 || size > MAX_PAGE_SIZE || (long) page * size > Integer.MAX_VALUE
+                || (type != null && !TASK_TYPES.contains(type))) {
             throw new OpsException(OpsErrorCode.INVALID_REQUEST);
         }
         Instant fromAt = parseInstant(from);
         Instant toAt = parseInstant(to);
         if (fromAt != null && toAt != null && fromAt.isAfter(toAt)) {
+            throw new OpsException(OpsErrorCode.INVALID_REQUEST);
+        }
+        // 빈 값(state=)은 null 요소로 변환된다. EnumSet이 NPE를 내기 전에 거부한다
+        if (states != null && states.contains(null)) {
             throw new OpsException(OpsErrorCode.INVALID_REQUEST);
         }
         Set<RecoveryTaskState> stateSet = states == null || states.isEmpty()
@@ -61,7 +67,7 @@ public class OpsRecoveryTaskController {
 
     @PostMapping("/{id}/retry")
     public RecoveryTaskView retry(@PathVariable("id") long id,
-            @RequestHeader(OpsAuthInterceptor.OPERATOR_HEADER) String operatorId) {
+            @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
         return service.retry(id, operatorId);
     }
 

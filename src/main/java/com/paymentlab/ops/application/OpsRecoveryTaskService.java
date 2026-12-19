@@ -56,11 +56,12 @@ public class OpsRecoveryTaskService {
      */
     @Transactional
     public RecoveryTaskView retry(long taskId, String operatorId) {
+        RecoveryTask task = tasks.findForUpdateById(taskId)
+                .orElseThrow(() -> new OpsException(OpsErrorCode.TASK_NOT_FOUND));
+        // 시각은 작업 잠금을 얻은 직후에 읽는다. 잠금을 기다리는 동안 lease가 만료됐을 수 있기 때문이다.
         // next_run_at은 DATETIME(6)이라 마이크로초까지만 저장된다. 나노초가 남은 now를 retryNow에 넘기면
         // 같은 시각의 두 번째 호출에서 nextRunAt.equals(now)가 거짓이 되어 변경 없음을 놓치고 감사 로그가 중복된다.
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
-        RecoveryTask task = tasks.findForUpdateById(taskId)
-                .orElseThrow(() -> new OpsException(OpsErrorCode.TASK_NOT_FOUND));
         RetryResult result;
         try {
             result = task.retryNow(now);

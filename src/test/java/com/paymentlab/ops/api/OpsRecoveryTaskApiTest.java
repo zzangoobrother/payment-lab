@@ -44,6 +44,10 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
     MutableClock clock;
     @MockitoSpyBean
     OpsAuditLogRepository auditLogs;
+    @Autowired
+    com.paymentlab.recovery.infrastructure.RecoveryTaskRepository taskRepository;
+    @Autowired
+    org.springframework.transaction.PlatformTransactionManager transactionManager;
 
     private static MockHttpServletRequestBuilder authed(MockHttpServletRequestBuilder request) {
         return request.header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", OPERATOR);
@@ -57,6 +61,11 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         return mockMvc.perform(authed(post(BASE + "/" + taskId + "/retry")));
     }
 
+    /** JVM 기본 시간대와 무관하게 UTC 시각 그대로 DATETIME에 저장되도록 LocalDateTime으로 바꾼다. */
+    private static java.time.LocalDateTime utc(Instant instant) {
+        return java.time.LocalDateTime.ofInstant(instant, java.time.ZoneOffset.UTC);
+    }
+
     private long taskId(Sending s) {
         return jdbcTemplate.queryForObject("SELECT id FROM recovery_task WHERE attempt_id = ?", Long.class,
                 s.attemptId());
@@ -65,7 +74,7 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
     private void park(Sending s) {
         jdbcTemplate.update("UPDATE recovery_task SET state = 'PARKED', apply_failure_count = 3,"
                 + " last_failure = 'APPLY_ROLLBACK', parked_at = ? WHERE attempt_id = ?",
-                java.sql.Timestamp.from(testTime.now()), s.attemptId());
+                utc(testTime.now()), s.attemptId());
     }
 
     private Map<String, Object> task(Sending s) {
@@ -91,8 +100,8 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         Sending[] all = {a, b, c, d};
         for (int i = 0; i < all.length; i++) {
             jdbcTemplate.update("UPDATE recovery_task SET next_run_at = ?, created_at = ? WHERE attempt_id = ?",
-                    java.sql.Timestamp.from(testTime.now().plusSeconds(100 + i)),
-                    java.sql.Timestamp.from(testTime.now().minus(Duration.ofDays(3 - i))), all[i].attemptId());
+                    utc(testTime.now().plusSeconds(100 + i)),
+                    utc(testTime.now().minus(Duration.ofDays(3 - i))), all[i].attemptId());
         }
         park(b);
         jdbcTemplate.update("UPDATE recovery_task SET state = 'DONE' WHERE attempt_id = ?", c.attemptId());
@@ -201,7 +210,7 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
     void retryPendingMovesNextRunAt() throws Exception {
         Sending s = prepareSending("O-1", "token");
         jdbcTemplate.update("UPDATE recovery_task SET next_run_at = ? WHERE attempt_id = ?",
-                java.sql.Timestamp.from(testTime.now().plus(Duration.ofHours(1))), s.attemptId());
+                utc(testTime.now().plus(Duration.ofHours(1))), s.attemptId());
         long taskId = taskId(s);
 
         retry(taskId).andExpect(status().isOk()).andExpect(jsonPath("$.state").value("PENDING"))
@@ -217,7 +226,7 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
     void retryLeasedIs409() throws Exception {
         Sending s = prepareSending("O-1", "token");
         jdbcTemplate.update("UPDATE recovery_task SET lease_owner = 'w', lease_until = ? WHERE attempt_id = ?",
-                java.sql.Timestamp.from(testTime.now().plusSeconds(30)), s.attemptId());
+                utc(testTime.now().plusSeconds(30)), s.attemptId());
         long version = (long) task(s).get("version");
 
         retry(taskId(s)).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("TASK_IN_PROGRESS"));
@@ -275,7 +284,7 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
     void repeatedRetryAfterClockAdvanceWritesAuditRow() throws Exception {
         Sending s = prepareSending("O-1", "token");
         jdbcTemplate.update("UPDATE recovery_task SET next_run_at = ? WHERE attempt_id = ?",
-                java.sql.Timestamp.from(testTime.now().plus(Duration.ofHours(1))), s.attemptId());
+                utc(testTime.now().plus(Duration.ofHours(1))), s.attemptId());
         long taskId = taskId(s);
         long version = (long) task(s).get("version");
 
@@ -320,6 +329,129 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         assertUnauthorized(get(BASE).header("X-Ops-Token", wrong).header("X-Operator-Id", OPERATOR));
 
         assertThat(output.getAll()).doesNotContain(OPS_TOKEN).doesNotContain(wrong);
+    }
+
+    // ---- 외부 리뷰 수정 회귀 (M-1, M-2, L-1, L-2) ----
+
+    @Test
+    void duplicateOperatorIdIs401AndKeepsTaskUntouched() throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        park(s);
+        long taskId = taskId(s);
+        Map<String, Object> before = task(s);
+
+        assertUnauthorized(get(BASE).header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", "first", "second"));
+        assertUnauthorized(post(BASE + "/" + taskId + "/retry").header("X-Ops-Token", OPS_TOKEN)
+                .header("X-Operator-Id", "first", "second"));
+        // 유효한 첫 값 뒤에 형식이 틀린 값이 붙어도 거부한다
+        assertUnauthorized(post(BASE + "/" + taskId + "/retry").header("X-Ops-Token", OPS_TOKEN)
+                .header("X-Operator-Id", "first", "a b"));
+
+        assertThat(task(s)).isEqualTo(before);
+        assertThat(auditCount()).isZero();
+    }
+
+    @Test
+    void duplicateTokenIs401AndKeepsTaskUntouched() throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        park(s);
+        long taskId = taskId(s);
+        Map<String, Object> before = task(s);
+
+        assertUnauthorized(get(BASE).header("X-Ops-Token", OPS_TOKEN, "other").header("X-Operator-Id", OPERATOR));
+        assertUnauthorized(post(BASE + "/" + taskId + "/retry").header("X-Ops-Token", OPS_TOKEN, "other")
+                .header("X-Operator-Id", OPERATOR));
+        assertUnauthorized(post(BASE + "/" + taskId + "/retry").header("X-Ops-Token", OPS_TOKEN, OPS_TOKEN)
+                .header("X-Operator-Id", OPERATOR));
+
+        assertThat(task(s)).isEqualTo(before);
+        assertThat(auditCount()).isZero();
+    }
+
+    @Test
+    void auditLogStoresTheValidatedSingleOperatorId() throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        park(s);
+
+        retry(taskId(s)).andExpect(status().isOk());
+
+        assertThat(jdbcTemplate.queryForObject("SELECT operator_id FROM ops_audit_log", String.class))
+                .isEqualTo(OPERATOR);
+    }
+
+    @Test
+    void blankOrUnsupportedStateAmongRepeatedStatesIs400() throws Exception {
+        mockMvc.perform(authed(get(BASE).param("state", "PENDING", ""))).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        mockMvc.perform(authed(get(BASE).param("state", "", "PENDING"))).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        mockMvc.perform(authed(get(BASE).param("state", "PENDING", "BOGUS"))).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        mockMvc.perform(authed(get(BASE))).andExpect(status().isOk());
+        mockMvc.perform(authed(get(BASE).param("state", "PENDING", "PARKED", "DONE"))).andExpect(status().isOk());
+    }
+
+    @Test
+    void pageOffsetBeyondIntRangeIs400() throws Exception {
+        list("page=2147483647").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        list("size=100&page=21474836").andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty());
+        list("size=100&page=21474837").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+    }
+
+    @Test
+    void retryJudgesLeaseAtTheInstantTheTaskLockWasAcquired() throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        Instant leaseUntil = testTime.now().plusSeconds(30);
+        jdbcTemplate.update("UPDATE recovery_task SET lease_owner = 'w', lease_until = ? WHERE attempt_id = ?",
+                utc(leaseUntil), s.attemptId());
+        long taskId = taskId(s);
+        // 잠금을 기다리는 동안 시계가 lease_until과 같은 시각까지 흐른 경우: 아직 유효하다
+        retryBlockedUntilClockIs(taskId, leaseUntil).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("TASK_IN_PROGRESS"));
+        assertThat(auditCount()).isZero();
+
+        // lease_until을 지난 시각(나노초 포함)에 잠금을 얻은 경우: 만료됐으므로 재시도된다
+        Instant lockedAt = leaseUntil.plusSeconds(1).plusNanos(123_456_789);
+        Instant truncated = lockedAt.truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+
+        retryBlockedUntilClockIs(taskId, lockedAt).andExpect(status().isOk())
+                .andExpect(jsonPath("$.nextRunAt").value(truncated.toString()));
+
+        String fmt = "'%Y-%m-%dT%H:%i:%s.%fZ'";
+        String expected = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'")
+                .withZone(java.time.ZoneOffset.UTC).format(truncated);
+        assertThat(jdbcTemplate.queryForObject("SELECT DATE_FORMAT(next_run_at, " + fmt
+                + ") FROM recovery_task WHERE id = ?", String.class, taskId)).isEqualTo(expected);
+        assertThat(jdbcTemplate.queryForObject("SELECT DATE_FORMAT(created_at, " + fmt
+                + ") FROM ops_audit_log", String.class)).isEqualTo(expected);
+    }
+
+    /**
+     * 다른 트랜잭션이 작업 행을 잠근 동안 재시도 요청을 보내 대기시키고, 잠금을 풀기 직전에 시계를 옮긴다.
+     * 서비스가 잠금을 얻은 뒤의 시각으로 판정하는지 실제 DB 잠금 대기로 확인한다.
+     */
+    private ResultActions retryBlockedUntilClockIs(long taskId, Instant instant) throws Exception {
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            java.util.concurrent.Future<ResultActions> response;
+            var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+            response = tx.execute(status -> {
+                taskRepository.findForUpdateById(taskId).orElseThrow();
+                java.util.concurrent.Future<ResultActions> future = executor.submit(() -> retry(taskId));
+                try {
+                    // 요청이 잠금 대기에 들어가도록 충분히 기다린 뒤 시계를 옮긴다
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                clock.set(instant);
+                return future;
+            });
+            return response.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     private void assertUnauthorized(MockHttpServletRequestBuilder request) throws Exception {

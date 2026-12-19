@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.payment.application.InquiryTaskState;
 import com.paymentlab.payment.application.RecoveryScheduling;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.recovery.domain.RecoveryTaskState;
@@ -28,6 +29,16 @@ public class RecoveryTaskService implements RecoveryScheduling {
             default -> throw new IllegalArgumentException("알 수 없는 작업 유형: " + taskType);
         };
         tasks.save(task);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public InquiryTaskState lockInquiry(long attemptId, String taskType) {
+        return switch (lockTask(attemptId, taskType).state()) {
+            case PENDING -> InquiryTaskState.PENDING;
+            case PARKED -> InquiryTaskState.PARKED;
+            case DONE -> InquiryTaskState.DONE;
+        };
     }
 
     @Override

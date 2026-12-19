@@ -267,6 +267,106 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         assertThat(parked.get().get("state")).isEqualTo("PARKED");
     }
 
+    private void parkTaskOf(long attemptId) {
+        assertThat(jdbcTemplate.update("""
+                UPDATE recovery_task SET state = 'PARKED', parked_at = NOW(6), apply_failure_count = 3,
+                    last_failure = 'APPLY_ROLLBACK' WHERE attempt_id = ? AND state = 'PENDING'""", attemptId))
+                .isEqualTo(1);
+    }
+
+    /** Payment·Leg·Attempt·작업·원장 행 전체. 무변경 비교용이다. */
+    private List<List<Map<String, Object>>> snapshot() {
+        return java.util.stream.Stream.of("payment", "payment_leg", "payment_attempt", "recovery_task",
+                        "payment_entry")
+                .map(table -> jdbcTemplate.queryForList("SELECT * FROM " + table + " ORDER BY id"))
+                .toList();
+    }
+
+    private void assertLateTx2OnDoneTaskChangesNothing(boolean unknown) {
+        long paymentId = paidPayment(unknown ? "O-6041" : "O-6040");
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-1", paymentId));
+        CancelResult result = unknown ? new CancelResult.Unknown("timeout") : gateway.cancel(prepared.request());
+        // 작업만 DONE이고 Attempt는 SENDING인 예외 상황
+        assertThat(jdbcTemplate.update("""
+                UPDATE recovery_task SET state = 'DONE'
+                WHERE attempt_id = ? AND task_type = ? AND state = 'PENDING'""", prepared.cancelAttemptId(),
+                RecoveryTask.INQUIRE_CANCELLATION)).isEqualTo(1);
+        assertThat(attemptStatus(prepared.cancelAttemptId())).isEqualTo("SENDING");
+        var before = snapshot();
+
+        var applied = cancelCompletion.applyResult(prepared.cancelAttemptId(), result);
+
+        assertThat(applied).isEmpty();
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+    }
+
+    @Test
+    void lateTx2OnDoneTaskChangesNothing() {
+        assertLateTx2OnDoneTaskChangesNothing(false);
+    }
+
+    @Test
+    void lateUnknownTx2OnDoneTaskChangesNothing() {
+        assertLateTx2OnDoneTaskChangesNothing(true);
+    }
+
+    @Test
+    void lateTx2RejectedCompletesParkedTask() {
+        long paymentId = paidPayment("O-6042");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-1", paymentId));
+        CancelResult result = gateway.cancel(prepared.request());
+        assertThat(result).isInstanceOf(CancelResult.Rejected.class);
+        parkTaskOf(prepared.cancelAttemptId());
+
+        var applied = cancelCompletion.applyResult(prepared.cancelAttemptId(), result);
+
+        assertThat(applied).contains(CancelResultKind.REJECTED);
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        assertThat(legStatus(paymentId)).isEqualTo("APPROVED");
+        assertThat(attemptStatus(prepared.cancelAttemptId())).isEqualTo("REJECTED");
+        assertThat(cancelEntries(paymentId)).isZero();
+        Map<String, Object> task = taskRow(prepared.cancelAttemptId());
+        assertThat(task.get("state")).isEqualTo("DONE");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        assertThat(task.get("parked_at")).isNotNull();
+        assertThat(task.get("last_failure")).isEqualTo("APPLY_ROLLBACK");
+    }
+
+    private void assertAmountMismatchKeepsParked(String orderRef, CancelResult mismatch, CapturedOutput output) {
+        long paymentId = paidPayment(orderRef);
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-" + orderRef, paymentId));
+        long attemptId = prepared.cancelAttemptId();
+        parkTaskOf(attemptId);
+        Map<String, Object> taskBefore = taskRow(attemptId);
+        int logOffset = output.getAll().length();
+
+        var applied = cancelCompletion.applyResult(attemptId, mismatch);
+
+        assertThat(applied).contains(CancelResultKind.IN_PROGRESS);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(legStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(attemptStatus(attemptId)).isEqualTo("UNKNOWN");
+        assertThat(toInstant(jdbcTemplate.queryForMap("SELECT * FROM payment_attempt WHERE id = ?", attemptId)
+                .get("next_check_at"))).isEqualTo(testTime.now().plusSeconds(5));
+        assertThat(cancelEntries(paymentId)).isZero();
+        assertThat(taskRow(attemptId)).isEqualTo(taskBefore);
+        assertThat(taskBefore.get("state")).isEqualTo("PARKED");
+        String newLog = output.getAll().substring(logOffset);
+        assertThat(newLog.split("취소 금액 불일치", -1).length - 1).isEqualTo(1);
+    }
+
+    @Test
+    void lateTx2CanceledAmountMismatchKeepsParked(CapturedOutput output) {
+        assertAmountMismatchKeepsParked("O-6043", new CancelResult.Canceled("cx-secret", Money.won(1)), output);
+    }
+
+    @Test
+    void lateTx2RejectedAmountMismatchKeepsParked(CapturedOutput output) {
+        assertAmountMismatchKeepsParked("O-6044", new CancelResult.Rejected("rj-secret", Money.won(1)), output);
+    }
+
     @Test
     void tx2FailureLeavesSending() {
         long paymentId = paidPayment("O-6008");

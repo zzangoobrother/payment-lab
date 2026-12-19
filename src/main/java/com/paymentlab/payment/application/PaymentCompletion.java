@@ -36,7 +36,8 @@ public class PaymentCompletion {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void applyResult(long attemptId, GatewayResult result) {
-        Optional<AttemptLocker.Locked> locked = locker.lockAndVerify(attemptId, "AUTHORIZE",
+        Optional<AttemptLocker.Locked> locked = locker.lockAndVerify(attemptId,
+                RecoveryScheduling.INQUIRE_AUTHORIZATION, "AUTHORIZE",
                 PaymentStatus.PROCESSING, LegStatus.PROCESSING, "", result.getClass().getSimpleName());
         if (locked.isEmpty()) {
             return;

@@ -21,7 +21,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /**
  * 취소 TX2. 결제사 응답을 취소 Attempt·Leg·Payment·원장에 한 트랜잭션으로 반영한다.
  * 잠금·검증은 {@link AttemptLocker}가 맡는다.
- * 작업이 PENDING이 아닐 때의 처리(PARKED 등)는 이 단계에서 다루지 않고 2a 규칙을 그대로 따른다.
+ * 작업 상태별 처리: PENDING은 기존 규칙, PARKED는 확정이면 작업을 DONE으로(RecoveryScheduling 구현),
+ * 미확정이면 Attempt·결제에만 반영하고 작업은 그대로 두며, DONE이면 AttemptLocker가 변경 전에 걸러 빈 결과를 돌려준다.
  */
 @Service
 public class CancelCompletion {
@@ -49,7 +50,7 @@ public class CancelCompletion {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<CancelResultKind> applyResult(long cancelAttemptId, CancelResult result) {
-        Optional<AttemptLocker.Locked> locked = locker.lockAndVerify(cancelAttemptId, "CANCEL",
+        Optional<AttemptLocker.Locked> locked = locker.lockAndVerify(cancelAttemptId, TASK_TYPE, "CANCEL",
                 PaymentStatus.CANCELING, LegStatus.CANCELING, "취소 ", result.getClass().getSimpleName());
         if (locked.isEmpty()) {
             return Optional.empty();
@@ -91,7 +92,7 @@ public class CancelCompletion {
 
     private void unresolved(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now,
             boolean amountMismatch) {
-        // Attempt의 next_check_at과 작업의 next_run_at은 같은 값이어야 한다
+        // PENDING 작업이면 Attempt의 next_check_at과 작업의 next_run_at이 같은 값이어야 한다(PARKED는 작업을 바꾸지 않는다)
         Instant nextCheckAt = now.plus(PaymentCompletion.FIRST_CHECK_DELAY);
         applier.cancelUnresolved(payment, leg, attempt, nextCheckAt, now);
         if (amountMismatch) {

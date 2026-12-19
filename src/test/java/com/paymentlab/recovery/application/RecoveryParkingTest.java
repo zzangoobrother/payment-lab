@@ -444,18 +444,45 @@ class RecoveryParkingTest extends RecoveryScenarios {
     @Test
     void recorderFailureFallsBackToLeaseExpiry(CapturedOutput output) {
         Sending s = approvedAtGatewayWithFailingApply("O-1");
-        failApproveFor(id -> true);
-        doThrow(new IllegalStateException("recorder-boom")).when(failureRecorder).record(any(), any());
+        // 첫 반영과 첫 기록에만 실패를 주입한다. 이후에는 두 장애 모두 해제된다
+        AtomicBoolean applyFailed = new AtomicBoolean();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> doAnswer(invocation -> {
+            if (applyFailed.compareAndSet(false, true)) {
+                throw new IllegalStateException("apply-boom");
+            }
+            return invocation.callRealMethod();
+        }).when(applier).approve(any(), any(), any(), any(), any()));
+        doThrow(new IllegalStateException("recorder-boom")).doCallRealMethod()
+                .when(failureRecorder).record(any(), any());
         testTime.advance(Duration.ofSeconds(10));
 
         int claimed = worker.runOnce(OWNER);
 
-        // 기록기가 실패해도 작업자는 계속 돌고, 작업은 선점된 채 남아 lease가 만료되면 다시 처리된다(2a 동작)
+        // 기록기가 실패해도 작업자는 계속 돌고, 작업은 선점된 채 남는다(2a 동작)
         assertThat(claimed).isEqualTo(1);
         Map<String, Object> task = taskRow(s.attemptId());
+        assertThat(task.get("state")).isEqualTo("PENDING");
         assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        assertThat(task.get("last_failure")).isNull();
         assertThat(task.get("lease_owner")).isEqualTo(OWNER);
-        assertThat(output.getAll()).contains("ERROR").doesNotContain("recorder-boom");
+        assertThat(countOccurrences(output.getAll(), "복구 실패 기록 실패: taskId=" + task.get("id"))).isEqualTo(1);
+        assertThat(output.getAll()).doesNotContain("recorder-boom");
+
+        // 만료 판정은 엄격한 부등식이라 lease_until 시각에는 선점되지 않는다
+        Instant leaseUntil = ((java.time.LocalDateTime) task.get("lease_until")).toInstant(java.time.ZoneOffset.UTC);
+        testTime.set(leaseUntil);
+        assertThat(worker.runOnce(OWNER)).isZero();
+
+        // lease_until을 지나면 재선점되어 반영이 성공한다
+        testTime.set(leaseUntil.plusSeconds(1));
+        assertThat(worker.runOnce(OWNER)).isEqualTo(1);
+
+        assertThat(paymentStatus(s.paymentId())).isEqualTo("PAID");
+        Map<String, Object> done = taskRow(s.attemptId());
+        assertThat(done.get("state")).isEqualTo("DONE");
+        assertThat(done.get("lease_owner")).isNull();
+        assertThat(done.get("lease_until")).isNull();
+        assertThat(count("SELECT COUNT(*) FROM payment_entry WHERE action = 'AUTHORIZE'")).isEqualTo(1);
     }
 
     @Test

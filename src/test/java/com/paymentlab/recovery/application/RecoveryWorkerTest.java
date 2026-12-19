@@ -571,7 +571,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         assertThat(failedA.get("lease_owner")).isNull();
         assertThat(nextRunAt(a.attemptId())).isEqualTo(testTime.now().plusSeconds(5).toString());
 
-        // 장애가 풀리고 A의 lease가 끝나면 다음 실행에서 A도 복구된다
+        // 장애가 풀리고 A의 재예약 시각(5초 뒤)이 지나면 다음 실행에서 A도 복구된다
         failA.set(false);
         testTime.advance(Duration.ofSeconds(31));
         worker.runOnce(OWNER);

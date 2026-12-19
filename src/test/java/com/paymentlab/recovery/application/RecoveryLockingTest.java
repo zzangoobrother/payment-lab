@@ -5,11 +5,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 
 import com.paymentlab.gateway.port.GatewayResult;
-import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.support.RecoveryScenarios;
 import java.time.Duration;
-import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -24,8 +23,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 class RecoveryLockingTest extends RecoveryScenarios {
 
     @Autowired
-    RecoveryApplier recoveryApplier;
-    @Autowired
     PaymentCompletion paymentCompletion;
     @Autowired
     PlatformTransactionManager transactionManager;
@@ -36,7 +33,7 @@ class RecoveryLockingTest extends RecoveryScenarios {
         GatewayResult approved = authorizeAtGateway(s);
         CountDownLatch reachedApprove = new CountDownLatch(1);
         CountDownLatch resume = new CountDownLatch(1);
-        // TX2는 이 시점에 Payment/Leg/Attempt 잠금을 쥐고 있고 작업 행은 아직 잠그지 않았다
+        // TX2는 이 시점에 Payment/Leg/Attempt 잠금에 이어 작업 행까지 잠갔다(DONE 판정을 도메인 변경 전에 하기 위해서다)
         // approve는 MANDATORY 프록시라 스텁 등록 호출도 트랜잭션 안에서 해야 한다
         new TransactionTemplate(transactionManager).executeWithoutResult(status ->
                 doAnswer(invocation -> {
@@ -54,20 +51,17 @@ class RecoveryLockingTest extends RecoveryScenarios {
             // 시계는 제어 스레드에서만, TX2가 멈춘 것을 확인한 뒤에 옮긴다
             testTime.advance(Duration.ofSeconds(10));
 
-            Future<ClaimedTask> claim = pool.submit(() -> claimer.claimNext("worker-a").orElseThrow());
-            ClaimedTask claimed = claim.get(10, TimeUnit.SECONDS);
+            // 선점은 SKIP LOCKED라 TX2가 쥔 작업 행을 건너뛰고, 잠금 없이 읽는 Attempt 때문에 막히지도 않는다
+            Future<Optional<ClaimedTask>> claim = pool.submit(() -> claimer.claimNext("worker-a"));
+            assertThat(claim.get(10, TimeUnit.SECONDS)).isEmpty();
 
             resume.countDown();
             completion.get(10, TimeUnit.SECONDS);
 
             assertThat(paymentStatus(s.paymentId())).isEqualTo("PAID");
             assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("DONE");
-            Map<String, Object> before = taskRow(s.attemptId());
-
-            recoveryApplier.apply(claimed, new InquiryResult.NotFound());
-
-            assertThat(taskRow(s.attemptId())).isEqualTo(before);
             assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
+            assertThat(claimer.claimNext("worker-a")).isEmpty();
         } finally {
             resume.countDown();
             pool.shutdownNow();

@@ -111,7 +111,7 @@ public class RecoveryWorker {
     }
 
     /**
-     * 조회 -> 반영. 조회가 예외를 던지면 INQUIRE_EXCEPTION, 반영 트랜잭션이 롤백되면 APPLY_ROLLBACK이다.
+     * 조회 -> 반영. 조회가 예외를 던지면 INQUIRY_EXCEPTION, 반영 트랜잭션이 롤백되면 APPLY_ROLLBACK이다.
      * 어댑터는 결제사 오류를 Failed 결과로 바꿔 주므로 조회 예외는 앱 쪽 결함이다.
      * 와일드카드 처리기에서 조회·반영이 같은 결과 타입을 공유하도록 타입 변수로 묶는다.
      */

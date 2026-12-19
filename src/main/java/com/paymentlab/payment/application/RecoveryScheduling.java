@@ -18,6 +18,12 @@ public interface RecoveryScheduling {
     /** TX1: 조회 작업을 PENDING으로 만든다. taskType은 위의 {@code INQUIRE_*} 상수다. */
     void scheduleInquiry(long attemptId, String taskType, Instant nextRunAt, Instant now);
 
+    /**
+     * TX2: 작업 행을 잠그고 상태를 돌려준다. 호출자는 도메인 변경 전에 불러 DONE이면 아무것도 바꾸지 않고 돌아가야 한다.
+     * 작업이 없으면 IllegalStateException이다.
+     */
+    InquiryTaskState lockInquiry(long attemptId, String taskType);
+
     /** TX2: 결과가 확정되어 더 조회할 필요가 없으므로 작업을 DONE으로 닫는다. */
     void completeInquiry(long attemptId, String taskType, Instant now);
 

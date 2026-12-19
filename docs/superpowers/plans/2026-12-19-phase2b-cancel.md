@@ -437,6 +437,7 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void parkedTaskDoesNotBlockOthers()              // A PARKED, B 정상 → B PAID
 @Test void invariantViolationCountsAsFailure()         // 작업 PENDING인데 Attempt를 SQL로 SUCCEEDED로 주입 → ATTEMPT_RESOLVED 3회 뒤 PARKED, 원장·결제 불변
 @Test void operationMismatchAtApplyIsRecorded()        // (M-2) 조회 뒤 반영 직전에 Attempt operation만 SQL로 바꾸고 선점 version·owner 유지 → 결과 미적용(상태·원장 불변), TASK_OPERATION_MISMATCH 기록
+    // (Task 7 리뷰 M-1 이월) 기존 originalExtTxIdMismatchDiscardsCancellationResult에 단언 추가: 반영 직전 승인 Attempt ext_tx_id만 SQL로 변경 → 결과 미적용, REQUEST_MISMATCH가 실패 기록기에 기록(apply_failure_count 1, last_failure REQUEST_MISMATCH), 로그에 거래 ID 없음
 @Test void operationMismatchSkipsInquiry()             // 승인 Attempt에 INQUIRE_CANCELLATION 작업 주입 → Mock 조회 0회, TASK_OPERATION_MISMATCH, 3회 뒤 PARKED
 @Test void unknownTaskTypeCountsAsFailure()            // task_type 'BOGUS' 주입 → UNKNOWN_TASK_TYPE
     // (Task 3 리뷰 L-2 이월) 한 실행에서 2건 이상 처리하도록 설정하고, 먼저 선점될 작업 A만 task_type 'BOGUS', 뒤에 정상 승인 작업 B를 둔다.

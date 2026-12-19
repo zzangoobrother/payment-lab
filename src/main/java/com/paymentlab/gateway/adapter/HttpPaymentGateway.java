@@ -41,9 +41,13 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Mock Gateway 계약(POST /v1/authorizations, 결과 조회 GET /v1/authorizations/{requestId})을 호출하는 어댑터.
+ * Mock Gateway 계약을 호출하는 어댑터. 승인은 POST /v1/authorizations, 승인 조회는 GET /v1/authorizations/{requestId},
+ * 취소는 POST /v1/cancellations, 취소 조회는 GET /v1/cancellations/{cancelRequestId}를 쓴다.
  * 상태 코드, Content-Type, 본문을 메시지 변환기에 맡기지 않고 직접 검증하며,
- * HTTP 200과 검증된 APPROVED/DECLINED 본문만 확정 결과로 취급한다. 나머지는 모두 사유가 붙은 Unknown이다(조회는 Failed).
+ * HTTP 200과 검증된 APPROVED/DECLINED(취소는 CANCELED/REJECTED) 본문만 확정 결과로 취급한다.
+ * 나머지는 모두 사유가 붙은 Unknown이다(조회는 Failed). 취소 요청의 202·409·410 등 non-200 응답도 Unknown이다.
+ * 조회에서는 검증을 통과한 NOT_FOUND·NOT_FOUND_FINAL·PENDING(취소 조회는 CONFLICT 포함)을 각각의 결과로 반환하고,
+ * 검증에 실패하거나 알 수 없는 상태이면 Failed로 구분한다(미확정 유지).
  * 응답 본문은 MAX_RESPONSE_BYTES+1바이트까지만 읽고, 초과하면 파싱하지 않고 거부한다.
  * 로그에는 요청 ID, 사유, 예외 타입만 남긴다(본문·예외 메시지·authToken 금지).
  */
@@ -286,10 +290,12 @@ public class HttpPaymentGateway implements PaymentGateway {
         if (e.declineCode() != null) {
             return REASON_CONFLICT;
         }
-        if (e.extTxId() == null || e.extTxId().isBlank() || e.extTxId().length() > MAX_EXT_TX_ID_LENGTH) {
-            return REASON_EXT_TX_ID;
-        }
-        return null;
+        return extTxIdViolation(e.extTxId());
+    }
+
+    /** 승인 extTxId와 취소 cancelExtTxId가 공유하는 검증. 비어 있지 않고 64자 이하여야 하며 위반이 없으면 null이다. */
+    private static String extTxIdViolation(String id) {
+        return id == null || id.isBlank() || id.length() > MAX_EXT_TX_ID_LENGTH ? REASON_EXT_TX_ID : null;
     }
 
     private static String declinedViolation(Envelope e) {
@@ -385,8 +391,9 @@ public class HttpPaymentGateway implements PaymentGateway {
             if (rejectCode != null) {
                 return CancelBody.failure(REASON_CONFLICT);
             }
-            if (cancelExtTxId == null || cancelExtTxId.isBlank() || cancelExtTxId.length() > MAX_EXT_TX_ID_LENGTH) {
-                return CancelBody.failure(REASON_EXT_TX_ID);
+            String idViolation = extTxIdViolation(cancelExtTxId);
+            if (idViolation != null) {
+                return CancelBody.failure(idViolation);
             }
         } else if ("REJECTED".equals(e.status())) {
             if (cancelExtTxId != null) {
@@ -416,9 +423,11 @@ public class HttpPaymentGateway implements PaymentGateway {
         if (b.reason() != null) {
             return new CancelResult.Unknown(b.reason());
         }
-        return "CANCELED".equals(b.status())
-                ? new CancelResult.Canceled(b.cancelExtTxId(), b.amount())
-                : new CancelResult.Rejected(b.rejectCode(), b.amount());
+        return switch (b.status()) {
+            case "CANCELED" -> new CancelResult.Canceled(b.cancelExtTxId(), b.amount());
+            case "REJECTED" -> new CancelResult.Rejected(b.rejectCode(), b.amount());
+            default -> new CancelResult.Unknown(REASON_UNKNOWN_STATUS);
+        };
     }
 
     private CancellationInquiryResult classifyCancelInquiry(CancellationInquiryRequest request, RawResponse raw) {
@@ -433,7 +442,8 @@ public class HttpPaymentGateway implements PaymentGateway {
             case "NOT_FOUND" -> new CancellationInquiryResult.NotFound();
             case "NOT_FOUND_FINAL" -> new CancellationInquiryResult.NotFoundFinal();
             case "PENDING" -> new CancellationInquiryResult.Pending();
-            default -> new CancellationInquiryResult.Conflict();
+            case "CONFLICT" -> new CancellationInquiryResult.Conflict();
+            default -> new CancellationInquiryResult.Failed(REASON_UNKNOWN_STATUS);
         };
     }
 

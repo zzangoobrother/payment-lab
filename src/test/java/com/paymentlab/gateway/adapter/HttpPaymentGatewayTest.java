@@ -747,4 +747,61 @@ class HttpPaymentGatewayTest {
         assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\"}"))
                 .isEqualTo(new CancellationInquiryResult.Failed("UNKNOWN_STATUS_VALUE"));
     }
+
+    // ---- 취소 응답 경계값과 금액 전달 계약(외부 리뷰 L-2) ----
+
+    private static String rejectedBody(String rejectCodePart, String amountPart, String extra) {
+        return "{\"cancelRequestId\":\"c-1\",\"status\":\"REJECTED\"" + rejectCodePart + amountPart + extra + "}";
+    }
+
+    private static String canceledBody(String extTxId, String amountPart) {
+        return "{\"cancelRequestId\":\"c-1\",\"status\":\"CANCELED\",\"cancelExtTxId\":\"" + extTxId + "\"" + amountPart + "}";
+    }
+
+    private void assertBothFail(String body, String reason) {
+        assertThat(cancelJson(body)).as("POST body=%s", body).isEqualTo(new CancelResult.Unknown(reason));
+        assertThat(inquireCancelJson(body)).as("GET body=%s", body).isEqualTo(new CancellationInquiryResult.Failed(reason));
+    }
+
+    @Test
+    void rejectedWithoutValidRejectCodeIsInvalidDeclineCode() {
+        for (String rejectCode : new String[] {"", ",\"rejectCode\":null", ",\"rejectCode\":\"  \""}) {
+            assertBothFail(rejectedBody(rejectCode, ",\"amount\":1000", ""), "INVALID_DECLINE_CODE");
+        }
+    }
+
+    @Test
+    void cancelExtTxIdLengthBoundaryIs64() {
+        String id64 = "C".repeat(64);
+        assertThat(cancelJson(canceledBody(id64, ",\"amount\":1000")))
+                .isEqualTo(new CancelResult.Canceled(id64, Money.won(1000)));
+        assertThat(inquireCancelJson(canceledBody(id64, ",\"amount\":1000")))
+                .isEqualTo(new CancellationInquiryResult.Canceled(id64, Money.won(1000)));
+        assertBothFail(canceledBody("C".repeat(65), ",\"amount\":1000"), "INVALID_EXT_TX_ID");
+    }
+
+    @Test
+    void amountBeyondLongRangeIsInvalidAmount() {
+        assertBothFail(canceledBody("AC-1", ",\"amount\":9223372036854775808"), "INVALID_AMOUNT");
+        assertBothFail(rejectedBody(",\"rejectCode\":\"X\"", ",\"amount\":9223372036854775808", ""), "INVALID_AMOUNT");
+    }
+
+    @Test
+    void rejectedWithCancelExtTxIdIsConflictingFields() {
+        assertBothFail(rejectedBody(",\"rejectCode\":\"X\"", ",\"amount\":1000", ",\"cancelExtTxId\":\"AC-1\""),
+                "CONFLICTING_RESULT_FIELDS");
+    }
+
+    @Test
+    void adapterPassesResponseAmountThroughWithoutComparingToRequest() {
+        // 요청 1000원(CANCEL), 응답 900원: 금액 대조는 반영 계층 책임이다
+        assertThat(cancelJson(canceledBody("AC-1", ",\"amount\":900")))
+                .isEqualTo(new CancelResult.Canceled("AC-1", Money.won(900)));
+        assertThat(cancelJson(rejectedBody(",\"rejectCode\":\"X\"", ",\"amount\":900", "")))
+                .isEqualTo(new CancelResult.Rejected("X", Money.won(900)));
+        assertThat(inquireCancelJson(canceledBody("AC-1", ",\"amount\":900")))
+                .isEqualTo(new CancellationInquiryResult.Canceled("AC-1", Money.won(900)));
+        assertThat(inquireCancelJson(rejectedBody(",\"rejectCode\":\"X\"", ",\"amount\":900", "")))
+                .isEqualTo(new CancellationInquiryResult.Rejected("X", Money.won(900)));
+    }
 }

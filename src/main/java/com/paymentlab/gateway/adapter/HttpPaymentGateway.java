@@ -403,14 +403,9 @@ public class HttpPaymentGateway implements PaymentGateway {
         } else {
             return CancelBody.failure(REASON_UNKNOWN_STATUS);
         }
-        if (!hasAmount) {
-            return CancelBody.failure(REASON_AMOUNT);
-        }
-        if (!amountNode.isNumber()) {
-            return CancelBody.failure(REASON_FIELD_TYPE);
-        }
-        if (!amountNode.isIntegralNumber() || !amountNode.canConvertToLong() || amountNode.longValue() <= 0) {
-            return CancelBody.failure(REASON_AMOUNT);
+        String amountViolation = amountViolation(amountNode);
+        if (amountViolation != null) {
+            return CancelBody.failure(amountViolation);
         }
         return new CancelBody(null, e.status(), cancelExtTxId, rejectCode, Money.won(amountNode.longValue()));
     }
@@ -445,16 +440,25 @@ public class HttpPaymentGateway implements PaymentGateway {
     /** amount는 양의 JSON 정수(long 범위)만 허용한다. 누락·null은 INVALID_AMOUNT, 숫자가 아니면 INVALID_FIELD_TYPE. */
     private static InquiryResult amountOrFailure(JsonNode root, Function<Money, InquiryResult> onValid) {
         JsonNode node = root.get("amount");
-        if (node == null || node.isNull()) {
-            return new Failed(REASON_AMOUNT);
-        }
-        if (!node.isNumber()) {
-            return new Failed(REASON_FIELD_TYPE);
-        }
-        if (!node.isIntegralNumber() || !node.canConvertToLong() || node.longValue() <= 0) {
-            return new Failed(REASON_AMOUNT);
+        String violation = amountViolation(node);
+        if (violation != null) {
+            return new Failed(violation);
         }
         return onValid.apply(Money.won(node.longValue()));
+    }
+
+    /** 조회·취소 응답이 공유하는 amount 검증. 위반 사유를 반환하며 유효하면 null이다. */
+    private static String amountViolation(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return REASON_AMOUNT;
+        }
+        if (!node.isNumber()) {
+            return REASON_FIELD_TYPE;
+        }
+        if (!node.isIntegralNumber() || !node.canConvertToLong() || node.longValue() <= 0) {
+            return REASON_AMOUNT;
+        }
+        return null;
     }
 
     /** 헤더 해석 예외는 여기서만 좁게 처리한다. */

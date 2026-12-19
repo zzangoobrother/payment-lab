@@ -98,11 +98,11 @@
 | `MALFORMED_BODY` | JSON이 아니거나 객체가 아니거나 중복 키가 있음 |
 | `INVALID_FIELD_TYPE` | 위 네 필드 중 하나가 문자열이 아닌 값, 또는 (조회 응답) amount가 숫자가 아닌 값 |
 | `REQUEST_ID_MISMATCH` | requestId 누락 또는 요청 ID와 정확히 일치하지 않음 |
-| `UNKNOWN_STATUS_VALUE` | status가 없거나 허용 값이 아님(승인: APPROVED·DECLINED, 조회: APPROVED·DECLINED·NOT_FOUND·NOT_FOUND_FINAL·PENDING) |
+| `UNKNOWN_STATUS_VALUE` | status가 없거나 허용 값이 아님(승인: APPROVED·DECLINED, 조회: APPROVED·DECLINED·NOT_FOUND·NOT_FOUND_FINAL·PENDING, 취소 응답: CANCELED·REJECTED, 취소 조회: CANCELED·REJECTED·NOT_FOUND·NOT_FOUND_FINAL·PENDING·CONFLICT) |
 | `INVALID_EXT_TX_ID` | APPROVED인데 extTxId가 없거나 공백이거나 64자 초과 |
-| `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백 |
+| `INVALID_DECLINE_CODE` | DECLINED인데 declineCode가 없거나 공백. 취소 응답·취소 조회의 REJECTED인데 rejectCode가 없거나 공백인 경우도 포함 |
 | `CONFLICTING_RESULT_FIELDS` | 승인·거절 근거가 함께 있음 |
-| `INVALID_AMOUNT` | (조회 응답) APPROVED·DECLINED인데 amount가 없거나 null이거나, 정수가 아닌 JSON 숫자(80000.5·80000.0)·0 이하·long 범위 밖 |
+| `INVALID_AMOUNT` | (조회 응답, 취소 응답, 취소 조회) APPROVED·DECLINED·CANCELED·REJECTED인데 amount가 없거나 null이거나, 정수가 아닌 JSON 숫자(80000.5·80000.0)·0 이하·long 범위 밖 |
 | `RESPONSE_TOO_LARGE` | 응답 본문이 16KiB(`MAX_RESPONSE_BYTES`)를 초과함. 상한+1바이트까지만 읽고 파싱하지 않는다(정확히 16KiB는 허용) |
 
 - 사유 우선순위(승인·조회 공통): `RESPONSE_TOO_LARGE` → `UNEXPECTED_HTTP_STATUS` → `INVALID_CONTENT_TYPE` → `INVALID_ENCODING` → `EMPTY_BODY` → `MALFORMED_BODY` → 필드 타입·requestId·status별 검증. 본문이 상한을 넘으면 HTTP 상태나 Content-Type과 무관하게 `RESPONSE_TOO_LARGE`다. 초과를 확인하면 응답 본문 스트림을 즉시 닫아, 남은 본문을 읽어 비우느라 서버가 보내는 만큼(또는 read timeout까지) 기다리지 않는다.

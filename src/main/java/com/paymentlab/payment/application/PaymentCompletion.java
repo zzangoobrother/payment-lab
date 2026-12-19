@@ -10,6 +10,7 @@ import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
+import com.paymentlab.recovery.domain.RecoveryTask;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -80,17 +81,17 @@ public class PaymentCompletion {
         switch (result) {
             case GatewayResult.Approved approved -> {
                 applier.approve(payment, leg, attempt, approved.extTxId(), now);
-                recovery.completeAuthorizationInquiry(attemptId, now);
+                recovery.completeInquiry(attemptId, RecoveryTask.INQUIRE_AUTHORIZATION, now);
             }
             case GatewayResult.Declined declined -> {
                 applier.decline(payment, leg, attempt, now);
-                recovery.completeAuthorizationInquiry(attemptId, now);
+                recovery.completeInquiry(attemptId, RecoveryTask.INQUIRE_AUTHORIZATION, now);
             }
             case GatewayResult.Unknown unknown -> {
                 // Attempt의 next_check_at과 작업의 next_run_at은 같은 값이어야 한다
                 Instant nextCheckAt = now.plus(FIRST_CHECK_DELAY);
                 applier.unresolved(payment, leg, attempt, nextCheckAt, now);
-                recovery.scheduleAuthorizationInquiryAfterUnknown(attemptId, nextCheckAt, now);
+                recovery.scheduleInquiryAfterUnknown(attemptId, RecoveryTask.INQUIRE_AUTHORIZATION, nextCheckAt, now);
             }
         }
     }

@@ -1,0 +1,487 @@
+package com.paymentlab.payment.application;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+
+import com.paymentlab.gateway.port.CancelResult;
+import com.paymentlab.gateway.port.CancellationRequest;
+import com.paymentlab.payment.domain.PaymentErrorCode;
+import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.recovery.domain.RecoveryTask;
+import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.RecoveryScenarios;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+
+@ExtendWith(OutputCaptureExtension.class)
+class CancelServiceIntegrationTest extends RecoveryScenarios {
+
+    /** 동기화 대기 상한. 이 시간 안에 조건이 안 맞으면 테스트가 실패하며 래치는 finally에서 풀린다. */
+    private static final long WAIT_SECONDS = 20;
+    /** 앱의 결제사 read timeout(2초)을 넘기는 지연. */
+    private static final long OVER_READ_TIMEOUT_MILLIS = 3_000;
+
+    @Autowired
+    CancelService cancelService;
+    @Autowired
+    CancelPreparation cancelPreparation;
+    @MockitoSpyBean
+    CancelCompletion cancelCompletion;
+    @MockitoSpyBean
+    CancelHooks hooks;
+
+    private CancelOutcome cancel(String key, long paymentId) {
+        return cancelService.cancel(new CancelCommand(key, paymentId));
+    }
+
+    private List<Map<String, Object>> cancelAttempts(long paymentId) {
+        return jdbcTemplate.queryForList("""
+                SELECT a.* FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ? AND a.operation = 'CANCEL' ORDER BY a.attempt_no""", paymentId);
+    }
+
+    private long cancelAttemptId(long paymentId) {
+        return ((Number) cancelAttempts(paymentId).getLast().get("id")).longValue();
+    }
+
+    private long cancelEntries(long paymentId) {
+        return count("""
+                SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id
+                WHERE l.payment_id = ? AND e.action = 'CANCEL'""", paymentId);
+    }
+
+    private long cancelIdempotencyRows() {
+        return count("SELECT COUNT(*) FROM idempotency_request WHERE operation = 'CANCEL_PAYMENT'");
+    }
+
+    private void forcePaymentStatus(long paymentId, String status) {
+        jdbcTemplate.update("UPDATE payment SET status = ? WHERE id = ?", status, paymentId);
+    }
+
+    // ---------- 기본 흐름 ----------
+
+    @Test
+    void cancelPaidPaymentIsCanceled() {
+        long paymentId = paidPayment("O-6001");
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(outcome.view().status().name()).isEqualTo("CANCELED");
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+        assertThat(legStatus(paymentId)).isEqualTo("CANCELED");
+        long attemptId = cancelAttemptId(paymentId);
+        assertThat(attemptStatus(attemptId)).isEqualTo("SUCCEEDED");
+        Map<String, Object> entry = jdbcTemplate.queryForMap(
+                "SELECT * FROM payment_entry WHERE action = 'CANCEL' AND attempt_id = ?", attemptId);
+        assertThat(((Number) entry.get("amount")).longValue()).isEqualTo(AMOUNT);
+        assertThat((String) entry.get("source_ref")).startsWith("CANCEL:A:");
+        Map<String, Object> task = jdbcTemplate.queryForMap(
+                "SELECT * FROM recovery_task WHERE attempt_id = ? AND task_type = ?", attemptId,
+                RecoveryTask.INQUIRE_CANCELLATION);
+        assertThat(task.get("state")).isEqualTo("DONE");
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void netAmountOfCanceledPaymentIsZero() {
+        long paymentId = paidPayment("O-6002");
+
+        cancel("c-1", paymentId);
+
+        long net = jdbcTemplate.queryForObject("""
+                SELECT COALESCE(SUM(CASE WHEN e.action = 'AUTHORIZE' THEN e.amount ELSE 0 END), 0)
+                     - COALESCE(SUM(CASE WHEN e.action = 'CANCEL' THEN e.amount ELSE 0 END), 0)
+                FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id WHERE l.payment_id = ?""",
+                Long.class, paymentId);
+        assertThat(net).isZero();
+    }
+
+    @Test
+    void rejectedCancelRestoresPaid() {
+        long paymentId = paidPayment("O-6003");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.REJECTED);
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        assertThat(legStatus(paymentId)).isEqualTo("APPROVED");
+        long attemptId = cancelAttemptId(paymentId);
+        assertThat(attemptStatus(attemptId)).isEqualTo("REJECTED");
+        assertThat(cancelEntries(paymentId)).isZero();
+        assertThat(taskRow(attemptId).get("state")).isEqualTo("DONE");
+    }
+
+    @Test
+    void retryAfterRejectCreatesSecondAttempt() {
+        long paymentId = paidPayment("O-6004");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
+        cancel("c-1", paymentId);
+
+        CancelOutcome retry = cancel("c-2", paymentId);
+
+        assertThat(retry.kind()).isEqualTo(CancelResultKind.CANCELED);
+        List<Map<String, Object>> attempts = cancelAttempts(paymentId);
+        assertThat(attempts).hasSize(2);
+        assertThat(attempts.get(0).get("attempt_no")).isEqualTo(1);
+        assertThat(attempts.get(1).get("attempt_no")).isEqualTo(2);
+        assertThat(attempts.get(1).get("status")).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void unknownCancelStaysCanceling() {
+        long paymentId = paidPayment("O-6005");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "DELAY_AFTER_SAVE",
+                OVER_READ_TIMEOUT_MILLIS);
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(legStatus(paymentId)).isEqualTo("CANCELING");
+        long attemptId = cancelAttemptId(paymentId);
+        assertThat(attemptStatus(attemptId)).isEqualTo("UNKNOWN");
+        Instant expected = testTime.now().plusSeconds(5);
+        Map<String, Object> attempt = jdbcTemplate.queryForMap("SELECT * FROM payment_attempt WHERE id = ?",
+                attemptId);
+        Map<String, Object> task = taskRow(attemptId);
+        assertThat(toInstant(attempt.get("next_check_at"))).isEqualTo(expected);
+        assertThat(toInstant(task.get("next_run_at"))).isEqualTo(expected);
+        assertThat(task.get("state")).isEqualTo("PENDING");
+        assertThat(cancelEntries(paymentId)).isZero();
+    }
+
+    private static Instant toInstant(Object value) {
+        // DATETIME(6)은 UTC로 저장된다(hibernate.jdbc.time_zone=UTC, connectionTimeZone=UTC)
+        return ((java.time.LocalDateTime) value).toInstant(java.time.ZoneOffset.UTC);
+    }
+
+    @Test
+    void cancelAmountMismatchStaysCanceling(CapturedOutput output) {
+        long canceledMismatch = paidPayment("O-6006");
+        long rejectedMismatch = paidPayment("O-6007");
+        PreparedCancel first = cancelPreparation.prepare(new CancelCommand("c-1", canceledMismatch));
+        PreparedCancel second = cancelPreparation.prepare(new CancelCommand("c-2", rejectedMismatch));
+
+        cancelCompletion.applyResult(first.cancelAttemptId(), new CancelResult.Canceled("cx-secret", Money.won(1)));
+        cancelCompletion.applyResult(second.cancelAttemptId(), new CancelResult.Rejected("rj-secret", Money.won(1)));
+
+        for (long paymentId : new long[] {canceledMismatch, rejectedMismatch}) {
+            assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+            assertThat(legStatus(paymentId)).isEqualTo("CANCELING");
+            assertThat(attemptStatus(cancelAttemptId(paymentId))).isEqualTo("UNKNOWN");
+            assertThat(cancelEntries(paymentId)).isZero();
+            assertThat(taskRow(cancelAttemptId(paymentId)).get("state")).isEqualTo("PENDING");
+        }
+        // 지역 이름이 아니라 메시지 문구로 센다. 금액·외부 ID는 로그에 없어야 한다
+        assertThat(output.getAll().split("취소 금액 불일치", -1).length - 1).isEqualTo(2);
+        assertThat(output.getAll()).doesNotContain("cx-secret").doesNotContain("rj-secret");
+    }
+
+    @Test
+    void tx2FailureLeavesSending() {
+        long paymentId = paidPayment("O-6008");
+        doThrow(new IllegalStateException("TX2 실패 주입")).when(cancelCompletion).applyResult(anyLong(), any());
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        long attemptId = cancelAttemptId(paymentId);
+        assertThat(attemptStatus(attemptId)).isEqualTo("SENDING");
+        assertThat(taskRow(attemptId).get("state")).isEqualTo("PENDING");
+    }
+
+    // ---------- 상태 판정 ----------
+
+    @Test
+    void nonPaidPaymentIsNotCancelable() {
+        long processing = prepareSending("O-6010", "mock-approve").paymentId();
+        long unknown = prepareSending("O-6011", "mock-approve").paymentId();
+        forcePaymentStatus(unknown, "UNKNOWN");
+        long failed = prepareSending("O-6012", "mock-approve").paymentId();
+        forcePaymentStatus(failed, "FAILED");
+
+        for (long paymentId : new long[] {processing, unknown, failed}) {
+            assertThatThrownBy(() -> cancel("c-" + paymentId, paymentId))
+                    .isInstanceOfSatisfying(PaymentException.class,
+                            e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.PAYMENT_NOT_CANCELABLE));
+            assertThat(cancelAttempts(paymentId)).isEmpty();
+        }
+        assertThat(cancelIdempotencyRows()).isZero();
+    }
+
+    @Test
+    void cancelingPaymentReturnsInProgressWithoutNewAttempt() {
+        long paymentId = paidPayment("O-6013");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "DELAY_AFTER_SAVE",
+                OVER_READ_TIMEOUT_MILLIS);
+        cancel("c-1", paymentId);
+
+        CancelOutcome second = cancel("c-2", paymentId);
+
+        assertThat(second.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        assertThat(cancelAttempts(paymentId)).hasSize(1);
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void canceledPaymentReturnsCanceledWithoutNewAttempt() {
+        long paymentId = paidPayment("O-6014");
+        cancel("c-1", paymentId);
+
+        CancelOutcome second = cancel("c-2", paymentId);
+
+        assertThat(second.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(cancelAttempts(paymentId)).hasSize(1);
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void sameKeyReplaysCurrentState() {
+        // CANCELED
+        long canceled = paidPayment("O-6015");
+        cancel("c-a", canceled);
+        assertThat(cancel("c-a", canceled).kind()).isEqualTo(CancelResultKind.CANCELED);
+
+        // CANCELING
+        long canceling = paidPayment("O-6016");
+        mockGateway.armCancellationFault(authorizationExtTxId(canceling), "DELAY_AFTER_SAVE",
+                OVER_READ_TIMEOUT_MILLIS);
+        cancel("c-b", canceling);
+        assertThat(cancel("c-b", canceling).kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+
+        // 거절 뒤 PAID
+        long rejected = paidPayment("O-6017");
+        mockGateway.armCancellationFault(authorizationExtTxId(rejected), "REJECT", 0);
+        cancel("c-c", rejected);
+        assertThat(cancel("c-c", rejected).kind()).isEqualTo(CancelResultKind.REJECTED);
+
+        // 재생은 결제사를 부르지 않는다: 최초 호출 3번뿐
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(3);
+        assertThat(cancelAttempts(rejected)).hasSize(1);
+    }
+
+    @Test
+    void sameKeyDifferentPaymentIsReused() {
+        long first = paidPayment("O-6018");
+        long second = paidPayment("O-6019");
+        cancel("c-1", first);
+
+        assertThatThrownBy(() -> cancel("c-1", second))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+        assertThat(paymentStatus(second)).isEqualTo("PAID");
+        assertThat(cancelAttempts(second)).isEmpty();
+    }
+
+    // ---------- 동시성 ----------
+
+    @Test
+    void concurrentCancelWhileCallInFlight() throws Exception {
+        long paymentId = paidPayment("O-6020");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("해제 대기 시간 초과");
+            }
+            return invocation.callRealMethod();
+        }).when(gateway).cancel(any(CancellationRequest.class));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<CancelOutcome> a = executor.submit(() -> cancel("c-A", paymentId));
+            // A의 TX1은 호출 전에 커밋됐다
+            assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+
+            CancelOutcome b = cancel("c-B", paymentId);
+
+            assertThat(b.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+            release.countDown();
+            assertThat(a.get(WAIT_SECONDS, TimeUnit.SECONDS).kind()).isEqualTo(CancelResultKind.CANCELED);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(cancelAttempts(paymentId)).hasSize(1);
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentCancelAfterHoldIsInProgress() {
+        long paymentId = paidPayment("O-6021");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "HOLD", 0);
+        String cancelRequestId = null;
+        try {
+            CancelOutcome a = cancel("c-A", paymentId);
+            cancelRequestId = jdbcTemplate.queryForObject(
+                    "SELECT merchant_request_id FROM payment_attempt WHERE id = ?", String.class,
+                    cancelAttemptId(paymentId));
+
+            CancelOutcome b = cancel("c-B", paymentId);
+
+            assertThat(a.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+            assertThat(b.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+            assertThat(cancelAttempts(paymentId)).hasSize(1);
+            assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+            // Task 7에서 release → runOnce → CANCELED 단언 추가
+        } finally {
+            if (cancelRequestId != null) {
+                mockGateway.releaseCancellation(cancelRequestId);
+            }
+        }
+    }
+
+    @Test
+    void staleChannelReadDoesNotHideCanceling() throws Exception {
+        long paymentId = paidPayment("O-6022");
+        CountDownLatch bPaused = new CountDownLatch(1);
+        CountDownLatch bResume = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (first.getAndSet(false)) {
+                bPaused.countDown();
+                if (!bResume.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("재개 대기 시간 초과");
+                }
+            }
+            return null;
+        }).when(hooks).afterChannelRead(anyLong());
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("해제 대기 시간 초과");
+            }
+            return invocation.callRealMethod();
+        }).when(gateway).cancel(any(CancellationRequest.class));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            // B가 채널을 읽은 직후 멈춘다
+            Future<CancelOutcome> b = executor.submit(() -> cancel("c-B", paymentId));
+            assertThat(bPaused.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            // A의 TX1이 커밋된 뒤 호출 중에 멈춘다
+            Future<CancelOutcome> a = executor.submit(() -> cancel("c-A", paymentId));
+            assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+            bResume.countDown();
+
+            CancelOutcome bOutcome = b.get(WAIT_SECONDS, TimeUnit.SECONDS);
+            assertThat(bOutcome.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+            assertThat(cancelAttempts(paymentId)).hasSize(1);
+            release.countDown();
+            assertThat(a.get(WAIT_SECONDS, TimeUnit.SECONDS).kind()).isEqualTo(CancelResultKind.CANCELED);
+        } finally {
+            bResume.countDown();
+            release.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void staleChannelReadDoesNotHideCanceled() throws Exception {
+        long paymentId = paidPayment("O-6023");
+        CountDownLatch bPaused = new CountDownLatch(1);
+        CountDownLatch bResume = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (first.getAndSet(false)) {
+                bPaused.countDown();
+                if (!bResume.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("재개 대기 시간 초과");
+                }
+            }
+            return null;
+        }).when(hooks).afterChannelRead(anyLong());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<CancelOutcome> b = executor.submit(() -> cancel("c-B", paymentId));
+            assertThat(bPaused.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            // A가 CANCELED까지 커밋한 뒤 B가 재개한다
+            assertThat(cancel("c-A", paymentId).kind()).isEqualTo(CancelResultKind.CANCELED);
+
+            bResume.countDown();
+
+            assertThat(b.get(WAIT_SECONDS, TimeUnit.SECONDS).kind()).isEqualTo(CancelResultKind.CANCELED);
+        } finally {
+            bResume.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(cancelAttempts(paymentId)).hasSize(1);
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void cancelAfterOthersRejectionStartsNewAttempt() {
+        long paymentId = paidPayment("O-6024");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
+        assertThat(cancel("c-A", paymentId).kind()).isEqualTo(CancelResultKind.REJECTED);
+
+        CancelOutcome b = cancel("c-B", paymentId);
+
+        assertThat(b.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(cancelAttempts(paymentId)).hasSize(2);
+    }
+
+    // ---------- 주문·결제 요청과의 상호작용 ----------
+
+    @Test
+    void canceledOrderRejectsNewPayment() {
+        long paymentId = paidPayment("O-6025");
+        cancel("c-1", paymentId);
+
+        assertThatThrownBy(() -> paymentService.pay(command("PAY-again", "O-6025", AMOUNT, "mock-approve")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.ORDER_ALREADY_HAS_ACTIVE_PAYMENT));
+    }
+
+    @Test
+    void sameKeyForPayAndCancelDoesNotCollide() {
+        testOrders.create("O-6026", Channel.ONLINE, AMOUNT);
+        long paymentId = paymentService.pay(command("k-1", "O-6026", AMOUNT, "mock-approve")).view().paymentId();
+
+        CancelOutcome outcome = cancel("k-1", paymentId);
+
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(count("SELECT COUNT(*) FROM idempotency_request WHERE idem_key = 'k-1'")).isEqualTo(2);
+    }
+
+    @Test
+    void payReplayOfCanceledPaymentIs200() {
+        testOrders.create("O-6027", Channel.ONLINE, AMOUNT);
+        PayOutcome created = paymentService.pay(command("k-pay", "O-6027", AMOUNT, "mock-approve"));
+        cancel("c-1", created.view().paymentId());
+
+        PayOutcome replay = paymentService.pay(command("k-pay", "O-6027", AMOUNT, "mock-approve"));
+
+        assertThat(replay.created()).isFalse();
+        assertThat(replay.view().status().name()).isEqualTo("CANCELED");
+        assertThat(replay.view().status().isFinal()).isTrue();
+    }
+}

@@ -1,5 +1,8 @@
 package com.paymentlab.payment.api;
 
+import com.paymentlab.payment.application.CancelCommand;
+import com.paymentlab.payment.application.CancelOutcome;
+import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PayOutcome;
 import com.paymentlab.payment.application.PaymentQuery;
@@ -31,10 +34,13 @@ public class PaymentController {
     private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 100;
 
     private final PaymentService paymentService;
+    private final CancelService cancelService;
     private final PaymentQuery paymentQuery;
 
-    public PaymentController(PaymentService paymentService, PaymentQuery paymentQuery) {
+    public PaymentController(PaymentService paymentService, CancelService cancelService,
+            PaymentQuery paymentQuery) {
         this.paymentService = paymentService;
+        this.cancelService = cancelService;
         this.paymentQuery = paymentQuery;
     }
 
@@ -42,6 +48,32 @@ public class PaymentController {
     public ResponseEntity<PaymentView> pay(
             @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody PaymentRequest request) {
+        requireValidIdempotencyKey(idempotencyKey);
+        PayOutcome outcome = paymentService.pay(toCommand(idempotencyKey, request));
+        return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
+    }
+
+    /** 카드 전액 취소. 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다. */
+    @PostMapping("/{id}/cancel")
+    public ResponseEntity<PaymentView> cancel(@PathVariable long id,
+            @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey) {
+        requireValidIdempotencyKey(idempotencyKey);
+        CancelOutcome outcome = cancelService.cancel(new CancelCommand(idempotencyKey, id));
+        return switch (outcome.kind()) {
+            case CANCELED -> ResponseEntity.ok(outcome.view());
+            case IN_PROGRESS -> ResponseEntity.accepted().body(outcome.view());
+            // 결제사 거절 코드는 응답에 넣지 않는다
+            case REJECTED -> throw new PaymentException(PaymentErrorCode.CANCEL_REJECTED,
+                    "결제사가 취소를 거절했습니다");
+        };
+    }
+
+    @GetMapping("/{id}")
+    public PaymentView get(@PathVariable long id) {
+        return paymentQuery.view(id);
+    }
+
+    private static void requireValidIdempotencyKey(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_KEY_REQUIRED,
                     "Idempotency-Key 헤더가 필요합니다");
@@ -50,13 +82,6 @@ public class PaymentController {
             throw new PaymentException(PaymentErrorCode.INVALID_REQUEST,
                     "Idempotency-Key는 " + MAX_IDEMPOTENCY_KEY_LENGTH + "자 이하여야 합니다");
         }
-        PayOutcome outcome = paymentService.pay(toCommand(idempotencyKey, request));
-        return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
-    }
-
-    @GetMapping("/{id}")
-    public PaymentView get(@PathVariable long id) {
-        return paymentQuery.view(id);
     }
 
     private static PayCommand toCommand(String idempotencyKey, PaymentRequest request) {

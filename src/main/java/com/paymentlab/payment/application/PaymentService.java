@@ -72,7 +72,7 @@ public class PaymentService {
     }
 
     /** 원인 체인에서 Hibernate 제약 위반을 찾아 멱등 키 유일 제약일 때만 true. */
-    private static boolean isIdempotencyConflict(Throwable error) {
+    static boolean isIdempotencyConflict(Throwable error) {
         for (Throwable t = error; t != null; t = t.getCause()) {
             if (t instanceof ConstraintViolationException violation) {
                 String name = violation.getConstraintName();

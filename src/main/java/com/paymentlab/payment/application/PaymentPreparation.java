@@ -15,6 +15,7 @@ import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
+import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.idempotency.IdempotencyRequest;
 import com.paymentlab.shared.idempotency.IdempotencyRequestRepository;
 import com.paymentlab.shared.idempotency.PayloadHasher;
@@ -86,7 +87,7 @@ public class PaymentPreparation {
         PaymentAttempt attempt = attempts.save(
                 PaymentAttempt.authorizeSending(leg.id(), provider, merchantRequestId, spec.amount(), now));
         // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
-        recovery.scheduleAuthorizationInquiry(attempt.id(), attempt.leaseUntil(), now);
+        recovery.scheduleInquiry(attempt.id(), RecoveryTask.INQUIRE_AUTHORIZATION, attempt.leaseUntil(), now);
         leg.assignActiveAttempt(attempt.id());
         order.assignActivePayment(payment.id());
         idempotencyRequests.save(IdempotencyRequest.of(command.channel().name(), OPERATION_CREATE_PAYMENT,

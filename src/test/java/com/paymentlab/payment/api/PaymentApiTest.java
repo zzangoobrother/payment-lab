@@ -368,4 +368,96 @@ class PaymentApiTest extends IntegrationTest {
         assertThat(jdbcTemplate.queryForObject("SELECT status FROM payment_attempt", String.class))
                 .isEqualTo("SENDING");
     }
+
+    // ---------- 취소 API ----------
+
+    private ResultActions cancel(String key, String id) throws Exception {
+        MockHttpServletRequestBuilder request = post("/v1/payments/" + id + "/cancel");
+        if (key != null) {
+            request.header("Idempotency-Key", key);
+        }
+        return mockMvc.perform(request);
+    }
+
+    private long paidPaymentId(String orderRef) throws Exception {
+        testOrders.create(orderRef, Channel.ONLINE, 80000);
+        return idOf(pay("pay-" + orderRef, body(orderRef, "\"ONLINE\"", "[" + CARD_80000 + "]", "mock-approve"))
+                .andExpect(status().isCreated()));
+    }
+
+    private String authorizationExtTxId(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.ext_tx_id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ? AND a.operation = 'AUTHORIZE'""", String.class, paymentId);
+    }
+
+    @Test
+    void cancelResponseCodes() throws Exception {
+        // 200
+        long canceled = paidPaymentId("O-7001");
+        cancel("c-1", String.valueOf(canceled)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.paymentId").value(canceled))
+                .andExpect(jsonPath("$.status").value("CANCELED"));
+
+        // 202: 응답 시간 초과로 미확정
+        long unknown = paidPaymentId("O-7002");
+        mockGateway.armCancellationFault(authorizationExtTxId(unknown), "DELAY_AFTER_SAVE", 3000);
+        cancel("c-2", String.valueOf(unknown)).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("CANCELING"));
+
+        // 422: 거절 코드는 응답에 넣지 않는다
+        long rejected = paidPaymentId("O-7003");
+        mockGateway.armCancellationFault(authorizationExtTxId(rejected), "REJECT", 0);
+        cancel("c-3", String.valueOf(rejected)).andExpect(problem(HttpStatus.UNPROCESSABLE_CONTENT, "CANCEL_REJECTED"))
+                .andExpect(jsonPath("$.rejectCode").doesNotExist());
+
+        // 409: 승인 실패 결제
+        testOrders.create("O-7004", Channel.ONLINE, 80000);
+        long failed = idOf(pay("k-f", body("O-7004", "\"ONLINE\"", "[" + CARD_80000 + "]", "mock-decline"))
+                .andExpect(status().isCreated()));
+        cancel("c-4", String.valueOf(failed)).andExpect(problem(HttpStatus.CONFLICT, "PAYMENT_NOT_CANCELABLE"));
+    }
+
+    @Test
+    void cancelRequiresIdempotencyKey() throws Exception {
+        long paymentId = paidPaymentId("O-7005");
+
+        cancel(null, String.valueOf(paymentId))
+                .andExpect(problem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED"));
+        cancel("  ", String.valueOf(paymentId))
+                .andExpect(problem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED"));
+        cancel("k".repeat(101), String.valueOf(paymentId))
+                .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+        cancel("k".repeat(100), String.valueOf(paymentId)).andExpect(status().isOk());
+    }
+
+    @Test
+    void cancelUnknownPaymentIs404WithoutIdempotencyRow() throws Exception {
+        cancel("c-1", "999999").andExpect(problem(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND"));
+
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM idempotency_request WHERE operation = 'CANCEL_PAYMENT'", Long.class))
+                .isZero();
+    }
+
+    @Test
+    void cancelNonNumericIdIs400() throws Exception {
+        cancel("c-1", "abc").andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+    }
+
+    @Test
+    void getShowsCancelingAndCanceled() throws Exception {
+        long canceling = paidPaymentId("O-7006");
+        mockGateway.armCancellationFault(authorizationExtTxId(canceling), "DELAY_AFTER_SAVE", 3000);
+        cancel("c-1", String.valueOf(canceling)).andExpect(status().isAccepted());
+        mockMvc.perform(get("/v1/payments/" + canceling)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELING"))
+                .andExpect(jsonPath("$.legs[0].status").value("CANCELING"));
+
+        long canceled = paidPaymentId("O-7007");
+        cancel("c-2", String.valueOf(canceled)).andExpect(status().isOk());
+        mockMvc.perform(get("/v1/payments/" + canceled)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELED"))
+                .andExpect(jsonPath("$.legs[0].status").value("CANCELED"));
+    }
 }

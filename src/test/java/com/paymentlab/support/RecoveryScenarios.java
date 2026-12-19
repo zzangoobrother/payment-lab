@@ -7,6 +7,7 @@ import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.payment.application.AttemptResultApplier;
 import com.paymentlab.payment.application.PayCommand;
+import com.paymentlab.payment.application.PaymentService;
 import com.paymentlab.payment.application.PaymentPreparation;
 import com.paymentlab.payment.application.PreparedPayment;
 import com.paymentlab.payment.domain.LegSpec;
@@ -35,6 +36,8 @@ public abstract class RecoveryScenarios extends IntegrationTest {
     protected RecoveryClaimer claimer;
     @Autowired
     protected PaymentPreparation preparation;
+    @Autowired
+    protected PaymentService paymentService;
 
     /** TX1로 만든 SENDING 결제. */
     public record Sending(long paymentId, long attemptId, PreparedPayment prepared) {
@@ -49,6 +52,24 @@ public abstract class RecoveryScenarios extends IntegrationTest {
         testOrders.create(orderRef, Channel.ONLINE, AMOUNT);
         PreparedPayment prepared = preparation.prepareAndClaim(command("K-" + orderRef, orderRef, AMOUNT, token));
         return new Sending(prepared.paymentId(), prepared.attemptId(), prepared);
+    }
+
+    /** 주문을 만들고 승인 토큰으로 결제를 끝까지 진행해 PAID 결제 하나를 만든다. */
+    protected long paidPayment(String orderRef) {
+        testOrders.create(orderRef, Channel.ONLINE, AMOUNT);
+        long paymentId = paymentService.pay(command("PAY-" + orderRef, orderRef, AMOUNT, "mock-approve"))
+                .view().paymentId();
+        if (!"PAID".equals(paymentStatus(paymentId))) {
+            throw new IllegalStateException("PAID 결제를 만들지 못했습니다: " + paymentStatus(paymentId));
+        }
+        return paymentId;
+    }
+
+    /** 결제의 승인 Attempt가 받은 결제사 거래 ID. Mock의 취소 장애는 이 값을 키로 예약한다. */
+    protected String authorizationExtTxId(long paymentId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.ext_tx_id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ? AND a.operation = 'AUTHORIZE'""", String.class, paymentId);
     }
 
     /** 결제사에 승인 요청을 보내 Mock에 승인 기록을 남긴다(앱은 응답을 반영하지 않은 상태를 재현). */

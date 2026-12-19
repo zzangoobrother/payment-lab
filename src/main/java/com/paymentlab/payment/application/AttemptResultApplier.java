@@ -1,6 +1,7 @@
 package com.paymentlab.payment.application;
 
 import com.paymentlab.payment.domain.AttemptStatus;
+import com.paymentlab.payment.domain.CancelEvidence;
 import com.paymentlab.payment.domain.FailureEvidence;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
@@ -65,6 +66,35 @@ public class AttemptResultApplier {
         }
         leg.markUnknown();
         payment.markUnknown(now);
+    }
+
+    /** 취소 확정. 취소 Attempt를 SUCCEEDED로, 원장에 CANCEL을 기록하고 Leg·Payment를 CANCELED로 옮긴다. */
+    public void cancel(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String cancelExtTxId, Instant now) {
+        requireConsistent(payment, leg, attempt);
+        attempt.markSucceeded(cancelExtTxId, now);
+        // 유일 제약(source_ref, leg_id+action) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
+        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, now));
+        leg.markCanceled();
+        payment.markCanceled(leg, attempt, entry, now);
+    }
+
+    /** 결제사가 취소를 거절했다. 결제는 PAID로 돌아간다. 활성 Attempt는 취소 Attempt 그대로 둔다. */
+    public void cancelRejected(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
+        requireConsistent(payment, leg, attempt);
+        attempt.markRejected(now);
+        leg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
+        payment.restorePaid(CancelEvidence.GATEWAY_CANCEL_REJECTED, now);
+    }
+
+    /** 취소 결과를 아직 확정하지 못했다. Attempt만 UNKNOWN으로 옮기고 Leg·Payment는 CANCELING을 유지한다. */
+    public void cancelUnresolved(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant nextCheckAt,
+            Instant now) {
+        requireConsistent(payment, leg, attempt);
+        if (attempt.status() == AttemptStatus.SENDING) {
+            attempt.markUnknown(now, nextCheckAt);
+        } else {
+            attempt.rescheduleCheck(now, nextCheckAt);
+        }
     }
 
     /** 소속과 활성 Attempt가 맞는지 변경 전에 확인한다. 메시지에는 ID만 담는다. */

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -19,6 +20,7 @@ import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
@@ -350,7 +352,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
                 executor.awaitTermination(10, TimeUnit.SECONDS);
             }
             return null;
-        }).when(recoveryScheduling).scheduleAuthorizationInquiry(anyLong(), any(), any()));
+        }).when(recoveryScheduling).scheduleInquiry(anyLong(), eq(RecoveryTask.INQUIRE_AUTHORIZATION), any(), any()));
 
         assertThatThrownBy(() -> paymentService.pay(command("K-1", "O-1002", 80_000, "token")))
                 .isInstanceOfSatisfying(PaymentException.class,

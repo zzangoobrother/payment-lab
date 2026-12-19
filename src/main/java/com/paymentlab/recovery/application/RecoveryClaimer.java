@@ -1,6 +1,5 @@
 package com.paymentlab.recovery.application;
 
-import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
@@ -85,8 +84,8 @@ public class RecoveryClaimer {
         entityManager.flush();
         long version = task.version();
 
-        InquiryRequest request = new InquiryRequest(attempt.provider(), attempt.merchantRequestId(),
-                attempt.createdAt());
-        return Optional.of(new ClaimedTask(task.id(), attempt.id(), version, owner, request, alert));
+        // 승인 작업은 원거래 외부 거래 ID가 없다
+        return Optional.of(new ClaimedTask(task.id(), attempt.id(), task.taskType(), attempt.operation(), version,
+                owner, attempt.provider(), attempt.merchantRequestId(), attempt.createdAt(), null, alert));
     }
 }

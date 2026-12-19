@@ -1,9 +1,10 @@
 package com.paymentlab.recovery.application;
 
-import com.paymentlab.gateway.port.InquiryResult;
-import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.shared.logging.SqlFailureSummary;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.slf4j.Logger;
@@ -23,15 +24,13 @@ public class RecoveryWorker {
     private static final Logger log = LoggerFactory.getLogger(RecoveryWorker.class);
 
     private final RecoveryClaimer claimer;
-    private final RecoveryApplier applier;
-    private final PaymentGateway gateway;
+    private final Map<String, RecoveryHandler<?>> handlers = new HashMap<>();
     private final RecoveryProperties properties;
 
-    public RecoveryWorker(RecoveryClaimer claimer, RecoveryApplier applier, PaymentGateway gateway,
+    public RecoveryWorker(RecoveryClaimer claimer, List<RecoveryHandler<?>> handlers,
             RecoveryProperties properties) {
         this.claimer = claimer;
-        this.applier = applier;
-        this.gateway = gateway;
+        handlers.forEach(handler -> this.handlers.put(handler.taskType(), handler));
         this.properties = properties;
     }
 
@@ -73,14 +72,26 @@ public class RecoveryWorker {
     }
 
     private void process(ClaimedTask claimed) {
+        RecoveryHandler<?> handler = handlers.get(claimed.taskType());
+        if (handler == null) {
+            // 처리기가 없는 유형은 작업 행을 건드리지 않고 다음 작업으로 넘어간다
+            log.error("알 수 없는 복구 작업 유형: taskId={}, attemptId={}, taskType={}",
+                    claimed.taskId(), claimed.attemptId(), claimed.taskType());
+            return;
+        }
         try {
-            InquiryResult result = gateway.inquire(claimed.request());
-            applier.apply(claimed, result);
+            run(handler, claimed);
         } catch (RuntimeException e) {
             // 실패한 작업은 선점된 채 남고 lease가 만료되면 다시 처리된다. 다음 작업으로 넘어간다
             log.error("복구 작업 처리 실패: taskId={}, attemptId={}, exception={}{}",
                     claimed.taskId(), claimed.attemptId(), e.getClass().getSimpleName(), SqlFailureSummary.of(e));
         }
+    }
+
+    /** 와일드카드 처리기에서 조회·반영이 같은 결과 타입을 공유하도록 타입 변수로 묶는다. */
+    private static <R> void run(RecoveryHandler<R> handler, ClaimedTask claimed) {
+        R result = handler.inquire(claimed);
+        handler.apply(claimed, result);
     }
 
     private static void logAlert(RecoveryAlert alert) {

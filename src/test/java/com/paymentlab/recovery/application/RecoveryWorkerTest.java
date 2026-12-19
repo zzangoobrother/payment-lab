@@ -213,7 +213,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         testTime.advance(Duration.ofSeconds(10));
         ClaimedTask claimed = claimer.claimNext(OWNER).orElseThrow();
 
-        recoveryApplier.apply(claimed, gateway.inquire(claimed.request()));
+        recoveryApplier.apply(claimed, gateway.inquire(claimed.authorizationInquiry()));
 
         assertThat(paymentStatus(s.paymentId())).isEqualTo("PAID");
         assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("DONE");
@@ -288,7 +288,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
         // A의 lease(30s)가 만료된다
         testTime.advance(Duration.ofSeconds(31));
         ClaimedTask b = claimer.claimNext("worker-b").orElseThrow();
-        recoveryApplier.apply(b, gateway.inquire(b.request()));
+        recoveryApplier.apply(b, gateway.inquire(b.authorizationInquiry()));
         Map<String, Object> before = taskRow(s.attemptId());
 
         recoveryApplier.apply(a, new InquiryResult.NotFound());
@@ -333,7 +333,7 @@ class RecoveryWorkerTest extends RecoveryScenarios {
 
         // 17s: B가 Approved 반영
         testTime.set(tx1.plusSeconds(17));
-        recoveryApplier.apply(b, gateway.inquire(b.request()));
+        recoveryApplier.apply(b, gateway.inquire(b.authorizationInquiry()));
         assertThat(paymentStatus(s.paymentId())).isEqualTo("PAID");
         assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("DONE");
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
@@ -667,10 +667,10 @@ class RecoveryWorkerTest extends RecoveryScenarios {
 
     private ClaimedTask forge(ClaimedTask claimOfA, Sending other, String merchantRequestId) {
         var req = other.prepared().request();
-        InquiryRequest request = new InquiryRequest(req.provider(),
-                merchantRequestId != null ? merchantRequestId : req.merchantRequestId(), req.requestedAt());
-        return new ClaimedTask(claimOfA.taskId(), other.attemptId(), claimOfA.version(), claimOfA.owner(),
-                request, Optional.empty());
+        return new ClaimedTask(claimOfA.taskId(), other.attemptId(), claimOfA.taskType(), claimOfA.operation(),
+                claimOfA.version(), claimOfA.owner(), req.provider(),
+                merchantRequestId != null ? merchantRequestId : req.merchantRequestId(), req.requestedAt(), null,
+                Optional.empty());
     }
 
     private List<Object> snapshot(Sending a, Sending b) {

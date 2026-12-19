@@ -1,9 +1,7 @@
 package com.paymentlab.recovery.application;
 
-import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.payment.application.AttemptResultApplier;
-import com.paymentlab.payment.domain.AttemptStatus;
 import com.paymentlab.payment.domain.GatewayContract;
 import com.paymentlab.payment.domain.LegStatus;
 import com.paymentlab.payment.domain.Payment;
@@ -15,7 +13,6 @@ import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.recovery.domain.RecoveryOutcome;
 import com.paymentlab.recovery.domain.RecoveryTask;
-import com.paymentlab.recovery.domain.RecoveryTaskState;
 import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
 import java.time.Clock;
 import java.time.Instant;
@@ -42,6 +39,10 @@ public class RecoveryApplier {
 
     /** 정상 경로에서는 생길 수 없는 폐기 사유. WARN으로 남긴다. */
     private static final Set<String> INVARIANT_VIOLATIONS = Set.of("TASK_ATTEMPT_MISMATCH", "REQUEST_MISMATCH");
+
+    /** 승인 조회 결과를 반영할 수 있는 Payment·Leg 상태. */
+    private static final Set<PaymentStatus> OPEN_PAYMENT = Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN);
+    private static final Set<LegStatus> OPEN_LEG = Set.of(LegStatus.PROCESSING, LegStatus.UNKNOWN);
 
     private final PaymentRepository payments;
     private final PaymentLegRepository legs;
@@ -76,7 +77,8 @@ public class RecoveryApplier {
         PaymentAttempt attempt = attempts.findForUpdateById(attemptId).orElseThrow();
         RecoveryTask task = tasks.findForUpdateById(claimed.taskId()).orElseThrow();
 
-        String discardReason = discardReason(claimed, payment, leg, attempt, task);
+        String discardReason = RecoveryGuard.discardReason(claimed, payment, leg, attempt, task,
+                OPEN_PAYMENT, OPEN_LEG);
         if (discardReason != null) {
             if (INVARIANT_VIOLATIONS.contains(discardReason)) {
                 // 정상 경로에서는 생길 수 없는 작업·Attempt·요청 불일치라 운영 확인이 필요하다
@@ -123,42 +125,6 @@ public class RecoveryApplier {
             case InquiryResult.Failed ignored ->
                     reschedule(RecoveryOutcome.INQUIRY_FAILED, payment, leg, attempt, task, now);
         }
-    }
-
-    /** 반영하면 안 되는 사유. 반영해도 되면 null. applier 호출 전에 모든 조건을 확인한다. */
-    private static String discardReason(ClaimedTask claimed, Payment payment, PaymentLeg leg,
-            PaymentAttempt attempt, RecoveryTask task) {
-        if (task.state() != RecoveryTaskState.PENDING) {
-            return "TASK_NOT_PENDING";
-        }
-        // taskId와 attemptId는 독립적으로 전달되므로, 잠근 작업이 정말 이 Attempt의 것인지 확인한다
-        if (task.attemptId() != attempt.id()) {
-            return "TASK_ATTEMPT_MISMATCH";
-        }
-        InquiryRequest request = claimed.request();
-        if (!attempt.provider().equals(request.provider())
-                || !attempt.merchantRequestId().equals(request.merchantRequestId())
-                || !attempt.createdAt().equals(request.requestedAt())) {
-            return "REQUEST_MISMATCH";
-        }
-        if (task.version() != claimed.version()) {
-            return "VERSION_CHANGED";
-        }
-        if (!claimed.owner().equals(task.leaseOwner())) {
-            return "OWNER_CHANGED";
-        }
-        if (attempt.status() != AttemptStatus.SENDING && attempt.status() != AttemptStatus.UNKNOWN) {
-            return "ATTEMPT_RESOLVED";
-        }
-        if (!leg.paymentId().equals(payment.id()) || attempt.legId() != leg.id()
-                || !attempt.id().equals(leg.activeAttemptId())) {
-            return "MEMBERSHIP_MISMATCH";
-        }
-        if ((payment.status() != PaymentStatus.PROCESSING && payment.status() != PaymentStatus.UNKNOWN)
-                || (leg.status() != LegStatus.PROCESSING && leg.status() != LegStatus.UNKNOWN)) {
-            return "PAYMENT_OR_LEG_NOT_OPEN";
-        }
-        return null;
     }
 
     private void amountMismatch(Payment payment, PaymentLeg leg, PaymentAttempt attempt, RecoveryTask task,

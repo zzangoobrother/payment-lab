@@ -83,6 +83,13 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
                         """.formatted(cancelRequestId, originalExtTxId, amount, REQUESTED_AT))).andReturn();
     }
 
+    /** 기한이 지난 requestedAt으로 POST해 NOT_PROCESSED 행을 만든다. */
+    private void cancelAtPast(String cancelRequestId, String ext) throws Exception {
+        mockMvc.perform(post("/v1/cancellations").contentType(MediaType.APPLICATION_JSON).content("""
+                {"cancelRequestId":"%s","originalExtTxId":"%s","amount":1000,"requestedAt":"%s"}
+                """.formatted(cancelRequestId, ext, REQUESTED_AT))).andExpect(status().isGone());
+    }
+
     private MvcResult inquire(String cancelRequestId, String originalExtTxId) throws Exception {
         return mockMvc.perform(get("/v1/cancellations/{id}", cancelRequestId)
                 .param("requestedAt", REQUESTED_AT.toString()).param("originalExtTxId", originalExtTxId))
@@ -159,6 +166,12 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
         assertThat(json(result)).contains("\"status\":\"NOT_FOUND_FINAL\"");
         assertThat(rowStatus("ic4")).isEqualTo("NOT_PROCESSED");
         assertThat(cancel("ic4", ext, 1000).getResponse().getStatus()).isEqualTo(410);
+        // POST가 만든 NOT_PROCESSED 행도 금액 없이 응답한다
+        setClock(AFTER_WINDOW);
+        cancelAtPast("ic4p", ext);
+        mockMvc.perform(get("/v1/cancellations/ic4p").param("requestedAt", REQUESTED_AT.toString())
+                .param("originalExtTxId", ext)).andExpect(jsonPath("$.status").value("NOT_FOUND_FINAL"))
+                .andExpect(jsonPath("$.amount").doesNotExist());
         assertThat(inquire("ic4", ext).getResponse().getContentAsString()).contains("NOT_FOUND_FINAL");
     }
 
@@ -206,7 +219,13 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
         cancel("ic7a", ext, 1000);
         assertThat(cancel("ic7b", ext, 1000).getResponse().getStatus()).isEqualTo(409);
 
-        assertThat(json(inquire("ic7b", ext))).contains("\"status\":\"CONFLICT\"");
+        MvcResult result = inquire("ic7b", ext);
+
+        assertThat(json(result)).contains("\"status\":\"CONFLICT\"");
+        // POST가 만든 CONFLICTED 행도 조회 응답에는 금액이 없다
+        mockMvc.perform(get("/v1/cancellations/ic7b").param("requestedAt", REQUESTED_AT.toString())
+                .param("originalExtTxId", ext)).andExpect(jsonPath("$.amount").doesNotExist())
+                .andExpect(jsonPath("$.cancelExtTxId").doesNotExist());
     }
 
     @Test
@@ -265,6 +284,22 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
         assertThat(rowCount()).isZero();
     }
 
+    private void awaitInnodbLockWait() throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        try (java.sql.Connection admin = adminConnection(); java.sql.Statement st = admin.createStatement()) {
+            while (System.nanoTime() < deadline) {
+                try (java.sql.ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM performance_schema.data_lock_waits")) {
+                    rs.next();
+                    if (rs.getLong(1) > 0) {
+                        return;
+                    }
+                }
+                Thread.sleep(20);
+            }
+        }
+        throw new AssertionError("InnoDB 잠금 대기가 관측되지 않았다");
+    }
+
     @Test
     void tombstoneAndCancelOfOtherIdRaceIsConsistent() throws Exception {
         String ext = approve("i12", 1000);
@@ -292,6 +327,8 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
             assertThat(xLocked.await(5, TimeUnit.SECONDS)).isTrue();
             Future<MvcResult> y = executor.submit(() -> inquire("icY", ext));
             assertThat(yAttempting.await(5, TimeUnit.SECONDS)).isTrue();
+            // Y가 실제로 InnoDB 행 잠금 대기에 들어간 것을 확인한 뒤에만 X를 풀어 준다
+            awaitInnodbLockWait();
             assertThat(y.isDone()).isFalse();
             proceed.countDown();
 

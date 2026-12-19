@@ -158,8 +158,9 @@ public class CancellationStore {
             case CONFLICTED -> CONFLICT;
             default -> row.status();
         };
-        if (NOT_FOUND_FINAL.equals(shown) || CONFLICT.equals(shown)) {
-            return new CancelView(row.cancelRequestId(), shown, null, null, row.amount());
+        // 확정 응답(CANCELED, REJECTED)만 금액·ID·거절 코드를 갖는다. 행이 만들어진 경로와 무관하게 계약을 고정한다
+        if (!CANCELED.equals(shown) && !REJECTED.equals(shown)) {
+            return new CancelView(row.cancelRequestId(), shown, null, null, null);
         }
         return new CancelView(row.cancelRequestId(), shown, row.cancelExtTxId(), row.rejectCode(), row.amount());
     }

@@ -364,9 +364,20 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
             assertThat(b.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
             assertThat(cancelAttempts(paymentId)).hasSize(1);
             assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
-            // Task 7에서 release → runOnce → CANCELED 단언 추가
+
+            // 결제사가 보류를 풀면 복구 작업자가 조회로 CANCELED를 확정한다
+            mockGateway.releaseCancellation(cancelRequestId);
+            released = true;
+            testTime.advance(Duration.ofSeconds(10));
+            recoveryWorker.runOnce("worker-cancel");
+
+            assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+            assertThat(legStatus(paymentId)).isEqualTo("CANCELED");
+            assertThat(attemptStatus(cancelAttemptId(paymentId))).isEqualTo("SUCCEEDED");
+            assertThat(cancelEntries(paymentId)).isEqualTo(1);
+            assertThat(taskRow(cancelAttemptId(paymentId)).get("state")).isEqualTo("DONE");
         } finally {
-            if (cancelRequestId != null) {
+            if (!released && cancelRequestId != null) {
                 mockGateway.releaseCancellation(cancelRequestId);
             }
         }

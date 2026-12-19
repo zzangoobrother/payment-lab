@@ -148,6 +148,59 @@ class CancellationRecoveryTest extends RecoveryScenarios {
         assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("DONE");
     }
 
+    /** 앱 read timeout(2초)을 넘기는 지연. */
+    private static final long OVER_READ_TIMEOUT_MILLIS = 3_000;
+
+    /** 실제 취소 API가 TX2 timeout으로 UNKNOWN이 된 상태. 결제사는 지연 뒤 CANCELED를 저장한다. */
+    private long unknownCancelAttempt(long paymentId, String key) {
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "DELAY_AFTER_SAVE",
+                OVER_READ_TIMEOUT_MILLIS);
+        CancelOutcome outcome = cancelService.cancel(new CancelCommand(key, paymentId));
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        long attemptId = jdbcTemplate.queryForObject("""
+                SELECT a.id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ? AND a.operation = 'CANCEL'""", Long.class, paymentId);
+        // 출발 상태 증명: 앱 Attempt는 SENDING이 아니라 UNKNOWN이다
+        assertThat(attemptStatus(attemptId)).isEqualTo("UNKNOWN");
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        return attemptId;
+    }
+
+    @Test
+    void unknownCancelIsConfirmedByInquiry() {
+        long paymentId = paidPayment("O-7012");
+        long attemptId = unknownCancelAttempt(paymentId, "C-unknown-ok");
+        assertThat(cancelEntries()).isZero();
+        testTime.advance(Duration.ofSeconds(10));
+
+        worker.runOnce(OWNER);
+
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+        assertThat(legStatus(paymentId)).isEqualTo("CANCELED");
+        assertThat(attemptStatus(attemptId)).isEqualTo("SUCCEEDED");
+        assertThat(cancelEntries()).isEqualTo(1);
+        assertThat(taskRow(attemptId).get("state")).isEqualTo("DONE");
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+        assertThat(mockGateway.stats().cancelInquireCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void unknownCancelRejectedByGatewayRestoresPaid() throws Exception {
+        long paymentId = paidPayment("O-7013");
+        long attemptId = unknownCancelAttempt(paymentId, "C-unknown-rej");
+        updateMockCancellation("UPDATE mock_cancellation SET status = 'REJECTED', reject_code = 'TEST_REJECT', "
+                + "cancel_ext_tx_id = NULL WHERE cancel_request_id = ?", merchantRequestId(attemptId));
+        testTime.advance(Duration.ofSeconds(10));
+
+        worker.runOnce(OWNER);
+
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        assertThat(legStatus(paymentId)).isEqualTo("APPROVED");
+        assertThat(attemptStatus(attemptId)).isEqualTo("REJECTED");
+        assertThat(cancelEntries()).isZero();
+        assertThat(taskRow(attemptId).get("state")).isEqualTo("DONE");
+    }
+
     @Test
     void inquiryNotFoundFinalRestoresPaidAsNotSent() {
         PreparedCancelState s = prepareCancel("O-7003");

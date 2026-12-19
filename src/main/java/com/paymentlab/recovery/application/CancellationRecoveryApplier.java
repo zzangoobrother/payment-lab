@@ -19,8 +19,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 취소 조회 결과 반영(짧은 TX). 잠금 순서와 공통 검사는 승인 반영기와 같고({@link RecoveryLocker},
@@ -93,15 +91,11 @@ public class CancellationRecoveryApplier {
                 applier.cancelNotProcessed(payment, leg, attempt, now);
                 task.complete(now);
             }
-            case CancellationInquiryResult.Conflict ignored -> {
-                // 정책: 충돌 상태에 들어올 때마다 한 번 경고한다. 연속 충돌은 경고하지 않고, 다른 결과를 거쳐 다시
-                // 충돌이 되면 다시 경고한다. 격리하지 않는다(결제사 상태이지 반영 실패가 아니다)
-                boolean first = task.lastOutcome() != RecoveryOutcome.CANCEL_CONFLICT;
-                reschedule(RecoveryOutcome.CANCEL_CONFLICT, payment, leg, attempt, task, now);
-                if (first) {
-                    warnAfterCommit("취소 조회 충돌로 미확정을 유지합니다", payment.id(), attempt.id());
-                }
-            }
+            case CancellationInquiryResult.Conflict ignored ->
+                // 결제사 상태이지 반영 실패가 아니므로 격리하지 않고 진입 시 한 번만 경고한다
+                RecoveryGuard.rescheduleWarnOnEntry(log, task, RecoveryOutcome.CANCEL_CONFLICT,
+                        "취소 조회 충돌로 미확정을 유지합니다", payment.id(), attempt.id(),
+                        () -> reschedule(RecoveryOutcome.CANCEL_CONFLICT, payment, leg, attempt, task, now));
             case CancellationInquiryResult.NotFound ignored ->
                     reschedule(RecoveryOutcome.NOT_FOUND, payment, leg, attempt, task, now);
             case CancellationInquiryResult.Pending ignored ->
@@ -117,22 +111,9 @@ public class CancellationRecoveryApplier {
 
     private void amountMismatch(Payment payment, PaymentLeg leg, PaymentAttempt attempt, RecoveryTask task,
             Instant now) {
-        // 정책은 승인 반영기와 같다. 직전 결과가 이미 AMOUNT_MISMATCH인 연속 불일치는 경고하지 않는다
-        boolean first = task.lastOutcome() != RecoveryOutcome.AMOUNT_MISMATCH;
-        reschedule(RecoveryOutcome.AMOUNT_MISMATCH, payment, leg, attempt, task, now);
-        if (first) {
-            warnAfterCommit("조회 금액 불일치로 미확정을 유지합니다", payment.id(), attempt.id());
-        }
-    }
-
-    /** 커밋이 확정된 뒤에만 남긴다. 금액·외부 거래 ID는 로그에 넣지 않는다. */
-    private static void warnAfterCommit(String message, long paymentId, long attemptId) {
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                log.warn("{}: paymentId={}, attemptId={}", message, paymentId, attemptId);
-            }
-        });
+        RecoveryGuard.rescheduleWarnOnEntry(log, task, RecoveryOutcome.AMOUNT_MISMATCH,
+                "조회 금액 불일치로 미확정을 유지합니다", payment.id(), attempt.id(),
+                () -> reschedule(RecoveryOutcome.AMOUNT_MISMATCH, payment, leg, attempt, task, now));
     }
 
     /** Attempt의 next_check_at과 작업의 next_run_at이 같은 값이 되도록 한 번 계산한 시각을 둘 다에 쓴다. */

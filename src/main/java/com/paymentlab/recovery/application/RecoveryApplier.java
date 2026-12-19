@@ -18,8 +18,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 조회 결과 반영(짧은 TX). Payment -> Leg -> Attempt -> 작업 순서로 잠근 뒤, 선점이 아직 유효하고 상태가 맞을 때만
@@ -101,21 +99,9 @@ public class RecoveryApplier {
 
     private void amountMismatch(Payment payment, PaymentLeg leg, PaymentAttempt attempt, RecoveryTask task,
             Instant now) {
-        // 정책: 불일치 상태에 들어올 때마다 한 번 경고한다. 직전 결과가 이미 AMOUNT_MISMATCH인 연속 불일치는
-        // 경고하지 않고, 다른 결과(예: INQUIRY_FAILED)를 거쳐 다시 불일치가 되면 다시 경고한다.
-        boolean first = task.lastOutcome() != RecoveryOutcome.AMOUNT_MISMATCH;
-        reschedule(RecoveryOutcome.AMOUNT_MISMATCH, payment, leg, attempt, task, now);
-        if (first) {
-            long paymentId = payment.id();
-            long attemptId = attempt.id();
-            // 커밋이 확정된 뒤에만 남긴다. 금액·외부 거래 ID는 로그에 넣지 않는다
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    log.warn("조회 금액 불일치로 미확정을 유지합니다: paymentId={}, attemptId={}", paymentId, attemptId);
-                }
-            });
-        }
+        RecoveryGuard.rescheduleWarnOnEntry(log, task, RecoveryOutcome.AMOUNT_MISMATCH,
+                "조회 금액 불일치로 미확정을 유지합니다", payment.id(), attempt.id(),
+                () -> reschedule(RecoveryOutcome.AMOUNT_MISMATCH, payment, leg, attempt, task, now));
     }
 
     /** Attempt의 next_check_at과 작업의 next_run_at이 같은 값이 되도록 한 번 계산한 시각을 둘 다에 쓴다. */

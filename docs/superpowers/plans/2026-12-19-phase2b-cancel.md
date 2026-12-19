@@ -20,7 +20,7 @@
 - 금액은 `Money`만. 시각은 주입된 `Clock`에서 트랜잭션마다 한 번 읽는다. Attempt `created_at`과 `requestedAt`은 마이크로초로 절삭한다.
 - authToken, 운영 토큰, 예외 메시지, 요청 본문, 결제사 응답 값(extTxId, cancelExtTxId, declineCode, rejectCode, 금액)은 로그·오류 응답·운영 API 응답에 넣지 않는다. 로그에는 ID, 상태, 유형, 사유 코드, 횟수, 경과 시간만 넣는다. SQL 실패 로그는 `SqlFailureSummary`를 쓰고, 새 제약 이름은 허용 목록에 넣는다.
 - 스키마: 앱은 `V4`부터(V1~V3 수정 금지), Mock은 `V2`부터.
-- 수치: 유효 기한 기본 5분(승인과 공유, `mockpg.authorization-window`), 취소 SENDING lease 10초(승인과 같은 `PaymentAttempt.SENDING_LEASE`), TX2 Unknown 첫 조회 5초, 조회 간격 5초 → 15초 → 1분 → 5분(상한) ±20% jitter, 장기 미확정 알림 30분, 반영 실패 격리 상한 `max-apply-failures` 기본 3, 반영 실패 백오프는 실패 횟수 기준으로 같은 표(`RecoveryBackoff.nextDelay(count)`)를 쓴다. 운영 목록 `size` 상한 100.
+- 수치: 유효 기한 기본 5분(승인과 공유, `mockpg.authorization-window`), 취소 SENDING lease 10초(승인과 같은 `PaymentAttempt.SENDING_LEASE`), TX2 Unknown 첫 조회 5초, 조회 간격 5초 → 15초 → 1분 → 5분(상한) ±20% jitter, 장기 미확정 알림 30분, 반영 실패 격리 상한 `max-apply-failures` 기본 3, 반영 실패 백오프는 같은 표를 쓰되 **증가 전 실패 횟수**를 넘긴다(`RecoveryBackoff.nextDelay(applyFailureCount)`, 증가 전 값. 첫 실패 0 → 5초, 두 번째 1 → 15초, 2 → 60초, 3 이상 → 300초. 계획 리뷰 M-3). 승인 조회의 `retry_count + 1` 계산은 바꾸지 않는다. 운영 목록 `size` 상한 100.
 - 응답 코드(설계 §5.3): 취소 완료 200, 처리 중 202, 거절 422 `CANCEL_REJECTED`, 미확정·실패 결제 409 `PAYMENT_NOT_CANCELABLE`, POINT 포함 409 `CANCEL_NOT_SUPPORTED`, 같은 키 다른 결제 409 `IDEMPOTENCY_KEY_REUSED`. 운영 API 인증 실패 401.
 - 빌드 명령은 프로젝트 루트(`/Users/choeseongang/IdeaProjects/payment-lab`)에서 `./gradlew`. 앱 집중 테스트는 `./gradlew :test --tests '...'`, Mock 테스트는 `./gradlew :mock-gateway:test --tests '...'`. Docker가 실행 중이어야 한다.
 - 작업 브랜치: `feature/phase2b-cancel`(현재 `feature/phase2a-recovery`의 `a9e6f41`에서 분기). 2a 브랜치가 `main`에 병합되면 `main` 위로 rebase한다.
@@ -81,7 +81,8 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 **Interfaces:**
 - Produces (DB, Mock V2):
   - `mock_cancellation(cancel_request_id VARCHAR(64) utf8mb4_0900_bin PK, original_ext_tx_id VARCHAR(64) utf8mb4_0900_bin NOT NULL, status VARCHAR(16) NOT NULL, amount BIGINT NULL, cancel_ext_tx_id VARCHAR(64) NULL, reject_code VARCHAR(64) NULL, requested_at DATETIME(6) NOT NULL, created_at DATETIME(6) NOT NULL, updated_at DATETIME(6) NOT NULL, canceled_original_ext_tx_id VARCHAR(64) utf8mb4_0900_bin GENERATED ALWAYS AS (CASE WHEN status = 'CANCELED' THEN original_ext_tx_id END) STORED, CONSTRAINT uk_mock_cancellation_canceled_original UNIQUE (canceled_original_ext_tx_id))`. status ∈ `CANCELED`, `REJECTED`, `NOT_PROCESSED`, `CONFLICTED`, `PENDING`. `amount`는 조회 tombstone·`CONFLICTED`(조회 경로)에서 NULL.
-  - `ALTER TABLE mock_authorization ADD CONSTRAINT uk_mock_authorization_ext_tx_id UNIQUE (ext_tx_id)`.
+  - `ALTER TABLE mock_authorization MODIFY COLUMN ext_tx_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL, ADD CONSTRAINT uk_mock_authorization_ext_tx_id UNIQUE (ext_tx_id)`. **비교 규칙 통일(계획 리뷰 H-1)**: V1의 `ext_tx_id`는 서버 기본 collation(`utf8mb4_0900_ai_ci`, 대소문자 무시)을 따른다. 그대로 두면 `a-abc123`으로 원거래 `A-abc123`을 찾아 잠그면서도 `mock_cancellation`(bin)에서는 기존 성공 취소를 놓쳐 두 번째 성공 취소가 생긴다. V1 파일은 수정하지 않는다.
+  - 승인 행을 찾은 뒤의 모든 비교·저장(기존 성공 취소 확인, `original_ext_tx_id` 저장)은 **요청 문자열이 아니라 잠근 승인 행의 `ext_tx_id`** 를 쓴다. POST, 조회 tombstone, HOLD 해제 모두 같은 규칙이다.
 - Produces (HTTP):
   - `POST /v1/cancellations` 본문 `{"cancelRequestId","originalExtTxId","amount","requestedAt"}`. 200 `{"cancelRequestId","status":"CANCELED"|"REJECTED","cancelExtTxId","rejectCode","amount"}`, HOLD 행이면 202 `{"cancelRequestId","status":"PENDING"}`, 409 `{"code":"ALREADY_CANCELED"}` 또는 `{"code":"REQUEST_ID_CONFLICT"}`, 기한 밖 410 `{"code":"CANCELLATION_WINDOW_EXPIRED"}`, 형식 오류 400.
   - `POST /admin/cancellation-faults` 본문 `{"originalExtTxId","action":"DELAY_AFTER_SAVE"|"REJECT"|"HOLD"|"DROP_BEFORE_SAVE","delayMillis"}` → 204. `POST /admin/cancellation-faults/release` 본문 `{"cancelRequestId"}` → 200 `{"status"}`. `mockpg.admin.fault-injection-enabled=false`(기본)면 404.
@@ -95,6 +96,8 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void cancelApprovedOriginalReturnsCanceled()          // 200 CANCELED, cancelExtTxId 비어 있지 않음, amount = 원거래 금액, canceledCount 1
 @Test void sameCancelRequestIdReplaysStoredDecision()       // 두 번째 요청 → 같은 cancelExtTxId, cancelCalls 2, 행 1개
 @Test void sameCancelRequestIdDifferentContentIs409()       // amount 또는 originalExtTxId가 다름 → 409 REQUEST_ID_CONFLICT
+@Test void caseVariantOriginalIdIsNotFound()                // 원거래 "A-abc"를 "a-abc"로 취소 → REJECTED(ORIGINAL_NOT_APPROVED), 원거래 미잠금 (H-1)
+@Test void caseVariantRetryAfterCancelDoesNotCancelTwice()  // "A-abc" 취소 성공 뒤 다른 id로 "a-abc" → 성공 취소 1건 유지(canceledCount 1) (H-1)
 @Test void unknownOriginalIsRejected()                      // 200 REJECTED, rejectCode ORIGINAL_NOT_APPROVED, amount = 요청 금액
 @Test void partialAmountIsRejected()                        // 200 REJECTED, AMOUNT_NOT_FULL
 @Test void secondCancelOfCanceledOriginalIsConflictedRow()  // 다른 id → 409 ALREADY_CANCELED, 행 status CONFLICTED, 재요청도 409
@@ -110,6 +113,12 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 `FaultInjectionDisabledTest`: 기본 속성 → `POST /admin/cancellation-faults` 404.
 
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew :mock-gateway:test --tests '*Cancellation*' --tests '*FaultInjection*'` → 컴파일 실패 또는 FAIL
+
+**같은 id 행이 있을 때의 재생 규칙(계획 리뷰 M-1).** 조회 경로가 만든 `NOT_PROCESSED`·`CONFLICTED` 행은 `amount`가 NULL이다. 금액 비교를 먼저 하면 저장된 판정 대신 409 `REQUEST_ID_CONFLICT`가 나가므로 다음 순서로 판정한다.
+  1. 저장된 `original_ext_tx_id`와 요청 값이 다르면 409 `REQUEST_ID_CONFLICT`
+  2. `NOT_PROCESSED`이고 저장 금액 NULL이면 410 `CANCELLATION_WINDOW_EXPIRED`
+  3. `CONFLICTED`이고 저장 금액 NULL이면 409 `ALREADY_CANCELED`
+  4. 저장 금액이 있으면 같을 때 저장된 판정을 재생(PENDING은 202, NOT_PROCESSED는 410, CONFLICTED는 409, 그 외 200), 다르면 409 `REQUEST_ID_CONFLICT`
 
 - [ ] **Step 3: 구현** — `CancellationStore`는 2a `AuthorizationStore`와 달리 `TransactionTemplate`(READ_COMMITTED) 한 트랜잭션에서 판정한다: 같은 id 행 조회 → 원거래 `SELECT ... FROM mock_authorization WHERE ext_tx_id = ? FOR UPDATE` → 같은 id 행 재조회(잠금 대기 중 들어온 요청 대비) → 설계 §5.1 표 순서(충돌 → 기한 → 원거래 상태 → 금액 → 성공)로 판정·INSERT. 원거래 행이 없으면 잠금 없이 `REJECTED`. 기본키 중복은 행을 다시 읽어 그 판정으로 응답한다. `StoreHooks`에 `afterOriginalLocked(String cancelRequestId)`를 추가해 테스트가 경합을 만든다. `DELAY_AFTER_SAVE`는 커밋 **뒤** 컨트롤러에서 sleep한다. `CancellationFaults`는 `ConcurrentHashMap<String, Fault>`이고 `take(originalExtTxId)`가 원자적으로 꺼낸다. 원거래 잠금 전에 꺼내되, 같은 id 행이 이미 있으면 예약을 소비하지 않는다.
 
@@ -138,6 +147,7 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void rejectedRowIsReturnedWithAmount()               // REJECTED, rejectCode, amount
 @Test void missingWithinWindowIsNotFoundAndWritesNothing() // NOT_FOUND, 행 없음
 @Test void missingAfterWindowIsNotFoundFinalTombstone()    // NOT_FOUND_FINAL, 행 NOT_PROCESSED, 이후 같은 id POST → 410
+@Test void postAfterInquiryCreatedRowsFollowsReplayRules()  // (M-1) 조회가 만든 NOT_PROCESSED 행에 같은 id·원거래 POST → 410, CONFLICTED 행 → 409 ALREADY_CANCELED, 원거래가 다른 POST → 409 REQUEST_ID_CONFLICT. 세 경우 모두 행 불변
 @Test void missingAfterWindowWithCanceledOriginalIsConflict() // 원거래가 다른 id로 CANCELED → CONFLICT, 행 CONFLICTED(설계 H-1)
 @Test void conflictedRowIsConflict()                       // Task 1의 409 뒤 조회 → CONFLICT
 @Test void heldRowStaysPendingAfterWindow()                // HOLD → 기한 뒤 조회도 PENDING, tombstone 없음, release 뒤 CANCELED
@@ -186,8 +196,8 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 
 **Files:**
 - Create: `src/main/resources/db/migration/V4__cancel_and_parking.sql`, `src/main/java/com/paymentlab/payment/domain/CancelEvidence.java`, `src/main/java/com/paymentlab/recovery/domain/ApplyFailure.java`
-- Modify: `src/main/java/com/paymentlab/payment/domain/{PaymentStatus,LegStatus,Payment,PaymentLeg,PaymentAttempt,PaymentEntry}.java`, `src/main/java/com/paymentlab/recovery/domain/{RecoveryTask,RecoveryTaskState,RecoveryOutcome}.java`, `src/main/java/com/paymentlab/shared/logging/SqlFailureSummary.java`(허용 목록), `src/test/java/com/paymentlab/support/IntegrationTest.java`(`TABLES_IN_DELETE_ORDER` 앞에 `ops_audit_log`)
-- Test: `src/test/java/com/paymentlab/payment/domain/{PaymentTest,PaymentLegTest,PaymentAttemptTest,PaymentEntryTest}.java`, `src/test/java/com/paymentlab/recovery/domain/RecoveryTaskTest.java`, `src/test/java/com/paymentlab/recovery/infrastructure/V4MigrationTest.java`, `src/test/java/com/paymentlab/payment/infrastructure/SchemaConstraintTest.java`, `src/test/java/com/paymentlab/shared/logging/SqlFailureSummaryTest.java`
+- Modify: `src/main/java/com/paymentlab/payment/domain/{PaymentStatus,LegStatus,Payment,PaymentLeg,PaymentAttempt,PaymentEntry}.java`, `src/main/java/com/paymentlab/gateway/adapter/GatewayProperties.java`(결제사 이름 규칙), `src/main/java/com/paymentlab/recovery/domain/{RecoveryTask,RecoveryTaskState,RecoveryOutcome}.java`, `src/main/java/com/paymentlab/shared/logging/SqlFailureSummary.java`(허용 목록), `src/test/java/com/paymentlab/support/IntegrationTest.java`(`TABLES_IN_DELETE_ORDER` 앞에 `ops_audit_log`)
+- Test: `src/test/java/com/paymentlab/payment/domain/{PaymentTest,PaymentLegTest,PaymentAttemptTest,PaymentEntryTest}.java`, `src/test/java/com/paymentlab/gateway/adapter/GatewayConfigTest.java`, `src/test/java/com/paymentlab/recovery/domain/RecoveryTaskTest.java`, `src/test/java/com/paymentlab/recovery/infrastructure/V4MigrationTest.java`, `src/test/java/com/paymentlab/payment/infrastructure/SchemaConstraintTest.java`, `src/test/java/com/paymentlab/shared/logging/SqlFailureSummaryTest.java`
 
 **Interfaces:**
 - Produces (DB, V4):
@@ -199,14 +209,14 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
   - `enum CancelEvidence { GATEWAY_CANCEL_REJECTED, CONFIRMED_CANCEL_NOT_PROCESSED }`
   - `Payment.startCancel(Instant now)`(PAID → CANCELING), `Payment.markCanceled(PaymentLeg leg, PaymentAttempt cancelAttempt, PaymentEntry cancelEntry, Instant now)`(CANCELING → CANCELED, `markPaid`와 같은 근거 검사: Leg CANCELED, 활성 시도 = cancelAttempt, Attempt SUCCEEDED·operation CANCEL, Entry action CANCEL·sourceRef 일치, 금액 전부 일치), `Payment.restorePaid(CancelEvidence evidence, Instant now)`(CANCELING → PAID, evidence null이면 IllegalArgumentException).
   - `PaymentLeg.startCancel(long cancelAttemptId)`(APPROVED → CANCELING, 활성 시도 교체), `markCanceled()`(CANCELING → CANCELED), `restoreApproved(CancelEvidence)`(CANCELING → APPROVED).
-  - `PaymentAttempt.cancelSending(long legId, int attemptNo, String provider, String merchantRequestId, Money amount, Instant now)`(operation `CANCEL`, WINDOWED, SENDING, lease 10초, 시각 절삭). `static final String CANCEL = "CANCEL"`. `sourceRef()`는 operation이 CANCEL이면 `provider + ":CANCEL:" + extTxId`, AUTHORIZE면 기존 `provider + ":" + extTxId`. `markNotSent`·`markRejected`·`markUnknown`·`markSucceeded`는 operation과 무관하게 동작한다.
+  - `PaymentAttempt.cancelSending(long legId, int attemptNo, String provider, String merchantRequestId, Money amount, Instant now)`(operation `CANCEL`, WINDOWED, SENDING, lease 10초, 시각 절삭). `static final String CANCEL = "CANCEL"`. `sourceRef()`는 operation이 CANCEL이면 `"CANCEL:" + provider + ":" + extTxId`, AUTHORIZE면 기존 `provider + ":" + extTxId`(계획 리뷰 M-4). 두 형식이 겹치려면 provider가 `CANCEL`이어야 하므로, `GatewayProperties`의 결제사 이름 검증에 `^[A-Za-z0-9_-]{1,16}$`(콜론 금지)와 예약어 `CANCEL`(대소문자 무시) 금지를 추가한다. 기존 provider 값 `A`는 그대로 통과한다. `markNotSent`·`markRejected`·`markUnknown`·`markSucceeded`는 operation과 무관하게 동작한다.
   - `PaymentEntry.canceled(PaymentAttempt cancelAttempt, Instant now)`(SUCCEEDED·CANCEL Attempt만).
   - `RecoveryTaskState` + `PARKED`. `RecoveryOutcome` + `CANCEL_CONFLICT`. `enum ApplyFailure { APPLY_ROLLBACK, INQUIRY_EXCEPTION, UNKNOWN_TASK_TYPE, TASK_ATTEMPT_MISMATCH, TASK_OPERATION_MISMATCH, REQUEST_MISMATCH, MEMBERSHIP_MISMATCH, ATTEMPT_RESOLVED, PAYMENT_OR_LEG_NOT_OPEN }`.
   - `RecoveryTask.INQUIRE_CANCELLATION`, `static RecoveryTask inquireCancellation(long attemptId, Instant nextRunAt, Instant now)`.
-  - `RecoveryTask.recordApplyFailure(ApplyFailure failure, int maxFailures, Instant nextRunAt, Instant now) : boolean`(PENDING만. 횟수 +1, `last_failure` 기록, lease 비움, `retry_count` 유지. 횟수 ≥ max면 PARKED·`parked_at = now`이고 true, 아니면 `next_run_at = nextRunAt`이고 false).
+  - `RecoveryTask.recordApplyFailure(ApplyFailure failure, int maxFailures, Instant nextRunAt, Instant now) : boolean` — 호출자(Task 8 기록기)는 `nextRunAt = now + backoff.nextDelay(증가 전 apply_failure_count)`를 넘긴다(PENDING만. 횟수 +1, `last_failure` 기록, lease 비움, `retry_count` 유지. 횟수 ≥ max면 PARKED·`parked_at = now`이고 true, 아니면 `next_run_at = nextRunAt`이고 false).
   - `complete`·`reschedule`은 `apply_failure_count`를 0으로 돌린다. `scheduleAfterUnknown`은 바꾸지 않는다(커밋된 반영이 아니므로).
   - `RecoveryTask.completeFromParked(Instant now)`(PARKED → DONE, 횟수 0, `parked_at`·`last_failure` 유지).
-  - `RecoveryTask.retryNow(Instant now) : RecoveryTaskState`(이전 상태 반환. PARKED → PENDING·횟수 0·`parked_at` null·`next_run_at = now`. PENDING이고 lease 없음·만료 → `next_run_at = now`. 유효 lease면 IllegalStateException, DONE이면 IllegalStateException).
+  - `RecoveryTask.retryNow(Instant now) : RetryResult`(`record RetryResult(RecoveryTaskState before, boolean changed)`. PENDING이고 `next_run_at`이 이미 `now`면 changed false로 아무것도 바꾸지 않는다. PARKED → PENDING·횟수 0·`parked_at` null·`next_run_at = now`. PENDING이고 lease 없음·만료 → `next_run_at = now`. 유효 lease면 IllegalStateException, DONE이면 IllegalStateException).
   - `SqlFailureSummary.ALLOWED_CONSTRAINTS` + `uk_payment_entry_leg_action`→`payment_entry`, `chk_recovery_task_parked`→`recovery_task`.
 
 - [ ] **Step 1: 실패하는 테스트 작성**
@@ -223,7 +233,10 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void restoreApprovedKeepsCancelAttemptActive()  // CANCELING → APPROVED, activeAttemptId 그대로
 // PaymentAttemptTest
 @Test void cancelSendingIsWindowedWithLease()         // operation CANCEL, WINDOWED, createdAt 절삭, leaseUntil = +10s
-@Test void cancelSourceRefHasCancelPrefix()           // "A:CANCEL:cx-1", 승인 "A:x-1" 유지
+@Test void cancelSourceRefHasCancelPrefix()           // "CANCEL:A:cx-1", 승인 "A:x-1" 유지
+@Test void colonInExtTxIdDoesNotCollide()             // 승인 extTxId "CANCEL:cx-1"(→ "A:CANCEL:cx-1")와 취소 extTxId "cx-1"(→ "CANCEL:A:cx-1")이 다름. 같은 Leg가 아닌 두 Leg에 두 원장 모두 저장되고, 같은 취소 sourceRef 재저장은 uk_payment_entry_source_ref 위반 (M-4)
+// GatewayConfigTest
+@Test void providerNameRejectsColonAndReservedWord()  // "A:B", "cancel", "CANCEL" → 기동 실패, "A" 통과 (M-4)
 // PaymentEntryTest
 @Test void canceledEntryOnlyFromSucceededCancelAttempt()
 // RecoveryTaskTest
@@ -232,7 +245,7 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void scheduleAfterUnknownKeepsFailureCount()
 @Test void parkedIsNotClaimable()                     // claim → IllegalStateException
 @Test void completeFromParkedKeepsHistory()
-@Test void retryNowFromParkedAndPending()             // 반환값 = 이전 상태
+@Test void retryNowFromParkedAndPending()             // 반환값 before = 이전 상태, changed true. next_run_at이 이미 now인 PENDING → changed false, 필드 불변
 @Test void retryNowRejectsLeasedAndDone()
 // V4MigrationTest
 @Test void v4AddsColumnsWithDefaults()                // V3까지 적용한 DB에 행 삽입 → V4 후 apply_failure_count 0
@@ -294,8 +307,8 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 ### Task 6: 취소 API와 TX1·TX2
 
 **Files:**
-- Create: `src/main/java/com/paymentlab/payment/application/{CancelCommand,CancelOutcome,CancelPreparation,PreparedCancel,CancelCompletion,CancelService}.java`
-- Modify: `src/main/java/com/paymentlab/payment/application/RecoveryScheduling.java`, `src/main/java/com/paymentlab/recovery/application/RecoveryTaskService.java`, `src/main/java/com/paymentlab/payment/infrastructure/{PaymentEntryRepository,PaymentAttemptRepository}.java`, `src/main/java/com/paymentlab/payment/api/{PaymentController,PaymentErrorHandler}.java`, `src/main/java/com/paymentlab/payment/domain/PaymentErrorCode.java`, `src/main/java/com/paymentlab/shared/idempotency/PayloadHasher.java`, `src/test/java/com/paymentlab/support/RecoveryScenarios.java`(`paidPayment()` 도우미)
+- Create: `src/main/java/com/paymentlab/payment/application/{CancelCommand,CancelOutcome,CancelPreparation,PreparedCancel,CancelCompletion,CancelService,CancelHooks}.java`
+- Modify: `src/main/java/com/paymentlab/payment/application/RecoveryScheduling.java`, `src/main/java/com/paymentlab/recovery/application/RecoveryTaskService.java`, `src/main/java/com/paymentlab/payment/infrastructure/{PaymentRepository,PaymentEntryRepository,PaymentAttemptRepository}.java`, `src/main/java/com/paymentlab/payment/api/{PaymentController,PaymentErrorHandler}.java`, `src/main/java/com/paymentlab/payment/domain/PaymentErrorCode.java`, `src/main/java/com/paymentlab/shared/idempotency/PayloadHasher.java`, `src/test/java/com/paymentlab/support/RecoveryScenarios.java`(`paidPayment()` 도우미)
 - Test: `src/test/java/com/paymentlab/payment/application/CancelServiceIntegrationTest.java`, `src/test/java/com/paymentlab/payment/api/PaymentApiTest.java`
 
 **Interfaces:**
@@ -309,14 +322,16 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
   - `PayloadHasher.hashCancel(long paymentId) : String`
   - `PaymentErrorCode` + `PAYMENT_NOT_CANCELABLE`(409), `CANCEL_NOT_SUPPORTED`(409), `CANCEL_REJECTED`(422)
   - `POST /v1/payments/{id}/cancel`, 헤더 `Idempotency-Key`(필수, 100자 이하), 본문 없음. 응답 본문 `PaymentView`(422는 ProblemDetail)
+  - `PaymentRepository.findChannelById(long id) : Optional<Channel>`(스칼라 JPQL `select p.channel from Payment p where p.id = :id`. 엔티티를 영속성 컨텍스트에 올리지 않는다. 계획 리뷰 H-2)
   - `PaymentAttemptRepository.findAuthorizationExtTxIdByLegId(long legId) : Optional<String>`(AUTHORIZE 원장의 Attempt `ext_tx_id`), `PaymentAttemptRepository.maxAttemptNo(long legId, String operation) : int`(없으면 0)
+  - 테스트 동기화 지점: `CancelPreparation`이 `findChannelById` 직후 호출하는 `CancelHooks.afterChannelRead(long paymentId)`(기본 빈은 아무것도 하지 않음, 테스트가 교체. 2a Mock `StoreHooks`와 같은 방식)
   - 테스트 지원: `RecoveryScenarios.paidPayment(String orderRef) : long`(PAID 결제 하나 만들고 paymentId 반환), `RecoveryScenarios.authorizationExtTxId(long paymentId) : String`
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 
 ```java
 // CancelServiceIntegrationTest (RecoveryScenarios 상속)
-@Test void cancelPaidPaymentIsCanceled()               // 200 kind CANCELED, Payment·Leg CANCELED, 취소 Attempt SUCCEEDED, CANCEL 원장 1건(amount 80000, sourceRef "A:CANCEL:"로 시작), 작업 INQUIRE_CANCELLATION DONE, Mock cancelCalls 1
+@Test void cancelPaidPaymentIsCanceled()               // 200 kind CANCELED, Payment·Leg CANCELED, 취소 Attempt SUCCEEDED, CANCEL 원장 1건(amount 80000, sourceRef "CANCEL:A:"로 시작), 작업 INQUIRE_CANCELLATION DONE, Mock cancelCalls 1
 @Test void netAmountOfCanceledPaymentIsZero()          // AUTHORIZE 합 − CANCEL 합 = 0
 @Test void rejectedCancelRestoresPaid()                // REJECT 예약 → REJECTED, PAID, Leg APPROVED, 취소 Attempt REJECTED, 원장 변화 없음, 작업 DONE
 @Test void retryAfterRejectCreatesSecondAttempt()      // 새 키 → attempt_no 2, 성공
@@ -328,7 +343,9 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void canceledPaymentReturnsCanceledWithoutNewAttempt()
 @Test void sameKeyReplaysCurrentState()                // CANCELED → CANCELED, CANCELING → IN_PROGRESS, 거절 후 PAID → REJECTED, Mock cancelCalls 증가 없음
 @Test void sameKeyDifferentPaymentIsReused()           // IDEMPOTENCY_KEY_REUSED
-@Test void concurrentCancelWhileCallInFlight()         // A: DELAY_AFTER_SAVE 1000(timeout 미만), A의 TX1 커밋 확인 후 B(다른 키) → B IN_PROGRESS, 취소 Attempt 1개, Mock cancelCalls 1. A는 CANCELED
+@Test void concurrentCancelWhileCallInFlight()         // (L-1) PaymentGateway를 스파이로 감싸 A의 cancel 호출을 CountDownLatch로 보류(실제 호출은 해제 후) → A의 TX1 커밋 확인 → B(다른 키) → B IN_PROGRESS → 래치 해제 → A CANCELED. 취소 Attempt 1개, Mock cancelCalls 1. 시간 지연에 의존하지 않는다
+@Test void concurrentCancelAfterHoldIsInProgress()     // (L-1) A: HOLD → A 202 → B(다른 키) 202, Mock cancelCalls 1 → release → runOnce → CANCELED
+@Test void staleChannelReadDoesNotHideCanceling()      // (H-2) B를 findChannelById 직후 동기화 지점에서 멈춤 → A TX1 커밋 → B 재개 → B 202, 취소 Attempt 1개, Mock cancelCalls 1. 변형: A가 CANCELED까지 커밋한 뒤 B 재개 → B 200
 @Test void cancelAfterOthersRejectionStartsNewAttempt() // A 거절 확정 → B(새 키) 새 시도
 @Test void canceledOrderRejectsNewPayment()            // 같은 주문 결제 → ORDER_ALREADY_HAS_ACTIVE_PAYMENT
 @Test void sameKeyForPayAndCancelDoesNotCollide()      // 결제 키 "k-1"과 취소 키 "k-1" → 둘 다 정상
@@ -344,7 +361,7 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 - [ ] **Step 2: 실패 확인** — Run: `./gradlew :test --tests '*CancelServiceIntegrationTest' --tests '*PaymentApiTest'` → FAIL
 
 - [ ] **Step 3: 구현**
-  - TX1(READ_COMMITTED): Payment 존재 확인(없으면 404, 멱등 행 쓰기 전) → 멱등 행 조회(scope = 결제의 `channel`, operation `CANCEL_PAYMENT`, 해시 `hashCancel`) → Payment·Leg 잠금 → 상태 판정(설계 §5.3 표) → 승인 extTxId 조회 → 취소 Attempt(attempt_no = max + 1, `merchantRequestId` = UUID) 저장 → `leg.startCancel`, `payment.startCancel` → 작업 `INQUIRE_CANCELLATION`(next_run_at = Attempt leaseUntil) → 멱등 행 저장·flush. CANCELING·CANCELED이면 멱등 행만 저장하고 `ownedByCaller=false`.
+  - TX1(READ_COMMITTED): `findChannelById`로 존재와 channel만 확인(없으면 404, 멱등 행 쓰기 전. **`findById` 금지**: 잠금 전에 엔티티가 관리 상태가 되면 이후 `findForUpdateById`가 잠금은 얻어도 그사이 다른 TX가 커밋한 상태를 필드에 반영하지 않을 수 있다. 계획 리뷰 H-2) → 멱등 행 조회(scope = 결제의 `channel`, operation `CANCEL_PAYMENT`, 해시 `hashCancel`) → Payment·Leg 잠금(이 잠금 쿼리가 Payment 엔티티의 최초 로딩이어야 한다) → 상태 판정(설계 §5.3 표) → 승인 extTxId 조회 → 취소 Attempt(attempt_no = max + 1, `merchantRequestId` = UUID) 저장 → `leg.startCancel`, `payment.startCancel` → 작업 `INQUIRE_CANCELLATION`(next_run_at = Attempt leaseUntil) → 멱등 행 저장·flush. CANCELING·CANCELED이면 멱등 행만 저장하고 `ownedByCaller=false`.
   - 같은 키 재생에서 PAID면 `REJECTED`를 돌려준다(설계 §5.3).
   - TX2: 2a `PaymentCompletion`과 같은 잠금·소속·활성 시도 검사. Payment·Leg는 CANCELING이어야 한다. 결과 표는 설계 §5.3을 따른다. 금액 불일치 WARN은 2a `RecoveryApplier.amountMismatch`처럼 커밋 후에 남긴다. 작업 갱신은 `RecoveryScheduling`의 일반화 메서드로 한다(PARKED 처리는 Task 8).
   - 컨트롤러 상태 코드: `CANCELED` → 200, `IN_PROGRESS` → 202, `REJECTED` → `PaymentException(CANCEL_REJECTED)`.
@@ -414,10 +431,12 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 
 ```java
 // RecoveryParkingTest
-@Test void rollbackIsRescheduledWithBackoff()          // 반영 1회 롤백 → apply_failure_count 1, last_failure APPLY_ROLLBACK, next_run_at = now+5s, lease null, retry_count 불변
-@Test void threeRollbacksPark()                        // 시계를 백오프만큼 옮기며 3회 → PARKED, parked_at, WARN 1회, 이후 runOnce가 선점 0
+@Test void rollbackIsRescheduledWithBackoff()          // jitter 1.0. 반영 1회 롤백 → apply_failure_count 1, last_failure APPLY_ROLLBACK, next_run_at = now+5s(15초 아님, M-3), lease null, retry_count 불변. 2회 → now+15s
+@Test void threeRollbacksPark()                        // 시계를 백오프만큼 옮기며 3회(5초 → 15초 → PARKED) → PARKED, parked_at, WARN 1회, 이후 runOnce가 선점 0
+@Test void higherLimitUsesCappedBackoff()              // max-apply-failures 6: 간격 5초 → 15초 → 60초 → 300초 → 300초 → PARKED (M-3)
 @Test void parkedTaskDoesNotBlockOthers()              // A PARKED, B 정상 → B PAID
 @Test void invariantViolationCountsAsFailure()         // 작업 PENDING인데 Attempt를 SQL로 SUCCEEDED로 주입 → ATTEMPT_RESOLVED 3회 뒤 PARKED, 원장·결제 불변
+@Test void operationMismatchAtApplyIsRecorded()        // (M-2) 조회 뒤 반영 직전에 Attempt operation만 SQL로 바꾸고 선점 version·owner 유지 → 결과 미적용(상태·원장 불변), TASK_OPERATION_MISMATCH 기록
 @Test void operationMismatchSkipsInquiry()             // 승인 Attempt에 INQUIRE_CANCELLATION 작업 주입 → Mock 조회 0회, TASK_OPERATION_MISMATCH, 3회 뒤 PARKED
 @Test void unknownTaskTypeCountsAsFailure()            // task_type 'BOGUS' 주입 → UNKNOWN_TASK_TYPE
 @Test void inquiryExceptionCountsAsFailure()           // 처리기 조회가 RuntimeException → INQUIRY_EXCEPTION
@@ -436,7 +455,7 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 
 - [ ] **Step 3: 실패 확인** — Run: `./gradlew :test --tests '*RecoveryParkingTest' --tests '*RecoveryWorkerTest' --tests '*PaymentServiceIntegrationTest' --tests '*CancelServiceIntegrationTest'` → 새 테스트 FAIL
 
-- [ ] **Step 4: 구현** — `RecoveryWorker.process`: operation 일치 확인(조회 전) → 처리기 조회(예외면 `INQUIRY_EXCEPTION`) → 반영(예외면 `APPLY_ROLLBACK`, 폐기 사유면 그 값) → 실패면 기록기. 기록기 실패는 ERROR 로그만(2a 동작으로 떨어진다). `RecoveryGuard`는 폐기 사유를 `ApplyFailure` 또는 정상 경합(`VERSION_CHANGED`, `OWNER_CHANGED`, `TASK_NOT_PENDING`)으로 구분해 돌려준다.
+- [ ] **Step 4: 구현** — 유형·operation 허용 조합은 `INQUIRE_AUTHORIZATION` ↔ `AUTHORIZE`, `INQUIRE_CANCELLATION` ↔ `CANCEL`뿐이다. 반영 단계의 `RecoveryGuard`는 version·owner 검사 **뒤에** 잠근 작업의 `task_type`과 잠근 Attempt의 `operation`을 선점 값과 각각 대조하고, 다르면 `TASK_OPERATION_MISMATCH`를 돌려준다(계획 리뷰 M-2. version·owner 변경은 정상 경합이라 먼저 걸러지며 실패로 세지 않는다). `RecoveryWorker.process`: operation 일치 확인(조회 전) → 처리기 조회(예외면 `INQUIRY_EXCEPTION`) → 반영(예외면 `APPLY_ROLLBACK`, 폐기 사유면 그 값) → 실패면 기록기. 기록기 실패는 ERROR 로그만(2a 동작으로 떨어진다). `RecoveryGuard`는 폐기 사유를 `ApplyFailure` 또는 정상 경합(`VERSION_CHANGED`, `OWNER_CHANGED`, `TASK_NOT_PENDING`)으로 구분해 돌려준다.
 
 - [ ] **Step 5: 통과 확인** — Run: `./gradlew :test` → 전부 PASS
 
@@ -456,7 +475,7 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 - Produces:
   - `GET /v1/ops/recovery-tasks?state=&type=&outcome=&from=&to=&page=&size=` → 200 `{"items":[RecoveryTaskView...],"page","size","totalElements"}`. `state`는 반복 가능. 정렬 `next_run_at, id`. `size` 기본 20, 1~100.
   - `record RecoveryTaskView(long taskId, String taskType, String state, long paymentId, long attemptId, int retryCount, int applyFailureCount, String lastOutcome, String lastFailure, Instant nextRunAt, Instant leaseUntil, Instant alertedAt, Instant parkedAt, Instant createdAt, Instant updatedAt)`
-  - `POST /v1/ops/recovery-tasks/{id}/retry` → 200 `RecoveryTaskView`, 409 `TASK_IN_PROGRESS`·`TASK_DONE`, 404 `TASK_NOT_FOUND`. 성공하면 같은 트랜잭션에서 `ops_audit_log`(action `RETRY_RECOVERY_TASK`, target_type `RECOVERY_TASK`)를 1행 쓴다.
+  - `POST /v1/ops/recovery-tasks/{id}/retry` → 200 `RecoveryTaskView`, 409 `TASK_IN_PROGRESS`·`TASK_DONE`, 404 `TASK_NOT_FOUND`. 작업이 실제로 바뀐 경우에만 같은 트랜잭션에서 `ops_audit_log`(action `RETRY_RECOVERY_TASK`, target_type `RECOVERY_TASK`)를 1행 쓴다(설계 §5.7 유지, 계획 리뷰 L-2). PENDING이고 `next_run_at`이 이미 `now`와 같으면 아무것도 바꾸지 않고(version 불변) 감사 로그도 쓰지 않으며 200을 돌려준다. `RecoveryTask.retryNow`는 변경 여부를 알 수 있게 `RetryResult(RecoveryTaskState before, boolean changed)`를 돌려준다(Task 4 시그니처를 이에 맞춘다).
   - 인증: `OpsAuthInterceptor`가 `/v1/ops/**`에 적용된다. `X-Ops-Token`을 `MessageDigest.isEqual`로 비교한다(공백 제거 없음). `X-Operator-Id`는 `^[A-Za-z0-9_-]{1,64}$`. 토큰 설정이 비어 있으면 모든 요청 401. 오류 본문은 ProblemDetail `code` `OPS_UNAUTHORIZED`.
   - `OpsErrorHandler`는 ops 컨트롤러에만 적용되고, 잘못된 파라미터는 400 `INVALID_REQUEST`.
 
@@ -472,7 +491,8 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void retryLeasedIs409()                          // TASK_IN_PROGRESS, 감사 로그 없음
 @Test void retryDoneIs409AndMissingIs404()
 @Test void retryAuditFailureRollsBackTaskChange()      // 감사 로그 저장 예외 주입 → 작업 PARKED 유지, 감사 로그 0
-@Test void repeatedRetryAddsAuditRowsWithoutNewTasks() // 두 번 호출 → 작업 수 불변, 감사 로그 2행
+@Test void repeatedRetryAtSameInstantWritesOneAuditRow() // (L-2) 고정 시계에서 PARKED 작업 두 번 호출 → 둘 다 200, 작업 수 불변, 감사 로그 1행, 두 번째 호출 전후 version 동일
+@Test void repeatedRetryAfterClockAdvanceWritesAuditRow() // (L-2) 미래 next_run_at인 PENDING 작업에 호출 → 시계 전진 → 다시 호출 → 감사 로그 2행, version 2 증가
 @Test void missingOrWrongTokenIs401()
 @Test void tokenWithWhitespaceIs401()
 @Test void malformedOperatorIdIs401()                  // 누락, 65자, 공백, "a/b"

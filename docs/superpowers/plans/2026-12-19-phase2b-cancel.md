@@ -439,6 +439,10 @@ src/test/java/com/paymentlab/support/{MockGatewayClient, RecoveryScenarios, Inte
 @Test void operationMismatchAtApplyIsRecorded()        // (M-2) 조회 뒤 반영 직전에 Attempt operation만 SQL로 바꾸고 선점 version·owner 유지 → 결과 미적용(상태·원장 불변), TASK_OPERATION_MISMATCH 기록
 @Test void operationMismatchSkipsInquiry()             // 승인 Attempt에 INQUIRE_CANCELLATION 작업 주입 → Mock 조회 0회, TASK_OPERATION_MISMATCH, 3회 뒤 PARKED
 @Test void unknownTaskTypeCountsAsFailure()            // task_type 'BOGUS' 주입 → UNKNOWN_TASK_TYPE
+    // (Task 3 리뷰 L-2 이월) 한 실행에서 2건 이상 처리하도록 설정하고, 먼저 선점될 작업 A만 task_type 'BOGUS', 뒤에 정상 승인 작업 B를 둔다.
+    //   A: Mock 조회 0회, Payment·Leg·Attempt·원장 불변, UNKNOWN_TASK_TYPE 기록·백오프 재예약, 상한 도달 시 PARKED
+    //   같은 실행에서 A를 다시 선점하지 않고 B는 정상 조회·반영(조회 횟수는 요청 ID별로 확인)
+    //   Task 3의 임시 동작(ERROR 로그 후 작업 그대로 둠)을 고정하는 단언은 두지 않는다
 @Test void inquiryExceptionCountsAsFailure()           // 처리기 조회가 RuntimeException → INQUIRY_EXCEPTION
 @Test void normalRaceIsNotFailure()                    // 선점 후 TX2가 먼저 확정 → apply_failure_count 0
 @Test void gatewayUnresolvedIsNeverParked()            // Mock 조회 실패 10회 → PENDING, retry_count 10, apply_failure_count 0

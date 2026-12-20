@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -19,6 +20,7 @@ import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
@@ -350,7 +352,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
                 executor.awaitTermination(10, TimeUnit.SECONDS);
             }
             return null;
-        }).when(recoveryScheduling).scheduleAuthorizationInquiry(anyLong(), any(), any()));
+        }).when(recoveryScheduling).scheduleInquiry(anyLong(), eq(RecoveryTask.INQUIRE_AUTHORIZATION), any(), any()));
 
         assertThatThrownBy(() -> paymentService.pay(command("K-1", "O-1002", 80_000, "token")))
                 .isInstanceOfSatisfying(PaymentException.class,
@@ -440,6 +442,128 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
                 JOIN payment_leg l ON a.leg_id = l.id
                 WHERE l.payment_id = ? AND t.next_run_at = a.next_check_at AND t.retry_count = 0
                   AND t.lease_owner IS NULL AND t.lease_until IS NULL""", paymentId)).isEqualTo(1);
+    }
+
+    /** TX1 뒤 요청 스레드가 지연되는 동안 작업이 PARKED가 된 상황을 만든다(실제 격리 경로는 RecoveryParkingTest가 검증한다). */
+    private void parkPendingTaskDuringGatewayCall() {
+        doAnswer(invocation -> {
+            jdbcTemplate.update("""
+                    UPDATE recovery_task SET state = 'PARKED', parked_at = NOW(6), apply_failure_count = 3,
+                        last_failure = 'APPLY_ROLLBACK' WHERE state = 'PENDING'""");
+            return invocation.callRealMethod();
+        }).when(gateway).authorize(any());
+    }
+
+    @Test
+    void lateTx2SuccessCompletesParkedTask() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        parkPendingTaskDuringGatewayCall();
+
+        PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "token"));
+
+        // 확정 결과의 응답(201)이고 원장 1건이 남는다
+        assertThat(outcome.created()).isTrue();
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PAID);
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isEqualTo(1);
+        var task = jdbcTemplate.queryForMap("SELECT * FROM recovery_task");
+        assertThat(task.get("state")).isEqualTo("DONE");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        // 격리 이력은 남는다
+        assertThat(task.get("parked_at")).isNotNull();
+        assertThat(task.get("last_failure")).isEqualTo("APPLY_ROLLBACK");
+    }
+
+    @Test
+    void lateTx2UnknownKeepsParked() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        java.util.concurrent.atomic.AtomicReference<java.util.Map<String, Object>> parked =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        doAnswer(invocation -> {
+            jdbcTemplate.update("""
+                    UPDATE recovery_task SET state = 'PARKED', parked_at = NOW(6), apply_failure_count = 3,
+                        last_failure = 'APPLY_ROLLBACK' WHERE state = 'PENDING'""");
+            parked.set(jdbcTemplate.queryForMap("SELECT * FROM recovery_task"));
+            return invocation.callRealMethod();
+        }).when(gateway).authorize(any());
+
+        PayOutcome outcome = paymentService.pay(command("K-1", ORDER_REF, 80_000, "mock-delay-3000"));
+
+        // 미확정 응답(202)이고 Attempt는 UNKNOWN + next_check_at, 작업은 PARKED 그대로다
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.UNKNOWN);
+        long paymentId = outcome.view().paymentId();
+        assertThat(attemptStatusOf(paymentId)).isEqualTo("UNKNOWN");
+        assertThat(count("""
+                SELECT COUNT(*) FROM payment_attempt a JOIN payment_leg l ON a.leg_id = l.id
+                WHERE l.payment_id = ? AND a.next_check_at IS NOT NULL""", paymentId)).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+        assertThat(jdbcTemplate.queryForMap("SELECT * FROM recovery_task")).isEqualTo(parked.get());
+        assertThat(parked.get().get("state")).isEqualTo("PARKED");
+    }
+
+    private long parkTaskOf(long attemptId) {
+        assertThat(jdbcTemplate.update("""
+                UPDATE recovery_task SET state = 'PARKED', parked_at = NOW(6), apply_failure_count = 3,
+                    last_failure = 'APPLY_ROLLBACK' WHERE attempt_id = ? AND state = 'PENDING'""", attemptId))
+                .isEqualTo(1);
+        return attemptId;
+    }
+
+    /** Payment·Leg·Attempt·작업·원장 행 전체. 무변경 비교용이다. */
+    private List<List<java.util.Map<String, Object>>> snapshot() {
+        return java.util.stream.Stream.of("payment", "payment_leg", "payment_attempt", "recovery_task",
+                        "payment_entry")
+                .map(table -> jdbcTemplate.queryForList("SELECT * FROM " + table + " ORDER BY id"))
+                .toList();
+    }
+
+    private void assertLateTx2OnDoneTaskChangesNothing(boolean unknown) {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PreparedPayment prepared = preparation.prepareAndClaim(command("K-1", ORDER_REF, 80_000, "token"));
+        GatewayResult result = unknown ? new GatewayResult.Unknown("timeout")
+                : gateway.authorize(prepared.request());
+        // 작업만 DONE이고 Attempt는 SENDING인 예외 상황
+        assertThat(jdbcTemplate.update("""
+                UPDATE recovery_task SET state = 'DONE'
+                WHERE attempt_id = ? AND task_type = ? AND state = 'PENDING'""", prepared.attemptId(),
+                RecoveryTask.INQUIRE_AUTHORIZATION)).isEqualTo(1);
+        assertThat(attemptStatusOf(prepared.paymentId())).isEqualTo("SENDING");
+        var before = snapshot();
+
+        paymentCompletion.applyResult(prepared.attemptId(), result);
+
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(paymentStatusOf(prepared.paymentId())).isEqualTo("PROCESSING");
+    }
+
+    @Test
+    void lateTx2OnDoneTaskChangesNothing() {
+        assertLateTx2OnDoneTaskChangesNothing(false);
+    }
+
+    @Test
+    void lateUnknownTx2OnDoneTaskChangesNothing() {
+        assertLateTx2OnDoneTaskChangesNothing(true);
+    }
+
+    @Test
+    void lateTx2DeclinedCompletesParkedTask() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
+        PreparedPayment prepared = preparation.prepareAndClaim(command("K-1", ORDER_REF, 80_000, "mock-decline"));
+        GatewayResult result = gateway.authorize(prepared.request());
+        assertThat(result).isInstanceOf(GatewayResult.Declined.class);
+        parkTaskOf(prepared.attemptId());
+
+        paymentCompletion.applyResult(prepared.attemptId(), result);
+
+        assertThat(paymentStatusOf(prepared.paymentId())).isEqualTo("FAILED");
+        assertThat(count("SELECT COUNT(*) FROM payment_leg WHERE status = 'FAILED'")).isEqualTo(1);
+        assertThat(attemptStatusOf(prepared.paymentId())).isEqualTo("REJECTED");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+        var task = jdbcTemplate.queryForMap("SELECT * FROM recovery_task");
+        assertThat(task.get("state")).isEqualTo("DONE");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        assertThat(task.get("parked_at")).isNotNull();
+        assertThat(task.get("last_failure")).isEqualTo("APPLY_ROLLBACK");
     }
 
     @Test

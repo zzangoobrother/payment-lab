@@ -17,4 +17,15 @@ public interface PaymentAttemptRepository extends JpaRepository<PaymentAttempt, 
     /** 엔티티를 영속성 컨텍스트에 올리지 않고 소속 Leg ID만 읽는다. */
     @Query("select e.legId from PaymentAttempt e where e.id = :id")
     Optional<Long> findLegIdById(@Param("id") long id);
+
+    /** 승인 원장(AUTHORIZE)에 기록된 Attempt의 결제사와 거래 ID를 한 번에 읽는다. 승인은 확정 뒤 바뀌지 않는다. */
+    @Query("""
+            select new com.paymentlab.payment.infrastructure.AuthorizationReference(a.provider, a.extTxId)
+            from PaymentAttempt a join PaymentEntry e on e.attemptId = a.id
+            where e.legId = :legId and e.action = 'AUTHORIZE'""")
+    Optional<AuthorizationReference> findAuthorizationReferenceByLegId(@Param("legId") long legId);
+
+    /** Leg의 해당 operation 시도 중 가장 큰 번호. 시도가 없으면 0. */
+    @Query("select coalesce(max(a.attemptNo), 0) from PaymentAttempt a where a.legId = :legId and a.operation = :operation")
+    int maxAttemptNo(@Param("legId") long legId, @Param("operation") String operation);
 }

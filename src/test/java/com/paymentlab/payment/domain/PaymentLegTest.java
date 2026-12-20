@@ -56,4 +56,52 @@ class PaymentLegTest {
         leg.markUnknown();
         assertThat(leg.status()).isEqualTo(LegStatus.UNKNOWN);
     }
+
+    private static PaymentLeg approvedLeg() {
+        PaymentLeg leg = leg();
+        leg.assignActiveAttempt(100L);
+        leg.approve();
+        return leg;
+    }
+
+    @Test
+    void startCancelSwitchesActiveAttempt() {
+        PaymentLeg leg = approvedLeg();
+        leg.startCancel(200L);
+        assertThat(leg.status()).isEqualTo(LegStatus.CANCELING);
+        assertThat(leg.activeAttemptId()).isEqualTo(200L);
+
+        leg.markCanceled();
+        assertThat(leg.status()).isEqualTo(LegStatus.CANCELED);
+        assertThat(leg.activeAttemptId()).isEqualTo(200L);
+    }
+
+    @Test
+    void startCancelOnlyFromApproved() {
+        PaymentLeg processing = leg();
+        assertThatThrownBy(() -> processing.startCancel(200L)).isInstanceOf(IllegalStateException.class);
+        assertThat(processing.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(processing.activeAttemptId()).isNull();
+
+        PaymentLeg canceling = approvedLeg();
+        canceling.startCancel(200L);
+        assertThatThrownBy(() -> canceling.startCancel(201L)).isInstanceOf(IllegalStateException.class);
+        assertThat(canceling.activeAttemptId()).isEqualTo(200L);
+        assertThatThrownBy(() -> approvedLeg().markCanceled()).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void restoreApprovedKeepsCancelAttemptActive() {
+        PaymentLeg leg = approvedLeg();
+        leg.startCancel(200L);
+        assertThatThrownBy(() -> leg.restoreApproved(null)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(leg.status()).isEqualTo(LegStatus.CANCELING);
+
+        leg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
+        assertThat(leg.status()).isEqualTo(LegStatus.APPROVED);
+        assertThat(leg.activeAttemptId()).isEqualTo(200L);
+
+        assertThatThrownBy(() -> leg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED))
+                .isInstanceOf(IllegalStateException.class);
+    }
 }

@@ -18,8 +18,9 @@ public final class SqlFailureSummary {
 
     /**
      * 마이그레이션(db/migration)에 정의된 제약 이름과 소속 테이블. 마이그레이션에 제약을 추가하면 여기에도 추가해야 한다.
-     * SqlFailureSummaryTest의 대조 테스트는 CREATE TABLE 안의 CONSTRAINT 줄만 검사하므로,
-     * ALTER TABLE ... ADD CONSTRAINT나 CREATE UNIQUE INDEX로 추가한 제약은 직접 확인해야 한다.
+     * SqlFailureSummaryTest의 대조 테스트는 CREATE/ALTER TABLE 뒤에 줄 머리에서 시작하는
+     * {@code CONSTRAINT ...}와 {@code ADD CONSTRAINT ...}만 검사하므로, 다른 형태(CREATE UNIQUE INDEX 등)로
+     * 추가한 제약은 직접 확인해야 한다.
      */
     static final Map<String, String> ALLOWED_CONSTRAINTS = Map.ofEntries(
             Map.entry("uk_orders_channel_order_ref", "orders"),
@@ -39,7 +40,9 @@ public final class SqlFailureSummary {
             Map.entry("chk_payment_entry_amount", "payment_entry"),
             Map.entry("uk_idempotency_scope_operation_key", "idempotency_request"),
             Map.entry("fk_recovery_task_attempt", "recovery_task"),
-            Map.entry("uk_recovery_task_attempt_type", "recovery_task"));
+            Map.entry("uk_recovery_task_attempt_type", "recovery_task"),
+            Map.entry("uk_payment_entry_leg_action", "payment_entry"),
+            Map.entry("chk_recovery_task_parked", "recovery_task"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

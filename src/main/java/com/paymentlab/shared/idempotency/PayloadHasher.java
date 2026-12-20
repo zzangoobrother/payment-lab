@@ -25,7 +25,15 @@ public final class PayloadHasher {
                 .sorted(Comparator.comparing(leg -> leg.method().name()))
                 .map(leg -> leg.method().name() + ":" + leg.amount().value())
                 .collect(Collectors.joining(","));
-        String canonical = orderRef + "|" + channel + "|" + legPart;
+        return sha256Hex(orderRef + "|" + channel + "|" + legPart);
+    }
+
+    /** 취소 요청에는 본문이 없으므로 대상 결제 ID만 정규화해 해시한다(예: {@code CANCEL|1001}). */
+    public static String hashCancel(long paymentId) {
+        return sha256Hex("CANCEL|" + paymentId);
+    }
+
+    private static String sha256Hex(String canonical) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest);

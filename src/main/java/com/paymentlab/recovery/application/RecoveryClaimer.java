@@ -1,7 +1,7 @@
 package com.paymentlab.recovery.application;
 
-import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.payment.domain.PaymentAttempt;
+import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.recovery.domain.RecoveryTask;
@@ -48,10 +48,11 @@ public class RecoveryClaimer {
     }
 
     /**
-     * 후보 선택 단계에서 {@code excludedTaskIds}의 작업을 뺀다. 작업자가 한 번의 실행에서 이미 선점한 작업 ID를 넘기면,
-     * 반영이 실패해 재예약되지 않은 작업이 lease 만료 뒤 같은 실행에서 다시 첫 후보가 되어 뒤의 작업을 막는 일이 없다.
-     * 보장: 한 실행 안에서 한 작업은 최대 한 번만 선점된다. 한계: 실행 단위 제외이므로 max-tasks-per-run=1이면
-     * 실행 사이의 공정성은 없고, 계속 실패하는 가장 오래된 작업이 다음 실행에서도 먼저 재시도된다.
+     * 후보 선택 단계에서 {@code excludedTaskIds}의 작업을 뺀다. 작업자가 한 번의 실행에서 이미 선점한 작업 ID를 넘긴다.
+     * 반영 실패는 기록기(RecoveryFailureRecorder)가 백오프로 재예약하고 lease를 비우므로 보통 같은 실행에서 다시 후보가 되지 않는다.
+     * 기록기까지 실패하면 작업이 lease를 쥔 채 남아 lease가 만료된 뒤 다시 첫 후보가 되는데(2a 동작), 제외 목록은
+     * 그 작업이 같은 실행의 뒤 작업을 막지 않게 하는 안전장치다.
+     * 보장: 한 실행 안에서 한 작업은 최대 한 번만 선점된다.
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<ClaimedTask> claimNext(String owner, Set<Long> excludedTaskIds) {
@@ -77,7 +78,7 @@ public class RecoveryClaimer {
         // 반영 트랜잭션의 롤백과 무관하게, 선점 트랜잭션에서 최초 한 번만 기록한다
         Optional<RecoveryAlert> alert = Optional.empty();
         if (!attempt.createdAt().plus(properties.alertAfter()).isAfter(now) && task.markAlerted(now)) {
-            alert = Optional.of(new RecoveryAlert(paymentId, attempt.id(), task.retryCount(),
+            alert = Optional.of(new RecoveryAlert(task.taskType(), paymentId, attempt.id(), task.retryCount(),
                     Duration.between(attempt.createdAt(), now), task.lastOutcome()));
         }
 
@@ -85,8 +86,12 @@ public class RecoveryClaimer {
         entityManager.flush();
         long version = task.version();
 
-        InquiryRequest request = new InquiryRequest(attempt.provider(), attempt.merchantRequestId(),
-                attempt.createdAt());
-        return Optional.of(new ClaimedTask(task.id(), attempt.id(), version, owner, request, alert));
+        // 취소 작업만 원거래 외부 거래 ID가 필요하다. 승인 원장이 확정된 뒤에만 취소가 시작되므로 잠금 없이 읽는다
+        String originalExtTxId = "CANCEL".equals(attempt.operation())
+                ? attempts.findAuthorizationReferenceByLegId(attempt.legId()).map(AuthorizationReference::extTxId)
+                        .orElse(null)
+                : null;
+        return Optional.of(new ClaimedTask(task.id(), attempt.id(), task.taskType(), attempt.operation(), version,
+                owner, attempt.provider(), attempt.merchantRequestId(), attempt.createdAt(), originalExtTxId, alert));
     }
 }

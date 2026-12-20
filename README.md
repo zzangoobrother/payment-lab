@@ -2,8 +2,11 @@
 
 Phase 1 결제 코어 학습 프로젝트. 카드 단일 결제의 생성·조회 API를 만들고, 승인/거절/미확정 처리와 멱등 요청·주문 중복 차단을 실제 MySQL 9.7과 별도 프로세스 Mock Gateway로 검증한다.
 
+Phase 2b까지 카드 전액 취소, 응답 유실 복구(승인·취소 조회), 멱등성과 동시 요청 제어, 반영 실패 작업의 격리와 운영자 재시도, Mock 장애 시나리오(지연·거절·보류·중단) 검증을 구현했다.
+
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
+- Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
 
 ## 사전 요구사항
 
@@ -56,6 +59,32 @@ curl -i -X POST http://localhost:8080/v1/payments \
 
 응답: 새 결제 최종 201, 비최종 202, 같은 키 재요청 최종 200·비최종 202, 같은 키에 다른 내용 409.
 
+## 취소 API
+
+카드 단일 결제의 전액 취소만 지원한다. 본문은 없고 `Idempotency-Key` 헤더가 필수다. 같은 키로 다시 요청하면 새 취소를 만들지 않고 현재 상태로 응답한다.
+
+```bash
+curl -i -X POST http://localhost:8080/v1/payments/1/cancel -H 'Idempotency-Key: cancel-0001'
+```
+
+```json
+{"paymentId":1,"status":"CANCELED","amount":80000,"legs":[{"method":"CARD","amount":80000,"status":"CANCELED"}],"updatedAt":"2026-12-19T00:00:00.123456Z"}
+```
+
+| 응답 | 의미 |
+|---|---|
+| 200 | 취소 완료(`status: CANCELED`). 이미 취소된 결제도 200 |
+| 202 | 처리 중(`status: CANCELING`). 결제사 응답이 유실됐거나 아직 확정되지 않았다. 복구 작업자가 조회로 확정하므로 취소를 다시 보내지 말고 `GET /v1/payments/{id}`로 확인한다 |
+| 422 `CANCEL_REJECTED` | 결제사가 거절했다. 또는 거절·미처리 확정으로 PAID에 돌아온 결제를 같은 취소 키로 다시 요청한 경우다(항상 결제사의 명시적 거절은 아니다). 새 취소에는 새 키를 쓴다 |
+| 400 `IDEMPOTENCY_KEY_REQUIRED` | `Idempotency-Key` 누락 또는 공백 |
+| 400 `INVALID_REQUEST` | 숫자로 변환할 수 없는 paymentId, 100자 초과 `Idempotency-Key`, 또는 `Idempotency-Key` 헤더를 두 번 이상 보낸 경우 |
+| 404 `PAYMENT_NOT_FOUND` | 대상 결제 없음 |
+| 409 `IDEMPOTENCY_KEY_REUSED` | 같은 channel의 취소 키를 다른 paymentId에 사용 |
+| 409 `PAYMENT_NOT_CANCELABLE` | PROCESSING·UNKNOWN·FAILED 결제 |
+| 409 `CANCEL_NOT_SUPPORTED` | POINT Leg를 포함한 결제(Phase 3) |
+
+오류 본문은 `{"code": "CANCEL_REJECTED", ...}`처럼 오류 코드만 담고 결제사 거절 코드는 넣지 않는다. 지금은 인증이 없어 `paymentId`만 알면 취소할 수 있다.
+
 ## 복구 설정
 
 앱은 응답이 유실되거나 TX2가 실패한 승인을 `recovery_task`로 추적해 결제사에 조회하고 확정한다. 설정은 `payment.recovery.*`이며 기본값은 다음과 같다.
@@ -67,6 +96,7 @@ curl -i -X POST http://localhost:8080/v1/payments \
 | `max-tasks-per-run` | `10` | 한 번 실행에서 처리할 최대 작업 수 |
 | `task-lease` | `30s` | 작업 선점 유효 시간. 결제사별 connect + read timeout 최댓값보다 길어야 하며, 아니면 기동 시 WARN이 남는다 |
 | `alert-after` | `30m` | 이 시간이 지나도 미확정이면 운영 로그에 WARN을 한 번 남긴다 |
+| `max-apply-failures` | `3` | 연속 반영 실패(앱 쪽 결함)가 이 횟수에 닿으면 작업을 PARKED로 격리한다. 첫 실패 뒤 약 5초, 둘째 실패 뒤 약 15초(jitter 적용)에 재시도하고 셋째에 격리한다. 결제사 미확정과 정상 경합은 세지 않고, 반영 트랜잭션이 커밋되면 횟수는 0이 된다 |
 
 ## 배포 순서
 
@@ -96,18 +126,30 @@ curl -i -X POST http://localhost:8080/v1/payments \
 
 `WINDOWED` 시도의 확정 미처리 판정(NOT_FOUND_FINAL → FAILED)은 **결제사(Mock) 승인 기록이 끊김 없이 보존된다**는 전제 위에 있다. Mock DB(`mockpg`)가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제로 있던 승인을 찾지 못하고 `NOT_PROCESSED`를 **저장**한 뒤 NOT_FOUND_FINAL을 돌려준다. 앱은 이를 FAILED로 확정하고 같은 주문의 재결제를 허용하므로 이중 승인이 될 수 있다. 조회 자체가 판정을 저장하므로 한 번 잘못 저장된 판정은 이후 조회와 승인 요청에도 그대로 쓰인다. 빈 DB 자동 생성(`createDatabaseIfNotExist`, Mock Flyway)은 최초 기동 편의 기능일 뿐 기록 복구를 보장하지 않는다.
 
+취소도 같은 전제 위에 있다. 결제사가 취소를 저장한 뒤 응답이 유실돼 앱에 CANCELING이 남았는데 Mock DB가 그 이전 시점으로 복원되면(다른 취소 성공 기록도 사라지면), 기한이 지난 취소 조회가 `NOT_PROCESSED`를 저장하고 NOT_FOUND_FINAL을 돌려준다. 앱은 이를 NOT_SENT로 확정하고 결제를 PAID로 되돌린다.
+
 Mock DB 유실이나 복원 시점 불일치가 의심되면:
 
-1. 복구 작업자를 멈추고(`payment.recovery.enabled=false`로 재기동) 신규 결제 유입을 차단한다. 작업자가 돌면 조회가 잘못된 `NOT_PROCESSED`를 계속 저장한다.
-2. 결제사 측 원장(실제 결제사라면 정산·거래 조회 자료)과 앱의 미확정 건(`payment_attempt.status IN ('SENDING','UNKNOWN')`, `recovery_task.state = 'PENDING'`)을 대조한다. 복원 이후 기간에 FAILED로 확정된 건도 다시 확인한다.
-3. 결제사 기록을 바로잡은 뒤 작업자와 결제 유입을 재개한다. 잘못 확정된 건의 정정은 Phase 2b 운영 기능 범위다.
+1. 복구 작업자를 멈추고(`payment.recovery.enabled=false`로 재기동) 신규 결제·취소 요청을 차단하며, 운영자 재시도(`/retry`)도 하지 않는다. 기한이 지난 뒤의 조회는 그 자체로 판정을 저장하므로, 작업자가 돌거나 재시도가 조회를 예약하면 잘못된 `NOT_PROCESSED`가 계속 저장된다.
+2. 결제사 측 승인·취소 원장(실제 결제사라면 정산·거래 조회 자료)과 앱의 AUTHORIZE·CANCEL 시도를 함께 대조한다. 미확정 건(`payment_attempt.status IN ('SENDING','UNKNOWN')`)과 작업(`recovery_task.state IN ('PENDING','PARKED')`)을 모두 점검한다. 격리된 작업도 미확정 거래일 수 있다.
+3. 복원 영향 기간에 이미 FAILED로 확정된 승인과 NOT_SENT로 확정된 취소도 확인한다. 미확정 작업만 조회하면 이미 닫힌 건을 찾을 수 없다.
+4. 기록의 일관성을 확인한 뒤 작업자와 결제·취소 유입을 재개한다. 잘못 확정된 건의 정정은 아직 없고 Phase 4 대사로 이월했다(decisions.md "Phase 2b 취소 결정").
 
 ## 복구 작업 점검
 
 선점 실패와 반영 실패는 로그로 구분한다.
 
 - **선점 실패**: `복구 작업 선점 실패, 이번 실행을 마칩니다` (ERROR). 선점 트랜잭션이 롤백돼 lease·`alerted_at`이 기록되지 않고 그 실행이 끝난다. 원인이 특정 행(예: 변환할 수 없는 값)이면 다음 폴링에서도 같은 행에서 실패하므로, 그 뒤의 작업과 30분 알림이 함께 밀린다. DB 전체 장애라면 이전 실행이 끝난 뒤 폴링 간격(fixedDelay, 기본 1초)마다 한 번씩만 다시 시도하며 즉시 반복하지 않는다.
-- **반영 실패**: `복구 작업 처리 실패: taskId=..., attemptId=...` (ERROR). 선점은 커밋됐으므로 해당 작업만 lease가 끝난 뒤 다시 시도되고, 같은 실행의 다른 작업은 계속 처리된다.
+- **반영 실패**: 선점은 커밋된 뒤라 그 작업만 다루고 같은 실행의 다른 작업은 계속 처리된다. 실패는 별도 트랜잭션에서 기록해 재예약하거나 격리한다. 로그로 구분한다.
+
+| 상황 | 로그 | 후속 처리 |
+|---|---|---|
+| 조회 중 앱 예외 | `복구 조회 실패: taskId=..., attemptId=...` (ERROR) | `INQUIRY_EXCEPTION` 기록 후 재예약 또는 격리 |
+| 반영 트랜잭션 롤백 | `복구 반영 실패: taskId=..., attemptId=...` (ERROR) | `APPLY_ROLLBACK` 기록 후 재예약 또는 격리 |
+| 실패 기록기까지 실패 | `복구 실패 기록 실패` (ERROR) | 기록이 없으므로 lease 만료 뒤 다시 선점 |
+| 연속 실패가 상한에 도달 | `복구 작업을 격리했습니다: taskId=..., taskType=..., paymentId=..., attemptId=..., lastFailure=...` (WARN) | PARKED로 바뀌어 자동 선점이 멈춘다. 원인을 확인하고 운영자가 재시도한다 |
+
+운영 재시도가 성공해도 조회가 예약된 것뿐이다. 이후 작업 상태(DONE 여부)와 결제 결과를 다시 확인한다(아래 "운영 API").
 
 선점 실패 로그가 연속으로 나오면 기한이 지난 PENDING 작업의 적체를 함께 확인한다.
 
@@ -117,11 +159,56 @@ FROM recovery_task
 WHERE state = 'PENDING' AND next_run_at <= UTC_TIMESTAMP(6);
 ```
 
-`oldest`가 계속 같고 `overdue`가 늘면 선점이 첫 행에서 막힌 것이다. 문제 행 식별·격리(PARKED 등)는 Phase 2b 운영 기능, 연속 실패와 적체의 지표 감시는 Phase 5 후속 후보다.
+`oldest`가 계속 같고 `overdue`가 늘면 선점이 첫 행에서 막힌 것이다. 반영 실패로 격리된 작업은 아래 "운영 API"로 다루고, 선점 실패 행 식별과 연속 실패·적체의 지표 감시는 Phase 5 후속 후보다.
+
+## 운영 API
+
+복구 작업 조회와 재시도를 위한 API다. 모든 요청에 `X-Ops-Token`(`payment.ops.token`과 같은 값)과 `X-Operator-Id`(1~64자, 영숫자·`-`·`_`) 헤더가 정확히 한 번씩 있어야 하며, 없거나 틀리면 401이다. 존재하지 않는 `/v1/ops/**` 경로도 인증이 먼저라서 토큰이 없으면 401, 유효한 토큰이면 404다. 토큰은 환경 변수 `PAYMENT_OPS_TOKEN`으로만 주입한다. **토큰이 비어 있으면 운영 API 전체가 401이라 사실상 꺼진다**(설정 누락 시 열리지 않는다).
+
+```bash
+export PAYMENT_OPS_TOKEN='<충분히 긴 임의 문자열>'   # 앱 기동 전에 설정한다
+
+# 격리(PARKED)된 취소 조회 작업 목록. state, type, outcome, from, to, page, size 지원
+curl -s 'http://localhost:8080/v1/ops/recovery-tasks?state=PARKED&type=INQUIRE_CANCELLATION' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 작업 재시도
+curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+목록 조회 입력 규칙은 다음과 같다.
+
+- `from`/`to`는 UTC ISO-8601이며 `from` 이상 `to` 미만이다. 마이크로초보다 정밀한 값은 마이크로초로 올림해 비교한다(저장 정밀도가 마이크로초라 결과는 원본 경계와 같다).
+- 허용 범위는 `1000-01-01T00:00:00Z` ~ `9999-12-31T23:59:59.999999Z`(올림 후 기준)이고, 밖이면 400 `INVALID_REQUEST`다. `from`이 `to`보다 뒤여도 400이다.
+- `state`/`outcome`을 생략하면 필터 없음이고, 빈 값(`state=`)으로 보내면 400이다.
+
+재시도는 결제사 **조회만 다시 예약**한다. 승인이나 취소를 다시 보내지 않고 운영자가 결과를 정하지도 않는다. 응답은 PARKED·PENDING(유효한 lease 없음) 200, 유효한 lease가 있으면 409 `TASK_IN_PROGRESS`, DONE이면 409 `TASK_DONE`, 없는 작업은 404다. 작업을 바꾼 요청은 `ops_audit_log`에 운영자 ID와 전후 상태를 한 행으로 남긴다.
+
+### 격리(PARKED) 작업 점검 절차
+
+반영 트랜잭션이 3회 연속 실패한 작업은 PARKED로 격리돼 더는 자동으로 처리되지 않는다. 결제 상태는 격리 시점 그대로 남는다(취소는 CANCELING).
+
+1. 목록 조회: `GET /v1/ops/recovery-tasks?state=PARKED`로 격리 작업을 찾는다.
+2. 원인 확인: 응답의 `lastFailure`(`APPLY_ROLLBACK`, `INQUIRY_EXCEPTION`, `ATTEMPT_RESOLVED` 등)와 격리 시점의 WARN 로그(taskId, paymentId, attemptId, lastFailure)를 본다. 원장 유일 제약 위반 같은 롤백 원인은 앱 로그의 `constraint=` 요약에 나온다.
+3. 원인 제거: 코드나 데이터 결함을 고친 뒤에 재시도한다. 원인이 남아 있으면 다시 3회 실패하고 격리된다.
+4. 재시도: `POST /v1/ops/recovery-tasks/{id}/retry`를 호출하면 작업자가 다음 실행에서 조회해 확정한다.
+
+### CONFLICT 건의 운영자 대조
+
+결제사에서 원거래가 이미 **다른 취소 요청 ID로 취소**됐다면 취소 조회가 `CONFLICT`를 돌려준다. 앱은 확정하지 않고 결제를 CANCELING으로 유지하며(`last_outcome = CANCEL_CONFLICT`, 격리하지 않고 계속 조회) 상태에 들어올 때 `취소 조회 충돌` WARN을 한 번 남긴다. 앱과 결제사 기록이 어긋난 것이라 자동으로 풀 수 없고 재시도로도 풀리지 않는다.
+
+1. WARN 로그의 paymentId로 결제와 취소 Attempt를 확인한다(`last_outcome = CANCEL_CONFLICT`, 결제 CANCELING).
+2. 결제사 측 원장(실제 결제사라면 거래·정산 조회)에서 원거래의 취소 기록과 그 취소 요청의 출처를 확인한다.
+3. 어긋난 원인을 정리한다. 이 단계의 자동 정정 기능은 없다(Phase 4 대사로 이월).
+
+## 테스트 전용 기능
+
+Mock의 장애 주입(`/admin/cancellation-faults`: `DELAY_AFTER_SAVE`, `REJECT`, `HOLD`, `DROP_BEFORE_SAVE`)과 `HOLD`로 멈춘 요청을 확정하는 release는 **테스트 전용이며 기본은 꺼져 있다**(404). `MOCKPG_ADMIN_FAULT_INJECTION_ENABLED=true`로만 켜고 docker-compose나 운영 환경에서는 켜지 않는다. 앱의 운영 API와 무관한 Mock 쪽 기능이다.
 
 ## Mock 관리 API 설정
 
-`POST /admin/reset`(승인·미처리 기록 전체 삭제)과 `PUT/DELETE /admin/clock`(시계 조정)은 기본적으로 꺼져 있어 404를 반환한다. 테스트 환경에서만 `MOCKPG_ADMIN_RESET_ENABLED=true`, `MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED=true`로 켠다. docker-compose에서는 켜지 않는다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
+`POST /admin/reset`(승인·미처리 기록과 취소 기록, 취소 장애 예약 전체 삭제)과 `PUT/DELETE /admin/clock`(시계 조정)은 기본적으로 꺼져 있어 404를 반환한다. 테스트 환경에서만 `MOCKPG_ADMIN_RESET_ENABLED=true`, `MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED=true`로 켠다. docker-compose에서는 켜지 않는다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
 
 종료:
 

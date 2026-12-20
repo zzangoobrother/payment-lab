@@ -110,7 +110,7 @@ class SqlFailureSummaryTest {
     @Test
     void allowListMatchesConstraintsDefinedInMigrations() throws Exception {
         Map<String, String> defined = new HashMap<>();
-        Pattern table = Pattern.compile("CREATE TABLE (\\w+)");
+        Pattern table = Pattern.compile("(?:CREATE|ALTER) TABLE (\\w+)");
         Pattern constraint = Pattern.compile("CONSTRAINT (\\w+)");
         try (var files = Files.list(Path.of("src/main/resources/db/migration"))) {
             for (Path file : files.toList()) {
@@ -121,7 +121,7 @@ class SqlFailureSummaryTest {
                         currentTable = t.group(1);
                     }
                     Matcher c = constraint.matcher(line);
-                    if (c.find() && line.trim().startsWith("CONSTRAINT")) {
+                    if (c.find() && (line.trim().startsWith("CONSTRAINT") || line.trim().startsWith("ADD CONSTRAINT"))) {
                         defined.put(c.group(1), currentTable);
                     }
                 }
@@ -129,5 +129,19 @@ class SqlFailureSummaryTest {
         }
 
         assertThat(SqlFailureSummary.ALLOWED_CONSTRAINTS).isEqualTo(defined);
+    }
+
+    @Test
+    void phase2bConstraintsArePrintedCanonically() {
+        assertThat(summaryWithConstraintName("uk_payment_entry_leg_action"))
+                .isEqualTo(", constraint=uk_payment_entry_leg_action, sqlState=23000, errorCode=1062");
+        assertThat(summaryWithConstraintName("payment_entry.uk_payment_entry_leg_action"))
+                .contains("constraint=uk_payment_entry_leg_action");
+        assertThat(summaryWithConstraintName("chk_recovery_task_parked"))
+                .contains("constraint=chk_recovery_task_parked");
+        assertThat(summaryWithConstraintName("recovery_task.chk_recovery_task_parked"))
+                .contains("constraint=chk_recovery_task_parked");
+        // 테이블이 다르면 거부한다
+        assertThat(summaryWithConstraintName("orders.chk_recovery_task_parked")).contains("constraint=UNKNOWN");
     }
 }

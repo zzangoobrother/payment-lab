@@ -20,6 +20,7 @@ import org.hibernate.type.SqlTypes;
 public class RecoveryTask {
 
     public static final String INQUIRE_AUTHORIZATION = "INQUIRE_AUTHORIZATION";
+    public static final String INQUIRE_CANCELLATION = "INQUIRE_CANCELLATION";
 
     private static final int MAX_LEASE_OWNER_LENGTH = 64;
 
@@ -58,6 +59,18 @@ public class RecoveryTask {
     @Column(name = "alerted_at")
     private Instant alertedAt;
 
+    /** 조회 결과를 반영하다 실패한 연속 횟수. 반영에 성공하거나 재조회로 넘어가면 0으로 돌린다. */
+    @Column(name = "apply_failure_count", nullable = false)
+    private int applyFailureCount;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(name = "last_failure", length = 32)
+    private ApplyFailure lastFailure;
+
+    @Column(name = "parked_at")
+    private Instant parkedAt;
+
     @Version
     private long version;
 
@@ -70,9 +83,9 @@ public class RecoveryTask {
     protected RecoveryTask() {
     }
 
-    private RecoveryTask(long attemptId, Instant nextRunAt, Instant now) {
+    private RecoveryTask(long attemptId, String taskType, Instant nextRunAt, Instant now) {
         this.attemptId = attemptId;
-        this.taskType = INQUIRE_AUTHORIZATION;
+        this.taskType = taskType;
         this.state = RecoveryTaskState.PENDING;
         this.retryCount = 0;
         this.nextRunAt = nextRunAt;
@@ -83,7 +96,13 @@ public class RecoveryTask {
     public static RecoveryTask inquireAuthorization(long attemptId, Instant nextRunAt, Instant now) {
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
         Objects.requireNonNull(now, "now가 필요합니다");
-        return new RecoveryTask(attemptId, nextRunAt, now);
+        return new RecoveryTask(attemptId, INQUIRE_AUTHORIZATION, nextRunAt, now);
+    }
+
+    public static RecoveryTask inquireCancellation(long attemptId, Instant nextRunAt, Instant now) {
+        Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        return new RecoveryTask(attemptId, INQUIRE_CANCELLATION, nextRunAt, now);
     }
 
     /**
@@ -116,6 +135,7 @@ public class RecoveryTask {
         Objects.requireNonNull(now, "now가 필요합니다");
         requirePending("complete");
         this.state = RecoveryTaskState.DONE;
+        this.applyFailureCount = 0;
         clearLease();
         this.updatedAt = now;
     }
@@ -127,6 +147,7 @@ public class RecoveryTask {
         Objects.requireNonNull(now, "now가 필요합니다");
         requirePending("reschedule");
         this.retryCount++;
+        this.applyFailureCount = 0;
         this.lastOutcome = outcome;
         this.nextRunAt = nextRunAt;
         clearLease();
@@ -148,6 +169,78 @@ public class RecoveryTask {
         this.nextRunAt = nextRunAt;
         clearLease();
         this.updatedAt = now;
+    }
+
+    /**
+     * 조회 결과를 반영하지 못한 실패를 기록한다. 횟수를 늘리고 lease를 비우며 retryCount는 유지한다.
+     * 횟수가 maxFailures에 닿으면 PARKED로 격리하고 true, 아니면 nextRunAt으로 재예약하고 false를 돌려준다.
+     */
+    public boolean recordApplyFailure(ApplyFailure failure, int maxFailures, Instant nextRunAt, Instant now) {
+        Objects.requireNonNull(failure, "failure가 필요합니다");
+        Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("recordApplyFailure");
+        this.applyFailureCount++;
+        this.lastFailure = failure;
+        clearLease();
+        this.updatedAt = now;
+        if (applyFailureCount >= maxFailures) {
+            this.state = RecoveryTaskState.PARKED;
+            this.parkedAt = now;
+            return true;
+        }
+        this.nextRunAt = nextRunAt;
+        return false;
+    }
+
+    /**
+     * 격리 이후 늦게 도착한 TX2가 유효한 확정 결과를 반영할 때 작업을 완료한다.
+     * 격리 이력(parked_at, last_failure)은 유지한다.
+     * 운영자 재시도는 retryNow를 사용한다.
+     */
+    public void completeFromParked(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        if (state != RecoveryTaskState.PARKED) {
+            throw new IllegalStateException("PARKED가 아닌 작업은 completeFromParked할 수 없습니다: " + state);
+        }
+        this.state = RecoveryTaskState.DONE;
+        this.applyFailureCount = 0;
+        clearLease();
+        this.updatedAt = now;
+    }
+
+    /** retryNow의 결과. before는 호출 직전 상태, changed는 실제로 바뀌었는지다. */
+    public record RetryResult(RecoveryTaskState before, boolean changed) {
+    }
+
+    /**
+     * 운영자가 지금 바로 다시 실행되게 한다. PARKED는 PENDING으로 풀고 횟수·격리 시각을 비운다.
+     * PENDING은 lease가 없거나 만료됐을 때만 nextRunAt을 now로 당기고, 이미 now면 아무것도 바꾸지 않는다.
+     * 유효한 lease가 있는 PENDING과 DONE은 거부한다.
+     */
+    public RetryResult retryNow(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        RecoveryTaskState before = state;
+        if (state == RecoveryTaskState.PARKED) {
+            this.state = RecoveryTaskState.PENDING;
+            this.applyFailureCount = 0;
+            this.parkedAt = null;
+            this.nextRunAt = now;
+            this.updatedAt = now;
+            return new RetryResult(before, true);
+        }
+        if (state != RecoveryTaskState.PENDING) {
+            throw new IllegalStateException("PENDING·PARKED가 아닌 작업은 즉시 재시도할 수 없습니다: " + state);
+        }
+        if (leaseUntil != null && !leaseUntil.isBefore(now)) {
+            throw new IllegalStateException("유효한 lease가 있는 작업은 즉시 재시도할 수 없습니다: leaseUntil=" + leaseUntil);
+        }
+        if (nextRunAt.equals(now)) {
+            return new RetryResult(before, false);
+        }
+        this.nextRunAt = now;
+        this.updatedAt = now;
+        return new RetryResult(before, true);
     }
 
     /** 최초 알림 시각만 기록한다. 최초 기록이면 true, 이미 있으면 아무것도 바꾸지 않고 false. */
@@ -211,6 +304,18 @@ public class RecoveryTask {
 
     public Instant alertedAt() {
         return alertedAt;
+    }
+
+    public int applyFailureCount() {
+        return applyFailureCount;
+    }
+
+    public ApplyFailure lastFailure() {
+        return lastFailure;
+    }
+
+    public Instant parkedAt() {
+        return parkedAt;
     }
 
     public long version() {

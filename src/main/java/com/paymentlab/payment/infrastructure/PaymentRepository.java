@@ -1,6 +1,7 @@
 package com.paymentlab.payment.infrastructure;
 
 import com.paymentlab.payment.domain.Payment;
+import com.paymentlab.shared.Channel;
 import jakarta.persistence.LockModeType;
 import java.util.List;
 import java.util.Optional;
@@ -14,6 +15,13 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select e from Payment e where e.id = :id")
     Optional<Payment> findForUpdateById(@Param("id") long id);
+
+    /**
+     * 존재 여부와 channel만 스칼라로 읽는다. 엔티티를 영속성 컨텍스트에 올리지 않으므로,
+     * 이어지는 {@link #findForUpdateById}가 Payment의 최초 로딩이 되어 잠금 시점의 최신 상태를 읽는다.
+     */
+    @Query("select p.channel from Payment p where p.id = :id")
+    Optional<Channel> findChannelById(@Param("id") long id);
 
     /** Payment와 Leg를 단일 JOIN으로 읽는다. Leg는 id 순서로 정렬한다. */
     @Query("""

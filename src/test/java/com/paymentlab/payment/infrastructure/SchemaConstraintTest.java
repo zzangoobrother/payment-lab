@@ -300,4 +300,35 @@ class SchemaConstraintTest extends IntegrationTest {
         attempt.markSucceeded(extTxId, Instant.now());
         return attemptRepository.saveAndFlush(attempt);
     }
+
+    /** 저장된 Leg에 SUCCEEDED 취소 Attempt를 저장한다. */
+    private PaymentAttempt succeededCancelAttempt(PaymentLeg leg, String merchantRequestId, String extTxId) {
+        PaymentAttempt attempt = attemptRepository.save(
+                PaymentAttempt.cancelSending(leg.id(), 2, "A", merchantRequestId, AMOUNT, Instant.now()));
+        attempt.markSucceeded(extTxId, Instant.now());
+        return attemptRepository.saveAndFlush(attempt);
+    }
+
+    @Test
+    void colonInExtTxIdDoesNotCollide() {
+        // 승인 extTxId "CANCEL:cx-1"(→ "A:CANCEL:cx-1")과 취소 extTxId "cx-1"(→ "CANCEL:A:cx-1")은 서로 다른 Leg에서 모두 저장된다
+        PaymentAttempt authorize = succeededAttempt("O-1", "A", "M-1", "CANCEL:cx-1");
+        PaymentLeg cancelLeg = savedLeg("O-2");
+        PaymentAttempt cancel = succeededCancelAttempt(cancelLeg, "M-C1", "cx-1");
+        assertThat(authorize.sourceRef()).isEqualTo("A:CANCEL:cx-1");
+        assertThat(cancel.sourceRef()).isEqualTo("CANCEL:A:cx-1");
+
+        entryRepository.saveAndFlush(PaymentEntry.authorized(authorize, Instant.now()));
+        entryRepository.saveAndFlush(PaymentEntry.canceled(cancel, Instant.now()));
+        assertThat(entryRepository.count()).isEqualTo(2);
+
+        // 같은 취소 sourceRef를 다른 Leg에서 다시 저장하면 uk_payment_entry_source_ref 위반
+        PaymentLeg otherLeg = savedLeg("O-3");
+        PaymentAttempt duplicate = succeededCancelAttempt(otherLeg, "M-C2", "cx-1");
+        assertThat(duplicate.sourceRef()).isEqualTo(cancel.sourceRef());
+        assertThatThrownBy(() -> entryRepository.saveAndFlush(PaymentEntry.canceled(duplicate, Instant.now())))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, "uk_payment_entry_source_ref"));
+        assertThat(entryRepository.count()).isEqualTo(2);
+    }
 }

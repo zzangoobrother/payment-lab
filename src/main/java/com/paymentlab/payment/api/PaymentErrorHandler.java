@@ -49,6 +49,9 @@ public class PaymentErrorHandler {
             case IDEMPOTENCY_KEY_REUSED -> "같은 Idempotency-Key로 다른 내용의 요청이 이미 처리되었습니다";
             case ORDER_ALREADY_HAS_ACTIVE_PAYMENT -> "이미 진행 중인 결제가 있는 주문입니다";
             case PAYMENT_NOT_FOUND -> "결제를 찾을 수 없습니다";
+            case PAYMENT_NOT_CANCELABLE -> "취소할 수 없는 상태의 결제입니다";
+            case CANCEL_NOT_SUPPORTED -> "지원하지 않는 결제 구성의 취소입니다";
+            case CANCEL_REJECTED -> "결제사가 취소를 거절했습니다";
         };
     }
 
@@ -56,8 +59,9 @@ public class PaymentErrorHandler {
         return switch (code) {
             case IDEMPOTENCY_KEY_REQUIRED, INVALID_REQUEST, UNSUPPORTED_PAYMENT_METHOD -> HttpStatus.BAD_REQUEST;
             case ORDER_NOT_FOUND, PAYMENT_NOT_FOUND -> HttpStatus.NOT_FOUND;
-            case AMOUNT_MISMATCH -> HttpStatus.UNPROCESSABLE_CONTENT;
-            case IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT -> HttpStatus.CONFLICT;
+            case AMOUNT_MISMATCH, CANCEL_REJECTED -> HttpStatus.UNPROCESSABLE_CONTENT;
+            case IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT, PAYMENT_NOT_CANCELABLE,
+                    CANCEL_NOT_SUPPORTED -> HttpStatus.CONFLICT;
         };
     }
 }

@@ -20,6 +20,11 @@ public abstract class MockDatabaseTest {
         MYSQL.start();
     }
 
+    /** performance_schema 조회처럼 앱 계정에 없는 권한이 필요한 테스트용 관리자 연결. */
+    static java.sql.Connection adminConnection() throws java.sql.SQLException {
+        return java.sql.DriverManager.getConnection(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword());
+    }
+
     @DynamicPropertySource
     static void datasourceProperties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);

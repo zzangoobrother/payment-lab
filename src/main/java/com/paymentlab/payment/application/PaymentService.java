@@ -3,8 +3,6 @@ package com.paymentlab.payment.application;
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.shared.logging.SqlFailureSummary;
-import java.util.NoSuchElementException;
-import org.hibernate.exception.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -21,8 +19,6 @@ import org.springframework.transaction.annotation.Transactional;
 public class PaymentService {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
-
-    static final String IDEMPOTENCY_CONSTRAINT = "uk_idempotency_scope_operation_key";
 
     private final PaymentPreparation preparation;
     private final PaymentCompletion completion;
@@ -56,33 +52,7 @@ public class PaymentService {
     }
 
     private PreparedPayment prepare(PayCommand command) {
-        try {
-            return preparation.prepareAndClaim(command);
-        } catch (RuntimeException e) {
-            if (!isIdempotencyConflict(e)) {
-                throw e;
-            }
-            // 동시 요청이 먼저 커밋했다. 롤백된 TX1과 별개의 새 트랜잭션에서 기존 결제를 조회한다
-            try {
-                return preparation.findExisting(command);
-            } catch (NoSuchElementException missing) {
-                throw e;
-            }
-        }
-    }
-
-    /** 원인 체인에서 Hibernate 제약 위반을 찾아 멱등 키 유일 제약일 때만 true. */
-    private static boolean isIdempotencyConflict(Throwable error) {
-        for (Throwable t = error; t != null; t = t.getCause()) {
-            if (t instanceof ConstraintViolationException violation) {
-                String name = violation.getConstraintName();
-                return name != null
-                        && (name.equals(IDEMPOTENCY_CONSTRAINT) || name.endsWith("." + IDEMPOTENCY_CONSTRAINT));
-            }
-            if (t.getCause() == t) {
-                break;
-            }
-        }
-        return false;
+        return IdempotentPrepare.run(() -> preparation.prepareAndClaim(command),
+                () -> preparation.findExisting(command));
     }
 }

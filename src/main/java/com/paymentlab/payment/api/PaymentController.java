@@ -1,5 +1,8 @@
 package com.paymentlab.payment.api;
 
+import com.paymentlab.payment.application.CancelCommand;
+import com.paymentlab.payment.application.CancelOutcome;
+import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PayOutcome;
 import com.paymentlab.payment.application.PaymentQuery;
@@ -10,6 +13,8 @@ import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.shared.money.Money;
 import jakarta.validation.Valid;
+import java.util.List;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -28,20 +33,65 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/v1/payments")
 public class PaymentController {
 
+    private static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
     private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 100;
 
     private final PaymentService paymentService;
+    private final CancelService cancelService;
     private final PaymentQuery paymentQuery;
 
-    public PaymentController(PaymentService paymentService, PaymentQuery paymentQuery) {
+    public PaymentController(PaymentService paymentService, CancelService cancelService,
+            PaymentQuery paymentQuery) {
         this.paymentService = paymentService;
+        this.cancelService = cancelService;
         this.paymentQuery = paymentQuery;
     }
 
     @PostMapping
     public ResponseEntity<PaymentView> pay(
-            @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey,
+            @RequestHeader HttpHeaders headers,
             @Valid @RequestBody PaymentRequest request) {
+        String idempotencyKey = idempotencyKeyOf(headers);
+        PayOutcome outcome = paymentService.pay(toCommand(idempotencyKey, request));
+        return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
+    }
+
+    /** 카드 전액 취소. 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다. */
+    @PostMapping("/{id}/cancel")
+    public ResponseEntity<PaymentView> cancel(@PathVariable long id,
+            @RequestHeader HttpHeaders headers) {
+        String idempotencyKey = idempotencyKeyOf(headers);
+        CancelOutcome outcome = cancelService.cancel(new CancelCommand(idempotencyKey, id));
+        return switch (outcome.kind()) {
+            case CANCELED -> ResponseEntity.ok(outcome.view());
+            case IN_PROGRESS -> ResponseEntity.accepted().body(outcome.view());
+            // 결제사 거절 코드는 응답에 넣지 않는다
+            case REJECTED -> throw new PaymentException(PaymentErrorCode.CANCEL_REJECTED,
+                    "결제사가 취소를 거절했습니다");
+        };
+    }
+
+    @GetMapping("/{id}")
+    public PaymentView get(@PathVariable long id) {
+        return paymentQuery.view(id);
+    }
+
+    /**
+     * Idempotency-Key를 정확히 한 번 온 헤더 값으로 읽는다. String 바인딩은 중복 헤더를 "a,b"로 합쳐 버리므로
+     * 원본 값 목록을 받아 2개 이상이면 거절한다. 단일 헤더 값 안의 쉼표는 그대로 둔다.
+     */
+    private static String idempotencyKeyOf(HttpHeaders headers) {
+        List<String> values = headers.get(IDEMPOTENCY_KEY_HEADER);
+        if (values != null && values.size() > 1) {
+            throw new PaymentException(PaymentErrorCode.INVALID_REQUEST,
+                    "Idempotency-Key 헤더는 한 번만 보낼 수 있습니다");
+        }
+        String idempotencyKey = values == null || values.isEmpty() ? null : values.get(0);
+        requireValidIdempotencyKey(idempotencyKey);
+        return idempotencyKey;
+    }
+
+    private static void requireValidIdempotencyKey(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_KEY_REQUIRED,
                     "Idempotency-Key 헤더가 필요합니다");
@@ -50,13 +100,6 @@ public class PaymentController {
             throw new PaymentException(PaymentErrorCode.INVALID_REQUEST,
                     "Idempotency-Key는 " + MAX_IDEMPOTENCY_KEY_LENGTH + "자 이하여야 합니다");
         }
-        PayOutcome outcome = paymentService.pay(toCommand(idempotencyKey, request));
-        return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
-    }
-
-    @GetMapping("/{id}")
-    public PaymentView get(@PathVariable long id) {
-        return paymentQuery.view(id);
     }
 
     private static PayCommand toCommand(String idempotencyKey, PaymentRequest request) {

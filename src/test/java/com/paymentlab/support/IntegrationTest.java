@@ -31,14 +31,17 @@ import org.testcontainers.mysql.MySQLContainer;
 @SpringBootTest
 @Import({TestOrders.class, TestClockConfig.class, TestRecoveryConfig.class})
 // 통합 테스트에서는 스케줄러가 DB를 폴링하지 않도록 끄고, 필요한 테스트가 runOnce를 직접 부른다
-@TestPropertySource(properties = "payment.recovery.enabled=false")
+@TestPropertySource(properties = {"payment.recovery.enabled=false", "payment.ops.token=" + IntegrationTest.OPS_TOKEN})
 public abstract class IntegrationTest {
+
+    /** 운영 API 테스트가 쓰는 토큰. */
+    public static final String OPS_TOKEN = "test-ops-token";
 
     private static final int MOCK_GATEWAY_PORT = 8090;
 
     /** 외래키 의존 순서(자식 먼저)로 비운다. */
     private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
-            "recovery_task", "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
+            "ops_audit_log", "recovery_task", "payment_entry", "payment_attempt", "payment_leg", "payment", "orders", "idempotency_request");
 
     private static final Network NETWORK = Network.newNetwork();
 
@@ -64,6 +67,7 @@ public abstract class IntegrationTest {
                 .withEnv("MOCKPG_DB_PASSWORD", MYSQL.getPassword())
                 .withEnv("MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED", "true")
                 .withEnv("MOCKPG_ADMIN_RESET_ENABLED", "true")
+                .withEnv("MOCKPG_ADMIN_FAULT_INJECTION_ENABLED", "true")
                 // 설계 유효 기한. 테스트마다 앱·Mock 시계를 TestTime으로 동기화한다
                 .withEnv("MOCKPG_AUTHORIZATION_WINDOW", "5m")
                 .waitingFor(Wait.forHttp("/admin/stats").forStatusCode(200));

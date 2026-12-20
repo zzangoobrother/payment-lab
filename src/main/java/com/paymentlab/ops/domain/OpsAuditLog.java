@@ -1,0 +1,61 @@
+package com.paymentlab.ops.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import java.time.Instant;
+
+/** 운영자가 상태를 바꾼 기록. 추가만 가능하고 수정·삭제 API는 없다. */
+@Entity
+@Table(name = "ops_audit_log")
+public class OpsAuditLog {
+
+    public static final String RETRY_RECOVERY_TASK = "RETRY_RECOVERY_TASK";
+    public static final String RECOVERY_TASK = "RECOVERY_TASK";
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(name = "operator_id", nullable = false, length = 64, updatable = false)
+    private String operatorId;
+
+    @Column(nullable = false, length = 32, updatable = false)
+    private String action;
+
+    @Column(name = "target_type", nullable = false, length = 32, updatable = false)
+    private String targetType;
+
+    @Column(name = "target_id", nullable = false, updatable = false)
+    private long targetId;
+
+    @Column(name = "before_state", nullable = false, length = 16, updatable = false)
+    private String beforeState;
+
+    @Column(name = "after_state", nullable = false, length = 16, updatable = false)
+    private String afterState;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    protected OpsAuditLog() {
+    }
+
+    public OpsAuditLog(String operatorId, String action, String targetType, long targetId, String beforeState,
+            String afterState, Instant createdAt) {
+        this.operatorId = operatorId;
+        this.action = action;
+        this.targetType = targetType;
+        this.targetId = targetId;
+        this.beforeState = beforeState;
+        this.afterState = afterState;
+        this.createdAt = createdAt;
+    }
+
+    public Long id() {
+        return id;
+    }
+}

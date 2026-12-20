@@ -1,0 +1,161 @@
+package com.paymentlab.payment.application;
+
+import com.paymentlab.gateway.port.CancellationRequest;
+import com.paymentlab.payment.domain.Payment;
+import com.paymentlab.payment.domain.PaymentAttempt;
+import com.paymentlab.payment.domain.PaymentErrorCode;
+import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.payment.domain.PaymentLeg;
+import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.payment.infrastructure.AuthorizationReference;
+import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.payment.infrastructure.PaymentLegRepository;
+import com.paymentlab.payment.infrastructure.PaymentRepository;
+import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.idempotency.IdempotencyRequest;
+import com.paymentlab.shared.idempotency.IdempotencyRequestRepository;
+import com.paymentlab.shared.idempotency.PayloadHasher;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * 취소 TX1. 멱등 행을 확인하고 Payment → Leg를 잠근 뒤 취소 Attempt와 복구 작업을 만든다.
+ * CancelService와 다른 빈이어야 프록시를 거쳐 트랜잭션 경계가 지켜진다.
+ */
+@Service
+public class CancelPreparation {
+
+    static final String OPERATION_CANCEL_PAYMENT = "CANCEL_PAYMENT";
+
+    private final PaymentRepository payments;
+    private final PaymentLegRepository legs;
+    private final PaymentAttemptRepository attempts;
+    private final IdempotencyRequestRepository idempotencyRequests;
+    private final RecoveryScheduling recovery;
+    private final CancelHooks hooks;
+    private final Clock clock;
+
+    public CancelPreparation(PaymentRepository payments, PaymentLegRepository legs,
+            PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
+            RecoveryScheduling recovery, CancelHooks hooks, Clock clock) {
+        this.payments = payments;
+        this.legs = legs;
+        this.attempts = attempts;
+        this.idempotencyRequests = idempotencyRequests;
+        this.recovery = recovery;
+        this.hooks = hooks;
+        this.clock = clock;
+    }
+
+    /**
+     * 채널 스칼라 조회 → 멱등 조회 → Payment·Leg 잠금 → 상태 판정 → 저장 순서로 진행한다.
+     * 잠금 전에 Payment 엔티티를 읽지 않는다. 잠금 쿼리가 최초 로딩이어야 다른 TX가 그사이 커밋한 상태를 읽는다.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public PreparedCancel prepare(CancelCommand command) {
+        long paymentId = command.paymentId();
+        Channel channel = payments.findChannelById(paymentId).orElseThrow(() -> notFound(paymentId));
+        hooks.afterChannelRead(paymentId);
+
+        String payloadHash = PayloadHasher.hashCancel(paymentId);
+        Optional<IdempotencyRequest> existing = findIdempotencyRow(channel, command);
+        if (existing.isPresent()) {
+            return replay(existing.get(), payloadHash);
+        }
+
+        Payment payment = payments.findForUpdateById(paymentId).orElseThrow(() -> notFound(paymentId));
+        Instant now = clock.instant();
+        return switch (payment.status()) {
+            case PAID -> start(command, payment, channel, payloadHash, now);
+            case CANCELING, CANCELED -> {
+                // 새 시도를 만들지 않는다. 같은 키 재생이 같은 응답을 받도록 멱등 행만 남긴다
+                saveIdempotencyRow(command, channel, payloadHash, paymentId, now);
+                // 응답은 잠금을 쥔 지금의 상태로 정한다. 커밋 뒤에 다시 조회하면 첫 요청의 완료가 섞여 들어온다
+                yield PreparedCancel.observed(paymentId, lockedView(payment),
+                        payment.status() == PaymentStatus.CANCELED ? CancelResultKind.CANCELED
+                                : CancelResultKind.IN_PROGRESS);
+            }
+            default -> throw new PaymentException(PaymentErrorCode.PAYMENT_NOT_CANCELABLE,
+                    "취소할 수 없는 상태의 결제입니다: " + payment.status());
+        };
+    }
+
+    /** 멱등 키 충돌로 TX1이 롤백된 뒤, 새 트랜잭션에서 먼저 처리된 취소를 찾는다. 없으면 NoSuchElementException. */
+    @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
+    public PreparedCancel findExisting(CancelCommand command) {
+        Channel channel = payments.findChannelById(command.paymentId())
+                .orElseThrow(() -> new NoSuchElementException("결제가 없습니다: " + command.paymentId()));
+        IdempotencyRequest row = findIdempotencyRow(channel, command).orElseThrow(
+                () -> new NoSuchElementException("멱등 행이 없습니다: " + command.idempotencyKey()));
+        return replay(row, PayloadHasher.hashCancel(command.paymentId()));
+    }
+
+    private PreparedCancel start(CancelCommand command, Payment payment, Channel channel, String payloadHash,
+            Instant now) {
+        long paymentId = payment.id();
+        // Payment 잠금을 쥔 채 읽는다. Leg 상태는 Payment 잠금 아래에서만 바뀐다
+        List<PaymentLeg> paymentLegs = legs.findByPaymentIdOrderByIdAsc(paymentId);
+        if (paymentLegs.size() != 1 || paymentLegs.getFirst().method() != PaymentMethod.CARD) {
+            throw new PaymentException(PaymentErrorCode.CANCEL_NOT_SUPPORTED, "카드 단일 결제만 취소할 수 있습니다");
+        }
+        PaymentLeg leg = legs.findForUpdateById(paymentLegs.getFirst().id()).orElseThrow();
+
+        long legId = leg.id();
+        AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
+                .orElseThrow(() -> new IllegalStateException("승인 원장이 없습니다: legId=" + legId));
+        int attemptNo = attempts.maxAttemptNo(legId, "CANCEL") + 1;
+        String merchantRequestId = UUID.randomUUID().toString();
+        PaymentAttempt attempt = attempts.save(
+                PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(), merchantRequestId, leg.amount(), now));
+        leg.startCancel(attempt.id());
+        payment.startCancel(now);
+        // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
+        recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_CANCELLATION, attempt.leaseUntil(), now);
+        saveIdempotencyRow(command, channel, payloadHash, paymentId, now);
+
+        return PreparedCancel.started(paymentId, attempt.id(),
+                new CancellationRequest(reference.provider(), merchantRequestId, reference.extTxId(), leg.amount(),
+                        attempt.createdAt()));
+    }
+
+    /** Payment 잠금을 쥔 채 잠근 Payment와 새로 읽은 Leg로 응답 본문을 만든다. */
+    private PaymentView lockedView(Payment payment) {
+        List<LegView> legViews = legs.findByPaymentIdOrderByIdAsc(payment.id()).stream()
+                .map(leg -> new LegView(leg.method(), leg.amount(), leg.status()))
+                .toList();
+        return new PaymentView(payment.id(), payment.status(), payment.amount(), legViews, payment.updatedAt());
+    }
+
+    private void saveIdempotencyRow(CancelCommand command, Channel channel, String payloadHash, long paymentId,
+            Instant now) {
+        idempotencyRequests.save(IdempotencyRequest.of(channel.name(), OPERATION_CANCEL_PAYMENT,
+                command.idempotencyKey(), payloadHash, paymentId, now));
+        // 유일 제약 위반을 커밋 전에, 이 메서드 안에서 드러내기 위해 flush한다
+        idempotencyRequests.flush();
+    }
+
+    private Optional<IdempotencyRequest> findIdempotencyRow(Channel channel, CancelCommand command) {
+        return idempotencyRequests.findByClientScopeAndOperationAndIdemKey(
+                channel.name(), OPERATION_CANCEL_PAYMENT, command.idempotencyKey());
+    }
+
+    private PreparedCancel replay(IdempotencyRequest row, String payloadHash) {
+        if (!row.payloadHash().equals(payloadHash)) {
+            throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED,
+                    "같은 멱등 키가 다른 요청 내용으로 사용되었습니다");
+        }
+        return PreparedCancel.replay(row.paymentId());
+    }
+
+    private static PaymentException notFound(long paymentId) {
+        return new PaymentException(PaymentErrorCode.PAYMENT_NOT_FOUND, "결제를 찾을 수 없습니다: " + paymentId);
+    }
+}

@@ -31,6 +31,10 @@ public class ProviderCircuits {
                 .waitDurationInOpenState(properties.waitDurationInOpenState())
                 .permittedNumberOfCallsInHalfOpenState(properties.permittedNumberOfCallsInHalfOpenState())
                 .automaticTransitionFromOpenToHalfOpenEnabled(true)
+                // 회로는 결과(장애율)로만 열린다. 느린 호출 조건이 기본값이면 성공만으로도 열릴 수 있어
+                // 사실상 도달하지 않는 임계로 끈다(설정으로 노출하지 않는다)
+                .slowCallRateThreshold(100)
+                .slowCallDurationThreshold(Duration.ofHours(1))
                 .build();
         BulkheadConfig bulkheadConfig = BulkheadConfig.custom()
                 .maxConcurrentCalls(properties.bulkheadMaxConcurrentCalls())
@@ -68,7 +72,10 @@ public class ProviderCircuits {
         return bulkhead;
     }
 
-    /** 모든 회로를 CLOSED·빈 집계로 되돌린다(테스트용). FORCED_OPEN도 풀린다. */
+    /**
+     * 모든 회로를 CLOSED·빈 집계로 되돌린다(테스트용). FORCED_OPEN도 풀린다.
+     * Bulkhead는 초기화 대상이 아니다. 자리는 호출이 끝날 때 반납된다.
+     */
     public void resetAll() {
         circuitBreakers.values().forEach(CircuitBreaker::reset);
     }

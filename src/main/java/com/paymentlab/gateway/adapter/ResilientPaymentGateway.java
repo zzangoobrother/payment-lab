@@ -44,6 +44,10 @@ public class ResilientPaymentGateway implements PaymentGateway {
         if (!bulkhead.tryAcquirePermission()) {
             // 호출하지 않았으므로 회로 허가를 돌려줘 HALF_OPEN 허용 수가 새지 않게 한다
             circuitBreaker.releasePermission();
+            // 인터럽트로 얻지 못한 것은 포화가 아니다. 플래그를 둔 채 전파해 기존 예외 경로(복구 조회)로 넘긴다
+            if (Thread.currentThread().isInterrupted()) {
+                throw new ProviderCallInterruptedException();
+            }
             return BULKHEAD_FULL;
         }
 
@@ -51,7 +55,7 @@ public class ResilientPaymentGateway implements PaymentGateway {
         GatewayResult result;
         try {
             result = delegate.authorize(request);
-        } catch (RuntimeException | Error e) {
+        } catch (Throwable e) {
             circuitBreaker.onError(System.nanoTime() - start, TimeUnit.NANOSECONDS, e);
             throw e;
         } finally {

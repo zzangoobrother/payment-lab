@@ -22,7 +22,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -135,8 +137,7 @@ class ResilientPaymentGatewayTest {
 
         awaitTrue(() -> circuits.circuitBreaker("A").getState() == CircuitBreaker.State.HALF_OPEN);
 
-        // FORCED_OPEN은 자동 전이 대상이 아니다
-        Thread.sleep(400);
+        // 같은 OPEN 유지 시간의 A가 전이한 뒤에도 FORCED_OPEN인 B는 그대로다
         assertThat(circuits.circuitBreaker("B").getState()).isEqualTo(CircuitBreaker.State.FORCED_OPEN);
         assertThat(circuits.isOpen("B")).isTrue();
         assertThat(circuits.isOpen("A")).isFalse();
@@ -210,6 +211,91 @@ class ResilientPaymentGatewayTest {
         assertThat(delegate.otherCalls.get()).isEqualTo(3);
         assertThat(circuits.circuitBreaker("A").getMetrics().getNumberOfBufferedCalls()).isZero();
         assertThat(circuits.circuitBreaker("A").getMetrics().getNumberOfNotPermittedCalls()).isZero();
+    }
+
+    @Test
+    void interruptIsNotBulkheadSaturation() throws Exception {
+        ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 20));
+        ResilientPaymentGateway gateway = gateway(circuits);
+        CircuitBreaker breaker = circuits.circuitBreaker("A");
+        breaker.transitionToOpenState();
+        breaker.transitionToHalfOpenState();
+        AtomicReference<Object> outcome = new AtomicReference<>();
+        AtomicBoolean interruptedAfter = new AtomicBoolean();
+
+        Thread thread = new Thread(() -> {
+            Thread.currentThread().interrupt();
+            try {
+                outcome.set(gateway.authorize(REQUEST));
+            } catch (RuntimeException e) {
+                outcome.set(e);
+            }
+            interruptedAfter.set(Thread.currentThread().isInterrupted());
+        });
+        thread.start();
+        thread.join(5000);
+
+        assertThat(outcome.get()).isInstanceOf(RuntimeException.class);
+        assertThat(interruptedAfter).isTrue();
+        assertThat(delegate.authorizeCalls.get()).isZero();
+        assertThat(breaker.getMetrics().getNumberOfBufferedCalls()).isZero();
+        // 허가가 반납돼 HALF_OPEN 허용 3건이 그대로 남아 있다
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.tryAcquirePermission()).isFalse();
+    }
+
+    @Test
+    void slowSuccessesAloneNeverOpenTheCircuit() {
+        ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 20));
+        CircuitBreaker breaker = circuits.circuitBreaker("A");
+
+        for (int i = 0; i < 20; i++) {
+            assertThat(breaker.tryAcquirePermission()).isTrue();
+            breaker.onSuccess(61, TimeUnit.SECONDS);
+        }
+
+        assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+    }
+
+    @Test
+    void providersAreIsolated() {
+        ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 1));
+        ResilientPaymentGateway gateway = gateway(circuits);
+        circuits.circuitBreaker("A").transitionToOpenState();
+        AuthorizationRequest requestB = new AuthorizationRequest("B", "req-b", null, "token", Instant.EPOCH);
+
+        assertThat(gateway.authorize(REQUEST)).isEqualTo(new GatewayResult.NotSent(NotSentReason.CIRCUIT_OPEN));
+        assertThat(gateway.authorize(requestB)).isInstanceOf(GatewayResult.Approved.class);
+
+        assertThat(circuits.circuitBreaker("B").getMetrics().getNumberOfSuccessfulCalls()).isEqualTo(1);
+        assertThat(circuits.circuitBreaker("A").getMetrics().getNumberOfBufferedCalls()).isZero();
+
+        // A의 Bulkhead 자리를 점유해도 B는 영향이 없다
+        circuits.circuitBreaker("A").transitionToClosedState();
+        assertThat(circuits.bulkhead("A").tryAcquirePermission()).isTrue();
+        assertThat(gateway.authorize(REQUEST)).isEqualTo(new GatewayResult.NotSent(NotSentReason.BULKHEAD_FULL));
+        assertThat(gateway.authorize(requestB)).isInstanceOf(GatewayResult.Approved.class);
+    }
+
+    @Test
+    void bulkheadSlotIsReturnedAfterDelegateException() {
+        ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 1));
+        ResilientPaymentGateway gateway = gateway(circuits);
+        delegate.failure = new IllegalStateException("boom");
+
+        try {
+            gateway.authorize(REQUEST);
+            throw new AssertionError("예외가 전파돼야 한다");
+        } catch (IllegalStateException expected) {
+            // 기대한 예외
+        }
+        assertThat(circuits.bulkhead("A").getMetrics().getAvailableConcurrentCalls()).isEqualTo(1);
+
+        delegate.failure = null;
+        assertThat(gateway.authorize(REQUEST)).isInstanceOf(GatewayResult.Approved.class);
+        assertThat(circuits.bulkhead("A").getMetrics().getAvailableConcurrentCalls()).isEqualTo(1);
     }
 
     /** 가짜 delegate. 결과·예외·블로킹을 테스트가 정한다. */

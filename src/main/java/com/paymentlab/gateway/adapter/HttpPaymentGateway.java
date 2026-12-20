@@ -90,6 +90,9 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     private final boolean connectFailureAsNotSent;
 
+    /** 순환 원인 체인에서 무한 루프에 빠지지 않도록 하는 탐색 깊이 상한. */
+    private static final int MAX_CAUSE_DEPTH = 20;
+
     public HttpPaymentGateway(Map<String, RestClient> clientsByProvider) {
         this(clientsByProvider, true);
     }
@@ -102,10 +105,8 @@ public class HttpPaymentGateway implements PaymentGateway {
     /**
      * 원인 체인에 연결 성립 전 실패가 있는지 본다. HttpConnectTimeoutException은 HttpTimeoutException의
      * 하위 타입이므로 먼저 검사하고, 그 외 HttpTimeoutException(응답 timeout 등)은 요청이 나갔을 수 있어 해당하지 않는다.
+     * 순환 원인 체인에서 무한 루프에 빠지지 않도록 {@link #MAX_CAUSE_DEPTH}까지만 따라간다.
      */
-    /** 순환 원인 체인에서 무한 루프에 빠지지 않도록 하는 탐색 깊이 상한. */
-    private static final int MAX_CAUSE_DEPTH = 20;
-
     static boolean isBeforeConnection(Throwable failure) {
         Throwable t = failure;
         for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause()) {

@@ -38,5 +38,19 @@ services:
       mysql:
         condition: service_healthy
 
+  mock-gateway-b:
+    build: ./mock-gateway
+    container_name: payment-lab-mock-gateway-b
+    ports:
+      - "8092:8090"
+    environment:
+      MOCKPG_PROVIDER_ID: B
+      MOCKPG_DB_URL: jdbc:mysql://mysql:3306/mockpg_b?createDatabaseIfNotExist=true
+      MOCKPG_DB_USERNAME: root
+      MOCKPG_DB_PASSWORD: root
+    depends_on:
+      mysql:
+        condition: service_healthy
+
 volumes:
   mysql-data:

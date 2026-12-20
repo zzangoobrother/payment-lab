@@ -1,5 +1,6 @@
 package com.paymentlab.support;
 
+import com.paymentlab.gateway.routing.ProviderCircuits;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -149,8 +150,13 @@ public abstract class IntegrationTest {
     @Qualifier("mockGatewayB")
     protected MockGatewayClient mockGatewayB;
 
+    @Autowired
+    protected ProviderCircuits providerCircuits;
+
     @BeforeEach
     void cleanUp() {
+        // 앞선 테스트가 연 회로가 다음 테스트로 새지 않게 한다
+        providerCircuits.resetAll();
         for (String table : TABLES_IN_DELETE_ORDER) {
             jdbcTemplate.execute("DELETE FROM " + table);
         }

@@ -107,7 +107,7 @@ public class PaymentController {
                 request.legs().stream()
                         .map(leg -> new LegSpec(leg.method(), Money.won(leg.amount())))
                         .toList(),
-                request.authToken());
+                request.authToken(), request.cardGroup());
     }
 
     /** 비최종은 202, 최종은 새 결제면 201·재생이면 200. */

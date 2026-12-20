@@ -31,7 +31,7 @@ import org.testcontainers.mysql.MySQLContainer;
  * MySQL과 Mock Gateway 컨테이너는 JVM당 한 번만 띄워 공유하고, 테스트마다 데이터를 비운다.
  */
 @SpringBootTest
-@Import({TestOrders.class, TestClockConfig.class, TestRecoveryConfig.class})
+@Import({TestOrders.class, TestRoutePolicies.class, TestClockConfig.class, TestRecoveryConfig.class})
 // 통합 테스트에서는 스케줄러가 DB를 폴링하지 않도록 끄고, 필요한 테스트가 runOnce를 직접 부른다
 @TestPropertySource(properties = {"payment.recovery.enabled=false", "payment.ops.token=" + IntegrationTest.OPS_TOKEN,
         // 테스트 중 배경 갱신이 끼어들지 않게 한다. 정책을 바꾸는 테스트는 reload()를 직접 부른다
@@ -139,6 +139,9 @@ public abstract class IntegrationTest {
 
     @Autowired
     protected TestOrders testOrders;
+
+    @Autowired
+    protected TestRoutePolicies routePolicies;
 
     @Autowired
     protected TestTime testTime;

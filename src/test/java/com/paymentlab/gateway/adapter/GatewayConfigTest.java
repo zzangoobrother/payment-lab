@@ -12,21 +12,6 @@ class GatewayConfigTest {
             .withUserConfiguration(GatewayConfig.class);
 
     @Test
-    void startupFailsWhenDefaultProviderHasNoEntry() {
-        runner.withPropertyValues("payment.gateway.default-provider=A").run(context -> {
-            assertThat(context).hasFailed();
-            assertThat(context.getStartupFailure()).hasStackTraceContaining("default-provider");
-        });
-    }
-
-    @Test
-    void startsWhenDefaultProviderIsConfigured() {
-        runner.withPropertyValues("payment.gateway.default-provider=A",
-                "payment.gateway.providers.A.base-url=http://localhost:9999")
-                .run(context -> assertThat(context).hasNotFailed());
-    }
-
-    @Test
     void connectFailureAsNotSentDefaultsToTrueAndCanBeDisabled() {
         runner.withPropertyValues("payment.gateway.providers.A.base-url=http://localhost:9999").run(context ->
                 assertThat(context.getBean(GatewayProperties.class).connectFailureAsNotSent()).isTrue());
@@ -60,7 +45,6 @@ class GatewayConfigTest {
         runner.withPropertyValues(URL_A).run(context -> {
             assertThat(context).hasNotFailed();
             GatewayProperties properties = context.getBean(GatewayProperties.class);
-            assertThat(properties.defaultProvider()).isEqualTo("A");
             GatewayProperties.Provider provider = properties.providers().get("A");
             assertThat(provider.connectTimeout()).isEqualTo(java.time.Duration.ofMillis(300));
             assertThat(provider.readTimeout()).isEqualTo(java.time.Duration.ofSeconds(2));
@@ -70,8 +54,7 @@ class GatewayConfigTest {
     @Test
     void sixteenCharProviderNameStarts() {
         String name = "P".repeat(16);
-        runner.withPropertyValues("payment.gateway.default-provider=" + name,
-                "payment.gateway.providers." + name + ".base-url=https://pg.example.com")
+        runner.withPropertyValues("payment.gateway.providers." + name + ".base-url=https://pg.example.com")
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
@@ -81,13 +64,6 @@ class GatewayConfigTest {
         assertFailsWith(runner.withPropertyValues(URL_A,
                 "payment.gateway.providers." + name + ".base-url=https://pg.example.com"),
                 "payment.gateway.providers", "16");
-    }
-
-    @Test
-    void seventeenCharDefaultProviderFails() {
-        String name = "P".repeat(17);
-        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=" + name, URL_A),
-                "payment.gateway.default-provider", "16");
     }
 
     @Test
@@ -129,7 +105,7 @@ class GatewayConfigTest {
         // 키가 "...providers[A"에서 잘린다. 그래서 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다
         GatewayProperties.Provider provider = new GatewayProperties.Provider(
                 java.net.URI.create("https://pg.example.com"), null, null);
-        assertThatThrownBy(() -> new GatewayProperties("A", java.util.Map.of("A", provider, "A:B", provider), true))
+        assertThatThrownBy(() -> new GatewayProperties(java.util.Map.of("A", provider, "A:B", provider), true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("payment.gateway.providers");
         assertFailsWith(runner.withPropertyValues(URL_A,
@@ -138,10 +114,6 @@ class GatewayConfigTest {
         assertFailsWith(runner.withPropertyValues(URL_A,
                 "payment.gateway.providers.CANCEL.base-url=https://pg.example.com"),
                 "payment.gateway.providers");
-        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=A:B", URL_A),
-                "payment.gateway.default-provider");
-        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=Cancel", URL_A),
-                "payment.gateway.default-provider");
         runner.withPropertyValues(URL_A).run(context -> assertThat(context).hasNotFailed());
     }
 }

@@ -24,8 +24,6 @@ spring:
       strict-duplicate-detection: true
 
 payment:
-  gateway:
-    default-provider: A
   recovery:
     # 테스트(IntegrationTest)에서는 false로 두고 RecoveryWorker.runOnce를 직접 호출한다
     enabled: true

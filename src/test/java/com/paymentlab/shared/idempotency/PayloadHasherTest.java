@@ -17,20 +17,36 @@ class PayloadHasherTest {
     void hashIsStableAndIgnoresLegOrder() {
         LegSpec point = new LegSpec(PaymentMethod.POINT, Money.won(1_000));
 
-        String first = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD, point));
-        String second = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(point, CARD));
+        String first = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD, point), "GENERAL");
+        String second = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(point, CARD), "GENERAL");
 
         assertThat(first).hasSize(64).matches("[0-9a-f]{64}").isEqualTo(second);
-        assertThat(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD)))
-                .isEqualTo(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD)));
+        assertThat(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GENERAL"))
+                .isEqualTo(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GENERAL"));
     }
 
     @Test
     void hashDiffersWhenAmountDiffers() {
-        String base = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD));
+        String base = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GENERAL");
         String other = PayloadHasher.hash("O-1001", Channel.ONLINE,
-                List.of(new LegSpec(PaymentMethod.CARD, Money.won(70_000))));
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(70_000))), "GENERAL");
 
         assertThat(other).isNotEqualTo(base);
+    }
+
+    @Test
+    void generalHashEqualsLegacyHash() {
+        // 2c 이전 hash("O-1001", ONLINE, [CARD 80000])의 고정값 = SHA-256("O-1001|ONLINE|CARD:80000")
+        assertThat(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GENERAL"))
+                .isEqualTo("86cbdd658edfbe30068a719f8f93fdf3840bdfc173f7cd23ddfbfd00fd461674");
+    }
+
+    @Test
+    void nonGeneralCardGroupChangesHash() {
+        String general = PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GENERAL");
+
+        assertThat(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "PREMIUM")).isNotEqualTo(general);
+        assertThat(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "PREMIUM"))
+                .isNotEqualTo(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GOLD"));
     }
 }

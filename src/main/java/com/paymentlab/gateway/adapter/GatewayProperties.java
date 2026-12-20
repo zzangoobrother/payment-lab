@@ -13,17 +13,13 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * 오류 메시지에는 문제 설정의 속성 경로만 담고 설정값(URL 등)은 담지 않는다.
  */
 @ConfigurationProperties("payment.gateway")
-public record GatewayProperties(String defaultProvider, Map<String, Provider> providers,
+public record GatewayProperties(Map<String, Provider> providers,
         @DefaultValue("true") boolean connectFailureAsNotSent) {
 
     /** payment_attempt.provider 컬럼(VARCHAR(16))에 들어가므로 최대 16자. */
     static final int MAX_PROVIDER_NAME_LENGTH = 16;
 
     public GatewayProperties {
-        if (defaultProvider == null || defaultProvider.isBlank()) {
-            defaultProvider = "A";
-        }
-        requireProviderName(defaultProvider, "payment.gateway.default-provider");
         providers = providers == null ? Map.of() : Map.copyOf(providers);
         providers.forEach((name, provider) -> {
             requireProviderName(name, "payment.gateway.providers");

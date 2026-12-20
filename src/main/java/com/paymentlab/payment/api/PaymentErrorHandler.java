@@ -52,6 +52,7 @@ public class PaymentErrorHandler {
             case PAYMENT_NOT_CANCELABLE -> "취소할 수 없는 상태의 결제입니다";
             case CANCEL_NOT_SUPPORTED -> "지원하지 않는 결제 구성의 취소입니다";
             case CANCEL_REJECTED -> "결제사가 취소를 거절했습니다";
+            case PROVIDER_UNAVAILABLE -> "결제사를 사용할 수 없습니다";
         };
     }
 
@@ -62,6 +63,7 @@ public class PaymentErrorHandler {
             case AMOUNT_MISMATCH, CANCEL_REJECTED -> HttpStatus.UNPROCESSABLE_CONTENT;
             case IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT, PAYMENT_NOT_CANCELABLE,
                     CANCEL_NOT_SUPPORTED -> HttpStatus.CONFLICT;
+            case PROVIDER_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
         };
     }
 }

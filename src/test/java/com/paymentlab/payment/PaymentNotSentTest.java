@@ -12,21 +12,22 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.DeadGateway;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestRoutePolicies.Rule;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PaymentService;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
 import java.time.Duration;
 import java.util.List;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /** 단일 후보(DEAD, 닫힌 포트)에서 연결 실패가 "보내지 않음"으로 확정되는지 검증한다. */
-@TestPropertySource(properties = "payment.gateway.default-provider=" + DeadGateway.PROVIDER)
 class PaymentNotSentTest extends IntegrationTest {
 
     @DynamicPropertySource
@@ -40,6 +41,16 @@ class PaymentNotSentTest extends IntegrationTest {
     RecoveryWorker worker;
     @MockitoSpyBean
     PaymentGateway gateway;
+
+    @BeforeEach
+    void routeToDeadOnly() {
+        routePolicies.activate("test-dead-only", List.of(Rule.of("*", "*", DeadGateway.PROVIDER)));
+    }
+
+    @AfterEach
+    void restorePolicy() {
+        routePolicies.restoreSeed();
+    }
 
     @Test
     void notSentClosesInquiryTaskInSameTransaction() {

@@ -163,7 +163,7 @@ class PaymentApiTest extends IntegrationTest {
         assertThat(output.getAll()).doesNotContain(secret);
 
         PaymentRequest request = new PaymentRequest(ORDER_REF, Channel.ONLINE,
-                List.of(new LegRequest(PaymentMethod.CARD, 80000)), secret);
+                List.of(new LegRequest(PaymentMethod.CARD, 80000)), secret, null);
         assertThat(request.toString()).doesNotContain(secret);
         assertThat(request.legs().getFirst().toString()).doesNotContain(secret);
     }

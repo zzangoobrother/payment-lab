@@ -5,6 +5,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.util.List;
 
@@ -15,11 +16,13 @@ public record PaymentRequest(
         @NotNull Channel channel,
         @NotEmpty List<@NotNull @Valid LegRequest> legs,
         // Mock Gateway는 토큰 길이를 제한하지 않아 임의 상한 512자를 둔다
-        @NotBlank @Size(max = 512) String authToken) {
+        @NotBlank @Size(max = 512) String authToken,
+        // 선택. 생략하면 GENERAL로 본다. 빈 문자열·소문자·'*'는 거부한다
+        @Pattern(regexp = "^[A-Z0-9_]{1,16}$") String cardGroup) {
 
     @Override
     public String toString() {
         return "PaymentRequest[orderRef=" + orderRef + ", channel=" + channel + ", legs=" + legs
-                + ", authToken=****]";
+                + ", cardGroup=" + cardGroup + ", authToken=****]";
     }
 }

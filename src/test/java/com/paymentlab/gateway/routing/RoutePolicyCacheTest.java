@@ -7,8 +7,12 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
+@ExtendWith(OutputCaptureExtension.class)
 class RoutePolicyCacheTest extends IntegrationTest {
 
     private static final String SEED_VERSION = "2026-12-20.1";
@@ -90,5 +94,41 @@ class RoutePolicyCacheTest extends IntegrationTest {
         jdbcTemplate.update("UPDATE route_policy_version SET active = TRUE WHERE version = ?", SEED_VERSION);
         insertVersion("A", false);
         assertThatThrownBy(() -> loader.load()).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void providerValueIsNeverLeakedInMessageOrLog(CapturedOutput output) {
+        RoutePolicySnapshot before = cache.current();
+        insertVersion("bad-provider-mk", true);
+
+        assertThatThrownBy(() -> loader.load())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(TEST_VERSION)
+                .hasMessageNotContaining("bad-provider-mk");
+
+        cache.refresh();
+
+        assertThat(cache.current()).isSameAs(before);
+        assertThat(output.getAll()).contains("keptVersion=" + SEED_VERSION).doesNotContain("bad-provider-mk");
+    }
+
+    @Test
+    void blankActiveVersionIsRejectedAtLoadAndKeptOutOfCacheOnRefresh() {
+        RoutePolicySnapshot before = cache.current();
+        jdbcTemplate.update("INSERT INTO route_policy_version (version, active, created_at) VALUES (' ', FALSE, NOW(6))");
+        jdbcTemplate.update("INSERT INTO route_policy_rule (version, card_group, channel, provider, priority) VALUES (' ', '*', '*', 'A', 1)");
+        jdbcTemplate.update("UPDATE route_policy_version SET active = FALSE WHERE version = ?", SEED_VERSION);
+        jdbcTemplate.update("UPDATE route_policy_version SET active = TRUE WHERE version = ' '");
+        try {
+            assertThatThrownBy(() -> loader.load()).isInstanceOf(IllegalStateException.class);
+
+            cache.refresh();
+
+            assertThat(cache.current()).isSameAs(before);
+        } finally {
+            jdbcTemplate.update("UPDATE route_policy_version SET active = FALSE WHERE version = ' '");
+            jdbcTemplate.update("DELETE FROM route_policy_rule WHERE version = ' '");
+            jdbcTemplate.update("DELETE FROM route_policy_version WHERE version = ' '");
+        }
     }
 }

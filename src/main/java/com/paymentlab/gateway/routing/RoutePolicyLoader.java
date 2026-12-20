@@ -2,6 +2,7 @@ package com.paymentlab.gateway.routing;
 
 import com.paymentlab.gateway.adapter.GatewayProperties;
 import com.paymentlab.gateway.routing.RoutePolicySnapshot.RuleKey;
+import com.paymentlab.shared.RoutePolicyVersions;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,14 +28,27 @@ public class RoutePolicyLoader {
         this.gatewayProperties = gatewayProperties;
     }
 
-    /** 활성 정책을 적재한다. 검증에 실패하면 IllegalStateException을 던진다. */
+    /**
+     * 정책 검증 실패. 메시지는 고정 사유와 (형식이 유효한) 버전만 담으므로 그대로 로그에 남겨도 안전하다.
+     */
+    public static class PolicyValidationException extends IllegalStateException {
+        PolicyValidationException(String message) {
+            super(message);
+        }
+    }
+
+    /** 활성 정책을 적재한다. 검증에 실패하면 PolicyValidationException을 던진다. */
     public RoutePolicySnapshot load() {
         List<String> activeVersions = jdbcTemplate.queryForList(
                 "SELECT version FROM route_policy_version WHERE active = TRUE", String.class);
         if (activeVersions.size() != 1) {
-            throw new IllegalStateException("활성 라우팅 정책 버전이 정확히 1개여야 합니다 (개수=" + activeVersions.size() + ")");
+            throw new PolicyValidationException("활성 라우팅 정책 버전이 정확히 1개여야 합니다 (개수=" + activeVersions.size() + ")");
         }
         String version = activeVersions.get(0);
+        if (!RoutePolicyVersions.isValid(version)) {
+            // 형식이 잘못된 버전 값은 메시지에 담지 않는다
+            throw new PolicyValidationException("활성 라우팅 정책 버전의 형식이 올바르지 않습니다");
+        }
 
         Map<RuleKey, List<String>> rules = new LinkedHashMap<>();
         jdbcTemplate.query(
@@ -47,12 +61,12 @@ public class RoutePolicyLoader {
                 version);
 
         if (!rules.containsKey(new RuleKey(WILDCARD, WILDCARD))) {
-            throw new IllegalStateException("라우팅 정책 " + version + ": 기본 규칙 (*, *)이 없습니다");
+            throw new PolicyValidationException("라우팅 정책 " + version + ": 기본 규칙 (*, *)이 없습니다");
         }
         for (List<String> providers : rules.values()) {
             for (String provider : providers) {
                 if (!gatewayProperties.providers().containsKey(provider)) {
-                    throw new IllegalStateException("라우팅 정책 " + version + ": 설정에 없는 결제사 '" + provider + "'가 규칙에 있습니다");
+                    throw new PolicyValidationException("라우팅 정책 " + version + ": 활성 정책에 설정되지 않은 결제사가 있습니다");
                 }
             }
         }

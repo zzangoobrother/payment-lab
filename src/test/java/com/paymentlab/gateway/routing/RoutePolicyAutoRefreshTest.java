@@ -10,9 +10,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.transaction.support.TransactionTemplate;
 
+// 200ms 갱신 컨텍스트가 이후 테스트에 남아 로그 잡음을 만들지 않게 한다
+@DirtiesContext
 @TestPropertySource(properties = {"payment.recovery.enabled=false", "payment.routing.refresh-interval=200ms"})
 class RoutePolicyAutoRefreshTest extends IntegrationTest {
 

@@ -46,9 +46,14 @@ public class RoutePolicyCache {
     void refresh() {
         try {
             reload();
-        } catch (RuntimeException e) {
-            log.error("라우팅 정책 갱신 실패, 이전 스냅샷 유지: version={}, reason={}",
+        } catch (RoutePolicyLoader.PolicyValidationException e) {
+            // 검증 예외의 메시지는 고정 사유와 버전뿐이다
+            log.error("라우팅 정책 갱신 실패, 이전 스냅샷 유지: keptVersion={}, failure={}",
                     current().version(), e.getMessage());
+        } catch (RuntimeException e) {
+            // 그 밖의 예외는 메시지에 SQL·입력값이 섞일 수 있어 유형만 남긴다
+            log.error("라우팅 정책 갱신 실패, 이전 스냅샷 유지: keptVersion={}, failureType={}",
+                    current().version(), e.getClass().getName());
         }
     }
 }

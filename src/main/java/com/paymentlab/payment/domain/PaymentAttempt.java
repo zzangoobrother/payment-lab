@@ -1,5 +1,6 @@
 package com.paymentlab.payment.domain;
 
+import com.paymentlab.shared.RoutePolicyVersions;
 import com.paymentlab.shared.money.Money;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -26,7 +27,6 @@ public class PaymentAttempt {
     static final String CANCEL = "CANCEL";
 
     private static final int MAX_EXT_TX_ID_LENGTH = 64;
-    private static final int MAX_POLICY_VERSION_LENGTH = 32;
 
     /** 프로젝트 선택값: SENDING lease 길이. */
     static final Duration SENDING_LEASE = Duration.ofSeconds(10);
@@ -120,11 +120,7 @@ public class PaymentAttempt {
         if (attemptNo < 1) {
             throw new IllegalArgumentException("Attempt 번호는 1 이상이어야 합니다");
         }
-        if (routePolicyVersion == null || routePolicyVersion.isBlank()
-                || routePolicyVersion.length() > MAX_POLICY_VERSION_LENGTH) {
-            throw new IllegalArgumentException(
-                    "라우팅 정책 버전은 공백 아닌 " + MAX_POLICY_VERSION_LENGTH + "자 이하여야 합니다");
-        }
+        RoutePolicyVersions.requireValid(routePolicyVersion);
         PaymentAttempt attempt = new PaymentAttempt(legId, AUTHORIZE, attemptNo, provider, merchantRequestId,
                 amount, now);
         attempt.routePolicyVersion = routePolicyVersion;

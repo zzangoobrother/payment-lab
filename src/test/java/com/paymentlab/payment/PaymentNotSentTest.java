@@ -65,7 +65,6 @@ class PaymentNotSentTest extends IntegrationTest {
         assertThat(processed).isZero();
         verify(gateway, never()).inquire(any());
         assertThat(status("SELECT status FROM payment WHERE id = ?", paymentId)).isEqualTo("FAILED");
-        assertThat(mockGateway.stats().inquireCalls()).isZero();
     }
 
     private String status(String sql, Object... args) {

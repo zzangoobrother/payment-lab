@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -102,8 +103,12 @@ public class HttpPaymentGateway implements PaymentGateway {
      * 원인 체인에 연결 성립 전 실패가 있는지 본다. HttpConnectTimeoutException은 HttpTimeoutException의
      * 하위 타입이므로 먼저 검사하고, 그 외 HttpTimeoutException(응답 timeout 등)은 요청이 나갔을 수 있어 해당하지 않는다.
      */
+    /** 순환 원인 체인에서 무한 루프에 빠지지 않도록 하는 탐색 깊이 상한. */
+    private static final int MAX_CAUSE_DEPTH = 20;
+
     static boolean isBeforeConnection(Throwable failure) {
-        for (Throwable t = failure; t != null; t = t.getCause()) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause()) {
             if (t instanceof HttpConnectTimeoutException) {
                 return true;
             }
@@ -114,9 +119,6 @@ public class HttpPaymentGateway implements PaymentGateway {
                     || t instanceof NoRouteToHostException) {
                 return true;
             }
-            if (t.getCause() == t) {
-                break;
-            }
         }
         return false;
     }
@@ -124,6 +126,9 @@ public class HttpPaymentGateway implements PaymentGateway {
     @Override
     public GatewayResult authorize(AuthorizationRequest request) {
         RestClient client = clientFor(request.provider());
+        // 응답 콜백에 진입했다면 연결은 이미 성립했고 요청이 나간 뒤다. 이후 본문 읽기 예외의 원인 체인에
+        // 연결 예외가 섞여 있어도 NotSent로 보내지 않도록 호출별로 진입 여부를 기록한다
+        AtomicBoolean responseStarted = new AtomicBoolean();
         try {
             GatewayResult result = client.post()
                     .uri("/v1/authorizations")
@@ -131,10 +136,13 @@ public class HttpPaymentGateway implements PaymentGateway {
                     .body(new GatewayRequest(
                             request.merchantRequestId(), request.amount().value(), request.authToken(),
                             request.requestedAt()))
-                    .exchange((req, res) -> classify(request, readRaw(res)));
+                    .exchange((req, res) -> {
+                        responseStarted.set(true);
+                        return classify(request, readRaw(res));
+                    });
             return logged(request, result);
         } catch (RestClientException e) {
-            if (connectFailureAsNotSent && isBeforeConnection(e)) {
+            if (connectFailureAsNotSent && !responseStarted.get() && isBeforeConnection(e)) {
                 log.warn("결제사 연결 실패 requestId={} result=NOT_SENT reason={} exception={}",
                         request.merchantRequestId(), NotSentReason.CONNECT_FAILED, e.getClass().getSimpleName());
                 return new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED);

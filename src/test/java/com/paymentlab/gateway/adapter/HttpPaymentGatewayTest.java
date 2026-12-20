@@ -44,6 +44,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -54,6 +55,9 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.ClientHttpResponse;
+import org.springframework.mock.http.client.MockClientHttpRequest;
+import org.springframework.mock.http.client.MockClientHttpResponse;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.response.DefaultResponseCreator;
 import org.springframework.web.client.RestClient;
@@ -297,35 +301,144 @@ class HttpPaymentGatewayTest {
         assertUnknown(new HttpPaymentGateway(Map.of("A", client), false).authorize(REQUEST), "COMMUNICATION_ERROR");
     }
 
+    /** 200 헤더는 주되 본문을 읽을 때 연결 예외를 원인으로 가진 IOException을 던지는 클라이언트. */
+    private static RestClient bodyReadFailureClient() {
+        return RestClient.builder().baseUrl(BASE_URL)
+                .requestFactory((uri, method) -> new MockClientHttpRequest(method, uri) {
+                    @Override
+                    protected ClientHttpResponse executeInternal() {
+                        MockClientHttpResponse response = new MockClientHttpResponse(new byte[0], HttpStatus.OK) {
+                            @Override
+                            public InputStream getBody() throws IOException {
+                                throw new IOException("body", new ConnectException("refused"));
+                            }
+                        };
+                        response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                        return response;
+                    }
+                }).build();
+    }
+
     @Test
-    void connectionClosedAfterRequestIsUnknownAndNotRetried() throws Exception {
-        // 요청을 읽자마자 소켓을 닫는 서버. 연결 이후의 실패이므로 Unknown이고 POST는 자동 재시도되지 않는다
+    void failureAfterResponseStartedIsUnknownEvenWithConnectCause() {
+        assertUnknown(new HttpPaymentGateway(Map.of("A", bodyReadFailureClient())).authorize(REQUEST),
+                "COMMUNICATION_ERROR");
+    }
+
+    @Test
+    void httpTimeoutWithConnectCauseIsUnknown() {
+        // 순서 고정: HttpTimeoutException을 먼저 만나면 하위 원인이 연결 예외여도 Unknown이다
+        RestClient client = failingClient(new HttpTimeoutException("request timed out") {
+            @Override
+            public synchronized Throwable getCause() {
+                return new ConnectException("refused");
+            }
+        });
+
+        assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+    }
+
+    @Test
+    void circularCauseChainTerminates() {
+        IOException a = new IOException("a");
+        IOException b = new IOException("b", a);
+        a.initCause(b);
+
+        assertThat(HttpPaymentGateway.isBeforeConnection(a)).isFalse();
+    }
+
+    /** 요청을 받은 서버 측 관찰 결과. */
+    private record ServerSide(int requests, String requestLine) {
+    }
+
+    /** 수신한 POST를 처리한 뒤 응답 없이 연결을 닫는 로컬 서버를 띄우고 어댑터 호출 결과와 서버 관찰을 돌려준다. */
+    private GatewayResult authorizeAgainstClosingServer(boolean readWholeBody, java.util.concurrent.atomic.AtomicReference<ServerSide> observed)
+            throws Exception {
         AtomicInteger requests = new AtomicInteger();
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
         try (ServerSocket socket = new ServerSocket(0)) {
-            Thread serverThread = new Thread(() -> {
-                try {
-                    while (true) {
-                        try (Socket client = socket.accept()) {
-                            InputStream in = client.getInputStream();
+            Future<String> serverWork = executor.submit(() -> {
+                String received = "";
+                while (true) {
+                    try (Socket client = socket.accept()) {
+                        InputStream in = client.getInputStream();
+                        if (!readWholeBody) {
                             if (in.read() >= 0) {
                                 requests.incrementAndGet();
                             }
+                            continue;
                         }
+                        // 헤더를 끝까지 읽고 Content-Length만큼 본문을 읽는다
+                        java.io.ByteArrayOutputStream head = new java.io.ByteArrayOutputStream();
+                        int matched = 0;
+                        while (matched < 4) {
+                            int b = in.read();
+                            if (b < 0) {
+                                break;
+                            }
+                            head.write(b);
+                            matched = b == (matched % 2 == 0 ? '\r' : '\n') ? matched + 1 : (b == '\r' ? 1 : 0);
+                        }
+                        String headers = head.toString(StandardCharsets.UTF_8);
+                        java.util.regex.Matcher m = java.util.regex.Pattern
+                                .compile("(?i)content-length: *(\\d+)").matcher(headers);
+                        if (m.find()) {
+                            received = new String(in.readNBytes(Integer.parseInt(m.group(1))), StandardCharsets.UTF_8);
+                        } else {
+                            // 길이를 모르는 본문은 chunked로 오므로 종료 청크(0)까지 읽는다
+                            java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+                            while (!body.toString(StandardCharsets.UTF_8).endsWith("\r\n0\r\n\r\n")) {
+                                int b = in.read();
+                                if (b < 0) {
+                                    break;
+                                }
+                                body.write(b);
+                            }
+                            received = body.toString(StandardCharsets.UTF_8);
+                        }
+                        requests.incrementAndGet();
+                        return received;
                     }
-                } catch (IOException e) {
-                    // 서버 소켓이 닫히면 종료
                 }
             });
-            serverThread.setDaemon(true);
-            serverThread.start();
             RestClient client = clientTo(socket.getLocalPort(), Duration.ofSeconds(2));
 
             GatewayResult result = new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST);
 
-            assertUnknown(result, "COMMUNICATION_ERROR");
-            Thread.sleep(300);
-            assertThat(requests.get()).isEqualTo(1);
+            if (readWholeBody) {
+                String body = serverWork.get(5, TimeUnit.SECONDS);
+                observed.set(new ServerSide(requests.get(), body));
+            } else {
+                serverWork.cancel(true);
+                observed.set(new ServerSide(requests.get(), ""));
+            }
+            return result;
+        } finally {
+            executor.shutdownNow();
         }
+    }
+
+    @Test
+    void connectionClosedAfterRequestIsUnknownAndNotRetried() throws Exception {
+        // 요청 첫 바이트만 읽고 닫는 서버. 연결 이후의 실패이므로 Unknown이다
+        var observed = new AtomicReference<ServerSide>();
+
+        GatewayResult result = authorizeAgainstClosingServer(false, observed);
+
+        assertUnknown(result, "COMMUNICATION_ERROR");
+        assertThat(observed.get().requests()).isEqualTo(1);
+    }
+
+    @Test
+    void responseLostAfterFullBodyReceivedIsUnknownAndPostIsNotRetried() throws Exception {
+        // 본문 전체를 읽고 requestId를 확인한 뒤 응답 없이 닫는다. 요청 수신 1회, 결과 Unknown
+        var observed = new AtomicReference<ServerSide>();
+
+        GatewayResult result = authorizeAgainstClosingServer(true, observed);
+
+        assertUnknown(result, "COMMUNICATION_ERROR");
+        assertThat(observed.get().requests()).isEqualTo(1);
+        assertThat(observed.get().requestLine()).contains("\"requestId\":\"r-1\"");
     }
 
     @Test

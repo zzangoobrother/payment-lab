@@ -1,7 +1,7 @@
 package com.paymentlab.gateway.port;
 
 /**
- * 승인 요청 결과. 명시적으로 검증된 APPROVED/DECLINED가 아니면 항상 Unknown이다.
+ * 승인 요청 결과. 명시적으로 검증된 APPROVED/DECLINED가 아니면 Unknown이다. 연결 성립 전 실패만 예외적으로 NotSent다.
  */
 public sealed interface GatewayResult {
 

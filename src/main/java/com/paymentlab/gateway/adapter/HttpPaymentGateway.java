@@ -15,10 +15,16 @@ import com.paymentlab.gateway.port.InquiryResult.Failed;
 import com.paymentlab.gateway.port.InquiryResult.NotFound;
 import com.paymentlab.gateway.port.InquiryResult.NotFoundFinal;
 import com.paymentlab.gateway.port.InquiryResult.Pending;
+import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.shared.money.Money;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -81,8 +87,38 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     private final Map<String, RestClient> clientsByProvider;
 
+    private final boolean connectFailureAsNotSent;
+
     public HttpPaymentGateway(Map<String, RestClient> clientsByProvider) {
+        this(clientsByProvider, true);
+    }
+
+    public HttpPaymentGateway(Map<String, RestClient> clientsByProvider, boolean connectFailureAsNotSent) {
         this.clientsByProvider = Map.copyOf(clientsByProvider);
+        this.connectFailureAsNotSent = connectFailureAsNotSent;
+    }
+
+    /**
+     * 원인 체인에 연결 성립 전 실패가 있는지 본다. HttpConnectTimeoutException은 HttpTimeoutException의
+     * 하위 타입이므로 먼저 검사하고, 그 외 HttpTimeoutException(응답 timeout 등)은 요청이 나갔을 수 있어 해당하지 않는다.
+     */
+    static boolean isBeforeConnection(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof HttpConnectTimeoutException) {
+                return true;
+            }
+            if (t instanceof HttpTimeoutException) {
+                return false;
+            }
+            if (t instanceof ConnectException || t instanceof UnknownHostException
+                    || t instanceof NoRouteToHostException) {
+                return true;
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -98,6 +134,11 @@ public class HttpPaymentGateway implements PaymentGateway {
                     .exchange((req, res) -> classify(request, readRaw(res)));
             return logged(request, result);
         } catch (RestClientException e) {
+            if (connectFailureAsNotSent && isBeforeConnection(e)) {
+                log.warn("결제사 연결 실패 requestId={} result=NOT_SENT reason={} exception={}",
+                        request.merchantRequestId(), NotSentReason.CONNECT_FAILED, e.getClass().getSimpleName());
+                return new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED);
+            }
             log.warn("결제사 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
                     request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
             return new Unknown(REASON_COMMUNICATION);

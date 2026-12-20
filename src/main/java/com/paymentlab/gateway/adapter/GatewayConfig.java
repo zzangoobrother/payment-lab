@@ -23,7 +23,7 @@ public class GatewayConfig {
         }
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(provider)));
-        return new HttpPaymentGateway(clients);
+        return new HttpPaymentGateway(clients, properties.connectFailureAsNotSent());
     }
 
     /** 결제사별 RestClient. 리다이렉트는 따라가지 않는다. */

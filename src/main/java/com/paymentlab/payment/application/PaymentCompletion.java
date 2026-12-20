@@ -2,6 +2,7 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.payment.domain.LegStatus;
+import com.paymentlab.payment.domain.NotSentReason;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentLeg;
@@ -56,6 +57,11 @@ public class PaymentCompletion {
                 applier.decline(payment, leg, attempt, now);
                 recovery.completeInquiry(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION, now);
             }
+            case GatewayResult.NotSent notSent -> {
+                // 남은 후보가 없으므로 FAILED로 확정한다. 조회 작업도 같은 TX2에서 닫아 복구 대상에서 뺀다
+                applier.allRoutesNotSent(payment, leg, attempt, toDomain(notSent.reason()), now);
+                recovery.completeInquiry(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION, now);
+            }
             case GatewayResult.Unknown unknown -> {
                 // Attempt의 next_check_at과 작업의 next_run_at은 같은 값이어야 한다
                 Instant nextCheckAt = now.plus(FIRST_CHECK_DELAY);
@@ -64,5 +70,10 @@ public class PaymentCompletion {
                         nextCheckAt, now);
             }
         }
+    }
+
+    /** 포트의 사유를 도메인 사유로 이름 기준 변환한다. */
+    private static NotSentReason toDomain(com.paymentlab.gateway.port.NotSentReason reason) {
+        return NotSentReason.valueOf(reason.name());
     }
 }

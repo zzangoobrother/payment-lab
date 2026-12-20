@@ -5,13 +5,16 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.regex.Pattern;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
  * 결제사 연동 설정. 값이 없으면 기본값을 채우고, 잘못된 값은 기동 시점에 거부한다.
+ * connectFailureAsNotSent가 true(기본)면 승인 요청의 연결 성립 전 실패를 "보내지 않음"으로 분류한다.
  * 오류 메시지에는 문제 설정의 속성 경로만 담고 설정값(URL 등)은 담지 않는다.
  */
 @ConfigurationProperties("payment.gateway")
-public record GatewayProperties(String defaultProvider, Map<String, Provider> providers) {
+public record GatewayProperties(String defaultProvider, Map<String, Provider> providers,
+        @DefaultValue("true") boolean connectFailureAsNotSent) {
 
     /** payment_attempt.provider 컬럼(VARCHAR(16))에 들어가므로 최대 16자. */
     static final int MAX_PROVIDER_NAME_LENGTH = 16;

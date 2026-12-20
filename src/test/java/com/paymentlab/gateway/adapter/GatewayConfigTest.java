@@ -26,6 +26,15 @@ class GatewayConfigTest {
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
+    @Test
+    void connectFailureAsNotSentDefaultsToTrueAndCanBeDisabled() {
+        runner.withPropertyValues("payment.gateway.providers.A.base-url=http://localhost:9999").run(context ->
+                assertThat(context.getBean(GatewayProperties.class).connectFailureAsNotSent()).isTrue());
+        runner.withPropertyValues("payment.gateway.providers.A.base-url=http://localhost:9999",
+                "payment.gateway.connect-failure-as-not-sent=false").run(context ->
+                assertThat(context.getBean(GatewayProperties.class).connectFailureAsNotSent()).isFalse());
+    }
+
     private static final String URL_A = "payment.gateway.providers.A.base-url=http://localhost:9999";
 
     private static String stackTrace(Throwable t) {
@@ -120,7 +129,7 @@ class GatewayConfigTest {
         // 키가 "...providers[A"에서 잘린다. 그래서 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다
         GatewayProperties.Provider provider = new GatewayProperties.Provider(
                 java.net.URI.create("https://pg.example.com"), null, null);
-        assertThatThrownBy(() -> new GatewayProperties("A", java.util.Map.of("A", provider, "A:B", provider)))
+        assertThatThrownBy(() -> new GatewayProperties("A", java.util.Map.of("A", provider, "A:B", provider), true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("payment.gateway.providers");
         assertFailsWith(runner.withPropertyValues(URL_A,

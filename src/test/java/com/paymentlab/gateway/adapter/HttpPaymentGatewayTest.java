@@ -20,6 +20,7 @@ import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
 import com.paymentlab.gateway.port.GatewayResult.Unknown;
 import com.paymentlab.gateway.port.InquiryRequest;
+import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.InquiryResult.Failed;
 import com.paymentlab.gateway.port.InquiryResult.NotFound;
@@ -29,10 +30,15 @@ import com.paymentlab.shared.money.Money;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.URI;
+import java.net.UnknownHostException;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -40,6 +46,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
@@ -221,16 +228,113 @@ class HttpPaymentGatewayTest {
         }
     }
 
-    @Test
-    void connectionRefusedIsUnknown() throws IOException {
-        int closedPort;
+    private static int closedPort() throws IOException {
         try (ServerSocket socket = new ServerSocket(0)) {
-            closedPort = socket.getLocalPort();
+            return socket.getLocalPort();
         }
-        RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
-                URI.create("http://localhost:" + closedPort), Duration.ofMillis(300), Duration.ofSeconds(2)));
+    }
+
+    private static RestClient clientTo(int port, Duration readTimeout) {
+        return GatewayConfig.restClient(new GatewayProperties.Provider(
+                URI.create("http://localhost:" + port), Duration.ofMillis(300), readTimeout));
+    }
+
+    /** 요청 전송 전 단계에서 주어진 예외를 던지는 클라이언트(분류 함수 검증용). */
+    private static RestClient failingClient(IOException failure) {
+        return RestClient.builder().baseUrl(BASE_URL)
+                .requestFactory((uri, method) -> {
+                    throw failure;
+                }).build();
+    }
+
+    @Test
+    void connectionRefusedIsNotSent() throws IOException {
+        RestClient client = clientTo(closedPort(), Duration.ofSeconds(2));
+
+        assertThat(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST))
+                .isEqualTo(new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED));
+    }
+
+    @Test
+    void connectTimeoutIsNotSent() {
+        // 네트워크 환경에 의존하지 않도록 HttpConnectTimeoutException을 직접 던지는 클라이언트로 분류만 검증한다
+        RestClient client = failingClient(new HttpConnectTimeoutException("connect timed out"));
+
+        assertThat(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST))
+                .isEqualTo(new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED));
+    }
+
+    @Test
+    void unresolvedHostAndNoRouteAreNotSent() {
+        for (IOException failure : new IOException[] {new UnknownHostException("h"), new NoRouteToHostException("h"),
+                new ConnectException("refused")}) {
+            assertThat(new HttpPaymentGateway(Map.of("A", failingClient(failure))).authorize(REQUEST))
+                    .as(failure.getClass().getSimpleName())
+                    .isEqualTo(new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED));
+        }
+    }
+
+    @Test
+    void connectFailureWrappedInCauseChainIsNotSent() {
+        RestClient client = failingClient(new IOException("wrapped", new ConnectException("refused")));
+
+        assertThat(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST))
+                .isEqualTo(new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED));
+    }
+
+    @Test
+    void plainHttpTimeoutIsUnknown() {
+        // HttpConnectTimeoutException의 상위 타입이지만 연결 이후의 시간 초과일 수 있으므로 Unknown이다
+        RestClient client = failingClient(new HttpTimeoutException("request timed out"));
 
         assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+    }
+
+    @Test
+    void connectFailureIsUnknownWhenDisabled() throws IOException {
+        RestClient client = clientTo(closedPort(), Duration.ofSeconds(2));
+
+        assertUnknown(new HttpPaymentGateway(Map.of("A", client), false).authorize(REQUEST), "COMMUNICATION_ERROR");
+    }
+
+    @Test
+    void connectionClosedAfterRequestIsUnknownAndNotRetried() throws Exception {
+        // 요청을 읽자마자 소켓을 닫는 서버. 연결 이후의 실패이므로 Unknown이고 POST는 자동 재시도되지 않는다
+        AtomicInteger requests = new AtomicInteger();
+        try (ServerSocket socket = new ServerSocket(0)) {
+            Thread serverThread = new Thread(() -> {
+                try {
+                    while (true) {
+                        try (Socket client = socket.accept()) {
+                            InputStream in = client.getInputStream();
+                            if (in.read() >= 0) {
+                                requests.incrementAndGet();
+                            }
+                        }
+                    }
+                } catch (IOException e) {
+                    // 서버 소켓이 닫히면 종료
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+            RestClient client = clientTo(socket.getLocalPort(), Duration.ofSeconds(2));
+
+            GatewayResult result = new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST);
+
+            assertUnknown(result, "COMMUNICATION_ERROR");
+            Thread.sleep(300);
+            assertThat(requests.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void inquiryAndCancelConnectFailuresAreUnchanged() throws IOException {
+        RestClient client = clientTo(closedPort(), Duration.ofSeconds(2));
+        HttpPaymentGateway dead = new HttpPaymentGateway(Map.of("A", client));
+
+        assertThat(dead.inquire(INQUIRY)).isEqualTo(new Failed("COMMUNICATION_ERROR"));
+        assertThat(dead.cancel(CANCEL)).isEqualTo(new CancelResult.Unknown("COMMUNICATION_ERROR"));
     }
 
     @Test

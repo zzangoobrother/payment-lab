@@ -23,7 +23,7 @@ class RecoveryLeaseCheckTest {
     private static RecoveryLeaseCheck check(Duration lease, Map<String, GatewayProperties.Provider> providers) {
         RecoveryProperties recovery = new RecoveryProperties(true, Duration.ofSeconds(1), 10, lease,
                 Duration.ofMinutes(30), 3);
-        return new RecoveryLeaseCheck(recovery, new GatewayProperties("A", providers));
+        return new RecoveryLeaseCheck(recovery, new GatewayProperties("A", providers, true));
     }
 
     @Test

@@ -7,6 +7,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.paymentlab.payment.domain.FailureEvidence;
+import com.paymentlab.payment.domain.NotSentReason;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentLeg;
@@ -46,7 +47,7 @@ class AttemptResultApplierTest {
     void notSentPassesConfirmedNotProcessedToPaymentAndLeg() {
         applier.notSent(payment, leg, attempt, NOW);
 
-        verify(attempt).markNotSent(NOW);
+        verify(attempt).markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW);
         verify(leg).fail(eq(FailureEvidence.CONFIRMED_NOT_PROCESSED));
         verify(payment).markFailed(eq(FailureEvidence.CONFIRMED_NOT_PROCESSED), any());
     }

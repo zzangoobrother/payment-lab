@@ -38,6 +38,11 @@ public class PaymentPreparation {
 
     static final String OPERATION_CREATE_PAYMENT = "CREATE_PAYMENT";
 
+    // 임시 상수: Task 6에서 라우터(정책 조회·카드 그룹 판정)로 교체한다
+    private static final int TEMP_ATTEMPT_NO = 1;
+    private static final String TEMP_ROUTE_POLICY_VERSION = "2026-12-20.1";
+    private static final String TEMP_CARD_GROUP = "GENERAL";
+
     private final OrderStubRepository orders;
     private final PaymentRepository payments;
     private final PaymentLegRepository legs;
@@ -79,12 +84,13 @@ public class PaymentPreparation {
         Instant now = clock.instant();
         LegSpec spec = command.legs().getFirst();
         Payment payment = payments.save(Payment.start(command.orderRef(), command.channel(), order.memberId(),
-                order.amount(), command.legs(), now));
+                order.amount(), command.legs(), TEMP_CARD_GROUP, now));
         PaymentLeg leg = legs.save(PaymentLeg.start(payment.id(), spec.method(), spec.amount()));
         String provider = gatewayProperties.defaultProvider();
         String merchantRequestId = UUID.randomUUID().toString();
         PaymentAttempt attempt = attempts.save(
-                PaymentAttempt.authorizeSending(leg.id(), provider, merchantRequestId, spec.amount(), now));
+                PaymentAttempt.authorizeSending(leg.id(), TEMP_ATTEMPT_NO, provider, merchantRequestId,
+                        spec.amount(), TEMP_ROUTE_POLICY_VERSION, now));
         // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
         recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_AUTHORIZATION, attempt.leaseUntil(), now);
         leg.assignActiveAttempt(attempt.id());

@@ -13,7 +13,7 @@ class PaymentEntryTest {
     private static final Instant NOW = Instant.parse("2026-12-14T00:00:00Z");
 
     private static PaymentAttempt sending() {
-        return PaymentAttempt.authorizeSending(10L, "MOCKPG", "mr-1", Money.won(80000), NOW);
+        return PaymentAttempt.authorizeSending(10L, 1, "MOCKPG", "mr-1", Money.won(80000), "2026-12-20.1", NOW);
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.paymentlab.payment.application;
 import com.paymentlab.payment.domain.AttemptStatus;
 import com.paymentlab.payment.domain.CancelEvidence;
 import com.paymentlab.payment.domain.FailureEvidence;
+import com.paymentlab.payment.domain.NotSentReason;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentEntry;
@@ -50,9 +51,30 @@ public class AttemptResultApplier {
     /** 결제사에서 처리되지 않았음이 확정된 경우. LEGACY Attempt는 도메인이 상태 변경 전에 거부한다. */
     public void notSent(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
-        attempt.markNotSent(now);
+        attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, now);
         leg.fail(FailureEvidence.CONFIRMED_NOT_PROCESSED);
         payment.markFailed(FailureEvidence.CONFIRMED_NOT_PROCESSED, now);
+    }
+
+    /** 모든 경로가 결제사에 전달되지 못했다. 시도는 NOT_SENT(사유), Leg·Payment는 FAILED로 확정한다. */
+    public void allRoutesNotSent(Payment payment, PaymentLeg leg, PaymentAttempt attempt, NotSentReason reason,
+            Instant now) {
+        requireConsistent(payment, leg, attempt);
+        attempt.markNotSent(reason, now);
+        leg.fail(FailureEvidence.ALL_ROUTES_NOT_SENT);
+        payment.markFailed(FailureEvidence.ALL_ROUTES_NOT_SENT, now);
+    }
+
+    /**
+     * 우회를 위해 시도만 NOT_SENT로 닫는다. Leg·Payment는 PROCESSING을 유지한다.
+     * 확정 미처리는 우회 근거가 아니므로 거부한다.
+     */
+    public void closeForFailover(PaymentAttempt attempt, NotSentReason reason, Instant now) {
+        if (reason != NotSentReason.CONNECT_FAILED && reason != NotSentReason.CIRCUIT_OPEN
+                && reason != NotSentReason.BULKHEAD_FULL) {
+            throw new IllegalArgumentException("우회 사유가 될 수 없습니다: " + reason);
+        }
+        attempt.markNotSent(reason, now);
     }
 
     /** 아직 확정하지 못했다. SENDING이면 UNKNOWN으로 옮기고, 이미 UNKNOWN이면 다음 조회 시각만 다시 잡는다. */
@@ -92,7 +114,7 @@ public class AttemptResultApplier {
      */
     public void cancelNotProcessed(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
-        attempt.markNotSent(now);
+        attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, now);
         leg.restoreApproved(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED);
         payment.restorePaid(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED, now);
     }

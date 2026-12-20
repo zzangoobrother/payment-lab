@@ -42,7 +42,12 @@ public final class SqlFailureSummary {
             Map.entry("fk_recovery_task_attempt", "recovery_task"),
             Map.entry("uk_recovery_task_attempt_type", "recovery_task"),
             Map.entry("uk_payment_entry_leg_action", "payment_entry"),
-            Map.entry("chk_recovery_task_parked", "recovery_task"));
+            Map.entry("chk_recovery_task_parked", "recovery_task"),
+            Map.entry("uk_route_policy_version_active", "route_policy_version"),
+            Map.entry("fk_route_policy_rule_version", "route_policy_rule"),
+            Map.entry("uk_route_policy_rule_priority", "route_policy_rule"),
+            Map.entry("uk_route_policy_rule_provider", "route_policy_rule"),
+            Map.entry("chk_payment_attempt_not_sent_reason", "payment_attempt"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

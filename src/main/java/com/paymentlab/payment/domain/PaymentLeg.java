@@ -70,6 +70,39 @@ public class PaymentLeg {
         this.activeAttemptId = attemptId;
     }
 
+    /**
+     * 우회 전용 활성 시도 교체. 앞 시도가 결제사에 전달되지 않았음이 확정된 경우에만 다음 시도로 바꾼다.
+     * 하나라도 어긋나면 아무것도 바꾸지 않고 거부한다. 최초 지정은 {@link #assignActiveAttempt}를 쓴다.
+     */
+    public void switchActiveAttemptForFailover(PaymentAttempt previous, PaymentAttempt next) {
+        if (previous == null || next == null) {
+            throw new IllegalArgumentException("우회 교체에는 앞·뒤 Attempt가 모두 필요합니다");
+        }
+        if (status != LegStatus.PROCESSING) {
+            throw new IllegalStateException("우회할 수 없는 Leg 상태: " + status);
+        }
+        if (previous.id() == null || !previous.id().equals(activeAttemptId)) {
+            throw new IllegalStateException("앞 Attempt가 활성 Attempt가 아닙니다: activeAttemptId=" + activeAttemptId);
+        }
+        if (id == null || previous.legId() != id || next.legId() != id) {
+            throw new IllegalStateException("이 Leg 소속이 아닌 Attempt가 있습니다: legId=" + id);
+        }
+        if (!PaymentAttempt.AUTHORIZE.equals(previous.operation())
+                || !PaymentAttempt.AUTHORIZE.equals(next.operation())) {
+            throw new IllegalStateException("승인 Attempt만 우회할 수 있습니다");
+        }
+        NotSentReason reason = previous.notSentReason();
+        if (previous.status() != AttemptStatus.NOT_SENT || reason == null
+                || reason == NotSentReason.CONFIRMED_NOT_PROCESSED) {
+            throw new IllegalStateException("앞 Attempt가 우회 가능한 미전송 상태가 아닙니다: " + previous.status()
+                    + ", reason=" + reason);
+        }
+        if (next.status() != AttemptStatus.SENDING || next.id() == null) {
+            throw new IllegalStateException("다음 Attempt가 SENDING이 아닙니다: " + next.status());
+        }
+        this.activeAttemptId = next.id();
+    }
+
     public void approve() {
         requireStatus(LegStatus.APPROVED, LegStatus.PROCESSING, LegStatus.UNKNOWN);
         this.status = LegStatus.APPROVED;

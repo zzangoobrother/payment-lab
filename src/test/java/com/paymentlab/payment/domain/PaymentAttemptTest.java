@@ -13,7 +13,7 @@ class PaymentAttemptTest {
     private static final Instant NOW = Instant.parse("2026-12-14T00:00:00Z");
 
     private static PaymentAttempt sending() {
-        return PaymentAttempt.authorizeSending(10L, "MOCKPG", "mr-1", Money.won(80000), NOW);
+        return PaymentAttempt.authorizeSending(10L, 1, "MOCKPG", "mr-1", Money.won(80000), "2026-12-20.1", NOW);
     }
 
     @Test
@@ -111,7 +111,7 @@ class PaymentAttemptTest {
 
     @Test
     void rejectsZeroAmount() {
-        assertThatThrownBy(() -> PaymentAttempt.authorizeSending(10L, "MOCKPG", "mr-1", Money.ZERO, NOW))
+        assertThatThrownBy(() -> PaymentAttempt.authorizeSending(10L, 1, "MOCKPG", "mr-1", Money.ZERO, "2026-12-20.1", NOW))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -160,7 +160,7 @@ class PaymentAttemptTest {
     @Test
     void newAttemptIsWindowedAndMicrosTruncated() {
         Instant nanos = Instant.parse("2026-12-14T00:00:00.123456789Z");
-        PaymentAttempt attempt = PaymentAttempt.authorizeSending(10L, "MOCKPG", "mr-1", Money.won(80000), nanos);
+        PaymentAttempt attempt = PaymentAttempt.authorizeSending(10L, 1, "MOCKPG", "mr-1", Money.won(80000), "2026-12-20.1", nanos);
         assertThat(attempt.gatewayContract()).isEqualTo(GatewayContract.WINDOWED);
         assertThat(attempt.createdAt()).isEqualTo(Instant.parse("2026-12-14T00:00:00.123456Z"));
         assertThat(attempt.createdAt().getNano()).isEqualTo(123_456_000);
@@ -171,7 +171,7 @@ class PaymentAttemptTest {
     @Test
     void notSentOnlyFromSendingOrUnknown() {
         PaymentAttempt fromSending = sending();
-        fromSending.markNotSent(NOW.plusSeconds(1));
+        fromSending.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW.plusSeconds(1));
         assertThat(fromSending.status()).isEqualTo(AttemptStatus.NOT_SENT);
         assertThat(fromSending.leaseUntil()).isNull();
         assertThat(fromSending.nextCheckAt()).isNull();
@@ -179,23 +179,23 @@ class PaymentAttemptTest {
 
         PaymentAttempt fromUnknown = sending();
         fromUnknown.markUnknown(NOW, NOW.plusSeconds(30));
-        fromUnknown.markNotSent(NOW.plusSeconds(2));
+        fromUnknown.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW.plusSeconds(2));
         assertThat(fromUnknown.status()).isEqualTo(AttemptStatus.NOT_SENT);
         assertThat(fromUnknown.nextCheckAt()).isNull();
 
         PaymentAttempt succeeded = sending();
         succeeded.markSucceeded("tx-1", NOW);
-        assertThatThrownBy(() -> succeeded.markNotSent(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> succeeded.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW)).isInstanceOf(IllegalStateException.class);
         PaymentAttempt rejected = sending();
         rejected.markRejected(NOW);
-        assertThatThrownBy(() -> rejected.markNotSent(NOW)).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> fromSending.markNotSent(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> rejected.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> fromSending.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
     void legacyAttemptCannotBeMarkedNotSent() {
         PaymentAttempt legacySending = legacy(sending());
-        assertThatThrownBy(() -> legacySending.markNotSent(NOW.plusSeconds(1)))
+        assertThatThrownBy(() -> legacySending.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW.plusSeconds(1)))
                 .isInstanceOf(IllegalStateException.class);
         assertStillSending(legacySending);
         assertThat(legacySending.updatedAt()).isEqualTo(NOW);
@@ -203,7 +203,7 @@ class PaymentAttemptTest {
         PaymentAttempt legacyUnknown = legacy(sending());
         Instant next = NOW.plusSeconds(30);
         legacyUnknown.markUnknown(NOW, next);
-        assertThatThrownBy(() -> legacyUnknown.markNotSent(NOW.plusSeconds(1)))
+        assertThatThrownBy(() -> legacyUnknown.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW.plusSeconds(1)))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(legacyUnknown.status()).isEqualTo(AttemptStatus.UNKNOWN);
         assertThat(legacyUnknown.leaseUntil()).isNull();
@@ -271,7 +271,7 @@ class PaymentAttemptTest {
         cancel.markSucceeded("cx-1", NOW);
         assertThat(cancel.sourceRef()).isEqualTo("CANCEL:A:cx-1");
 
-        PaymentAttempt authorize = PaymentAttempt.authorizeSending(10L, "A", "mr-1", Money.won(80000), NOW);
+        PaymentAttempt authorize = PaymentAttempt.authorizeSending(10L, 1, "A", "mr-1", Money.won(80000), "2026-12-20.1", NOW);
         authorize.markSucceeded("x-1", NOW);
         assertThat(authorize.sourceRef()).isEqualTo("A:x-1");
     }
@@ -279,7 +279,7 @@ class PaymentAttemptTest {
     @Test
     void colonInExtTxIdDoesNotCollide() {
         // 승인 extTxId "CANCEL:cx-1"과 취소 extTxId "cx-1"이 같은 문자열이 되면 안 된다
-        PaymentAttempt authorize = PaymentAttempt.authorizeSending(10L, "A", "mr-1", Money.won(80000), NOW);
+        PaymentAttempt authorize = PaymentAttempt.authorizeSending(10L, 1, "A", "mr-1", Money.won(80000), "2026-12-20.1", NOW);
         authorize.markSucceeded("CANCEL:cx-1", NOW);
         PaymentAttempt cancel = PaymentAttempt.cancelSending(11L, 2, "A", "mr-c1", Money.won(80000), NOW);
         cancel.markSucceeded("cx-1", NOW);
@@ -296,7 +296,7 @@ class PaymentAttemptTest {
         assertThat(rejected.status()).isEqualTo(AttemptStatus.REJECTED);
 
         PaymentAttempt notSent = PaymentAttempt.cancelSending(10L, 2, "A", "mr", Money.won(1), NOW);
-        notSent.markNotSent(NOW);
+        notSent.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW);
         assertThat(notSent.status()).isEqualTo(AttemptStatus.NOT_SENT);
 
         PaymentAttempt unknown = PaymentAttempt.cancelSending(10L, 2, "A", "mr", Money.won(1), NOW);

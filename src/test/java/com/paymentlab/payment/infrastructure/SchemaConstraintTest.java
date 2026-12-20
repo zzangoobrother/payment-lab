@@ -282,12 +282,12 @@ class SchemaConstraintTest extends IntegrationTest {
 
     private long savedPaymentId(String orderRef) {
         return paymentRepository.save(Payment.start(orderRef, Channel.ONLINE, 1L, AMOUNT,
-                List.of(new LegSpec(PaymentMethod.CARD, AMOUNT)), Instant.now())).id();
+                List.of(new LegSpec(PaymentMethod.CARD, AMOUNT)), "GENERAL", Instant.now())).id();
     }
 
     private PaymentLeg savedLeg(String orderRef) {
         Payment payment = paymentRepository.save(Payment.start(orderRef, Channel.ONLINE, 1L, AMOUNT,
-                List.of(new LegSpec(PaymentMethod.CARD, AMOUNT)), Instant.now()));
+                List.of(new LegSpec(PaymentMethod.CARD, AMOUNT)), "GENERAL", Instant.now()));
         return legRepository.save(PaymentLeg.start(payment.id(), PaymentMethod.CARD, AMOUNT));
     }
 
@@ -296,7 +296,8 @@ class SchemaConstraintTest extends IntegrationTest {
             String extTxId) {
         PaymentLeg leg = savedLeg(orderRef);
         PaymentAttempt attempt = attemptRepository.save(
-                PaymentAttempt.authorizeSending(leg.id(), provider, merchantRequestId, AMOUNT, Instant.now()));
+                PaymentAttempt.authorizeSending(leg.id(), 1, provider, merchantRequestId, AMOUNT, "2026-12-20.1",
+                        Instant.now()));
         attempt.markSucceeded(extTxId, Instant.now());
         return attemptRepository.saveAndFlush(attempt);
     }

@@ -11,7 +11,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
-@SpringBootTest(properties = "payment.gateway.providers.A.base-url=http://localhost:9")
+// 시드 라우팅 정책이 A·B를 쓰므로 둘 다 설정한다(기동 시 정책 검증)
+@SpringBootTest(properties = {
+        "payment.gateway.providers.A.base-url=http://localhost:9",
+        "payment.gateway.providers.B.base-url=http://localhost:9"})
 @Testcontainers
 class PaymentLabApplicationTests {
 

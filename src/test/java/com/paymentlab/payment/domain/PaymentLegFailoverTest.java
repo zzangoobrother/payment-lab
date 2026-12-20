@@ -100,6 +100,22 @@ class PaymentLegFailoverTest {
     }
 
     @Test
+    void switchRejectsCancelAttemptAsPreviousOrNext() {
+        PaymentLeg leg = legWithActive(100L);
+        PaymentAttempt cancelPrevious = PaymentAttempt.cancelSending(10L, 1, "A", "c-req", Money.won(1000), NOW);
+        ReflectionTestUtils.setField(cancelPrevious, "id", 100L);
+        cancelPrevious.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW);
+        assertThatThrownBy(() -> leg.switchActiveAttemptForFailover(cancelPrevious, attempt(10L, 101L, 2, "B")))
+                .isInstanceOf(IllegalStateException.class);
+
+        PaymentAttempt cancelNext = PaymentAttempt.cancelSending(10L, 2, "B", "c-req2", Money.won(1000), NOW);
+        ReflectionTestUtils.setField(cancelNext, "id", 101L);
+        assertThatThrownBy(() -> leg.switchActiveAttemptForFailover(closedPrevious(NotSentReason.CONNECT_FAILED),
+                cancelNext)).isInstanceOf(IllegalStateException.class);
+        assertThat(leg.activeAttemptId()).isEqualTo(100L);
+    }
+
+    @Test
     void assignActiveAttemptStillRejectsSecondAssignment() {
         PaymentLeg leg = legWithActive(100L);
         assertThatThrownBy(() -> leg.assignActiveAttempt(101L)).isInstanceOf(IllegalStateException.class);

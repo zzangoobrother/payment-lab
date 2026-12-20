@@ -104,7 +104,6 @@ class PaymentAttemptRoutingTest {
         assertThat(f.attempt.notSentReason()).isEqualTo(NotSentReason.BULKHEAD_FULL);
         assertThat(f.leg.status()).isEqualTo(LegStatus.FAILED);
         assertThat(f.payment.status()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(FailureEvidence.valueOf("ALL_ROUTES_NOT_SENT")).isEqualTo(FailureEvidence.ALL_ROUTES_NOT_SENT);
     }
 
     @Test
@@ -112,6 +111,80 @@ class PaymentAttemptRoutingTest {
         Fixture f = new Fixture();
         applier.notSent(f.payment, f.leg, f.attempt, NOW);
         assertThat(f.attempt.notSentReason()).isEqualTo(NotSentReason.CONFIRMED_NOT_PROCESSED);
+    }
+
+    private static PaymentAttempt unknownAuthorize() {
+        PaymentAttempt a = sending(100L, 1, "A");
+        a.markUnknown(NOW, NOW.plusSeconds(30));
+        return a;
+    }
+
+    private static PaymentAttempt sendingCancel() {
+        return withId(PaymentAttempt.cancelSending(10L, 1, "A", "cancel-req", Money.won(1000), NOW), 200L);
+    }
+
+    @Test
+    void routingReasonsAreRejectedForUnknownAuthorize() {
+        for (NotSentReason reason : List.of(NotSentReason.CONNECT_FAILED, NotSentReason.CIRCUIT_OPEN,
+                NotSentReason.BULKHEAD_FULL)) {
+            PaymentAttempt a = unknownAuthorize();
+            assertThatThrownBy(() -> a.markNotSent(reason, NOW.plusSeconds(1)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(a.status()).isEqualTo(AttemptStatus.UNKNOWN);
+            assertThat(a.notSentReason()).isNull();
+            assertThat(a.nextCheckAt()).isEqualTo(NOW.plusSeconds(30));
+        }
+    }
+
+    @Test
+    void routingReasonsAreRejectedForSendingCancel() {
+        for (NotSentReason reason : List.of(NotSentReason.CONNECT_FAILED, NotSentReason.CIRCUIT_OPEN,
+                NotSentReason.BULKHEAD_FULL)) {
+            PaymentAttempt a = sendingCancel();
+            Instant lease = a.leaseUntil();
+            assertThatThrownBy(() -> a.markNotSent(reason, NOW.plusSeconds(1)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(a.status()).isEqualTo(AttemptStatus.SENDING);
+            assertThat(a.notSentReason()).isNull();
+            assertThat(a.leaseUntil()).isEqualTo(lease);
+        }
+    }
+
+    @Test
+    void confirmedNotProcessedStillWorksForUnknownAuthorizeAndSendingCancel() {
+        PaymentAttempt unknown = unknownAuthorize();
+        unknown.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW.plusSeconds(1));
+        assertThat(unknown.status()).isEqualTo(AttemptStatus.NOT_SENT);
+        assertThat(unknown.notSentReason()).isEqualTo(NotSentReason.CONFIRMED_NOT_PROCESSED);
+
+        PaymentAttempt cancel = sendingCancel();
+        cancel.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, NOW.plusSeconds(1));
+        assertThat(cancel.status()).isEqualTo(AttemptStatus.NOT_SENT);
+    }
+
+    @Test
+    void allRoutesNotSentRejectsConfirmedNotProcessedWithoutChangingAnything() {
+        Fixture f = new Fixture();
+        assertThatThrownBy(() -> applier.allRoutesNotSent(f.payment, f.leg, f.attempt,
+                NotSentReason.CONFIRMED_NOT_PROCESSED, NOW)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(f.attempt.status()).isEqualTo(AttemptStatus.SENDING);
+        assertThat(f.attempt.notSentReason()).isNull();
+        assertThat(f.leg.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(f.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
+    }
+
+    @Test
+    void allRoutesNotSentRejectsUnknownAttemptWithoutChangingAnything() {
+        Fixture f = new Fixture();
+        f.attempt.markUnknown(NOW, NOW.plusSeconds(30));
+        f.leg.markUnknown();
+        f.payment.markUnknown(NOW);
+        assertThatThrownBy(() -> applier.allRoutesNotSent(f.payment, f.leg, f.attempt,
+                NotSentReason.CONNECT_FAILED, NOW.plusSeconds(1))).isInstanceOf(IllegalStateException.class);
+        assertThat(f.attempt.status()).isEqualTo(AttemptStatus.UNKNOWN);
+        assertThat(f.attempt.notSentReason()).isNull();
+        assertThat(f.leg.status()).isEqualTo(LegStatus.UNKNOWN);
+        assertThat(f.payment.status()).isEqualTo(PaymentStatus.UNKNOWN);
     }
 
     @Test

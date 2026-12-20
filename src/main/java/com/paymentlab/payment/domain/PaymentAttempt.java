@@ -184,7 +184,15 @@ public class PaymentAttempt {
         if (gatewayContract != GatewayContract.WINDOWED) {
             throw new IllegalStateException("WINDOWED가 아닌 Attempt는 NOT_SENT로 확정할 수 없습니다: " + gatewayContract);
         }
-        requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
+        if (reason == NotSentReason.CONFIRMED_NOT_PROCESSED) {
+            requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
+        } else {
+            // 연결 실패·서킷·벌크헤드는 요청이 나가기 전의 승인 시도에서만 확정할 수 있다
+            if (!AUTHORIZE.equals(operation)) {
+                throw new IllegalStateException("승인 Attempt만 라우팅 사유로 NOT_SENT가 될 수 있습니다: " + operation);
+            }
+            requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING);
+        }
         this.status = AttemptStatus.NOT_SENT;
         this.notSentReason = reason;
         this.updatedAt = now;

@@ -59,6 +59,7 @@ public class AttemptResultApplier {
     /** 모든 경로가 결제사에 전달되지 못했다. 시도는 NOT_SENT(사유), Leg·Payment는 FAILED로 확정한다. */
     public void allRoutesNotSent(Payment payment, PaymentLeg leg, PaymentAttempt attempt, NotSentReason reason,
             Instant now) {
+        requireRoutingReason(reason);
         requireConsistent(payment, leg, attempt);
         attempt.markNotSent(reason, now);
         leg.fail(FailureEvidence.ALL_ROUTES_NOT_SENT);
@@ -70,11 +71,16 @@ public class AttemptResultApplier {
      * 확정 미처리는 우회 근거가 아니므로 거부한다.
      */
     public void closeForFailover(PaymentAttempt attempt, NotSentReason reason, Instant now) {
+        requireRoutingReason(reason);
+        attempt.markNotSent(reason, now);
+    }
+
+    /** 조회 확정 사유(CONFIRMED_NOT_PROCESSED)는 라우팅 경로에서 쓸 수 없다. */
+    private static void requireRoutingReason(NotSentReason reason) {
         if (reason != NotSentReason.CONNECT_FAILED && reason != NotSentReason.CIRCUIT_OPEN
                 && reason != NotSentReason.BULKHEAD_FULL) {
-            throw new IllegalArgumentException("우회 사유가 될 수 없습니다: " + reason);
+            throw new IllegalArgumentException("라우팅 미전송 사유가 아닙니다: " + reason);
         }
-        attempt.markNotSent(reason, now);
     }
 
     /** 아직 확정하지 못했다. SENDING이면 UNKNOWN으로 옮기고, 이미 UNKNOWN이면 다음 조회 시각만 다시 잡는다. */

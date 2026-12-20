@@ -44,6 +44,15 @@ class AttemptResultApplierTest {
     }
 
     @Test
+    void allRoutesNotSentPassesEvidenceToPaymentAndLeg() {
+        applier.allRoutesNotSent(payment, leg, attempt, NotSentReason.CIRCUIT_OPEN, NOW);
+
+        verify(attempt).markNotSent(NotSentReason.CIRCUIT_OPEN, NOW);
+        verify(leg).fail(eq(FailureEvidence.ALL_ROUTES_NOT_SENT));
+        verify(payment).markFailed(eq(FailureEvidence.ALL_ROUTES_NOT_SENT), any());
+    }
+
+    @Test
     void notSentPassesConfirmedNotProcessedToPaymentAndLeg() {
         applier.notSent(payment, leg, attempt, NOW);
 

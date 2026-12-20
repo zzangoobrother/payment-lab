@@ -5,7 +5,18 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.paymentlab.payment.application.PayCommand;
+import com.paymentlab.payment.application.PaymentPreparation;
+import com.paymentlab.payment.application.PreparedPayment;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.TestRoutePolicies;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
 import com.paymentlab.support.IntegrationTest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -24,6 +35,8 @@ class PaymentRoutingTest extends IntegrationTest {
 
     @Autowired
     MockMvc mockMvc;
+    @Autowired
+    PaymentPreparation preparation;
 
     @AfterEach
     void restorePolicy() {
@@ -153,5 +166,95 @@ class PaymentRoutingTest extends IntegrationTest {
                 .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
         // 생략과 GENERAL 명시는 같은 요청이다
         pay("k-1", "\"GENERAL\"").andExpect(status().isOk());
+    }
+
+    private PreparedPayment prepare(String key, String cardGroup) {
+        return preparation.prepareAndClaim(new PayCommand(key, ORDER_REF, Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve", cardGroup));
+    }
+
+    @Test
+    void preparedPaymentCarriesRemainingProvidersAndPolicyVersion() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        PreparedPayment general = prepare("k-g", "GENERAL");
+
+        assertThat(general.ownedByCaller()).isTrue();
+        assertThat(general.request().provider()).isEqualTo("A");
+        assertThat(general.remainingProviders()).containsExactly("B");
+        assertThat(general.policyVersion()).isEqualTo(attemptColumn("route_policy_version"));
+
+        // 같은 키 재생
+        PreparedPayment replay = prepare("k-g", "GENERAL");
+        assertThat(replay.ownedByCaller()).isFalse();
+        assertThat(replay.request()).isNull();
+        assertThat(replay.policyVersion()).isNull();
+        assertThat(replay.remainingProviders()).isEmpty();
+    }
+
+    @Test
+    void preparedPremiumGoesToBWithRemainingA() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        PreparedPayment premium = prepare("k-p", "PREMIUM");
+
+        assertThat(premium.request().provider()).isEqualTo("B");
+        assertThat(premium.remainingProviders()).containsExactly("A");
+        assertThat(premium.policyVersion()).isEqualTo(attemptColumn("route_policy_version"));
+    }
+
+    @Test
+    void preparedWithOpenCircuitHasNoRemaining() {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        providerCircuits.circuitBreaker("A").transitionToForcedOpenState();
+
+        PreparedPayment prepared = prepare("k-o", "GENERAL");
+
+        assertThat(prepared.request().provider()).isEqualTo("B");
+        assertThat(prepared.remainingProviders()).isEmpty();
+        assertThat(prepared.policyVersion()).isEqualTo(attemptColumn("route_policy_version"));
+    }
+
+    @Test
+    void activatedPolicyCreatedAtIsUtcTestClockTime() {
+        Instant at = Instant.parse("2026-12-20T03:04:05.123456Z");
+        testTime.set(at);
+
+        routePolicies.activate("test-created-at", List.of(TestRoutePolicies.Rule.of("*", "*", "A")));
+
+        LocalDateTime stored = jdbcTemplate.queryForObject(
+                "SELECT created_at FROM route_policy_version WHERE version = 'test-created-at'",
+                LocalDateTime.class);
+        assertThat(stored).isEqualTo(LocalDateTime.ofInstant(at, ZoneOffset.UTC));
+    }
+
+    @Test
+    void sixteenCharCardGroupIsAccepted() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        pay("k-16", "\"" + "P".repeat(16) + "\"").andExpect(status().isCreated());
+
+        assertThat(jdbcTemplate.queryForObject("SELECT card_group FROM payment", String.class))
+                .isEqualTo("P".repeat(16));
+    }
+
+    @Test
+    void premiumFallsBackToANextInPolicyOrderWhenBIsOpen() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        providerCircuits.circuitBreaker("B").transitionToForcedOpenState();
+
+        pay("k-1", "\"PREMIUM\"").andExpect(status().isCreated());
+
+        assertThat(attemptColumn("provider")).isEqualTo("A");
+        assertThat(mockGatewayB.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void defaultAttemptUsesSeedPolicyVersionAndResponseHidesCardGroup() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        pay("k-1", "\"PREMIUM\"").andExpect(status().isCreated()).andExpect(jsonPath("$.cardGroup").doesNotExist());
+
+        assertThat(attemptColumn("route_policy_version")).isEqualTo(TestRoutePolicies.SEED_VERSION);
     }
 }

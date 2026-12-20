@@ -1,8 +1,8 @@
 package com.paymentlab.support;
 
 import com.paymentlab.gateway.routing.RoutePolicyCache;
-import java.sql.Timestamp;
-import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.TestComponent;
@@ -31,13 +31,15 @@ public class TestRoutePolicies {
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate tx;
     private final RoutePolicyCache cache;
+    private final TestTime testTime;
 
     @Autowired
     public TestRoutePolicies(JdbcTemplate jdbcTemplate, PlatformTransactionManager transactionManager,
-            RoutePolicyCache cache) {
+            RoutePolicyCache cache, TestTime testTime) {
         this.jdbcTemplate = jdbcTemplate;
         this.tx = new TransactionTemplate(transactionManager);
         this.cache = cache;
+        this.testTime = testTime;
     }
 
     /** 새 버전을 한 트랜잭션에서 만들어 활성화하고 캐시를 다시 적재한다. 기존 활성 버전은 비활성이 된다. */
@@ -45,7 +47,7 @@ public class TestRoutePolicies {
         tx.executeWithoutResult(status -> {
             jdbcTemplate.update("UPDATE route_policy_version SET active = FALSE WHERE active = TRUE");
             jdbcTemplate.update("INSERT INTO route_policy_version (version, active, created_at) VALUES (?, TRUE, ?)",
-                    version, Timestamp.from(Instant.now()));
+                    version, LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC));
             for (Rule rule : rules) {
                 int priority = 1;
                 for (String provider : rule.providers()) {
@@ -60,6 +62,15 @@ public class TestRoutePolicies {
 
     /** 시드 외 버전을 지우고 시드를 활성으로 되돌린 뒤 캐시를 다시 적재한다. */
     public void restoreSeed() {
+        // 이미 시드만 남아 활성이면 쓰지 않는다
+        Integer notSeed = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM route_policy_version WHERE version <> ?", Integer.class, SEED_VERSION);
+        Integer seedActive = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM route_policy_version WHERE version = ? AND active = TRUE", Integer.class,
+                SEED_VERSION);
+        if (notSeed == 0 && seedActive == 1 && cache.current().version().equals(SEED_VERSION)) {
+            return;
+        }
         tx.executeWithoutResult(status -> {
             jdbcTemplate.update("UPDATE route_policy_version SET active = FALSE WHERE active = TRUE");
             jdbcTemplate.update("DELETE FROM route_policy_rule WHERE version <> ?", SEED_VERSION);

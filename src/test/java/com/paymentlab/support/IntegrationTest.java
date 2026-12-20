@@ -160,6 +160,8 @@ public abstract class IntegrationTest {
     void cleanUp() {
         // 앞선 테스트가 연 회로가 다음 테스트로 새지 않게 한다
         providerCircuits.resetAll();
+        // 앞선 테스트가 시드 복원에 실패했어도 시드 정책으로 시작한다
+        routePolicies.restoreSeed();
         for (String table : TABLES_IN_DELETE_ORDER) {
             jdbcTemplate.execute("DELETE FROM " + table);
         }

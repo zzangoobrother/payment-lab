@@ -229,3 +229,8 @@
 - 결제사·채널별 승인율·지연 지표와 회로 상태 지표 → Phase 5.
 - 분산 인스턴스의 회로 상태 공유, Redis 정책 캐시.
 - M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 시작 전(2b 이월 그대로).
+- 정책 버전 불변을 DB로 강제(트리거) → 정책 관리 API와 함께. 이때 `restoreSeed`·`RoutePolicyCacheTest`의 시드 규칙 직접 편집도 고친다.
+- 정책 규칙 값 형식 검증(`card_group`, `channel`) → 적재 시 `PolicyValidationException`.
+- V5 시드 `created_at`은 `NOW(6)`이라 세션 시간대를 따른다(정보성 컬럼, 적용된 마이그레이션은 바꾸지 않음).
+- 테스트 컨텍스트 캐시 상한(`spring.test.context.cache.maxSize`)을 두고 MySQL `--max-connections=600`을 기본값으로 되돌린다.
+- `restoreSeed`가 시드 규칙(편집분)까지 복구하도록 보강.

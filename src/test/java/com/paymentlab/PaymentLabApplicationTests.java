@@ -26,6 +26,14 @@ class PaymentLabApplicationTests {
     @Autowired
     JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
+
+    @Test
+    void 정책_갱신과_복구_작업자가_스케줄러_스레드를_나눠_쓰지_않는다() {
+        assertThat(taskScheduler.getPoolSize()).isEqualTo(2);
+    }
+
     @Test
     void 컨텍스트가_로드되고_V1_마이그레이션이_적용된다() {
         // Flyway가 V1을 성공적으로 적용했는지 이력 테이블로 검증한다.

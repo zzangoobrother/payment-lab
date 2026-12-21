@@ -116,4 +116,27 @@ class GatewayConfigTest {
                 "payment.gateway.providers");
         runner.withPropertyValues(URL_A).run(context -> assertThat(context).hasNotFailed());
     }
+
+    @Test
+    void allMethodRetryWithConnectFailureAsNotSentRefusesStartup() {
+        String key = "jdk.httpclient.enableAllMethodRetry";
+        String old = System.getProperty(key);
+        try {
+            System.setProperty(key, "true");
+            assertThatThrownBy(() -> GatewayConfig.requireNoAllMethodRetry(true))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("jdk.httpclient.enableAllMethodRetry")
+                    .hasMessageContaining("payment.gateway.connect-failure-as-not-sent");
+            // 분류를 끈 배포(false)는 막지 않는다
+            GatewayConfig.requireNoAllMethodRetry(false);
+            System.clearProperty(key);
+            GatewayConfig.requireNoAllMethodRetry(true);
+        } finally {
+            if (old == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, old);
+            }
+        }
+    }
 }

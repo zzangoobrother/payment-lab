@@ -25,9 +25,21 @@ public class GatewayConfig {
     /** 공개 승인 포트. 승인 호출만 회로·Bulkhead로 보호한다. */
     @Bean
     PaymentGateway paymentGateway(GatewayProperties properties, ProviderCircuits circuits) {
+        requireNoAllMethodRetry(properties.connectFailureAsNotSent());
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(provider)));
         return new ResilientPaymentGateway(new HttpPaymentGateway(clients, properties.connectFailureAsNotSent()), circuits);
+    }
+
+    /**
+     * POST 자동 재전송이 켜져 있으면 연결 실패의 "보내지 않음" 판정이 틀릴 수 있어(이중 승인 위험) 기동을 거부한다.
+     * 메시지에는 속성 이름만 담는다.
+     */
+    static void requireNoAllMethodRetry(boolean connectFailureAsNotSent) {
+        if (connectFailureAsNotSent && Boolean.getBoolean("jdk.httpclient.enableAllMethodRetry")) {
+            throw new IllegalStateException("jdk.httpclient.enableAllMethodRetry와 "
+                    + "payment.gateway.connect-failure-as-not-sent=true는 함께 쓸 수 없습니다");
+        }
     }
 
     /** 결제사별 RestClient. 리다이렉트는 따라가지 않는다. */

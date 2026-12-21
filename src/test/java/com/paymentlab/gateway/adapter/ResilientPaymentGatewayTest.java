@@ -179,8 +179,10 @@ class ResilientPaymentGatewayTest {
 
     @Test
     void bulkheadFullReleasesCircuitPermission() {
-        ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 0));
+        ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 1));
         ResilientPaymentGateway gateway = gateway(circuits);
+        // 유일한 자리를 미리 차지해 Bulkhead가 가득 찬 상태를 만든다(동시 호출 0은 설정으로 허용되지 않는다)
+        assertThat(circuits.bulkhead("A").tryAcquirePermission()).isTrue();
         circuits.circuitBreaker("A").transitionToOpenState();
         circuits.circuitBreaker("A").transitionToHalfOpenState();
 

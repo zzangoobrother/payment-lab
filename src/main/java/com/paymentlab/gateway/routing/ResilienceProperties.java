@@ -33,9 +33,7 @@ public record ResilienceProperties(
         if (waitDurationInOpenState.isZero() || waitDurationInOpenState.isNegative()) {
             throw new IllegalArgumentException("payment.gateway.resilience.wait-duration-in-open-state: 양수여야 합니다");
         }
-        if (bulkheadMaxConcurrentCalls < 0) {
-            throw new IllegalArgumentException("payment.gateway.resilience.bulkhead-max-concurrent-calls: 0 이상이어야 합니다");
-        }
+        requirePositive(bulkheadMaxConcurrentCalls, "bulkhead-max-concurrent-calls");
     }
 
     private static void requirePositive(int value, String name) {

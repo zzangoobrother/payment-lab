@@ -242,7 +242,7 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 
 이 판정은 앱과 결제사가 **직접 연결**일 때만 맞다. 중간에 L7 프록시나 로드밸런서가 있으면 앱의 연결 성공·실패가 결제사 도달 여부를 말해 주지 않는다. 그런 배포에서는 `payment.gateway.connect-failure-as-not-sent=false`로 둔다(기본 true). false이면 연결 실패를 Unknown으로 분류해 우회하지 않고 202 UNKNOWN → 복구 조회로 정리한다. 회로·Bulkhead 거절 우회는 호출을 시작하지 않은 것이 앱 안에서 확실하므로 이 설정과 무관하게 항상 켜져 있다.
 
-**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다.
+**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다(빈 값 `-D...`도 켜진 것으로 본다). 이 가드는 JVM 시스템 속성만 확인하므로 `$JAVA_HOME/conf/net.properties`로도 켜면 안 된다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다.
 
 ### 503과 201 FAILED의 차이
 

@@ -36,10 +36,22 @@ public class GatewayConfig {
      * 메시지에는 속성 이름만 담는다.
      */
     static void requireNoAllMethodRetry(boolean connectFailureAsNotSent) {
-        if (connectFailureAsNotSent && Boolean.getBoolean("jdk.httpclient.enableAllMethodRetry")) {
+        if (connectFailureAsNotSent && allMethodRetryEnabled()) {
             throw new IllegalStateException("jdk.httpclient.enableAllMethodRetry와 "
                     + "payment.gateway.connect-failure-as-not-sent=true는 함께 쓸 수 없습니다");
         }
+    }
+
+    /**
+     * JDK HttpClient(MultiExchange)의 해석을 따른다: 속성이 없으면 꺼짐, 빈 문자열이면 켜짐, 그 외에는 Boolean.parseBoolean.
+     * JVM 시스템 속성만 본다(net.properties 파일은 확인하지 않는다).
+     */
+    private static boolean allMethodRetryEnabled() {
+        String value = System.getProperty("jdk.httpclient.enableAllMethodRetry");
+        if (value == null) {
+            return false;
+        }
+        return value.isEmpty() || Boolean.parseBoolean(value);
     }
 
     /** 결제사별 RestClient. 리다이렉트는 따라가지 않는다. */

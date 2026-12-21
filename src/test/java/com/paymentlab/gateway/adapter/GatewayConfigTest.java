@@ -139,4 +139,28 @@ class GatewayConfigTest {
             }
         }
     }
+
+    @Test
+    void allMethodRetryValueInterpretationMirrorsJdk() {
+        String key = "jdk.httpclient.enableAllMethodRetry";
+        String old = System.getProperty(key);
+        try {
+            // 빈 값(-D만 준 경우)과 대소문자 무관한 true는 켜진 것으로 본다
+            for (String on : new String[] {"", "TRUE", "true"}) {
+                System.setProperty(key, on);
+                assertThatThrownBy(() -> GatewayConfig.requireNoAllMethodRetry(true))
+                        .as("값 '%s'", on)
+                        .isInstanceOf(IllegalStateException.class);
+                GatewayConfig.requireNoAllMethodRetry(false);
+            }
+            System.setProperty(key, "false");
+            GatewayConfig.requireNoAllMethodRetry(true);
+        } finally {
+            if (old == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, old);
+            }
+        }
+    }
 }

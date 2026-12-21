@@ -1,6 +1,7 @@
 package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.CancellationRequest;
+import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentErrorCode;
@@ -41,17 +42,19 @@ public class CancelPreparation {
     private final IdempotencyRequestRepository idempotencyRequests;
     private final RecoveryScheduling recovery;
     private final CancelHooks hooks;
+    private final ProviderCircuits circuits;
     private final Clock clock;
 
     public CancelPreparation(PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
-            RecoveryScheduling recovery, CancelHooks hooks, Clock clock) {
+            RecoveryScheduling recovery, CancelHooks hooks, ProviderCircuits circuits, Clock clock) {
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
         this.idempotencyRequests = idempotencyRequests;
         this.recovery = recovery;
         this.hooks = hooks;
+        this.circuits = circuits;
         this.clock = clock;
     }
 
@@ -111,6 +114,12 @@ public class CancelPreparation {
         long legId = leg.id();
         AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
                 .orElseThrow(() -> new IllegalStateException("승인 원장이 없습니다: legId=" + legId));
+        // 원거래 결제사는 승인 원장으로 정한다. 활성 시도는 확정 미처리된 취소 시도를 가리킬 수 있어 쓰지 않는다.
+        // 회로가 열려 있으면 취소 시도와 멱등 행을 만들기 전에 거절해 TX1을 롤백한다(같은 키로 나중에 재요청 가능)
+        if (circuits.isOpen(reference.provider())) {
+            throw new PaymentException(PaymentErrorCode.PROVIDER_UNAVAILABLE,
+                    "원거래 결제사를 일시적으로 사용할 수 없습니다: " + reference.provider());
+        }
         int attemptNo = attempts.maxAttemptNo(legId, "CANCEL") + 1;
         String merchantRequestId = UUID.randomUUID().toString();
         PaymentAttempt attempt = attempts.save(

@@ -52,7 +52,9 @@ public abstract class IntegrationTest {
     @ServiceConnection
     protected static final MySQLContainer MYSQL = new MySQLContainer("mysql:9.7")
             .withNetwork(NETWORK)
-            .withNetworkAliases("mysql");
+            .withNetworkAliases("mysql")
+            // 설정이 다른 테스트마다 Spring 컨텍스트(연결 풀)가 캐시로 남아 기본 151개를 넘기므로 올린다
+            .withCommand("--max-connections=600");
 
     static final GenericContainer<?> MOCK_GATEWAY;
     static final GenericContainer<?> MOCK_GATEWAY_B;

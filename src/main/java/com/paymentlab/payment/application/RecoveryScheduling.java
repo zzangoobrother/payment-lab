@@ -24,6 +24,12 @@ public interface RecoveryScheduling {
      */
     InquiryTaskState lockInquiry(long attemptId, String taskType);
 
+    /**
+     * TX2': 작업 행을 잠그고 상태와 lease 만료 시각을 함께 돌려준다. {@link #lockInquiry}는 작업자가 선점해도 PENDING이라
+     * 선점 여부를 알 수 없어, 우회처럼 선점 중인 작업을 건드리면 안 되는 호출자가 쓴다. 작업이 없으면 IllegalStateException이다.
+     */
+    InquiryTaskLease lockInquiryLease(long attemptId, String taskType);
+
     /** TX2: 결과가 확정되어 더 조회할 필요가 없으므로 작업을 DONE으로 닫는다. */
     void completeInquiry(long attemptId, String taskType, Instant now);
 

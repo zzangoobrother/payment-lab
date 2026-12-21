@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.payment.application.InquiryTaskLease;
 import com.paymentlab.payment.application.InquiryTaskState;
 import com.paymentlab.payment.application.RecoveryScheduling;
 import com.paymentlab.recovery.domain.RecoveryTask;
@@ -39,6 +40,18 @@ public class RecoveryTaskService implements RecoveryScheduling {
             case PARKED -> InquiryTaskState.PARKED;
             case DONE -> InquiryTaskState.DONE;
         };
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public InquiryTaskLease lockInquiryLease(long attemptId, String taskType) {
+        RecoveryTask task = lockTask(attemptId, taskType);
+        InquiryTaskState state = switch (task.state()) {
+            case PENDING -> InquiryTaskState.PENDING;
+            case PARKED -> InquiryTaskState.PARKED;
+            case DONE -> InquiryTaskState.DONE;
+        };
+        return new InquiryTaskLease(state, task.leaseUntil());
     }
 
     @Override

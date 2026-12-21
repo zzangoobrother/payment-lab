@@ -209,7 +209,7 @@
 - `cardGroup`은 선택 필드이고 기본은 `GENERAL`이다. GENERAL이 아닐 때만 멱등 해시에 넣어 2c 이전 해시와 호환된다.
 - Resilience4j를 쓰고 결제사별 CB·Bulkhead를 둔다. 기본값은 슬라이딩 윈도 20, 최소 호출 10, 장애율 50%, OPEN 30초, HALF_OPEN 3건, Bulkhead 20이다(가상값).
 - 조회는 CB로 막지 않고 집계하지 않는다. 취소는 회로 상태만 보고 Bulkhead·집계에서 뺀다.
-- 정책 캐시는 30초 주기로 갱신하고, 갱신이 실패하면 기존 캐시를 유지한다.
+- 정책 캐시는 이전 갱신이 끝난 뒤 30초(fixedDelay, `payment.routing.refresh-interval`)마다 다시 읽고, 새 버전은 다음 적재 성공 시 반영된다. 갱신이 실패하거나 DB가 느리면 기존 캐시를 그만큼 더 오래 유지한다.
 - `payment.gateway.connect-failure-as-not-sent=false`이면 연결 실패를 Unknown으로 분류한다(우회만 끄지 않는다). 우회만 끄고 NotSent로 두면 후보가 하나일 때 시도가 NOT_SENT로 닫혀 결제가 즉시 FAILED가 되고, 실제로는 도달했던 요청이라면 새 키 재결제가 이중 승인이 되기 때문이다. 회로·Bulkhead 거절 우회는 항상 켜져 있다.
 - 503 검사는 멱등 재생·입력 검증·상태 판정 뒤, TX1 안에서 한다.
 - 모든 후보 NotSent의 실패 근거는 새 `FailureEvidence` 값(`ALL_ROUTES_NOT_SENT`)이다. 결제 행에 사유 컬럼을 추가하지 않고 이유는 시도들의 `not_sent_reason`으로 남긴다.

@@ -3,7 +3,7 @@ package com.paymentlab.acceptance;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.InquiryRequest;
@@ -97,6 +97,7 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         PayOutcome outcome = pay(KEY, "mock-delay-3000");
         assertThat(outcome.view().status()).isEqualTo(PaymentStatus.UNKNOWN);
         long paymentId = outcome.view().paymentId();
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
 
         providerCircuits.circuitBreaker("A").transitionToOpenState();
         testTime.advance(Duration.ofMinutes(10));
@@ -106,6 +107,8 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
         assertThat(attempts(paymentId)).hasSize(1);
         assertThat(mockGateway.stats().inquireCalls()).isEqualTo(1);
+        // 복구가 A에 승인을 다시 보내지 않았다
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
         assertThat(mockGatewayB.stats().authorizeCalls()).isZero();
         assertThat(mockGatewayB.stats().inquireCalls()).isZero();
         assertThat(mockGatewayB.stats().approvedCount()).isZero();
@@ -179,13 +182,23 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         long paymentId = outcome.view().paymentId();
         assertThat(attempts(paymentId)).extracting(a -> a.get("provider")).containsExactly(DeadGateway.PROVIDER, "B");
 
+        // 최초 승인 요청이 B에 실제로 도달해 저장된 응답 유실이다
+        assertThat(mockGatewayB.stats().authorizeCalls()).isEqualTo(1);
+        assertThat(mockGatewayB.stats().approvedCount()).isEqualTo(1);
+        String bRequestId = (String) attempts(paymentId).get(1).get("merchant_request_id");
+
         testTime.advance(Duration.ofMinutes(10));
         worker.runOnce("t05-worker");
 
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        // 복구는 조회만 한다. 승인을 다시 보내지 않는다
+        assertThat(mockGatewayB.stats().authorizeCalls()).isEqualTo(1);
+        assertThat(mockGatewayB.stats().approvedCount()).isEqualTo(1);
         ArgumentCaptor<InquiryRequest> captor = ArgumentCaptor.forClass(InquiryRequest.class);
-        verify(gateway, atLeastOnce()).inquire(captor.capture());
-        assertThat(captor.getAllValues()).extracting(InquiryRequest::provider).containsOnly("B");
+        verify(gateway, times(1)).inquire(captor.capture());
+        assertThat(captor.getValue().provider()).isEqualTo("B");
+        assertThat(captor.getValue().merchantRequestId()).isEqualTo(bRequestId);
+        assertThat(mockGatewayB.stats().inquireCalls()).isEqualTo(1);
         assertThat(mockGateway.stats().inquireCalls()).isZero();
         assertThat(mockGateway.stats().authorizeCalls()).isZero();
         assertThat(authLedgerCount()).isEqualTo(1);
@@ -222,13 +235,18 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         assertThat(mockGateway.stats().authorizeCalls()).isZero();
         assertThat(mockGatewayB.stats().authorizeCalls()).isZero();
         assertThat(authLedgerCount()).isZero();
-
-        // 진행 중이던 3건이 정상 완료되면 거절이 집계에 없었으므로 CLOSED가 된다
+        // 허가 거절은 성공·실패 어느 쪽으로도 집계되지 않았다
         for (CircuitBreaker breaker : breakers) {
-            for (int i = 0; i < 3; i++) {
+            assertThat(breaker.getMetrics().getNumberOfBufferedCalls()).isZero();
+        }
+
+        // 진행 중이던 3건이 정상 완료되면 CLOSED가 된다(마지막 한 건 전까지는 HALF_OPEN)
+        for (CircuitBreaker breaker : breakers) {
+            for (int i = 1; i <= 3; i++) {
                 breaker.onSuccess(1, TimeUnit.MILLISECONDS);
+                assertThat(breaker.getState()).isEqualTo(
+                        i < 3 ? CircuitBreaker.State.HALF_OPEN : CircuitBreaker.State.CLOSED);
             }
-            assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
         }
     }
 }

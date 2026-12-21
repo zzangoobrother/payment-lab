@@ -215,7 +215,7 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 - 정책은 DB 두 테이블이다. `route_policy_version`(버전, `active`는 최대 1개)과 `route_policy_rule`(버전, `card_group`, `channel`, `provider`, `priority`). 한 `(version, card_group, channel)`에 묶인 규칙 행들이 PDF의 `RoutePolicy` 한 건이다. 시드는 `2026-12-20.1`이며 `('*','*') → [A, B]`, `('PREMIUM','*') → [B, A]`다.
 - 일치 순서는 `(cardGroup, channel)` → `(cardGroup, '*')` → `('*', channel)` → `('*', '*')`이고, 처음 일치한 묶음의 결제사를 priority 순으로 쓴다. 활성 버전에는 `('*','*')` 규칙이 반드시 있어야 한다.
 - 결제 요청의 선택 필드 `cardGroup`(`^[A-Z0-9_]{1,16}$`, 생략하면 `GENERAL`)이 카드 유형이다. 시도(`payment_attempt.route_policy_version`)와 결제(`payment.card_group`)를 함께 보면 그 시도의 경로 근거를 재현할 수 있다.
-- **정책 변경 절차**: (1) 새 버전과 규칙을 넣는다(기존 버전은 고치지 않는다). (2) **한 트랜잭션에서** 기존 활성 버전을 `active = FALSE`, 새 버전을 `active = TRUE`로 바꾼다. 활성 버전이 0개나 2개인 순간은 커밋되지 않는다. (3) 각 인스턴스가 `payment.routing.refresh-interval`(기본 30초) 주기로 다시 읽으므로 **최대 30초 뒤** 반영된다. (4) 진행 중인 결제는 시작 때 읽은 구버전을 끝까지 쓰고 새 정책을 적용하지 않는다.
+- **정책 변경 절차**: (1) 새 버전과 규칙을 넣는다(기존 버전은 고치지 않는다). (2) **한 트랜잭션에서** 기존 활성 버전을 `active = FALSE`, 새 버전을 `active = TRUE`로 바꾼다. 활성 버전이 0개나 2개인 순간은 커밋되지 않는다. (3) 각 인스턴스가 `payment.routing.refresh-interval`(기본 30초)을 **이전 갱신이 끝난 뒤의 대기 시간(fixedDelay)**으로 두고 다시 읽는다. 새 버전은 그다음 적재가 성공할 때 반영되므로 DB 지연이나 적재 실패가 있으면 기존 스냅샷이 30초보다 오래 유지될 수 있다. (4) 진행 중인 결제는 시작 때 읽은 구버전을 끝까지 쓰고 새 정책을 적용하지 않는다.
 - 적재 검증에 실패하면(활성 버전이 하나가 아님, `('*','*')` 없음, 설정되지 않은 결제사 포함) 기동은 실패하고, 주기 갱신은 기존 캐시를 유지한 채 ERROR 로그(버전과 사유만)를 남긴다.
 
 ### Circuit Breaker와 Bulkhead

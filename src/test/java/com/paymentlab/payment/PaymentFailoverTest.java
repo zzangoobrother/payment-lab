@@ -2,13 +2,17 @@ package com.paymentlab.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.AuthorizationRequest;
+import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.payment.application.PayOutcome;
 import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.payment.application.RecoveryScheduling;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.DeadGateway;
@@ -21,20 +25,25 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** 같은 결제 안에서 연결 실패·회로 OPEN·Bulkhead 포화 시 다음 결제사로 우회하는 TX2'를 검증한다. */
@@ -42,7 +51,7 @@ class PaymentFailoverTest extends RecoveryScenarios {
 
     private static final String ORDER = "O-FO";
     private static final String POLICY = "test-failover";
-    private static final long WAIT_SECONDS = 20;
+    private static final long WAIT_SECONDS = 5;
 
     @DynamicPropertySource
     static void deadProviders(DynamicPropertyRegistry registry) {
@@ -54,6 +63,8 @@ class PaymentFailoverTest extends RecoveryScenarios {
     RecoveryWorker worker;
     @Autowired
     PlatformTransactionManager transactionManager;
+    @MockitoSpyBean
+    RecoveryScheduling recoveryScheduling;
 
     @BeforeEach
     void routeDeadThenB() {
@@ -63,6 +74,7 @@ class PaymentFailoverTest extends RecoveryScenarios {
     @AfterEach
     void restorePolicy() {
         routePolicies.restoreSeed();
+        providerCircuits.resetAll();
     }
 
     private PayOutcome pay(String key, String orderRef, String token) {
@@ -116,13 +128,16 @@ class PaymentFailoverTest extends RecoveryScenarios {
     }
 
     @Test
-    void failoverCommitsAllChangesBeforeCallingNextProvider() {
+    void failoverCommitsAllChangesBeforeCallingNextProvider() throws Exception {
         AtomicReference<Map<String, Object>> seen = new AtomicReference<>();
+        AtomicReference<Boolean> transactionActive = new AtomicReference<>();
         doAnswer(invocation -> {
             AuthorizationRequest request = invocation.getArgument(0);
             if ("B".equals(request.provider())) {
-                // 호출 스레드는 트랜잭션 밖이므로 이 조회는 커밋된 상태만 본다
-                seen.set(jdbcTemplate.queryForMap("""
+                // B 호출이 트랜잭션 안에서 일어나면 안 된다
+                transactionActive.set(TransactionSynchronizationManager.isActualTransactionActive());
+                // 다른 스레드(독립된 연결)는 커밋된 상태만 본다. B 전송 전에 조회를 끝낸다
+                seen.set(CompletableFuture.supplyAsync(() -> jdbcTemplate.queryForMap("""
                         SELECT (SELECT COUNT(*) FROM payment_attempt) AS attempts,
                                (SELECT status FROM payment_attempt WHERE attempt_no = 1) AS first_status,
                                (SELECT t.state FROM recovery_task t JOIN payment_attempt a ON a.id = t.attempt_id
@@ -131,13 +146,14 @@ class PaymentFailoverTest extends RecoveryScenarios {
                                (SELECT t.state FROM recovery_task t JOIN payment_attempt a ON a.id = t.attempt_id
                                  WHERE a.attempt_no = 2) AS second_task,
                                (SELECT COUNT(*) FROM payment_leg l JOIN payment_attempt a ON a.id = l.active_attempt_id
-                                 WHERE a.attempt_no = 2) AS active_is_second"""));
+                                 WHERE a.attempt_no = 2) AS active_is_second""")).get(WAIT_SECONDS, TimeUnit.SECONDS));
             }
             return invocation.callRealMethod();
         }).when(gateway).authorize(any());
 
         pay();
 
+        assertThat(transactionActive.get()).isFalse();
         Map<String, Object> state = seen.get();
         assertThat(state).isNotNull();
         assertThat(((Number) state.get("attempts")).intValue()).isEqualTo(2);
@@ -268,17 +284,54 @@ class PaymentFailoverTest extends RecoveryScenarios {
 
     @Test
     void failoverTransactionFailureDoesNotCallNextProvider() {
-        // 시도를 닫은 뒤 예외를 던져 TX2' 전체가 롤백되는지 본다
-        // applier는 MANDATORY 트랜잭션이라 스텁 선언도 트랜잭션 안에서 해야 한다
+        // TX2'의 마지막 쓰기(새 작업 예약)까지 실제로 수행한 뒤 예외를 던져, 앞선 변경이 모두 롤백되는지 본다.
+        // 첫 호출은 TX1의 작업 예약이므로 통과시키고 두 번째(우회) 호출에서만 던진다.
+        // 포트 구현이 MANDATORY 전파라 스텁 선언도 트랜잭션 안에서 해야 한다(기존 테스트와 같은 방식)
+        AtomicInteger calls = new AtomicInteger();
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> doAnswer(invocation -> {
             invocation.callRealMethod();
-            throw new IllegalStateException("주입된 실패");
-        }).when(applier).closeForFailover(any(), any(), any()));
+            if (calls.incrementAndGet() == 2) {
+                throw new IllegalStateException("주입된 실패");
+            }
+            return null;
+        }).when(recoveryScheduling).scheduleInquiry(anyLong(), any(), any(), any()));
 
         PayOutcome outcome = pay();
 
+        assertThat(calls.get()).isEqualTo(2);
         assertFailoverBlocked(outcome);
-        assertThat(taskState(attempts(outcome.view().paymentId()).getFirst().get("id"))).isEqualTo("PENDING");
+        long paymentId = outcome.view().paymentId();
+        Object firstAttemptId = attempts(paymentId).getFirst().get("id");
+        assertThat(taskState(firstAttemptId)).isEqualTo("PENDING");
+        assertThat(count("SELECT COUNT(*) FROM recovery_task")).isEqualTo(1);
+        assertThat(legActiveAttemptId(paymentId)).isEqualTo(firstAttemptId);
+        String firstRequestId = (String) attempts(paymentId).getFirst().get("merchant_request_id");
+
+        // 시계를 lease 뒤로 옮기면 복구는 첫 결제사에 원래 요청 ID로만 조회한다
+        testTime.advance(Duration.ofMinutes(10));
+        worker.runOnce("worker-fo");
+
+        ArgumentCaptor<InquiryRequest> captor = ArgumentCaptor.forClass(InquiryRequest.class);
+        verify(gateway, times(1)).inquire(captor.capture());
+        assertThat(captor.getValue().provider()).isEqualTo(DeadGateway.PROVIDER);
+        assertThat(captor.getValue().merchantRequestId()).isEqualTo(firstRequestId);
+        assertThat(mockGatewayB.stats().authorizeCalls()).isZero();
+        assertThat(mockGatewayB.stats().inquireCalls()).isZero();
+    }
+
+    @Test
+    void circuitOpenedAfterTx1IsSkippedDuringFailover() throws Exception {
+        routePolicies.activate("test-failover-dead-a-b", List.of(Rule.of("*", "*", "DEAD", "A", "B")));
+        // DEAD 호출이 끝난 직후(우회 결정 직전)에 A 회로를 연다. TX1에서는 A가 열려 있지 않았다
+        beforeFailover(() -> providerCircuits.circuitBreaker("A").transitionToForcedOpenState());
+
+        PayOutcome outcome = pay();
+
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PAID);
+        List<Map<String, Object>> attempts = attempts(outcome.view().paymentId());
+        assertThat(attempts).extracting(a -> a.get("provider")).containsExactly("DEAD", "B");
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+        assertThat(mockGatewayB.stats().authorizeCalls()).isEqualTo(1);
     }
 
     @Test
@@ -342,6 +395,9 @@ class PaymentFailoverTest extends RecoveryScenarios {
                 .isEqualTo("FAILED");
         assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
         assertThat(mockGatewayB.stats().approvedCount()).isZero();
+        // 승인 요청을 보냈다가 거절된 것이 아니라, 아예 보내지 않았고 조회만 1번 갔다
+        assertThat(mockGatewayB.stats().authorizeCalls()).isZero();
+        assertThat(mockGatewayB.stats().inquireCalls()).isEqualTo(1);
     }
 
     @Test

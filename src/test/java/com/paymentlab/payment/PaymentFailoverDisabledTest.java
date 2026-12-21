@@ -40,6 +40,7 @@ class PaymentFailoverDisabledTest extends IntegrationTest {
     @AfterEach
     void restorePolicy() {
         routePolicies.restoreSeed();
+        providerCircuits.resetAll();
     }
 
     private PayOutcome pay() {
@@ -69,34 +70,30 @@ class PaymentFailoverDisabledTest extends IntegrationTest {
     }
 
     @Test
-    void circuitAndBulkheadRejectionsStillFailOverWhenDisabled() {
+    void circuitRejectionStillFailsOverWhenDisabled() {
         routePolicies.activate("test-failover-ab", List.of(Rule.of("*", "*", "A", "B")));
-
-        // A 회로가 열려 있으면 B로 결제된다
         providerCircuits.circuitBreaker("A").transitionToForcedOpenState();
-        PayOutcome open = pay();
-        assertThat(open.view().status()).isEqualTo(PaymentStatus.PAID);
+
+        PayOutcome outcome = pay();
+
+        assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PAID);
         assertThat(attempts().getFirst().get("provider")).isEqualTo("B");
         assertThat(mockGateway.stats().authorizeCalls()).isZero();
-        providerCircuits.resetAll();
+    }
 
-        // A Bulkhead가 가득 차면 A가 NOT_SENT(BULKHEAD_FULL)가 되고 B로 우회한다
-        jdbcTemplate.update("DELETE FROM recovery_task");
-        jdbcTemplate.update("DELETE FROM payment_entry");
-        jdbcTemplate.update("DELETE FROM payment_attempt");
-        jdbcTemplate.update("DELETE FROM payment_leg");
-        jdbcTemplate.update("DELETE FROM payment");
-        jdbcTemplate.update("DELETE FROM orders");
-        jdbcTemplate.update("DELETE FROM idempotency_request");
+    @Test
+    void bulkheadRejectionStillFailsOverWhenDisabled() {
+        routePolicies.activate("test-failover-ab", List.of(Rule.of("*", "*", "A", "B")));
         List<Runnable> releases = new ArrayList<>();
         var bulkhead = providerCircuits.bulkhead("A");
         try {
+            // A Bulkhead가 가득 차면 A가 NOT_SENT(BULKHEAD_FULL)가 되고 B로 우회한다
             while (bulkhead.tryAcquirePermission()) {
                 releases.add(bulkhead::onComplete);
             }
-            PayOutcome full = pay();
+            PayOutcome outcome = pay();
 
-            assertThat(full.view().status()).isEqualTo(PaymentStatus.PAID);
+            assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PAID);
             List<Map<String, Object>> attempts = attempts();
             assertThat(attempts).hasSize(2);
             assertThat(attempts.get(0).get("not_sent_reason")).isEqualTo("BULKHEAD_FULL");

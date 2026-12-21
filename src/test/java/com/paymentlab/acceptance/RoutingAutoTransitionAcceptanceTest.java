@@ -21,18 +21,19 @@ import org.springframework.test.context.TestPropertySource;
 /**
  * Phase 2c 인수 테스트(회로 자동 전이). FORCED_OPEN이나 강제 전이를 쓰지 않고, 응답 timeout 실패를 실제로 쌓아 OPEN을 만든다.
  * Resilience4j의 OPEN → HALF_OPEN 자동 전이는 앱 테스트 시계가 아니라 실제 시간으로 동작하므로,
- * 이 클래스의 컨텍스트만 OPEN 유지 시간을 짧게 두고 조건 폴링(상한 5초)으로 기다린다.
+ * 이 클래스의 컨텍스트만 OPEN 유지 시간을 짧게(5초) 두고 조건 폴링으로 기다린다.
+ * 폴링 상한(10초)은 일반 대기 규칙(5초)과 달리 설정한 OPEN 유지 시간이 정하는 한계다.
  */
 @TestPropertySource(properties = {
         "payment.gateway.resilience.sliding-window-size=3",
         "payment.gateway.resilience.minimum-number-of-calls=3",
-        "payment.gateway.resilience.wait-duration-in-open-state=3s",
+        "payment.gateway.resilience.wait-duration-in-open-state=5s",
         // 응답 지연 토큰(mock-delay-1000)이 빠르게 timeout이 되게 한다
         "payment.gateway.providers.A.read-timeout=200ms",
         "payment.gateway.providers.B.read-timeout=200ms"})
 class RoutingAutoTransitionAcceptanceTest extends RecoveryScenarios {
 
-    private static final long POLL_CAP_MILLIS = 5_000;
+    private static final long POLL_CAP_MILLIS = 10_000;
     private int orderSeq;
 
     @AfterEach
@@ -99,6 +100,9 @@ class RoutingAutoTransitionAcceptanceTest extends RecoveryScenarios {
         String order = "O-AT-" + n;
         testOrders.create(order, Channel.ONLINE, AMOUNT);
 
+        // 타이밍이 어긋나면(먼저 연 회로가 이미 HALF_OPEN) 원인이 바로 드러나게 한다
+        assertThat(providerCircuits.isOpen("B")).as("B OPEN").isTrue();
+        assertThat(providerCircuits.isOpen("A")).as("A OPEN").isTrue();
         assertThatThrownBy(() -> paymentService.pay(command("K-AT-503", order, AMOUNT, "mock-approve")))
                 .isInstanceOfSatisfying(PaymentException.class,
                         e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.PROVIDER_UNAVAILABLE));

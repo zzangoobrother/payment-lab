@@ -20,6 +20,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -106,6 +107,7 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         assertThat(attempts(paymentId)).hasSize(1);
         assertThat(mockGateway.stats().inquireCalls()).isEqualTo(1);
         assertThat(mockGatewayB.stats().authorizeCalls()).isZero();
+        assertThat(mockGatewayB.stats().inquireCalls()).isZero();
         assertThat(mockGatewayB.stats().approvedCount()).isZero();
         assertThat(authLedgerCount()).isEqualTo(1);
     }
@@ -201,7 +203,7 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         for (CircuitBreaker breaker : breakers) {
             breaker.transitionToOpenState();
             breaker.transitionToHalfOpenState();
-            // 진행 중인 호출 3건이 허용 수를 모두 쓴 상태
+            // 진행 중인 호출 3건이 허용 수를 모두 쓴 상태(tryAcquirePermission으로 모의하고, 완료는 아래에서 onSuccess로 모의한다)
             for (int i = 0; i < 3; i++) {
                 assertThat(breaker.tryAcquirePermission()).isTrue();
             }
@@ -209,6 +211,7 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
 
         PayOutcome outcome = pay(KEY, "mock-approve");
 
+        assertThat(outcome.created()).isTrue();
         assertThat(outcome.view().status()).isEqualTo(PaymentStatus.FAILED);
         List<Map<String, Object>> attempts = attempts(outcome.view().paymentId());
         assertThat(attempts).hasSize(2);
@@ -223,7 +226,7 @@ class RoutingAcceptanceTest extends RecoveryScenarios {
         // 진행 중이던 3건이 정상 완료되면 거절이 집계에 없었으므로 CLOSED가 된다
         for (CircuitBreaker breaker : breakers) {
             for (int i = 0; i < 3; i++) {
-                breaker.onSuccess(1, java.util.concurrent.TimeUnit.MILLISECONDS);
+                breaker.onSuccess(1, TimeUnit.MILLISECONDS);
             }
             assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
         }

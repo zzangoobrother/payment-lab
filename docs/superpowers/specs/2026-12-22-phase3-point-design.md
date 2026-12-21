@@ -94,7 +94,7 @@ PDF p.11의 표를 따른다. 식별자 문자열 컬럼은 기존처럼 `utf8mb
 PDF p.11 "account 행 잠금 후 사용 가능 잔액 검증. 만료 예정일이 가까운 Lot부터 예약한다. Lot은 ID 순서로 잠금 획득 후 정책 순서대로 배분한다."
 
 1. `point_account`를 `FOR UPDATE`로 잠근다. 행이 없거나 `balance - reserved < 요청액`이면 `INSUFFICIENT_POINTS`(5.8).
-2. 그 회원의 `expires_at > now AND remaining - reserved > 0`인 Lot을 **ID 오름차순** `FOR UPDATE`로 잠근다.
+2. 그 회원의 `expires_at > now AND remaining - reserved > 0`인 Lot을(만료 경계: `expires_at > now`면 유효, `expires_at <= now`면 만료. 예약·운영 조회의 `spendable`·5.6 복원이 모두 이 경계를 쓴다) **ID 오름차순** `FOR UPDATE`로 잠근다.
 3. 메모리에서 `(expires_at, id)` 오름차순으로 정렬해 앞에서부터 배분한다.
 4. 유효 Lot의 가용 합계가 요청액보다 작으면 `INSUFFICIENT_POINTS`다. 계정의 사용 가능 잔액은 충분해도, 만료가 지난 Lot의 잔액은 배치 전까지 `balance`에 남아 있기 때문이다.
 5. `point_reservation`(HELD)과 `point_reservation_lot` 행을 만들고, Lot과 계정의 `reserved`를 늘린다.
@@ -124,7 +124,9 @@ PDF p.11 "account 행 잠금 후 사용 가능 잔액 검증. 만료 예정일�
 
 ### 5.4 예약의 수명
 
-- 예약은 결제가 최종 상태(PAID·FAILED)가 되거나 보상이 끝날 때 함께 정리된다. 카드가 UNKNOWN·SENDING인 동안 예약은 HELD로 남고, 복구 작업이 카드 결과를 확정할 때 5.3 표대로 처리된다.
+- 예약은 결제가 최종 상태(PAID·FAILED)가 될 때 함께 정리된다. 카드가 UNKNOWN·SENDING인 동안 예약은 HELD로 남고, 복구 작업이 카드 결과를 확정할 때 5.3 표대로 처리된다.
+- **예외: 이상 예약.** 5.7의 영구 실패에서는 보상 경로가 예약을 건드리지 않는다. 그래서 결제가 RECOVERING·FAILED인데 예약이 HELD로 남을 수 있다. 이 예약은 자동으로 해제하지 않는다. "POINT Leg가 FAILED인데 예약이 HELD"라는 조합 자체가 이상 건의 식별 표지이고, 운영자 대조와 Phase 4 대사의 대상이다(README에 조회 SQL을 둔다).
+- **예약 후 Lot 만료(리뷰 P3-1).** 사용 자격은 예약 시점에 확정된다. 예약한 Lot이 카드 결과를 기다리는 동안 만료되더라도, 확정(USE)은 예약 당시의 배분을 그대로 사용한다. 예약 TTL(`point_reservation.expires_at`)과 Lot 유효기간(`point_lot.expires_at`)은 별개다. 확정할 때 Lot 만료를 다시 검사하지 않는다. 그 결제를 나중에 취소하면 5.6에 따라 RESTORE와 즉시 EXPIRE가 함께 기록된다.
 - `expires_at`은 PDF 컬럼을 따라 저장한다(예약 시각 + 30분, 프로젝트 선택값). 다만 Phase 3에는 이 값으로 예약을 해제하는 작업이 없다. 30분이 지나도 HELD인 예약은 카드 복구의 30분 알림과 같은 시점에 드러난다. TTL 해제 작업은 결제와 연결되지 않은 예약이 생길 수 있을 때(외부 주문 서비스 분리 등) 다시 본다(9절).
 
 ### 5.5 취소 흐름
@@ -151,15 +153,25 @@ PDF p.11 "MVP 복원은 원래 Lot을 복원하며, 기존 유효기간 경과 �
 
 PDF p.12 "카드 승인 성공 후 포인트 확정 처리에서 영구 실패: 카드 취소를 별도 보상 시도로 생성하고 결과 확인 → 포인트 예약 해제 → FAILED. 보상 취소가 미확정이면 RECOVERING을 유지한다."
 
-**영구 실패의 정의**: `approve`가 POINT Leg의 예약을 잠갔는데 HELD가 아니거나, 금액·회원이 결제와 다르거나, 배분 행 합계가 예약 금액과 다른 경우다. 이 검사는 아무것도 바꾸기 전에 한다. ① 설계에서는 예약이 TTL로 풀리지 않으므로 정상 흐름에서는 생기지 않는다. 데이터 불일치(운영자 수기 수정, 버그)에 대비한 방어 경로이며, 인수 테스트는 DB에서 예약 상태를 직접 바꿔 이 상황을 만든다.
+**영구 실패의 정의**: `approve`가 POINT Leg의 예약, 계정, 배분된 Lot을 잠근 뒤 아래 확정 조건 중 하나라도 어긋나면 영구 실패다. 이 검사는 읽기만 하며 아무것도 바꾸기 전에 끝난다.
+- 예약이 HELD다.
+- 예약의 회원·금액이 결제와 POINT Leg와 같다.
+- `point_reservation_lot` 배분 합계가 예약 금액과 같다.
+- 각 Lot의 `reserved`가 그 배분액 이상이고, 계정 `reserved`가 예약 금액 이상이다. 즉, 확정으로 빼더라도 CHECK 제약을 어기지 않는다.
+
+이 조건은 "예약을 안전하게 해제할 수 있는 조건"과 같다. 조건이 모두 맞으면 확정 경로로 가므로, 보상 경로에 들어왔다는 것은 해제도 안전하지 않다는 뜻이다. 그래서 **보상 경로는 포인트 행(예약·계정·Lot·포인트 원장)을 하나도 바꾸지 않는다**(리뷰 P1-1). 포인트 수치를 임의로 고치면 CHECK 위반으로 카드 승인 기록과 보상 작업까지 롤백되거나, 롤백되지 않더라도 이미 깨진 합계 위에 또 다른 추정치를 쌓게 된다. 잠금 대기 초과 같은 실제 DB 오류는 영구 실패가 아니며, 기존대로 반영 트랜잭션 롤백 → 작업 재시도다.
+
+① 설계에서는 예약이 TTL로 풀리지 않으므로 정상 흐름에서는 영구 실패가 생기지 않는다. 데이터 불일치(운영자 수기 수정, 버그)에 대비한 방어 경로이며, 인수 테스트는 SQL로 불일치를 주입한다(6절 P-6 계열).
 
 **처리 (같은 반영 트랜잭션)**:
 1. 카드 승인 사실은 그대로 기록한다. 카드 Attempt SUCCEEDED, `payment_entry` AUTHORIZE, CARD Leg APPROVED.
-2. POINT Leg FAILED(새 근거 `POINT_CONFIRMATION_FAILED`). 예약이 HELD였다면(금액 불일치 등) RELEASED로 되돌린다.
+2. POINT Leg FAILED(새 근거 `POINT_CONFIRMATION_FAILED`). 예약은 그 상태 그대로 둔다(HELD였다면 HELD로 남아 5.4의 이상 예약이 된다).
 3. Payment → `RECOVERING`(비최종, 응답 202).
 4. CARD Leg에 보상 취소 Attempt(operation CANCEL, 새 `cancelRequestId`)를 SENDING으로 만들고 Leg 활성 시도로 지정한다. CARD Leg는 CANCELING이 된다.
 5. 복구 작업 `SEND_COMPENSATION_CANCEL`을 즉시 실행으로 예약한다.
-6. 운영 로그 WARN 1회(paymentId, legId, 사유 코드만).
+6. 운영 로그 WARN 1회(paymentId, legId, reservationId, 어긋난 조건의 코드만. 금액은 넣지 않는다).
+
+PDF p.12의 "결과 확인 → 포인트 예약 해제 → FAILED" 중 **예약 해제는 하지 않는다**. 위 이유로 해제할 수 있는 예약은 보상 경로에 오지 않기 때문이다. 보상 취소가 CANCELED로 확정되어 결제가 FAILED가 된 뒤에도 예약은 그대로이며, 정정은 운영자 대조와 Phase 4 대사가 맡는다.
 
 **보상 전송**: 작업자가 `SEND_COMPENSATION_CANCEL`을 선점하면 그 Attempt의 `cancelRequestId`로 카드 취소를 **보낸다**. 결과는 2b의 취소 결과 반영과 같은 규칙을 따르되, 도착 상태가 다르다.
 
@@ -168,9 +180,18 @@ PDF p.12 "카드 승인 성공 후 포인트 확정 처리에서 영구 실패: 
 | CANCELED(금액 일치) | 카드 CANCEL 원장, CARD Leg CANCELED, Payment FAILED(근거 `COMPENSATED`) |
 | Unknown·금액 불일치 | 작업 유형을 `INQUIRE_CANCELLATION`으로 바꿔 2b 조회 경로에 넘긴다. Payment는 RECOVERING 유지 |
 | REJECTED | 보상 Attempt REJECTED, CARD Leg APPROVED로 복귀(2b `restoreApproved`와 같은 근거), Payment RECOVERING 유지, 작업 PARKED, WARN. 운영자가 결제사와 대조한다(자동 재전송 없음) |
-| 확정 미처리(조회 경로의 `NOT_FOUND_FINAL`) | 같은 `cancelRequestId`로 한 번 더 보낼 수 없으므로(Mock 410), 새 보상 Attempt를 만들고 `SEND_COMPENSATION_CANCEL`을 다시 예약한다 |
+| 확정 미처리(조회 경로의 `NOT_FOUND_FINAL`) | 이 보상 Attempt를 NOT_SENT로 닫는다. 같은 `cancelRequestId`로 한 번 더 보낼 수 없으므로(Mock 410), 상한 안이면 새 보상 Attempt(새 `cancelRequestId`)와 `SEND_COMPENSATION_CANCEL`을 백오프 뒤로 예약한다(아래 "보상 시도 상한") |
 
-**보상 작업의 운영자 재시도**: 2b의 운영자 재시도(`retryNow`)는 "조회만 예약하고 다시 보내지 않는다"가 원칙이다. 그런데 지금 코드는 작업 유형을 가리지 않고 PARKED를 PENDING으로 되돌린다. 그래서 `SEND_COMPENSATION_CANCEL` 작업의 재시도는 409(`OPS_RETRY_NOT_ALLOWED`, 새 운영 오류 코드)로 거부한다. 거절된 보상 건은 결제가 RECOVERING에 남아 주문의 새 결제도 막힌다. 이것이 Phase 3의 의도된 끝 상태이며, 새 보상 시도를 만드는 운영 조치는 9절 이월이다(설계자 판단, 빌더 점검 반영).
+**보상 시도 상한(리뷰 P2-1)**: 횟수는 작업별 `retry_count`가 아니라 원승인 단위로 센다. 기준은 그 CARD Leg의 CANCEL Attempt 개수다. 보상 경로의 CARD Leg는 PAID를 거친 적이 없어서 고객 취소 Attempt가 섞이지 않는다.
+- 새 보상 Attempt는 **확정 미처리(NOT_SENT)일 때만** 만든다. Unknown·금액 불일치·PENDING·NOT_FOUND 같은 미확정은 같은 Attempt를 계속 조회할 뿐 새 Attempt를 만들지 않는다.
+- 두 번째 이후 보상 전송은 2a 복구 간격을 따른다. 2번째는 직전 Attempt를 닫은 시각 + 5초, 3번째는 + 15초다.
+- 상한은 3회다(프로젝트 선택값, 설정 `payment.compensation.max-attempts`). 3번째 Attempt까지 확정 미처리면 새 Attempt를 만들지 않는다. 결제는 RECOVERING을 유지하고, 마지막 작업은 PARKED(`last_outcome = COMPENSATION_EXHAUSTED`)가 되며 WARN을 1회 남긴다. 이 작업의 운영자 재시도는 아래 규칙대로 409다.
+
+**보상 작업의 운영자 재시도**: 2b의 운영자 재시도(`retryNow`)는 "조회만 예약하고 다시 보내지 않는다"가 원칙이다. 그런데 지금 코드는 작업 유형을 가리지 않고 PARKED를 PENDING으로 되돌린다. 그래서 다음 작업의 재시도는 작업을 바꾸기 전에 409(`OPS_RETRY_NOT_ALLOWED`, 새 운영 오류 코드)로 거부한다.
+- `SEND_COMPENSATION_CANCEL` 유형의 작업. 재시도하면 카드 취소를 다시 보내기 때문이다.
+- 작업 유형과 무관하게, 대상 Attempt가 이미 종료 상태(SUCCEEDED·REJECTED·NOT_SENT)인 작업(리뷰 P1-2). 보상 전송의 응답이 유실되면 작업은 `INQUIRE_CANCELLATION`으로 바뀌는데, 그 조회에서 REJECTED가 확정되면 유형 검사만으로는 막을 수 없다. 이런 작업은 재시도해도 `RecoveryGuard`가 `ATTEMPT_RESOLVED`로 버리므로 재시도할 의미가 없다. 그래서 2b의 일반 작업에도 같은 규칙을 적용한다(2b 동작 변경이며 decisions.md에 남긴다).
+- Attempt 상태는 잠그지 않고 읽는다. 운영 재시도는 작업 행만 잠그며, 락 순서상 Attempt를 작업보다 뒤에 잠글 수 없다. 읽은 뒤에 Attempt가 종료되는 경합은 기존처럼 `RecoveryGuard`가 버리므로 무해하다.
+- 대상 Attempt가 SENDING·UNKNOWN인 일반 조회 작업의 재시도는 지금과 같다. 거절된 보상 건은 결제가 RECOVERING에 남아 주문의 새 결제도 막힌다. 이것이 Phase 3의 의도된 끝 상태이며, 새 보상 시도를 만드는 운영 조치는 9절 이월이다(설계자 판단, 빌더 점검 반영).
 
 `INQUIRE_CANCELLATION` 반영기는 Payment가 CANCELING이면 지금처럼 동작하고, RECOVERING이면 위 표의 도착 상태(FAILED, RECOVERING 유지)를 쓴다.
 
@@ -194,8 +215,13 @@ PDF p.12 "카드 승인 성공 후 포인트 확정 처리에서 영구 실패: 
 | 포인트 단독 결제 취소 | 200 CANCELED |
 
 **운영 API** (`X-Ops-Token`, `X-Operator-Id`, 2b와 같은 인증·감사 로그):
-- `POST /v1/ops/points/earn` 본문 `{memberId, amount, expiresAt, earnRef}`. 계정이 없으면 만든다. Lot 1개, `point_ledger` EARN, 계정 `balance`를 늘린다. `earnRef`(1~64자)가 이미 있으면 `point_lot.earn_ref`로 기존 Lot을 찾아 `memberId`·`amount`·`expiresAt`(마이크로초 절삭 후)을 비교한다. 같으면 200과 기존 결과, 다르면 409다. `earn_ref`는 PDF 표에 없는 컬럼이며 재생 비교와 결과 반환을 위해 더했다(설계자 판단, 빌더 점검 반영). `expiresAt`이 지금 이전이면 400이다.
-- `GET /v1/ops/points/{memberId}`는 `{balance, reserved, available, lots[]}`를 돌려준다.
+- `POST /v1/ops/points/earn` 본문 `{memberId, amount, expiresAt, earnRef}`. 계정이 없으면 만든다. Lot 1개, `point_ledger` EARN, 계정 `balance`를 늘린다. `earn_ref`는 PDF 표에 없는 컬럼이며 재생 비교와 결과 반환을 위해 더했다(설계자 판단, 빌더 점검 반영). 판정 순서는 다음과 같다(리뷰 P2-2).
+  1. 형식 검증(필수 값, `amount > 0`, `earnRef` 1~64자, `expiresAt` 형식). 어기면 400.
+  2. `expiresAt`을 마이크로초로 절삭한 뒤 `point_lot.earn_ref`로 기존 Lot을 찾는다. 있으면 `memberId`·`amount`·`expiresAt`을 비교해 같으면 200과 기존 결과, 다르면 409다. 기존 요청의 재생에는 유효기간 검사를 하지 않는다. 그래서 최초 적립 뒤 만료된 요청을 재전송해도 200이다.
+  3. 신규 적립에만 `expiresAt > now` 검사를 한다. 어기면 400.
+  4. 계정 행을 만들거나 잠근다. 같은 회원의 최초 적립 두 건이 동시에 와도 계정은 하나여야 하므로 "없으면 삽입(중복 무시) → `FOR UPDATE`로 잠금" 순서다. 이어서 Lot, EARN 원장, 계정 `balance`를 반영한다.
+  5. 같은 `earnRef` 동시 요청은 `point_lot.earn_ref` 유일 제약에서 한 건만 성공한다. 진 쪽은 롤백한 뒤 새 트랜잭션에서 2단계부터 다시 판정한다(결제 멱등 충돌과 같은 방식).
+- `GET /v1/ops/points/{memberId}`는 `{balance, reserved, available, spendable, lots[]}`를 돌려준다. `available = balance − reserved`(I-04의 정의)이고, `spendable` = 유효 Lot(`expires_at > now`)의 `Σ(remaining − reserved)`다. 만료 배치 전에는 만료 Lot 잔액이 `balance`에 남아 `available`이 실제 결제 가능 금액보다 클 수 있으므로 둘을 구분한다(리뷰 P2-3). 결제의 포인트 부족 판정은 `spendable` 기준이다(5.2의 4단계).
 
 조회 응답(`GET /v1/payments/{id}`)의 Leg 목록에는 POINT Leg가 함께 나온다. 기존 형식 그대로이며 필드 추가는 없다.
 
@@ -205,7 +231,7 @@ PDF p.12 "카드 승인 성공 후 포인트 확정 처리에서 영구 실패: 
 - Leg(POINT): `PROCESSING → APPROVED | FAILED`, `APPROVED → CANCELED`. POINT Leg는 Attempt가 없어 UNKNOWN·CANCELING을 거치지 않는다.
 - Leg(CARD): 보상 시 `APPROVED → CANCELING → CANCELED`(2b와 같은 전이).
 - `FailureEvidence`에 `POINT_CONFIRMATION_FAILED`(POINT Leg)와 `COMPENSATED`(Payment)를 추가한다.
-- 예약: `HELD → CONFIRMED | RELEASED`, `CONFIRMED → RESTORED`. 그 밖의 전이는 도메인이 거부한다. PDF "같은 예약 ID로 중복 실행해도 변화 없음"은 같은 목표 상태로의 재요청을 무시하는 것으로 구현한다.
+- 예약: `HELD → CONFIRMED | RELEASED`, `CONFIRMED → RESTORED`. 그 밖의 전이는 도메인이 거부한다. 보상 경로는 예약을 전이시키지 않는다(5.7). 그래서 "결제 FAILED·RECOVERING + 예약 HELD"는 이상 예약으로만 생긴다. PDF "같은 예약 ID로 중복 실행해도 변화 없음"은 같은 목표 상태로의 재요청을 무시하는 것으로 구현한다.
 
 ### 5.10 선행: M-6 FK
 
@@ -225,13 +251,27 @@ PDF p.12 "카드 승인 성공 후 포인트 확정 처리에서 영구 실패: 
 | P-3 | 만료일이 다른 Lot 3개에서 예약 | 만료일 가까운 Lot부터 배분, 만료된 Lot 제외 |
 | P-4 | 복원 대상 Lot이 이미 만료 | RESTORE + EXPIRE가 같은 트랜잭션, 잔액에 만료분 미포함 |
 | P-5 | 포인트 단독 결제·취소, 같은 키 재요청 | 201 → 200 재생, 취소 200, 원장 USE 1·RESTORE 1 |
-| P-6 | 카드 승인 직전 예약을 "정합하게 수기 해제"함: 테스트가 SQL로 예약 RELEASED와 함께 계정·Lot의 `reserved`도 되돌림 | RECOVERING(202) → 보상 취소 전송 → FAILED(`COMPENSATED`). 카드 AUTHORIZE·CANCEL 원장 각 1건, USE 없음 |
-| P-6' | P-6에서 보상 취소가 REJECTED | RECOVERING 유지, 작업 PARKED, 운영자 재시도 409, 같은 주문 새 결제 409 |
+| P-6 | 카드 승인 직전 예약을 "정합하게 수기 해제"함: 테스트가 SQL로 예약 RELEASED와 함께 계정·Lot의 `reserved`도 되돌림 | RECOVERING(202) → 보상 취소 전송 → FAILED(`COMPENSATED`). 카드 AUTHORIZE·CANCEL 원장 각 1건, USE 없음, 포인트 행 변화 없음 |
+| P-6a | 카드 승인 직전 예약 `amount`만 SQL로 바꿈(예약 10,000P, 계정·Lot 배분 8,000P) | 반영 트랜잭션이 롤백되지 않고 커밋됨. 카드 SUCCEEDED·AUTHORIZE 1건, 보상 작업 생성 → 카드 취소 → FAILED. USE 없음, 예약 HELD 그대로(이상 예약), 이 회원의 포인트 행 주입 직후와 동일, 다른 회원의 예약·잔액 불변 |
+| P-6b | 카드 승인 직전 `point_reservation_lot` 배분 한 행의 금액만 SQL로 바꿈 | P-6a와 같다 |
+| P-6' | P-6에서 보상 취소가 REJECTED(직접 응답) | 보상 Attempt REJECTED, CARD Leg APPROVED, RECOVERING 유지, 작업 PARKED, 운영자 재시도 409, 추가 전송 없음, 같은 주문 새 결제 409 |
+| P-6'' | P-6에서 보상 전송 응답 유실 → `INQUIRE_CANCELLATION` 조회가 REJECTED | P-6'과 같다. 작업 유형이 조회로 바뀌었어도 운영자 재시도 409(종료된 Attempt) |
 | P-7 | P-6에서 보상 취소 응답 유실 | `INQUIRE_CANCELLATION`으로 넘어가 조회 후 FAILED. 보상 Attempt 전송 1회 |
+| P-7a | P-6에서 보상 취소가 반복해 확정 미처리(조회 `NOT_FOUND_FINAL`) | 매번 이전 Attempt NOT_SENT, 새 `cancelRequestId`. 3번째 이후 새 Attempt·전송 없음, RECOVERING 유지, PARKED(`COMPENSATION_EXHAUSTED`), 운영자 재시도 409. 중간의 PENDING·NOT_FOUND 응답으로는 새 Attempt가 생기지 않음 |
 | P-8 | 적립 API 같은 `earnRef` 재전송·내용 변경 | 200 재생 / 409, EARN 원장 1건 |
+| P-8a | 적립 후 `expiresAt`이 지난 뒤 같은 요청 재전송 / 내용 변경 재전송 | 200 재생 / 409(400 아님) |
+| P-8b | 같은 `earnRef` 동시 2건, 같은 회원의 서로 다른 `earnRef` 최초 적립 동시 2건 | 계정 1개, 성공한 고유 참조마다 Lot·EARN 1건, `balance` = EARN 합계 |
+| P-8c | 잔액 10,000P, 예약 0, 그중 8,000P Lot이 만료(배치 전) | 운영 조회 `available` 10,000, `spendable` 2,000. 2,001P 결제 422, 2,000P 결제 201 |
 | P-9 | 결제 반영 중 포인트 확정 트랜잭션 강제 롤백 | 작업 재시도로 PAID, USE 1건(일시 오류는 보상 경로로 가지 않음) |
+| P-10 | 복합결제 취소에서 카드 취소 성공 후 RESTORE 반영 트랜잭션 강제 롤백 | CANCELING 유지, 부분 반영 없음(카드 CANCEL 원장·RESTORE 모두 없음). 기존 `INQUIRE_CANCELLATION` 조회로 CANCELED, 카드 취소 재전송 0회, RESTORE 1건, 각 Leg CANCEL 원장 1건, I-03·I-04 성립 |
+| P-11 | 유효 Lot 예약 → 카드 UNKNOWN → Lot 만료 → 조회 APPROVED → 취소 | 만료 동안 HELD 유지, USE 1건·PAID. 취소 시 RESTORE + 만료분 EXPIRE |
 
-모든 포인트 인수 테스트는 끝에 I-04 검사 도우미(5.1의 네 등식)를 호출한다. P-6이 합계 컬럼까지 함께 고치는 이유는, 보상 경로는 데이터 불일치를 바로잡는 곳이 아니기 때문이다. 보상 경로는 카드 돈을 돌려주는 일만 하고, 포인트 합계가 이미 어긋나 있었다면 그대로 둔다. 그 불일치는 I-04 검사와 Phase 4 대사가 드러낸다(설계자 판단, 빌더 점검 반영).
+모든 포인트 인수 테스트는 끝에 I-04 검사 도우미(5.1의 네 등식)를 호출한다. 검사 기준은 다음과 같다.
+- **불일치를 주입하지 않는 테스트**: 모든 회원에 대해 네 등식이 성립해야 한다.
+- **불일치를 주입하는 테스트(P-6a·P-6b)**: 주입 직후 회원별 포인트 행과 등식 결과의 스냅숏을 뜬다. 끝에서 확인하는 것은 세 가지다. 다른 회원은 네 등식이 모두 성립한다. 주입 대상 회원의 포인트 행은 스냅숏과 같다(보상 경로가 아무것도 바꾸지 않았다). 주입으로 이미 깨진 등식은 깨진 채로 같은 값이다. 즉, "등식이 성립한다"가 아니라 "주입 이후 추가로 변하지 않았다"를 검증한다.
+- P-6은 합계 컬럼까지 함께 고쳐 정합한 상태를 만들므로 일반 기준(네 등식 성립)을 쓴다.
+
+보상 경로는 데이터 불일치를 바로잡는 곳이 아니라 카드 돈을 돌려주는 일만 한다. 포인트 쪽 불일치는 이상 예약(5.4)으로 남고 I-04 검사와 Phase 4 대사가 드러낸다.
 
 ## 7. 빌더에게 맡기는 것
 
@@ -246,11 +286,20 @@ PDF p.12 "카드 승인 성공 후 포인트 확정 처리에서 영구 실패: 
 
 - `decisions.md` "HTTP 응답 코드" 표: `CANCEL_NOT_SUPPORTED` 행을 지우고 `INSUFFICIENT_POINTS` 422, RECOVERING 202, RECOVERING 취소 409를 추가한다.
 - "Phase 3 포인트 결정" 절: 4절 접근 방식, 5.1 원장 참조 표와 `POINT` 예약어, 5.4 예약 TTL 미사용, 5.6 복원·즉시 만료, 5.7 보상 정의와 "복구는 조회만"의 첫 예외, 5.10 M-6 결과.
+- 설계 리뷰(`docs/superpowers/reviews/2026-12-22-phase3-point-design-review.md`) 반영 정책:
+  - 보상 경로는 포인트 행을 바꾸지 않고, 이상 예약은 "POINT Leg FAILED + 예약 HELD"로 식별한다(P1-1).
+  - 운영자 재시도는 `SEND_COMPENSATION_CANCEL`과 종료된 Attempt의 작업을 409 `OPS_RETRY_NOT_ALLOWED`로 거부한다. 2b 작업에도 적용되는 동작 변경이다(P1-2).
+  - 보상 시도는 원승인당 3회, 확정 미처리일 때만 새 Attempt를 만들고, 소진 시 `COMPENSATION_EXHAUSTED`로 PARKED한다(P2-1).
+  - 적립은 형식 검증 → 재생 판정 → 신규 적립만 유효기간 검사 순서로 판정한다(P2-2).
+  - `available`과 `spendable`을 구분하고 만료 경계는 `expires_at > now`로 통일한다(P2-3).
+  - 사용 자격은 예약 시점에 확정한다(P3-1).
+- README: "포인트 이상 예약 대조" 절(식별 SQL과 운영 절차).
 
 ## 9. 이월
 
 - 만료 배치(EXPIRE 일괄)와 만료 임박 예약 우선 조회(PDF p.11).
 - 예약 TTL 해제 작업. 결제와 연결되지 않은 예약이 생길 수 있는 구조가 되면 다시 본다.
 - 부분 취소와 환불 배분 순서(PDF p.12 미구현 목록).
-- 보상 취소 REJECTED 건의 운영 조치 API(새 보상 Attempt 생성). 지금은 PARKED + 운영자 대조이고 재시도는 409다.
+- 보상 취소 REJECTED·시도 소진 건의 운영 조치 API(새 보상 Attempt 생성). 지금은 PARKED + 운영자 대조이고 재시도는 409다.
+- 이상 예약의 정정(예약 해제·합계 보정). 확정 원장 불변(I-06)과 함께 Phase 4 대사에서 설계한다.
 - 포인트 잔액·예약 적체 지표 → Phase 5.

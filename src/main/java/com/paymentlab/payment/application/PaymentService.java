@@ -1,8 +1,12 @@
 package com.paymentlab.payment.application;
 
+import com.paymentlab.gateway.port.AuthorizationRequest;
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.shared.logging.SqlFailureSummary;
+import java.util.List;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -24,9 +28,11 @@ public class PaymentService {
     private final PaymentCompletion completion;
     private final PaymentGateway gateway;
     private final PaymentQuery query;
+    private final ProviderCircuits circuits;
 
     public PaymentService(PaymentPreparation preparation, PaymentCompletion completion, PaymentGateway gateway,
-            PaymentQuery query) {
+            PaymentQuery query, ProviderCircuits circuits) {
+        this.circuits = circuits;
         this.preparation = preparation;
         this.completion = completion;
         this.gateway = gateway;
@@ -40,15 +46,49 @@ public class PaymentService {
             return new PayOutcome(query.view(prepared.paymentId()), false);
         }
         try {
-            GatewayResult result = gateway.authorize(prepared.request());
-            completion.applyResult(prepared.attemptId(), result);
+            callWithFailover(prepared);
         } catch (RuntimeException e) {
             // TX1은 이미 커밋됐다. 결제는 비최종(PROCESSING/SENDING)으로 남으므로 500 대신 현재 상태를 202로 돌려주고,
-            // 복구는 Phase 2가 맡는다. 예외 메시지는 요청 값을 담을 수 있어 타입만 남긴다
-            log.error("결제사 호출 또는 결과 반영 실패, 비최종 상태로 응답합니다: paymentId={}, attemptId={}, exception={}{}",
-                    prepared.paymentId(), prepared.attemptId(), e.getClass().getName(), SqlFailureSummary.of(e));
+            // 복구는 Phase 2가 맡는다. 예외 메시지는 요청 값을 담을 수 있어 타입만 남긴다.
+            // 우회(TX2')가 실패한 경우에도 다음 결제사는 부르지 않는다
+            log.error("결제사 호출 또는 결과 반영 실패, 비최종 상태로 응답합니다: paymentId={}, exception={}{}",
+                    prepared.paymentId(), e.getClass().getName(), SqlFailureSummary.of(e));
         }
         return new PayOutcome(query.view(prepared.paymentId()), true);
+    }
+
+    /**
+     * 결제사를 호출하고, 연결 전에 실패(NotSent)하면 남은 후보 중 지금 회로가 열려 있지 않은 다음 결제사로 우회한다.
+     * 우회는 TX2'가 커밋된 뒤에만 다음 결제사를 부른다. 우회가 막히면(빈 결과) 호출을 멈추고 현재 상태로 응답한다.
+     * 후보가 없으면 마지막 NotSent 결과로 결제를 FAILED로 확정한다.
+     */
+    private void callWithFailover(PreparedPayment prepared) {
+        long attemptId = prepared.attemptId();
+        AuthorizationRequest request = prepared.request();
+        List<String> remaining = prepared.remainingProviders();
+        int next = 0;
+        while (true) {
+            GatewayResult result = gateway.authorize(request);
+            if (result instanceof GatewayResult.NotSent notSent) {
+                while (next < remaining.size() && circuits.isOpen(remaining.get(next))) {
+                    next++;
+                }
+                if (next < remaining.size()) {
+                    String nextProvider = remaining.get(next++);
+                    Optional<FailoverStart> start = completion.failover(attemptId, notSent.reason(), nextProvider,
+                            prepared.policyVersion());
+                    if (start.isEmpty()) {
+                        return;
+                    }
+                    attemptId = start.get().attemptId();
+                    request = new AuthorizationRequest(nextProvider, start.get().merchantRequestId(),
+                            request.amount(), request.authToken(), start.get().createdAt());
+                    continue;
+                }
+            }
+            completion.applyResult(attemptId, result);
+            return;
+        }
     }
 
     private PreparedPayment prepare(PayCommand command) {

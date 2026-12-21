@@ -1,6 +1,8 @@
 package com.paymentlab.gateway.adapter;
 
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.gateway.routing.ProviderCircuits;
+import com.paymentlab.gateway.routing.ResilienceProperties;
 import java.net.http.HttpClient;
 import java.util.HashMap;
 import java.util.Map;
@@ -11,19 +13,45 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 @Configuration
-@EnableConfigurationProperties(GatewayProperties.class)
+@EnableConfigurationProperties({GatewayProperties.class, ResilienceProperties.class})
 public class GatewayConfig {
 
+    /** 결제사별 회로·Bulkhead. 설정된 결제사마다 하나씩 만든다. */
     @Bean
-    PaymentGateway paymentGateway(GatewayProperties properties) {
-        // 기본 결제사 설정이 없으면 TX1 커밋 뒤에야 실패하므로 기동 시점에 막는다
-        if (!properties.providers().containsKey(properties.defaultProvider())) {
-            throw new IllegalStateException("payment.gateway.default-provider='" + properties.defaultProvider()
-                    + "'에 해당하는 payment.gateway.providers 항목이 없습니다");
-        }
+    ProviderCircuits providerCircuits(GatewayProperties properties, ResilienceProperties resilience) {
+        return new ProviderCircuits(properties.providers().keySet(), resilience);
+    }
+
+    /** 공개 승인 포트. 승인 호출만 회로·Bulkhead로 보호한다. */
+    @Bean
+    PaymentGateway paymentGateway(GatewayProperties properties, ProviderCircuits circuits) {
+        requireNoAllMethodRetry(properties.connectFailureAsNotSent());
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(provider)));
-        return new HttpPaymentGateway(clients);
+        return new ResilientPaymentGateway(new HttpPaymentGateway(clients, properties.connectFailureAsNotSent()), circuits);
+    }
+
+    /**
+     * POST 자동 재전송이 켜져 있으면 연결 실패의 "보내지 않음" 판정이 틀릴 수 있어(이중 승인 위험) 기동을 거부한다.
+     * 메시지에는 속성 이름만 담는다.
+     */
+    static void requireNoAllMethodRetry(boolean connectFailureAsNotSent) {
+        if (connectFailureAsNotSent && allMethodRetryEnabled()) {
+            throw new IllegalStateException("jdk.httpclient.enableAllMethodRetry와 "
+                    + "payment.gateway.connect-failure-as-not-sent=true는 함께 쓸 수 없습니다");
+        }
+    }
+
+    /**
+     * JDK HttpClient(MultiExchange)의 해석을 따른다: 속성이 없으면 꺼짐, 빈 문자열이면 켜짐, 그 외에는 Boolean.parseBoolean.
+     * JVM 시스템 속성만 본다(net.properties 파일은 확인하지 않는다).
+     */
+    private static boolean allMethodRetryEnabled() {
+        String value = System.getProperty("jdk.httpclient.enableAllMethodRetry");
+        if (value == null) {
+            return false;
+        }
+        return value.isEmpty() || Boolean.parseBoolean(value);
     }
 
     /** 결제사별 RestClient. 리다이렉트는 따라가지 않는다. */

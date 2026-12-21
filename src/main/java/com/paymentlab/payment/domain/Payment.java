@@ -23,6 +23,7 @@ import org.hibernate.type.SqlTypes;
 public class Payment {
 
     private static final String KRW = "KRW";
+    private static final int MAX_CARD_GROUP_LENGTH = 16;
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -46,6 +47,9 @@ public class Payment {
     @Column(nullable = false, length = 3)
     private String currency;
 
+    @Column(name = "card_group", nullable = false, length = 16)
+    private String cardGroup;
+
     @Enumerated(EnumType.STRING)
     @JdbcTypeCode(SqlTypes.VARCHAR)
     @Column(nullable = false, length = 16)
@@ -63,12 +67,14 @@ public class Payment {
     protected Payment() {
     }
 
-    private Payment(String orderRef, Channel channel, long memberId, Money amount, Instant now) {
+    private Payment(String orderRef, Channel channel, long memberId, Money amount, String cardGroup,
+            Instant now) {
         this.orderRef = orderRef;
         this.channel = channel;
         this.memberId = memberId;
         this.amount = amount;
         this.currency = KRW;
+        this.cardGroup = cardGroup;
         this.status = PaymentStatus.PROCESSING;
         this.createdAt = now;
         this.updatedAt = now;
@@ -76,12 +82,15 @@ public class Payment {
 
     /** 불변식 I-01(Leg 금액 합 = Payment 금액, 모두 양수)을 검사한 뒤 PROCESSING으로 시작한다. */
     public static Payment start(String orderRef, Channel channel, long memberId, Money amount,
-            List<LegSpec> legs, Instant now) {
+            List<LegSpec> legs, String cardGroup, Instant now) {
         if (legs == null || legs.isEmpty()) {
             throw amountMismatch("Leg가 비어 있습니다");
         }
         if (amount == null || !amount.isPositive()) {
             throw amountMismatch("결제 금액은 0보다 커야 합니다");
+        }
+        if (cardGroup == null || cardGroup.isBlank() || cardGroup.length() > MAX_CARD_GROUP_LENGTH) {
+            throw new IllegalArgumentException("카드 그룹은 공백 아닌 " + MAX_CARD_GROUP_LENGTH + "자 이하여야 합니다");
         }
         for (LegSpec leg : legs) {
             if (leg == null || leg.amount() == null || !leg.amount().isPositive()) {
@@ -97,7 +106,7 @@ public class Payment {
         if (!legSum.equals(amount)) {
             throw amountMismatch("Leg 금액 합계가 결제 금액과 다릅니다");
         }
-        return new Payment(orderRef, channel, memberId, amount, now);
+        return new Payment(orderRef, channel, memberId, amount, cardGroup, now);
     }
 
     private static PaymentException amountMismatch(String message) {
@@ -219,6 +228,10 @@ public class Payment {
 
     public String currency() {
         return currency;
+    }
+
+    public String cardGroup() {
+        return cardGroup;
     }
 
     public PaymentStatus status() {

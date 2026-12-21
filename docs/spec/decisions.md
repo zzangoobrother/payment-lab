@@ -122,7 +122,7 @@
 - **P-1 TX1 이후 예외 처리**: TX1 커밋 후 결제사 호출 또는 TX2에서 런타임 예외가 발생하면 현재 결제 상태를 재조회한다. 조회에 성공하면 기존 HTTP 상태 코드 정책을 적용한다. 신규 결제가 비최종 상태이면 202, 이미 최종 상태로 커밋됐다면 201을 반환한다. DB 장애 등으로 재조회까지 실패하면 5xx가 발생할 수 있다. 운영 로그에는 paymentId·attemptId·예외 타입만 남기고 예외 메시지·스택은 남기지 않는다(메시지에 요청 값이 섞일 수 있다). lease가 만료된 SENDING은 Phase 2 복구가 처리한다. `Error`는 잡지 않는다.
 - **P-2 UNKNOWN→FAILED 전이**: 도메인의 `Payment.markFailed`, `PaymentLeg.fail`, `PaymentAttempt.markRejected`는 Phase 1에서 UNKNOWN 상태에서 도달할 수 없다(결제사의 명시적 DECLINED만 PROCESSING에서 FAILED로 보낸다). Phase 2에서는 "원 결제사 조회로 거절이 확정될 때만" 허용하도록 시그니처에 근거 인자를 추가해 바꾼다.
 - **M-6 FK 없는 컬럼**: `idempotency_request.payment_id`와 `orders.active_payment_id`에는 FK를 두지 않았다. 계획서의 테이블 정의가 두 컬럼을 FK 없는 `BIGINT`로 정했고 별도 사유는 기록돼 있지 않다. Phase 1에서는 FK 없이 애플리케이션이 일관성을 보장한다. 2a V3에서도 추가하지 않고 2b 이후로 이월한다(아래 "Phase 2a 복구 결정" 참고).
-- **기동 시 설정 검증**: `payment.gateway.default-provider`에 해당하는 `providers` 항목이 없으면 기동이 실패한다(TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).
+- **기동 시 설정 검증**: Phase 2c에서 `default-provider` 설정은 제거됐다. 대신 활성 라우팅 정책이 가리키는 모든 결제사가 `providers`에 설정돼 있어야 기동한다(`RoutePolicyLoader` 검증. TX1 커밋 뒤에야 실패해 SENDING Attempt가 남는 것을 막는다).
 - **입력 길이 상한**: `orderRef` 64자(`orders.order_ref`와 동일), `authToken` 512자(Mock Gateway는 길이를 제한하지 않아 정한 값).
 - **Phase 2 착수 조건**
   - `payment_attempt (status, lease_until)` 인덱스를 V3로 추가한다(복구 대상 조회용).
@@ -191,3 +191,46 @@
 - **잘못 확정된 건의 정정**: 결제사 기록 유실로 FAILED가 된 실제 승인 같은 건을 바로잡는 기능. 확정 원장은 수정하지 않고 별도 조정으로 기록한다는 I-06과 함께 설계해야 하며, 이런 건을 발견하는 Phase 4 대사에서 다시 본다.
 - **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다.
 - **선점 실패 행 식별·적체 감시**: Phase 5.
+
+
+### Phase 2c 라우팅 결정 (2026-12-20)
+
+설계 문서: `docs/superpowers/specs/2026-12-20-phase2c-routing-design.md`. 운영 방법은 README "라우팅과 결제사 장애 격리"에 있다.
+
+**사용자 결정**
+
+- 라우팅 정책은 PDF대로 DB 정책 테이블 + 메모리 캐시이고, 시도에 정책 버전을 저장한다.
+- 연결 실패(연결 거부·연결 timeout)까지 같은 결제 안에서 다음 결제사로 우회한다. 응답 timeout은 우회하지 않는다.
+- 원거래 결제사 회로가 열려 있으면 취소는 접수 전에 503이다.
+- 구현 방식은 ①(결제 서비스가 시도마다 기록)이다.
+
+**설계자 판단 (틀리면 바꿀 수 있는 것)**
+
+- `cardGroup`은 선택 필드이고 기본은 `GENERAL`이다. GENERAL이 아닐 때만 멱등 해시에 넣어 2c 이전 해시와 호환된다.
+- Resilience4j를 쓰고 결제사별 CB·Bulkhead를 둔다. 기본값은 슬라이딩 윈도 20, 최소 호출 10, 장애율 50%, OPEN 30초, HALF_OPEN 3건, Bulkhead 20이다(가상값).
+- 조회는 CB로 막지 않고 집계하지 않는다. 취소는 회로 상태만 보고 Bulkhead·집계에서 뺀다.
+- 정책 캐시는 이전 갱신이 끝난 뒤 30초(fixedDelay, `payment.routing.refresh-interval`)마다 다시 읽고, 새 버전은 다음 적재 성공 시 반영된다. 갱신이 실패하거나 DB가 느리면 기존 캐시를 그만큼 더 오래 유지한다.
+- `payment.gateway.connect-failure-as-not-sent=false`이면 연결 실패를 Unknown으로 분류한다(우회만 끄지 않는다). 우회만 끄고 NotSent로 두면 후보가 하나일 때 시도가 NOT_SENT로 닫혀 결제가 즉시 FAILED가 되고, 실제로는 도달했던 요청이라면 새 키 재결제가 이중 승인이 되기 때문이다. 회로·Bulkhead 거절 우회는 항상 켜져 있다.
+- 503 검사는 멱등 재생·입력 검증·상태 판정 뒤, TX1 안에서 한다.
+- 모든 후보 NotSent의 실패 근거는 새 `FailureEvidence` 값(`ALL_ROUTES_NOT_SENT`)이다. 결제 행에 사유 컬럼을 추가하지 않고 이유는 시도들의 `not_sent_reason`으로 남긴다.
+- `payment.card_group`을 저장한다(경로 근거 재현에 필요). 2c 이전 행은 `GENERAL`이다.
+- 설계 리뷰(2026-12-20) 반영: 회로 자동 전이를 켠다. 취소 결제사는 승인 원장 참조로 정한다. 허가 거절 전체가 NotSent인 결제는 201 FAILED다. 정책은 불변 스냅샷으로 교체하고 결제 단위로 고정한다.
+- 시드 정책에 `PREMIUM → [B, A]` 예시 규칙을 둔다.
+
+**운영 전제**
+
+- 연결 실패 = 요청이 결제사에 도달하지 않음. 앱과 결제사가 **직접 연결**일 때만 참이다. L7 프록시·로드밸런서가 있으면 `payment.gateway.connect-failure-as-not-sent=false`로 둔다(2a의 승인 기록 보존 전제와 같은 방식으로 README에 적었다).
+- JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔다. 켜면 POST 자동 재전송 중의 연결 실패가 NotSent로 잘못 분류될 수 있다. 자동 재전송이 없다는 것은 어댑터 테스트로 고정했다.
+- 회로 상태는 인스턴스 메모리에 있어 인스턴스마다 따로 판단한다. 공유는 이월이다.
+
+**이월**
+
+- 취소 연결 실패의 NOT_SENT 판정(지금은 Unknown → 조회로 정리), `Retry-After` 헤더, 정책 관리 운영 API.
+- 결제사·채널별 승인율·지연 지표와 회로 상태 지표 → Phase 5.
+- 분산 인스턴스의 회로 상태 공유, Redis 정책 캐시.
+- M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 시작 전(2b 이월 그대로).
+- 정책 버전 불변을 DB로 강제(트리거) → 정책 관리 API와 함께. 이때 `restoreSeed`·`RoutePolicyCacheTest`의 시드 규칙 직접 편집도 고친다.
+- 정책 규칙 값 형식 검증(`card_group`, `channel`) → 적재 시 `PolicyValidationException`.
+- V5 시드 `created_at`은 `NOW(6)`이라 세션 시간대를 따른다(정보성 컬럼, 적용된 마이그레이션은 바꾸지 않음).
+- 테스트 컨텍스트 캐시 상한(`spring.test.context.cache.maxSize`)을 두고 MySQL `--max-connections=600`을 기본값으로 되돌린다.
+- `restoreSeed`가 시드 규칙(편집분)까지 복구하도록 보강.

@@ -16,7 +16,7 @@ class PaymentTest {
 
     private static Payment startPayment(long amount, long legAmount) {
         return Payment.start("ORD-1", Channel.ONLINE, 7L, Money.won(amount),
-                List.of(new LegSpec(PaymentMethod.CARD, Money.won(legAmount))), NOW);
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(legAmount))), "GENERAL", NOW);
     }
 
     private static <T> T withId(T entity, long id) {
@@ -26,7 +26,7 @@ class PaymentTest {
 
     private static PaymentAttempt succeededAttempt(long legId, long id, long amount, String txId) {
         PaymentAttempt attempt = withId(
-                PaymentAttempt.authorizeSending(legId, "MOCKPG", "mr-1", Money.won(amount), NOW), id);
+                PaymentAttempt.authorizeSending(legId, 1, "MOCKPG", "mr-1", Money.won(amount), "2026-12-20.1", NOW), id);
         attempt.markSucceeded(txId, NOW);
         return attempt;
     }
@@ -122,7 +122,7 @@ class PaymentTest {
         // Attempt가 SUCCEEDED가 아님 (Entry는 별도의 성공 시도에서 만든다)
         Evidence notSucceeded = new Evidence();
         notSucceeded.attempt = withId(
-                PaymentAttempt.authorizeSending(10L, "MOCKPG", "mr-1", Money.won(80000), NOW), 100L);
+                PaymentAttempt.authorizeSending(10L, 1, "MOCKPG", "mr-1", Money.won(80000), "2026-12-20.1", NOW), 100L);
         assertNotPaid(notSucceeded);
 
         // Entry의 Leg/Attempt 불일치
@@ -177,7 +177,7 @@ class PaymentTest {
     void legSumOverflowIsAmountMismatch() {
         assertThatThrownBy(() -> Payment.start("ORD-1", Channel.ONLINE, 7L, Money.won(80000),
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(Long.MAX_VALUE)),
-                        new LegSpec(PaymentMethod.POINT, Money.won(Long.MAX_VALUE))), NOW))
+                        new LegSpec(PaymentMethod.POINT, Money.won(Long.MAX_VALUE))), "GENERAL", NOW))
                 .isInstanceOfSatisfying(PaymentException.class,
                         e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.AMOUNT_MISMATCH));
     }

@@ -12,6 +12,9 @@ java {
     }
 }
 
+// Resilience4j 코어 모듈 버전 (Spring Boot 스타터는 쓰지 않는다)
+val resilience4jVersion = "2.4.0"
+
 repositories {
     mavenCentral()
 }
@@ -27,6 +30,8 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-flyway")
     implementation("org.flywaydb:flyway-mysql")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
+    implementation("io.github.resilience4j:resilience4j-circuitbreaker:$resilience4jVersion")
+    implementation("io.github.resilience4j:resilience4j-bulkhead:$resilience4jVersion")
     runtimeOnly("com.mysql:mysql-connector-j")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")

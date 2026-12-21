@@ -12,18 +12,12 @@ class GatewayConfigTest {
             .withUserConfiguration(GatewayConfig.class);
 
     @Test
-    void startupFailsWhenDefaultProviderHasNoEntry() {
-        runner.withPropertyValues("payment.gateway.default-provider=A").run(context -> {
-            assertThat(context).hasFailed();
-            assertThat(context.getStartupFailure()).hasStackTraceContaining("default-provider");
-        });
-    }
-
-    @Test
-    void startsWhenDefaultProviderIsConfigured() {
-        runner.withPropertyValues("payment.gateway.default-provider=A",
-                "payment.gateway.providers.A.base-url=http://localhost:9999")
-                .run(context -> assertThat(context).hasNotFailed());
+    void connectFailureAsNotSentDefaultsToTrueAndCanBeDisabled() {
+        runner.withPropertyValues("payment.gateway.providers.A.base-url=http://localhost:9999").run(context ->
+                assertThat(context.getBean(GatewayProperties.class).connectFailureAsNotSent()).isTrue());
+        runner.withPropertyValues("payment.gateway.providers.A.base-url=http://localhost:9999",
+                "payment.gateway.connect-failure-as-not-sent=false").run(context ->
+                assertThat(context.getBean(GatewayProperties.class).connectFailureAsNotSent()).isFalse());
     }
 
     private static final String URL_A = "payment.gateway.providers.A.base-url=http://localhost:9999";
@@ -51,7 +45,6 @@ class GatewayConfigTest {
         runner.withPropertyValues(URL_A).run(context -> {
             assertThat(context).hasNotFailed();
             GatewayProperties properties = context.getBean(GatewayProperties.class);
-            assertThat(properties.defaultProvider()).isEqualTo("A");
             GatewayProperties.Provider provider = properties.providers().get("A");
             assertThat(provider.connectTimeout()).isEqualTo(java.time.Duration.ofMillis(300));
             assertThat(provider.readTimeout()).isEqualTo(java.time.Duration.ofSeconds(2));
@@ -61,8 +54,7 @@ class GatewayConfigTest {
     @Test
     void sixteenCharProviderNameStarts() {
         String name = "P".repeat(16);
-        runner.withPropertyValues("payment.gateway.default-provider=" + name,
-                "payment.gateway.providers." + name + ".base-url=https://pg.example.com")
+        runner.withPropertyValues("payment.gateway.providers." + name + ".base-url=https://pg.example.com")
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
@@ -72,13 +64,6 @@ class GatewayConfigTest {
         assertFailsWith(runner.withPropertyValues(URL_A,
                 "payment.gateway.providers." + name + ".base-url=https://pg.example.com"),
                 "payment.gateway.providers", "16");
-    }
-
-    @Test
-    void seventeenCharDefaultProviderFails() {
-        String name = "P".repeat(17);
-        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=" + name, URL_A),
-                "payment.gateway.default-provider", "16");
     }
 
     @Test
@@ -120,7 +105,7 @@ class GatewayConfigTest {
         // 키가 "...providers[A"에서 잘린다. 그래서 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다
         GatewayProperties.Provider provider = new GatewayProperties.Provider(
                 java.net.URI.create("https://pg.example.com"), null, null);
-        assertThatThrownBy(() -> new GatewayProperties("A", java.util.Map.of("A", provider, "A:B", provider)))
+        assertThatThrownBy(() -> new GatewayProperties(java.util.Map.of("A", provider, "A:B", provider), true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("payment.gateway.providers");
         assertFailsWith(runner.withPropertyValues(URL_A,
@@ -129,10 +114,53 @@ class GatewayConfigTest {
         assertFailsWith(runner.withPropertyValues(URL_A,
                 "payment.gateway.providers.CANCEL.base-url=https://pg.example.com"),
                 "payment.gateway.providers");
-        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=A:B", URL_A),
-                "payment.gateway.default-provider");
-        assertFailsWith(runner.withPropertyValues("payment.gateway.default-provider=Cancel", URL_A),
-                "payment.gateway.default-provider");
         runner.withPropertyValues(URL_A).run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void allMethodRetryWithConnectFailureAsNotSentRefusesStartup() {
+        String key = "jdk.httpclient.enableAllMethodRetry";
+        String old = System.getProperty(key);
+        try {
+            System.setProperty(key, "true");
+            assertThatThrownBy(() -> GatewayConfig.requireNoAllMethodRetry(true))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("jdk.httpclient.enableAllMethodRetry")
+                    .hasMessageContaining("payment.gateway.connect-failure-as-not-sent");
+            // 분류를 끈 배포(false)는 막지 않는다
+            GatewayConfig.requireNoAllMethodRetry(false);
+            System.clearProperty(key);
+            GatewayConfig.requireNoAllMethodRetry(true);
+        } finally {
+            if (old == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, old);
+            }
+        }
+    }
+
+    @Test
+    void allMethodRetryValueInterpretationMirrorsJdk() {
+        String key = "jdk.httpclient.enableAllMethodRetry";
+        String old = System.getProperty(key);
+        try {
+            // 빈 값(-D만 준 경우)과 대소문자 무관한 true는 켜진 것으로 본다
+            for (String on : new String[] {"", "TRUE", "true"}) {
+                System.setProperty(key, on);
+                assertThatThrownBy(() -> GatewayConfig.requireNoAllMethodRetry(true))
+                        .as("값 '%s'", on)
+                        .isInstanceOf(IllegalStateException.class);
+                GatewayConfig.requireNoAllMethodRetry(false);
+            }
+            System.setProperty(key, "false");
+            GatewayConfig.requireNoAllMethodRetry(true);
+        } finally {
+            if (old == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, old);
+            }
+        }
     }
 }

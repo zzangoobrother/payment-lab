@@ -11,7 +11,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
-@SpringBootTest(properties = "payment.gateway.providers.A.base-url=http://localhost:9")
+// 시드 라우팅 정책이 A·B를 쓰므로 둘 다 설정한다(기동 시 정책 검증)
+@SpringBootTest(properties = {
+        "payment.gateway.providers.A.base-url=http://localhost:9",
+        "payment.gateway.providers.B.base-url=http://localhost:9"})
 @Testcontainers
 class PaymentLabApplicationTests {
 
@@ -22,6 +25,14 @@ class PaymentLabApplicationTests {
 
     @Autowired
     JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
+
+    @Test
+    void 정책_갱신과_복구_작업자가_스케줄러_스레드를_나눠_쓰지_않는다() {
+        assertThat(taskScheduler.getPoolSize()).isEqualTo(2);
+    }
 
     @Test
     void 컨텍스트가_로드되고_V1_마이그레이션이_적용된다() {

@@ -2,7 +2,7 @@
 
 Phase 1 결제 코어 학습 프로젝트. 카드 단일 결제의 생성·조회 API를 만들고, 승인/거절/미확정 처리와 멱등 요청·주문 중복 차단을 실제 MySQL 9.7과 별도 프로세스 Mock Gateway로 검증한다.
 
-Phase 2b까지 카드 전액 취소, 응답 유실 복구(승인·취소 조회), 멱등성과 동시 요청 제어, 반영 실패 작업의 격리와 운영자 재시도, Mock 장애 시나리오(지연·거절·보류·중단) 검증을 구현했다.
+Phase 2c까지 카드 전액 취소, 응답 유실 복구(승인·취소 조회), 멱등성과 동시 요청 제어, 반영 실패 작업의 격리와 운영자 재시도, Mock 장애 시나리오(지연·거절·보류·중단), 결제사별 라우팅·우회와 Circuit Breaker·Bulkhead 장애 격리 검증을 구현했다.
 
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
@@ -29,7 +29,7 @@ Mock Gateway jar를 먼저 만들고 Docker로 MySQL과 Mock Gateway 컨테이�
 # 1. Mock Gateway jar 빌드 (Dockerfile이 build/libs/mock-gateway.jar를 복사한다)
 ./gradlew :mock-gateway:bootJar
 
-# 2. MySQL(3306)과 Mock Gateway A(8091) 기동
+# 2. MySQL(3306)과 Mock Gateway A(8091)·B(8092) 기동
 #    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 Mock이 시작된다(depends_on: service_healthy)
 docker compose up -d --build
 
@@ -201,6 +201,75 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 1. WARN 로그의 paymentId로 결제와 취소 Attempt를 확인한다(`last_outcome = CANCEL_CONFLICT`, 결제 CANCELING).
 2. 결제사 측 원장(실제 결제사라면 거래·정산 조회)에서 원거래의 취소 기록과 그 취소 요청의 출처를 확인한다.
 3. 어긋난 원인을 정리한다. 이 단계의 자동 정정 기능은 없다(Phase 4 대사로 이월).
+
+## 라우팅과 결제사 장애 격리 (Phase 2c)
+
+설계: `docs/superpowers/specs/2026-12-20-phase2c-routing-design.md`. 결정 요약은 `docs/spec/decisions.md`의 "Phase 2c 라우팅 결정"이다.
+
+### Mock B 기동
+
+결제사 B는 같은 Mock 이미지를 `MOCKPG_PROVIDER_ID=B`, 데이터베이스 `mockpg_b`로 하나 더 띄운 것이다. A와 승인 기록을 공유하지 않는다. `docker compose up -d --build`가 `mock-gateway-b`(호스트 포트 8092)까지 띄우고, `local` 프로파일이 `payment.gateway.providers.B.base-url`을 설정한다.
+
+### 라우팅 정책
+
+- 정책은 DB 두 테이블이다. `route_policy_version`(버전, `active`는 최대 1개)과 `route_policy_rule`(버전, `card_group`, `channel`, `provider`, `priority`). 한 `(version, card_group, channel)`에 묶인 규칙 행들이 PDF의 `RoutePolicy` 한 건이다. 시드는 `2026-12-20.1`이며 `('*','*') → [A, B]`, `('PREMIUM','*') → [B, A]`다.
+- 일치 순서는 `(cardGroup, channel)` → `(cardGroup, '*')` → `('*', channel)` → `('*', '*')`이고, 처음 일치한 묶음의 결제사를 priority 순으로 쓴다. 활성 버전에는 `('*','*')` 규칙이 반드시 있어야 한다.
+- 결제 요청의 선택 필드 `cardGroup`(`^[A-Z0-9_]{1,16}$`, 생략하면 `GENERAL`)이 카드 유형이다. 시도(`payment_attempt.route_policy_version`)와 결제(`payment.card_group`)를 함께 보면 그 시도의 경로 근거를 재현할 수 있다.
+- **정책 변경 절차**: (1) 새 버전과 규칙을 넣는다(기존 버전은 고치지 않는다). (2) **한 트랜잭션에서** 기존 활성 버전을 `active = FALSE`, 새 버전을 `active = TRUE`로 바꾼다. 활성 버전이 0개나 2개인 순간은 커밋되지 않는다. (3) 각 인스턴스가 `payment.routing.refresh-interval`(기본 30초)을 **이전 갱신이 끝난 뒤의 대기 시간(fixedDelay)**으로 두고 다시 읽는다. 새 버전은 그다음 적재가 성공할 때 반영되므로 DB 지연이나 적재 실패가 있으면 기존 스냅샷이 30초보다 오래 유지될 수 있다. (4) 진행 중인 결제는 시작 때 읽은 구버전을 끝까지 쓰고 새 정책을 적용하지 않는다.
+- **업그레이드**: V5는 A·B 시드 정책을 활성화한다. 결제사 B를 설정하고 올리거나, 기동 전에 A 단독 정책 버전을 넣고 활성으로 옮겨 둔다(설정되지 않은 결제사가 있으면 기동이 실패한다).
+- 적재 검증에 실패하면(활성 버전이 하나가 아님, `('*','*')` 없음, 설정되지 않은 결제사 포함, 규칙의 `channel`이 `*`나 `ONLINE`·`POS`가 아님, `card_group`이 `*`나 `^[A-Z0-9_]{1,16}$`가 아님) 기동은 실패하고, 주기 갱신은 기존 캐시를 유지한 채 ERROR 로그(버전과 사유만)를 남긴다.
+- **결제사를 라우팅에서 빼는 것(정책 변경)과 클라이언트 설정을 지우는 것은 다르다.** 새 정책에서 A를 빼도 A의 승인 원장을 가진 PAID 결제의 취소와 A의 미확정(SENDING·UNKNOWN) 시도 조회는 계속 A에서만 처리된다(B로 대체하지 않는다). 그래서 취소 가능한 원승인과 미확정 시도가 A를 참조하는 동안은 **같은 결제사 ID를 설정에 남기고, 같은 원장(같은 결제사 DB)을 가리키게 둔다.** 결제사 ID를 다른 PG의 원장에 **재사용하지 않는다**. 조회가 승인 기록을 못 찾고 `NOT_FOUND_FINAL`을 받아 실제 승인을 실패로 닫을 수 있다. 원장 매핑 오류가 의심되면 위 "결제사 승인 기록 보존 전제"의 대응 절차를 그대로 따른다(별도 절차는 없다).
+- **기동 점검(`ProviderReferenceGuard`)**: 미확정 시도(`SENDING`·`UNKNOWN`, 승인·취소 모두)의 결제사가 설정에 없으면 기동이 실패한다(메시지에는 결제사 이름만). 승인 원장이 설정에 없는 결제사인 PAID 결제는 기동을 막지 않고 결제사 이름과 건수를 WARN 로그로 한 번 남긴다. 완료된 과거 거래에 설정을 영구히 강제하지 않기 위해서다. 그런 결제의 취소는 다른 결제사로 대체하지 않고 503 `PROVIDER_UNAVAILABLE`로 거절한다(취소 시도·멱등 행 없음).
+- **설정 제거 전 점검 SQL**: 두 결과에 나온 결제사는 설정에서 지우지 않는다.
+
+  ```sql
+  -- 미확정 시도가 참조하는 결제사
+  SELECT provider, operation, status, COUNT(*) FROM payment_attempt
+  WHERE status IN ('SENDING', 'UNKNOWN') GROUP BY provider, operation, status;
+
+  -- PAID 결제의 승인 원장 결제사(취소가 이 결제사로 간다)
+  SELECT a.provider, COUNT(DISTINCT p.id) AS paid_payments
+  FROM payment p
+  JOIN payment_leg l ON l.payment_id = p.id
+  JOIN payment_entry e ON e.leg_id = l.id AND e.action = 'AUTHORIZE'
+  JOIN payment_attempt a ON a.id = e.attempt_id
+  WHERE p.status = 'PAID' GROUP BY a.provider;
+  ```
+
+### Circuit Breaker와 Bulkhead
+
+결제사마다 Circuit Breaker 하나와 Bulkhead 하나(Resilience4j)다. 보호 대상은 **승인 호출뿐**이다. 기본값은 `payment.gateway.resilience.*`로 바꾼다.
+
+| 항목 | 기본값 |
+|---|---|
+| 슬라이딩 윈도(호출 수) | 20 |
+| 최소 호출 수 | 10 |
+| 장애율 임계 | 50% |
+| OPEN 유지 | 30초 |
+| HALF_OPEN 허용 호출 | 3 |
+| Bulkhead 동시 호출 | 20, 대기 없음 |
+
+집계 기준: 승인·거절(정상 응답)은 성공, Unknown(응답 timeout, 5xx, 형식 오류 등)과 연결 실패는 실패다. 회로·Bulkhead 거절은 호출하지 않았으므로 집계하지 않는다. 조회는 회로가 막지도 집계하지도 않는다. 취소는 원승인 결제사 회로가 OPEN이면 접수 전 503으로 거절하지만, Bulkhead와 집계에서는 빠진다(허가를 쓰지 않는다). 상태 전이는 WARN 로그(`회로 상태 전이 provider from to`)로 남는다. 상태는 인스턴스 메모리에 있어 인스턴스마다 따로 판단한다.
+
+**자동 전이**: OPEN은 승인 트래픽이 없어도 30초 뒤 HALF_OPEN이 된다(라우터와 취소가 회로 상태만 읽으므로 트래픽을 기다리면 영영 닫히지 않는다). HALF_OPEN에서 승인은 후보로 남아 3건까지만 실제로 호출되고 그 결과로 CLOSED 또는 OPEN이 정해진다. 취소는 HALF_OPEN이면 진행하며 허가를 쓰지 않는다. 운영자나 테스트가 강제로 연 `FORCED_OPEN`은 자동으로 풀리지 않는다.
+
+### 연결 실패 우회와 직접 연결 전제
+
+연결이 성립하기 전의 실패(연결 거부, 연결 timeout, 이름 해석 실패)는 요청이 결제사에 도달하지 않았다고 보고 같은 결제 안에서 다음 후보로 우회한다. 응답 timeout 등 연결 성립 뒤의 실패는 도달했을 수 있어 우회하지 않고 202 UNKNOWN으로 복구 조회에 맡긴다.
+
+이 판정은 앱과 결제사가 **직접 연결**일 때만 맞다. 중간에 L7 프록시나 로드밸런서가 있으면 앱의 연결 성공·실패가 결제사 도달 여부를 말해 주지 않는다. 그런 배포에서는 `payment.gateway.connect-failure-as-not-sent=false`로 둔다(기본 true). false이면 연결 실패를 Unknown으로 분류해 우회하지 않고 202 UNKNOWN → 복구 조회로 정리한다. 회로·Bulkhead 거절 우회는 호출을 시작하지 않은 것이 앱 안에서 확실하므로 이 설정과 무관하게 항상 켜져 있다.
+
+**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다(빈 값 `-D...`도 켜진 것으로 본다). 이 가드는 JVM 시스템 속성만 확인하므로 `$JAVA_HOME/conf/net.properties`로도 켜면 안 된다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다.
+
+### 503과 201 FAILED의 차이
+
+| 상황 | 응답 | 같은 키 재요청 |
+|---|---|---|
+| 승인 경로 없음: 정책 후보가 모두 OPEN(`FORCED_OPEN` 포함) | 503 `PROVIDER_UNAVAILABLE`, 결제·멱등 행 없음 | 다시 처리된다(회로가 회복되면 같은 키로 승인된다) |
+| 결제 생성 뒤 모든 후보가 NotSent(연결 실패, HALF_OPEN 허가 소진, Bulkhead 포화) | 201 FAILED, 주문의 활성 결제 해제, 이유는 시도들의 `not_sent_reason` | FAILED 재생. 다시 결제하려면 새 키 |
+| 취소 대상(원승인) 결제사 회로 OPEN | 503 `PROVIDER_UNAVAILABLE`, 상태 변경 없음 | 회로가 회복되면 같은 키로 취소된다 |
+
+503은 "새 결제나 새 취소를 만들려 했으나 보낼 곳이 없다"는 경우에만 나간다. 멱등 재생, 입력 검증, 활성 결제 검사, 취소 상태 판정이 503보다 먼저라서 장애 중에도 같은 키 재요청은 저장된 결과로, 없는 주문은 404로 응답한다. 취소 결제사는 활성 시도가 아니라 승인 원장에 연결된 시도로 정한다.
 
 ## 테스트 전용 기능
 

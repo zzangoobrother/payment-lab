@@ -16,16 +16,23 @@ import java.util.stream.Collectors;
  */
 public final class PayloadHasher {
 
+    private static final String DEFAULT_CARD_GROUP = "GENERAL";
+
     private PayloadHasher() {
     }
 
-    /** 정규화 문자열(예: {@code O-1001|ONLINE|CARD:80000})의 SHA-256 소문자 hex. Leg 순서와 무관하다. */
-    public static String hash(String orderRef, Channel channel, List<LegSpec> legs) {
+    /** 정규화 문자열(예: {@code O-1001|ONLINE|CARD:80000})의 SHA-256 소문자 hex. Leg 순서와 무관하다. cardGroup이 GENERAL이 아니면 끝에 {@code |CG:<cardGroup>}이 붙는다. */
+    public static String hash(String orderRef, Channel channel, List<LegSpec> legs, String cardGroup) {
         String legPart = legs.stream()
                 .sorted(Comparator.comparing(leg -> leg.method().name()))
                 .map(leg -> leg.method().name() + ":" + leg.amount().value())
                 .collect(Collectors.joining(","));
-        return sha256Hex(orderRef + "|" + channel + "|" + legPart);
+        String canonical = orderRef + "|" + channel + "|" + legPart;
+        // GENERAL은 2c 이전과 같은 문자열을 써서 기존 멱등 행과 호환된다
+        if (!DEFAULT_CARD_GROUP.equals(cardGroup)) {
+            canonical += "|CG:" + cardGroup;
+        }
+        return sha256Hex(canonical);
     }
 
     /** 취소 요청에는 본문이 없으므로 대상 결제 ID만 정규화해 해시한다(예: {@code CANCEL|1001}). */

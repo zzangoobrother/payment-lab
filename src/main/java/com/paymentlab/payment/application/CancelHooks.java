@@ -13,6 +13,13 @@ public class CancelHooks {
     public void afterChannelRead(long paymentId) {
     }
 
+    /**
+     * 멱등 행이 없음을 확인한 직후, Payment 잠금 전에 호출된다(테스트 동기화 지점).
+     * 같은 키의 다른 요청이 그 사이 끝나는 경합을 재현하는 데 쓴다.
+     */
+    public void afterIdempotencyMiss(long paymentId) {
+    }
+
     /** TX1이 커밋돼 {@code prepare}가 반환된 직후, 응답을 만들기 전에 호출된다. */
     public void afterPrepare(long paymentId) {
     }

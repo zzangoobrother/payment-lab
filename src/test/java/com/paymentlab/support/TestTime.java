@@ -2,6 +2,7 @@ package com.paymentlab.support;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -15,11 +16,12 @@ public class TestTime {
     public static final Instant BASE_TIME = Instant.parse("2026-12-16T01:00:00Z");
 
     private final MutableClock clock;
-    private final MockGatewayClient mockGateway;
+    private final List<MockGatewayClient> mockGateways;
 
-    public TestTime(MutableClock clock, MockGatewayClient mockGateway) {
+    /** 시계를 함께 맞출 Mock 결제사들(A, B 등). */
+    public TestTime(MutableClock clock, MockGatewayClient... mockGateways) {
         this.clock = clock;
-        this.mockGateway = mockGateway;
+        this.mockGateways = List.of(mockGateways);
     }
 
     public Instant now() {
@@ -28,7 +30,7 @@ public class TestTime {
 
     public void set(Instant instant) {
         Objects.requireNonNull(instant, "instant");
-        mockGateway.setClock(instant);
+        mockGateways.forEach(gateway -> gateway.setClock(instant));
         clock.set(instant);
     }
 

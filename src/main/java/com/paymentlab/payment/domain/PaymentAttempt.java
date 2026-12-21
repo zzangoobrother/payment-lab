@@ -1,5 +1,6 @@
 package com.paymentlab.payment.domain;
 
+import com.paymentlab.shared.RoutePolicyVersions;
 import com.paymentlab.shared.money.Money;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -72,6 +73,14 @@ public class PaymentAttempt {
     @Column(name = "gateway_contract", nullable = false, length = 16)
     private GatewayContract gatewayContract;
 
+    @Column(name = "route_policy_version", length = 32)
+    private String routePolicyVersion;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(name = "not_sent_reason", length = 32)
+    private NotSentReason notSentReason;
+
     @Version
     private long version;
 
@@ -103,12 +112,19 @@ public class PaymentAttempt {
         this.leaseUntil = truncated.plus(SENDING_LEASE);
     }
 
-    public static PaymentAttempt authorizeSending(long legId, String provider, String merchantRequestId,
-            Money amount, Instant now) {
+    public static PaymentAttempt authorizeSending(long legId, int attemptNo, String provider,
+            String merchantRequestId, Money amount, String routePolicyVersion, Instant now) {
         if (amount == null || !amount.isPositive()) {
             throw new IllegalArgumentException("Attempt 금액은 0보다 커야 합니다");
         }
-        return new PaymentAttempt(legId, AUTHORIZE, 1, provider, merchantRequestId, amount, now);
+        if (attemptNo < 1) {
+            throw new IllegalArgumentException("Attempt 번호는 1 이상이어야 합니다");
+        }
+        RoutePolicyVersions.requireValid(routePolicyVersion);
+        PaymentAttempt attempt = new PaymentAttempt(legId, AUTHORIZE, attemptNo, provider, merchantRequestId,
+                amount, now);
+        attempt.routePolicyVersion = routePolicyVersion;
+        return attempt;
     }
 
     /** 취소 요청 시도. 승인과 같은 WINDOWED 계약·SENDING lease로 시작한다. */
@@ -158,13 +174,23 @@ public class PaymentAttempt {
      * 결제사에서 처리되지 않았음이 확정된 경우. WINDOWED 시도의 SENDING/UNKNOWN에서만 가능하다.
      * LEGACY는 유효 기한을 보장하지 못하므로 상태·일정을 바꾸기 전에 거부한다.
      */
-    public void markNotSent(Instant now) {
+    public void markNotSent(NotSentReason reason, Instant now) {
+        Objects.requireNonNull(reason, "미전송 사유가 필요합니다");
         Objects.requireNonNull(now, "now가 필요합니다");
         if (gatewayContract != GatewayContract.WINDOWED) {
             throw new IllegalStateException("WINDOWED가 아닌 Attempt는 NOT_SENT로 확정할 수 없습니다: " + gatewayContract);
         }
-        requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
+        if (reason == NotSentReason.CONFIRMED_NOT_PROCESSED) {
+            requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING, AttemptStatus.UNKNOWN);
+        } else {
+            // 연결 실패·서킷·벌크헤드는 요청이 나가기 전의 승인 시도에서만 확정할 수 있다
+            if (!AUTHORIZE.equals(operation)) {
+                throw new IllegalStateException("승인 Attempt만 라우팅 사유로 NOT_SENT가 될 수 있습니다: " + operation);
+            }
+            requireFrom(AttemptStatus.NOT_SENT, AttemptStatus.SENDING);
+        }
         this.status = AttemptStatus.NOT_SENT;
+        this.notSentReason = reason;
         this.updatedAt = now;
         clearSchedule();
     }
@@ -245,6 +271,14 @@ public class PaymentAttempt {
 
     public Instant leaseUntil() {
         return leaseUntil;
+    }
+
+    public String routePolicyVersion() {
+        return routePolicyVersion;
+    }
+
+    public NotSentReason notSentReason() {
+        return notSentReason;
     }
 
     public GatewayContract gatewayContract() {

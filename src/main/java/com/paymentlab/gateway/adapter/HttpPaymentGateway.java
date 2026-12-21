@@ -15,10 +15,16 @@ import com.paymentlab.gateway.port.InquiryResult.Failed;
 import com.paymentlab.gateway.port.InquiryResult.NotFound;
 import com.paymentlab.gateway.port.InquiryResult.NotFoundFinal;
 import com.paymentlab.gateway.port.InquiryResult.Pending;
+import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.shared.money.Money;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -26,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -81,13 +88,48 @@ public class HttpPaymentGateway implements PaymentGateway {
 
     private final Map<String, RestClient> clientsByProvider;
 
+    private final boolean connectFailureAsNotSent;
+
+    /** 순환 원인 체인에서 무한 루프에 빠지지 않도록 하는 탐색 깊이 상한. */
+    private static final int MAX_CAUSE_DEPTH = 20;
+
     public HttpPaymentGateway(Map<String, RestClient> clientsByProvider) {
+        this(clientsByProvider, true);
+    }
+
+    public HttpPaymentGateway(Map<String, RestClient> clientsByProvider, boolean connectFailureAsNotSent) {
         this.clientsByProvider = Map.copyOf(clientsByProvider);
+        this.connectFailureAsNotSent = connectFailureAsNotSent;
+    }
+
+    /**
+     * 원인 체인에 연결 성립 전 실패가 있는지 본다. HttpConnectTimeoutException은 HttpTimeoutException의
+     * 하위 타입이므로 먼저 검사하고, 그 외 HttpTimeoutException(응답 timeout 등)은 요청이 나갔을 수 있어 해당하지 않는다.
+     * 순환 원인 체인에서 무한 루프에 빠지지 않도록 {@link #MAX_CAUSE_DEPTH}까지만 따라간다.
+     */
+    static boolean isBeforeConnection(Throwable failure) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause()) {
+            if (t instanceof HttpConnectTimeoutException) {
+                return true;
+            }
+            if (t instanceof HttpTimeoutException) {
+                return false;
+            }
+            if (t instanceof ConnectException || t instanceof UnknownHostException
+                    || t instanceof NoRouteToHostException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
     public GatewayResult authorize(AuthorizationRequest request) {
         RestClient client = clientFor(request.provider());
+        // 응답 콜백에 진입했다면 연결은 이미 성립했고 요청이 나간 뒤다. 이후 본문 읽기 예외의 원인 체인에
+        // 연결 예외가 섞여 있어도 NotSent로 보내지 않도록 호출별로 진입 여부를 기록한다
+        AtomicBoolean responseStarted = new AtomicBoolean();
         try {
             GatewayResult result = client.post()
                     .uri("/v1/authorizations")
@@ -95,9 +137,17 @@ public class HttpPaymentGateway implements PaymentGateway {
                     .body(new GatewayRequest(
                             request.merchantRequestId(), request.amount().value(), request.authToken(),
                             request.requestedAt()))
-                    .exchange((req, res) -> classify(request, readRaw(res)));
+                    .exchange((req, res) -> {
+                        responseStarted.set(true);
+                        return classify(request, readRaw(res));
+                    });
             return logged(request, result);
         } catch (RestClientException e) {
+            if (connectFailureAsNotSent && !responseStarted.get() && isBeforeConnection(e)) {
+                log.warn("결제사 연결 실패 requestId={} result=NOT_SENT reason={} exception={}",
+                        request.merchantRequestId(), NotSentReason.CONNECT_FAILED, e.getClass().getSimpleName());
+                return new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED);
+            }
             log.warn("결제사 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
                     request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
             return new Unknown(REASON_COMMUNICATION);

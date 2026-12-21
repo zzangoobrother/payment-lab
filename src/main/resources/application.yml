@@ -1,6 +1,12 @@
 spring:
   application:
     name: payment-lab
+  task:
+    scheduling:
+      pool:
+        # 정책 갱신(RoutePolicyCache)과 복구 작업자(RecoveryScheduler)가 스레드 하나를 나눠 쓰면
+        # 복구 조회가 길어질 때 정책 반영이 함께 늦어지므로 스레드를 분리한다
+        size: 2
   jpa:
     open-in-view: false
     hibernate:
@@ -24,8 +30,6 @@ spring:
       strict-duplicate-detection: true
 
 payment:
-  gateway:
-    default-provider: A
   recovery:
     # 테스트(IntegrationTest)에서는 false로 두고 RecoveryWorker.runOnce를 직접 호출한다
     enabled: true
@@ -69,3 +73,5 @@ payment:
     providers:
       A:
         base-url: http://localhost:8091
+      B:
+        base-url: http://localhost:8092

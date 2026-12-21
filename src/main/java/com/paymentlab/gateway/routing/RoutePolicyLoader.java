@@ -2,6 +2,8 @@ package com.paymentlab.gateway.routing;
 
 import com.paymentlab.gateway.adapter.GatewayProperties;
 import com.paymentlab.gateway.routing.RoutePolicySnapshot.RuleKey;
+import com.paymentlab.shared.CardGroups;
+import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.RoutePolicyVersions;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -60,6 +62,16 @@ public class RoutePolicyLoader {
                 },
                 version);
 
+        for (RuleKey key : rules.keySet()) {
+            // 잘못된 키는 조회 키(Channel.name(), 대문자 카드 그룹)와 영원히 일치하지 않아 규칙이 조용히 무시된다.
+            // 입력 원문은 메시지에 담지 않는다
+            if (!isValidChannel(key.channel())) {
+                throw new PolicyValidationException("라우팅 정책 " + version + ": 규칙의 채널이 '*' 또는 채널 이름이 아닙니다");
+            }
+            if (!WILDCARD.equals(key.cardGroup()) && !CardGroups.isValid(key.cardGroup())) {
+                throw new PolicyValidationException("라우팅 정책 " + version + ": 규칙의 카드 그룹 형식이 올바르지 않습니다");
+            }
+        }
         if (!rules.containsKey(new RuleKey(WILDCARD, WILDCARD))) {
             throw new PolicyValidationException("라우팅 정책 " + version + ": 기본 규칙 (*, *)이 없습니다");
         }
@@ -71,5 +83,17 @@ public class RoutePolicyLoader {
             }
         }
         return new RoutePolicySnapshot(version, rules);
+    }
+
+    private static boolean isValidChannel(String channel) {
+        if (WILDCARD.equals(channel)) {
+            return true;
+        }
+        for (Channel candidate : Channel.values()) {
+            if (candidate.name().equals(channel)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

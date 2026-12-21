@@ -1,5 +1,6 @@
 package com.paymentlab.payment.api;
 
+import com.paymentlab.shared.CardGroups;
 import com.paymentlab.shared.Channel;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -18,7 +19,7 @@ public record PaymentRequest(
         // Mock Gateway는 토큰 길이를 제한하지 않아 임의 상한 512자를 둔다
         @NotBlank @Size(max = 512) String authToken,
         // 선택. 생략하면 GENERAL로 본다. 빈 문자열·소문자·'*'는 거부한다
-        @Pattern(regexp = "^[A-Z0-9_]{1,16}$") String cardGroup) {
+        @Pattern(regexp = CardGroups.REGEX) String cardGroup) {
 
     @Override
     public String toString() {

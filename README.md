@@ -217,7 +217,24 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 - 결제 요청의 선택 필드 `cardGroup`(`^[A-Z0-9_]{1,16}$`, 생략하면 `GENERAL`)이 카드 유형이다. 시도(`payment_attempt.route_policy_version`)와 결제(`payment.card_group`)를 함께 보면 그 시도의 경로 근거를 재현할 수 있다.
 - **정책 변경 절차**: (1) 새 버전과 규칙을 넣는다(기존 버전은 고치지 않는다). (2) **한 트랜잭션에서** 기존 활성 버전을 `active = FALSE`, 새 버전을 `active = TRUE`로 바꾼다. 활성 버전이 0개나 2개인 순간은 커밋되지 않는다. (3) 각 인스턴스가 `payment.routing.refresh-interval`(기본 30초)을 **이전 갱신이 끝난 뒤의 대기 시간(fixedDelay)**으로 두고 다시 읽는다. 새 버전은 그다음 적재가 성공할 때 반영되므로 DB 지연이나 적재 실패가 있으면 기존 스냅샷이 30초보다 오래 유지될 수 있다. (4) 진행 중인 결제는 시작 때 읽은 구버전을 끝까지 쓰고 새 정책을 적용하지 않는다.
 - **업그레이드**: V5는 A·B 시드 정책을 활성화한다. 결제사 B를 설정하고 올리거나, 기동 전에 A 단독 정책 버전을 넣고 활성으로 옮겨 둔다(설정되지 않은 결제사가 있으면 기동이 실패한다).
-- 적재 검증에 실패하면(활성 버전이 하나가 아님, `('*','*')` 없음, 설정되지 않은 결제사 포함) 기동은 실패하고, 주기 갱신은 기존 캐시를 유지한 채 ERROR 로그(버전과 사유만)를 남긴다.
+- 적재 검증에 실패하면(활성 버전이 하나가 아님, `('*','*')` 없음, 설정되지 않은 결제사 포함, 규칙의 `channel`이 `*`나 `ONLINE`·`POS`가 아님, `card_group`이 `*`나 `^[A-Z0-9_]{1,16}$`가 아님) 기동은 실패하고, 주기 갱신은 기존 캐시를 유지한 채 ERROR 로그(버전과 사유만)를 남긴다.
+- **결제사를 라우팅에서 빼는 것(정책 변경)과 클라이언트 설정을 지우는 것은 다르다.** 새 정책에서 A를 빼도 A의 승인 원장을 가진 PAID 결제의 취소와 A의 미확정(SENDING·UNKNOWN) 시도 조회는 계속 A에서만 처리된다(B로 대체하지 않는다). 그래서 취소 가능한 원승인과 미확정 시도가 A를 참조하는 동안은 **같은 결제사 ID를 설정에 남기고, 같은 원장(같은 결제사 DB)을 가리키게 둔다.** 결제사 ID를 다른 PG의 원장에 **재사용하지 않는다**. 조회가 승인 기록을 못 찾고 `NOT_FOUND_FINAL`을 받아 실제 승인을 실패로 닫을 수 있다. 원장 매핑 오류가 의심되면 위 "결제사 승인 기록 보존 전제"의 대응 절차를 그대로 따른다(별도 절차는 없다).
+- **기동 점검(`ProviderReferenceGuard`)**: 미확정 시도(`SENDING`·`UNKNOWN`, 승인·취소 모두)의 결제사가 설정에 없으면 기동이 실패한다(메시지에는 결제사 이름만). 승인 원장이 설정에 없는 결제사인 PAID 결제는 기동을 막지 않고 결제사 이름과 건수를 WARN 로그로 한 번 남긴다. 완료된 과거 거래에 설정을 영구히 강제하지 않기 위해서다. 그런 결제의 취소는 다른 결제사로 대체하지 않고 503 `PROVIDER_UNAVAILABLE`로 거절한다(취소 시도·멱등 행 없음).
+- **설정 제거 전 점검 SQL**: 두 결과에 나온 결제사는 설정에서 지우지 않는다.
+
+  ```sql
+  -- 미확정 시도가 참조하는 결제사
+  SELECT provider, operation, status, COUNT(*) FROM payment_attempt
+  WHERE status IN ('SENDING', 'UNKNOWN') GROUP BY provider, operation, status;
+
+  -- PAID 결제의 승인 원장 결제사(취소가 이 결제사로 간다)
+  SELECT a.provider, COUNT(DISTINCT p.id) AS paid_payments
+  FROM payment p
+  JOIN payment_leg l ON l.payment_id = p.id
+  JOIN payment_entry e ON e.leg_id = l.id AND e.action = 'AUTHORIZE'
+  JOIN payment_attempt a ON a.id = e.attempt_id
+  WHERE p.status = 'PAID' GROUP BY a.provider;
+  ```
 
 ### Circuit Breaker와 Bulkhead
 

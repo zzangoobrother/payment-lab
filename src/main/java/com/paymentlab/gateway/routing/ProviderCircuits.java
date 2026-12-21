@@ -50,6 +50,11 @@ public class ProviderCircuits {
         }
     }
 
+    /** 결제사가 설정에 있어 회로가 만들어졌는지. 설정에서 빠진 결제사는 다른 결제사로 대체하지 않는다. */
+    public boolean isConfigured(String provider) {
+        return circuitBreakers.containsKey(provider);
+    }
+
     /** 승인 후보에서 뺄 상태인지(OPEN 또는 FORCED_OPEN). HALF_OPEN은 후보로 남는다. */
     public boolean isOpen(String provider) {
         CircuitBreaker.State state = circuitBreaker(provider).getState();

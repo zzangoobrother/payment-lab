@@ -117,8 +117,9 @@ public class CancelPreparation {
         AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
                 .orElseThrow(() -> new IllegalStateException("승인 원장이 없습니다: legId=" + legId));
         // 원거래 결제사는 승인 원장으로 정한다. 활성 시도는 확정 미처리된 취소 시도를 가리킬 수 있어 쓰지 않는다.
-        // 회로가 열려 있으면 취소 시도와 멱등 행을 만들기 전에 거절해 TX1을 롤백한다(같은 키로 나중에 재요청 가능)
-        if (circuits.isOpen(reference.provider())) {
+        // 설정에서 빠진 결제사이거나 회로가 열려 있으면 취소 시도와 멱등 행을 만들기 전에 거절해 TX1을 롤백한다
+        // (같은 키로 나중에 재요청 가능). 설정에서 빠진 결제사는 다른 결제사로 대체하지 않는다
+        if (!circuits.isConfigured(reference.provider()) || circuits.isOpen(reference.provider())) {
             // 최초 멱등 조회 뒤 잠금을 기다리는 사이 같은 키의 다른 요청이 끝나 행을 커밋했을 수 있다.
             // 이때 503이 재생보다 앞서면 안 되므로 던지기 전에 같은 키를 다시 조회한다(READ_COMMITTED라 새 커밋이 보인다)
             Optional<IdempotencyRequest> committed = findIdempotencyRow(channel, command);

@@ -131,4 +131,59 @@ class RoutePolicyCacheTest extends IntegrationTest {
             jdbcTemplate.update("DELETE FROM route_policy_version WHERE version = ' '");
         }
     }
+
+    // --- 규칙 키(channel, card_group) 검증 ---
+
+    private void insertVersionWithRules(String[]... rules) {
+        jdbcTemplate.update("INSERT INTO route_policy_version (version, active, created_at) VALUES (?, FALSE, NOW(6))", TEST_VERSION);
+        jdbcTemplate.update("INSERT INTO route_policy_rule (version, card_group, channel, provider, priority) VALUES (?, '*', '*', 'A', 1)",
+                TEST_VERSION);
+        for (String[] rule : rules) {
+            jdbcTemplate.update("INSERT INTO route_policy_rule (version, card_group, channel, provider, priority) VALUES (?, ?, ?, ?, 1)",
+                    TEST_VERSION, rule[0], rule[1], rule[2]);
+        }
+        jdbcTemplate.update("UPDATE route_policy_version SET active = FALSE WHERE version = ?", SEED_VERSION);
+        jdbcTemplate.update("UPDATE route_policy_version SET active = TRUE WHERE version = ?", TEST_VERSION);
+    }
+
+    @Test
+    void malformedRuleKeysAreRejectedAtLoadWithoutLeakingValues() {
+        String[][] malformed = {{"PREMIUM", "online"}, {"premium", "*"}, {"PREMIUM", "KIOSK"}, {"VIP-2", "*"},
+                {"PREMIUM", ""}, {"", "*"}};
+        for (String[] key : malformed) {
+            jdbcTemplate.update("DELETE FROM route_policy_rule WHERE version = ?", TEST_VERSION);
+            jdbcTemplate.update("DELETE FROM route_policy_version WHERE version = ?", TEST_VERSION);
+            insertVersionWithRules(new String[] {key[0], key[1], "B"});
+
+            assertThatThrownBy(() -> loader.load()).as("rule=%s", String.join("/", key))
+                    .isInstanceOf(RoutePolicyLoader.PolicyValidationException.class)
+                    .hasMessageContaining(TEST_VERSION)
+                    .hasMessageNotContaining("online").hasMessageNotContaining("premium")
+                    .hasMessageNotContaining("KIOSK").hasMessageNotContaining("VIP-2");
+        }
+    }
+
+    @Test
+    void validCustomCardGroupAndChannelRulesLoad() {
+        insertVersionWithRules(new String[] {"VIP_2", "ONLINE", "B"}, new String[] {"VIP_2", "*", "B"},
+                new String[] {"*", "POS", "B"});
+
+        RoutePolicySnapshot snapshot = loader.load();
+
+        assertThat(snapshot.providersFor("VIP_2", Channel.ONLINE)).containsExactly("B");
+        assertThat(snapshot.providersFor("GENERAL", Channel.POS)).containsExactly("B");
+        assertThat(snapshot.providersFor("GENERAL", Channel.ONLINE)).containsExactly("A");
+    }
+
+    @Test
+    void refreshWithMalformedRuleKeepsPreviousSnapshotAndRouting() {
+        RoutePolicySnapshot before = cache.current();
+        insertVersionWithRules(new String[] {"PREMIUM", "online", "A"}, new String[] {"premium", "*", "A"});
+
+        cache.refresh();
+
+        assertThat(cache.current()).isSameAs(before);
+        assertThat(cache.current().version()).isEqualTo(SEED_VERSION);
+        assertThat(cache.current().providersFor("PREMIUM", Channel.ONLINE)).containsExactly("B", "A");
+    }
 }

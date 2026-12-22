@@ -45,6 +45,7 @@ public abstract class IntegrationTest {
 
     /** 외래키 의존 순서(자식 먼저)로 비운다. */
     private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
+            "point_reservation_lot", "point_reservation", "point_ledger", "point_lot", "point_account",
             "ops_audit_log", "recovery_task", "payment_entry", "payment_attempt", "payment_leg",
             "idempotency_request", "orders", "payment");
 

@@ -82,7 +82,7 @@
 **Interfaces:**
 - Produces:
   - `enum PointLedgerAction { EARN, USE, RESTORE, EXPIRE }`, `enum PointReservationStatus { HELD, CONFIRMED, RELEASED, RESTORED }`
-  - `PointAccount.open(long memberId, Instant now)`; `reserve(Money)`, `confirm(Money)`(reserved·balance 감소), `release(Money)`, `credit(Money)`(balance 증가), `debit(Money)`(balance 감소). 위반 시 `IllegalStateException`이며 아무것도 바꾸지 않는다. `balance()`, `reserved()`, `available()`
+  - `PointAccount.open(long memberId, Instant now)`; `reserve(Money, Instant now)`, `confirm(Money, Instant now)`(reserved·balance 감소), `release(Money, Instant now)`, `credit(Money, Instant now)`(balance 증가), `debit(Money, Instant now)`(balance 감소). 검사를 통과한 변경만 `updated_at`을 `now`(MICROS 절삭)로 갱신. 위반 시 `IllegalStateException`이며 아무것도 바꾸지 않는다. `balance()`, `reserved()`, `available()`
   - `PointLot.earn(long memberId, String earnRef, Money amount, Instant expiresAt, Instant now)`; `reserve(Money)`, `confirm(Money)`, `release(Money)`, `restore(Money)`, `expire(Money)`; `spendable()` = remaining − reserved; `isExpiredAt(Instant now)` = `!expiresAt.isAfter(now)`
   - `PointLedgerEntry.earn(long memberId, Money, String earnRef, Instant)`, `use(long memberId, Money, long legId, Instant)`, `restore(long memberId, Money, long legId, Instant)`, `expireRestored(long memberId, Money, long reservationLotId, Instant)`; `signedDelta()` (long)
   - `PointReservation.hold(long legId, long memberId, Money amount, Instant now)` (expiresAt = now + 30분), `confirm(Instant)`, `release(Instant)`, `restore(Instant)`. 같은 목표 상태 재요청은 무시하고 `false`, 전이하면 `true`, 허용 밖 전이는 `IllegalStateException`

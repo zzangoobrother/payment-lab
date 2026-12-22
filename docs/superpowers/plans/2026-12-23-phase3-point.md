@@ -142,7 +142,8 @@
   - `ConfirmResult confirm(long legId, long memberId, Money amount, Instant now)` — 예약(`findByLegIdForUpdate`) → 계정 → 배분 Lot(ID 오름차순) 잠금 후 §5.7의 네 조건을 읽기만 해서 검사. 모두 맞으면 예약 CONFIRMED, Lot·계정 차감, `point_ledger` USE를 쓰고 `ConfirmResult.Confirmed(PointReservation)`; 하나라도 어긋나면 아무것도 바꾸지 않고 `ConfirmResult.Blocked(ConfirmBlock)`. **CONFIRMED 재생은 없다**(계획 리뷰 P1-2): 이미 CONFIRMED·RELEASED·RESTORED면 `Blocked(NOT_HELD)`이고 아무 행도 바꾸지 않는다. 이 메서드를 같은 예약에 두 번 부르는 정상 경로가 없기 때문이다(포인트 단독 TX1은 한 번, 카드 반영은 Attempt 상태 가드로 한 번). 카드 반영 중 CONFIRMED 예약을 만나면 설계 §5.7의 "HELD가 아님" 영구 실패로 보상 경로에 간다. `payment_entry` 중복은 `Confirmed`일 때만 호출자가 AUTHORIZE를 쓰는 것으로 막고, `U(leg_id, action)`이 2차 방어다. Lot 만료는 다시 검사하지 않는다(설계 리뷰 P3-1)
   - `sealed interface ConfirmResult { record Confirmed(PointReservation reservation); record Blocked(ConfirmBlock reason); }`
   - `enum ConfirmBlock { NO_RESERVATION, NOT_HELD, MEMBER_MISMATCH, AMOUNT_MISMATCH, ALLOCATION_MISMATCH, RESERVED_UNDERFLOW }`
-  - `void release(long legId, Instant now)` — HELD면 RELEASED + Lot·계정 `reserved` 감소(원장 없음), RELEASED면 무시, 그 밖은 `IllegalStateException`
+  - `ReleaseResult release(long legId, Instant now)` — 예약 → 계정 → 배분 Lot을 잠근 뒤 **읽기만으로** 해제 안전 조건(예약 HELD, 배분 합계 = 예약 금액, 각 Lot `reserved` ≥ 배분액, 계정 `reserved` ≥ 예약 금액)을 검사한다. 맞으면 RELEASED + Lot·계정 `reserved` 감소(원장 없음) → `ReleaseResult.Released`. 이미 RELEASED면 아무것도 바꾸지 않고 `Released`. 그 밖(예약 없음, CONFIRMED 등, 합계·`reserved` 불일치)은 아무것도 바꾸지 않고 `ReleaseResult.Skipped(ReleaseBlock)` — 예외를 던지지 않는다(Task 3 리뷰 판정: §5.7 원칙을 거절 경로에도 적용, 카드 실패 사실이 포인트 손상 때문에 롤백되지 않게 한다). 남은 HELD 예약은 §5.4 이상 예약("POINT Leg FAILED + 예약 HELD")이 된다
+  - `sealed interface ReleaseResult { record Released(); record Skipped(ReleaseBlock reason); }`, `enum ReleaseBlock { NO_RESERVATION, NOT_HELD, ALLOCATION_MISMATCH, RESERVED_UNDERFLOW }`
   - `void restore(long legId, Instant now)` — §5.6 1~5단계 중 포인트 쪽(1~4와 예약 RESTORED). RESTORED면 무시. 만료 Lot 배분액은 같은 트랜잭션에서 EXPIRE(`RESTORE_LOT`)
 - 확정·복원 결과의 금액은 호출자가 `payment_entry`에 쓰도록 `PointReservation.amount()`로 얻는다.
 
@@ -160,6 +161,8 @@
 @Test void confirmBlockedWhenNotHeld() { /* 정합 해제 후 → NOT_HELD */ }
 @Test void confirmUsesReservedLotEvenIfExpiredSinceReservation() { /* P-11 서비스 수준 */ }
 @Test void releaseRestoresAvailableWithoutLedger() { /* T07 서비스 수준: USE 0건 */ }
+@Test void releaseSkipsCorruptedReservationWithoutChanges() { /* 배분 합계 불일치·예약 amount 변경·CONFIRMED 각각 → Skipped(사유), snapshot 동일, 예외 없음 */ }
+@Test void restoreWithAllocationMismatchThrowsWithoutChanges() { /* 복원은 §5.6대로 불변식 위반 예외. 검사 후 전이라 snapshot 동일 */ }
 @Test void restoreReturnsToOriginalLotsOnce() { /* RESTORE 1건, 두 번째 호출 무시 */ }
 @Test void restoreToExpiredLotExpiresImmediately() { /* P-4: RESTORE +20,000, EXPIRE −(그 Lot 배분액), balance에 만료분 없음 */ }
 ```
@@ -314,7 +317,7 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 **Interfaces:**
 - Consumes: `PointReservationService.confirm/release`, `Payment.markPaid`, `PaymentLeg.approvePoint/fail`.
 - Produces:
-  - `PointLegSettlement`(`@Component`, MANDATORY): `Optional<PaymentLeg> lockPointLeg(long paymentId)`(`PaymentLegRepository.findForUpdateByPaymentIdAndMethod(paymentId, POINT)`), `ConfirmResult confirm(Payment, PaymentLeg pointLeg, Instant)`(성공 시 `PaymentEntry.pointUsed` 저장·flush, `approvePoint`), `void release(PaymentLeg pointLeg, FailureEvidence, Instant)`(`PointReservationService.release` + `leg.fail`)
+  - `PointLegSettlement`(`@Component`, MANDATORY): `Optional<PaymentLeg> lockPointLeg(long paymentId)`(`PaymentLegRepository.findForUpdateByPaymentIdAndMethod(paymentId, POINT)`), `ConfirmResult confirm(Payment, PaymentLeg pointLeg, Instant)`(성공 시 `PaymentEntry.pointUsed` 저장·flush, `approvePoint`), `void release(PaymentLeg pointLeg, FailureEvidence, Instant)`(`PointReservationService.release` + `leg.fail`. `Skipped`여도 `leg.fail`은 하고, WARN `"카드 실패 반영 중 포인트 예약을 해제하지 못해 이상 예약으로 남깁니다: paymentId={}, legId={}, reason={}"`을 남긴다(금액 없음))
   - `AttemptResultApplier.approve(...)` 반환형 `ApproveOutcome { PAID, COMPENSATING }`. 순서: 카드 Attempt SUCCEEDED·AUTHORIZE 원장·카드 Leg APPROVED → POINT Leg가 있으면 `confirm` → `Confirmed`면 `payment.markPaid(결제의 모든 Leg를 LegLedger로)` → `PAID`. `Blocked`는 이 Task에서 `IllegalStateException`(Task 9에서 보상으로 교체)
   - `decline`·`notSent`·`allRoutesNotSent`: 기존 처리 뒤 POINT Leg가 있으면 `release(pointLeg, 같은 근거, now)`
   - `unresolved`·`closeForFailover`: 포인트를 건드리지 않음

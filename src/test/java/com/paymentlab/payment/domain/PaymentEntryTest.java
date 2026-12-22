@@ -81,4 +81,24 @@ class PaymentEntryTest {
         cancel.markSucceeded("cx-1", NOW);
         assertThatThrownBy(() -> PaymentEntry.authorized(cancel, NOW)).isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void pointEntriesUsePointSourceRefs() {
+        PaymentEntry used = PaymentEntry.pointUsed(7L, Money.won(20000), NOW);
+        assertThat(used.action()).isEqualTo("AUTHORIZE");
+        assertThat(used.sourceRef()).isEqualTo("POINT:USE:7");
+        assertThat(used.legId()).isEqualTo(7L);
+        assertThat(used.attemptId()).isNull();
+        assertThat(used.amount()).isEqualTo(Money.won(20000));
+
+        PaymentEntry restored = PaymentEntry.pointRestored(7L, Money.won(20000), NOW);
+        assertThat(restored.action()).isEqualTo("CANCEL");
+        assertThat(restored.sourceRef()).isEqualTo("POINT:RESTORE:7");
+        assertThat(restored.attemptId()).isNull();
+
+        assertThatThrownBy(() -> PaymentEntry.pointUsed(7L, Money.ZERO, NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PaymentEntry.pointRestored(7L, null, NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

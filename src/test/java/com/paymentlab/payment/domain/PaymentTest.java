@@ -43,6 +43,10 @@ class PaymentTest {
             leg.approve();
             entry = PaymentEntry.authorized(attempt, NOW);
         }
+
+        List<LegLedger> ledgers() {
+            return List.of(new LegLedger(leg, entry, null));
+        }
     }
 
     @Test
@@ -71,7 +75,7 @@ class PaymentTest {
     void unknownCanBecomePaid() {
         Evidence ev = new Evidence();
         ev.payment.markUnknown(NOW);
-        ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(5));
+        ev.payment.markPaid(ev.ledgers(), NOW.plusSeconds(5));
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.PAID);
         assertThat(ev.payment.updatedAt()).isEqualTo(NOW.plusSeconds(5));
     }
@@ -79,7 +83,7 @@ class PaymentTest {
     @Test
     void paidCannotBecomeFailed() {
         Evidence ev = new Evidence();
-        ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW);
+        ev.payment.markPaid(ev.ledgers(), NOW);
         assertThatThrownBy(() -> ev.payment.markFailed(FailureEvidence.GATEWAY_DECLINED, NOW)).isInstanceOf(IllegalStateException.class);
     }
 
@@ -96,53 +100,29 @@ class PaymentTest {
         // 소속 불일치: Leg가 다른 Payment 소속
         Evidence foreignLeg = new Evidence();
         foreignLeg.leg = withId(PaymentLeg.start(999L, PaymentMethod.CARD, Money.won(80000)), 10L);
-        foreignLeg.leg.assignActiveAttempt(100L);
         foreignLeg.leg.approve();
         assertNotPaid(foreignLeg);
-
-        // 활성 시도 불일치
-        Evidence otherAttempt = new Evidence();
-        otherAttempt.leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(80000)), 10L);
-        otherAttempt.leg.assignActiveAttempt(555L);
-        otherAttempt.leg.approve();
-        assertNotPaid(otherAttempt);
-
-        // 활성 시도 없음
-        Evidence noActive = new Evidence();
-        noActive.leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(80000)), 10L);
-        noActive.leg.approve();
-        assertNotPaid(noActive);
 
         // Leg가 APPROVED가 아님
         Evidence notApproved = new Evidence();
         notApproved.leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(80000)), 10L);
-        notApproved.leg.assignActiveAttempt(100L);
         assertNotPaid(notApproved);
 
-        // Attempt가 SUCCEEDED가 아님 (Entry는 별도의 성공 시도에서 만든다)
-        Evidence notSucceeded = new Evidence();
-        notSucceeded.attempt = withId(
-                PaymentAttempt.authorizeSending(10L, 1, "MOCKPG", "mr-1", Money.won(80000), "2026-12-20.1", NOW), 100L);
-        assertNotPaid(notSucceeded);
-
-        // Entry의 Leg/Attempt 불일치
+        // Entry의 Leg 불일치
         Evidence entryLeg = new Evidence();
         entryLeg.entry = PaymentEntry.authorized(succeededAttempt(11L, 100L, 80000, "tx-1"), NOW);
         assertNotPaid(entryLeg);
-        Evidence entryAttempt = new Evidence();
-        entryAttempt.entry = PaymentEntry.authorized(succeededAttempt(10L, 101L, 80000, "tx-1"), NOW);
-        assertNotPaid(entryAttempt);
 
-        // 금액 불일치: Leg, Attempt, Entry 각각
+        // Entry가 승인 원장이 아님
+        Evidence cancelEntry = new Evidence();
+        cancelEntry.entry = PaymentEntry.canceled(canceledAttempt(10L, 100L, 80000, "cx-1"), NOW);
+        assertNotPaid(cancelEntry);
+
+        // 금액 불일치: Leg, Entry 각각
         Evidence legAmount = new Evidence();
         legAmount.leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(70000)), 10L);
-        legAmount.leg.assignActiveAttempt(100L);
         legAmount.leg.approve();
         assertNotPaid(legAmount);
-        Evidence attemptAmount = new Evidence();
-        attemptAmount.attempt = succeededAttempt(10L, 100L, 70000, "tx-1");
-        attemptAmount.entry = PaymentEntry.authorized(attemptAmount.attempt, NOW);
-        assertNotPaid(attemptAmount);
         Evidence entryAmount = new Evidence();
         entryAmount.entry = PaymentEntry.authorized(succeededAttempt(10L, 100L, 70000, "tx-1"), NOW);
         assertNotPaid(entryAmount);
@@ -155,25 +135,6 @@ class PaymentTest {
     }
 
     @Test
-    void markPaidRejectsNonAuthorizeAttempt() {
-        // 다른 근거는 모두 정상이고 Attempt의 operation만 CANCEL로 바꾼다
-        Evidence ev = new Evidence();
-        ReflectionTestUtils.setField(ev.attempt, "operation", "CANCEL");
-        assertThatThrownBy(() -> ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(5)))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("승인 근거 불일치(I-02): AUTHORIZE Attempt가 아닙니다");
-        assertThat(ev.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
-        assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
-    }
-
-    @Test
-    void rejectsMismatchedSourceRef() {
-        Evidence ev = new Evidence();
-        ev.entry = PaymentEntry.authorized(succeededAttempt(10L, 100L, 80000, "tx-other"), NOW);
-        assertNotPaid(ev);
-    }
-
-    @Test
     void legSumOverflowIsAmountMismatch() {
         assertThatThrownBy(() -> Payment.start("ORD-1", Channel.ONLINE, 7L, Money.won(80000),
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(Long.MAX_VALUE)),
@@ -183,7 +144,7 @@ class PaymentTest {
     }
 
     private static void assertNotPaid(Evidence ev) {
-        assertThatThrownBy(() -> ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW))
+        assertThatThrownBy(() -> ev.payment.markPaid(ev.ledgers(), NOW))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
     }
@@ -210,12 +171,18 @@ class PaymentTest {
         Payment payment;
         PaymentLeg leg = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(80000)), 10L);
         PaymentAttempt attempt;
+        PaymentEntry authorization;
         PaymentEntry entry;
+
+        List<LegLedger> ledgers() {
+            return List.of(new LegLedger(leg, authorization, entry));
+        }
 
         CancelEvidence_() {
             Evidence paid = new Evidence();
             payment = paid.payment;
-            payment.markPaid(paid.leg, paid.attempt, paid.entry, NOW);
+            payment.markPaid(paid.ledgers(), NOW);
+            authorization = paid.entry;
             payment.startCancel(NOW);
             attempt = canceledAttempt(10L, 200L, 80000, "cx-1");
             leg.assignActiveAttempt(100L);
@@ -235,7 +202,7 @@ class PaymentTest {
 
     private static Payment paidPayment() {
         Evidence ev = new Evidence();
-        ev.payment.markPaid(ev.leg, ev.attempt, ev.entry, NOW);
+        ev.payment.markPaid(ev.ledgers(), NOW);
         return ev.payment;
     }
 
@@ -269,7 +236,7 @@ class PaymentTest {
         assertThat(canceling.status()).isEqualTo(PaymentStatus.CANCELING);
 
         CancelEvidence_ done = new CancelEvidence_();
-        done.payment.markCanceled(done.leg, done.attempt, done.entry, NOW);
+        done.payment.markCanceled(done.ledgers(), NOW);
         assertThatThrownBy(() -> done.payment.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
         assertThat(done.payment.status()).isEqualTo(PaymentStatus.CANCELED);
     }
@@ -277,13 +244,13 @@ class PaymentTest {
     @Test
     void markCanceledSucceedsWithFullEvidence() {
         CancelEvidence_ ev = new CancelEvidence_();
-        ev.payment.markCanceled(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(9));
+        ev.payment.markCanceled(ev.ledgers(), NOW.plusSeconds(9));
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.CANCELED);
         assertThat(ev.payment.updatedAt()).isEqualTo(NOW.plusSeconds(9));
     }
 
     private static void assertNotCanceled(CancelEvidence_ ev) {
-        assertThatThrownBy(() -> ev.payment.markCanceled(ev.leg, ev.attempt, ev.entry, NOW.plusSeconds(9)))
+        assertThatThrownBy(() -> ev.payment.markCanceled(ev.ledgers(), NOW.plusSeconds(9)))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.CANCELING);
         assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
@@ -304,8 +271,8 @@ class PaymentTest {
     void markCanceledRequiresEvidence() {
         // Payment가 CANCELING이 아님
         Evidence notCanceling = new Evidence();
-        assertThatThrownBy(() -> notCanceling.payment.markCanceled(notCanceling.leg, notCanceling.attempt,
-                notCanceling.entry, NOW)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> notCanceling.payment.markCanceled(notCanceling.ledgers(), NOW))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(notCanceling.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
 
         // Leg가 CANCELED가 아님(CANCELING)
@@ -314,45 +281,19 @@ class PaymentTest {
         legNotCanceled.leg.startCancel(200L);
         assertNotCanceled(legNotCanceled);
 
-        // Leg의 활성 Attempt가 취소 Attempt가 아님
-        CancelEvidence_ otherActive = new CancelEvidence_();
-        otherActive.leg = legWith(80000, true, 555L);
-        assertNotCanceled(otherActive);
-
-        // Attempt가 SUCCEEDED가 아님
-        CancelEvidence_ notSucceeded = new CancelEvidence_();
-        notSucceeded.attempt = withId(
-                PaymentAttempt.cancelSending(10L, 2, "MOCKPG", "mr-c", Money.won(80000), NOW), 200L);
-        assertNotCanceled(notSucceeded);
-
-        // Attempt operation이 CANCEL이 아님(승인 Attempt)
-        CancelEvidence_ authorizeAttempt = new CancelEvidence_();
-        authorizeAttempt.attempt = succeededAttempt(10L, 200L, 80000, "cx-1");
-        assertNotCanceled(authorizeAttempt);
-
         // Entry action이 CANCEL이 아님(승인 Entry)
         CancelEvidence_ authorizeEntry = new CancelEvidence_();
         authorizeEntry.entry = PaymentEntry.authorized(succeededAttempt(10L, 200L, 80000, "cx-1"), NOW);
         assertNotCanceled(authorizeEntry);
 
-        // Entry sourceRef가 Attempt와 다름
-        CancelEvidence_ otherRef = new CancelEvidence_();
-        otherRef.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 80000, "cx-other"), NOW);
-        assertNotCanceled(otherRef);
-
-        // 금액 불일치: Leg, Attempt, Entry 각각
+        // 금액 불일치: Leg, Entry 각각
         CancelEvidence_ legAmount = new CancelEvidence_();
         legAmount.leg = legWith(70000, true, 200L);
         assertNotCanceled(legAmount);
-        CancelEvidence_ attemptAmount = new CancelEvidence_();
-        attemptAmount.attempt = canceledAttempt(10L, 200L, 70000, "cx-1");
-        attemptAmount.entry = PaymentEntry.canceled(attemptAmount.attempt, NOW);
-        assertNotCanceled(attemptAmount);
         CancelEvidence_ entryAmount = new CancelEvidence_();
         entryAmount.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 70000, "cx-1"), NOW);
         assertNotCanceled(entryAmount);
 
-        // 아래는 조건 하나만 어긋난 경우다. 다른 조건은 모두 맞추고 검사 줄마다 따로 걸리게 한다
         // Leg가 다른 Payment 소속
         CancelEvidence_ foreignLeg = new CancelEvidence_();
         foreignLeg.leg = withId(PaymentLeg.start(999L, PaymentMethod.CARD, Money.won(80000)), 10L);
@@ -362,25 +303,169 @@ class PaymentTest {
         foreignLeg.leg.markCanceled();
         assertNotCanceled(foreignLeg);
 
-        // 취소 Attempt가 다른 Leg 소속(Entry는 같은 sourceRef로 맞춘 올바른 Leg의 것)
-        CancelEvidence_ attemptOtherLeg = new CancelEvidence_();
-        attemptOtherLeg.attempt = canceledAttempt(11L, 200L, 80000, "cx-1");
-        assertNotCanceled(attemptOtherLeg);
-
         // Entry가 다른 Leg 소속
         CancelEvidence_ entryOtherLeg = new CancelEvidence_();
         entryOtherLeg.entry = PaymentEntry.canceled(canceledAttempt(11L, 200L, 80000, "cx-1"), NOW);
         assertNotCanceled(entryOtherLeg);
+    }
 
-        // Entry가 다른 Attempt 소속
-        CancelEvidence_ entryOtherAttempt = new CancelEvidence_();
-        entryOtherAttempt.entry = PaymentEntry.canceled(canceledAttempt(10L, 201L, 80000, "cx-1"), NOW);
-        assertNotCanceled(entryOtherAttempt);
+    /** 카드 80,000 + 포인트 20,000 = 100,000 복합 결제 한 벌. 원장 금액은 인자로 바꿀 수 있다. */
+    private static final class Composite {
+        final Payment payment = withId(Payment.start("ORD-2", Channel.ONLINE, 7L, Money.won(100000),
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(80000)),
+                        new LegSpec(PaymentMethod.POINT, Money.won(20000))), "GENERAL", NOW), 1L);
+        final PaymentLeg card = withId(PaymentLeg.start(1L, PaymentMethod.CARD, Money.won(80000)), 10L);
+        final PaymentLeg point = withId(PaymentLeg.start(1L, PaymentMethod.POINT, Money.won(20000)), 11L);
 
-        // Attempt 금액만 다름(Entry는 80000)
-        CancelEvidence_ onlyAttemptAmount = new CancelEvidence_();
-        onlyAttemptAmount.attempt = canceledAttempt(10L, 200L, 70000, "cx-1");
-        assertNotCanceled(onlyAttemptAmount);
+        Composite() {
+            card.approve();
+        }
+
+        LegLedger cardPaid(long amount) {
+            return new LegLedger(card,
+                    PaymentEntry.authorized(succeededAttempt(10L, 100L, amount, "tx-1"), NOW), null);
+        }
+
+        LegLedger pointPaid(long amount) {
+            return new LegLedger(point, PaymentEntry.pointUsed(11L, Money.won(amount), NOW), null);
+        }
+
+        /** 둘 다 승인·결제 확정 뒤 취소를 마친 상태의 원장. */
+        List<LegLedger> cancelLedgers(long cardCancelAmount) {
+            point.approvePoint();
+            LegLedger cardLedger = cardPaid(80000);
+            LegLedger pointLedger = pointPaid(20000);
+            payment.markPaid(List.of(cardLedger, pointLedger), NOW);
+            payment.startCancel(NOW);
+            card.startCancel(200L);
+            card.markCanceled();
+            point.cancelPoint();
+            return List.of(
+                    new LegLedger(card, cardLedger.authorization(), PaymentEntry.canceled(
+                            canceledAttempt(10L, 200L, cardCancelAmount, "cx-1"), NOW)),
+                    new LegLedger(point, pointLedger.authorization(),
+                            PaymentEntry.pointRestored(11L, Money.won(20000), NOW)));
+        }
+    }
+
+    private static void assertCompositeNotPaid(Composite c, List<LegLedger> ledgers) {
+        assertThatThrownBy(() -> c.payment.markPaid(ledgers, NOW.plusSeconds(1)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("승인 근거 불일치(I-02): ");
+        assertThat(c.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
+        assertThat(c.payment.updatedAt()).isEqualTo(NOW);
+    }
+
+    @Test
+    void markPaidRequiresAllLegsApprovedAndSumEqualsAmount() {
+        Composite pointPending = new Composite();
+        assertCompositeNotPaid(pointPending, List.of(pointPending.cardPaid(80000), pointPending.pointPaid(20000)));
+
+        Composite ok = new Composite();
+        ok.point.approvePoint();
+        ok.payment.markPaid(List.of(ok.cardPaid(80000), ok.pointPaid(20000)), NOW.plusSeconds(1));
+        assertThat(ok.payment.status()).isEqualTo(PaymentStatus.PAID);
+    }
+
+    @Test
+    void markPaidRejectsCrossedAmountsWithMatchingTotal() {
+        Composite c = new Composite();
+        c.point.approvePoint();
+        assertCompositeNotPaid(c, List.of(c.cardPaid(70000), c.pointPaid(30000)));
+    }
+
+    @Test
+    void markPaidRejectsEntryOfAnotherLeg() {
+        Composite c = new Composite();
+        c.point.approvePoint();
+        LegLedger otherLegEntry = new LegLedger(c.point,
+                PaymentEntry.pointUsed(12L, Money.won(20000), NOW), null);
+        assertCompositeNotPaid(c, List.of(c.cardPaid(80000), otherLegEntry));
+    }
+
+    @Test
+    void markPaidRejectsDuplicateOrMissingLeg() {
+        Composite c = new Composite();
+        c.point.approvePoint();
+        assertCompositeNotPaid(c, List.of(c.cardPaid(80000), c.cardPaid(80000)));
+        assertCompositeNotPaid(c, List.of(c.cardPaid(80000)));
+        assertCompositeNotPaid(c, List.of());
+    }
+
+    @Test
+    void markPaidRejectsMissingAuthorizationOrPresentCancellation() {
+        Composite c = new Composite();
+        c.point.approvePoint();
+        assertCompositeNotPaid(c, List.of(c.cardPaid(80000), new LegLedger(c.point, null, null)));
+        assertCompositeNotPaid(c, List.of(c.cardPaid(80000), new LegLedger(c.point,
+                c.pointPaid(20000).authorization(), PaymentEntry.pointRestored(11L, Money.won(20000), NOW))));
+    }
+
+    private static void assertCompositeNotCanceled(Composite c, List<LegLedger> ledgers) {
+        assertThatThrownBy(() -> c.payment.markCanceled(ledgers, NOW.plusSeconds(1)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("취소 근거 불일치(I-03): ");
+        assertThat(c.payment.status()).isEqualTo(PaymentStatus.CANCELING);
+    }
+
+    @Test
+    void markCanceledRequiresCancelEqualToAuthorizationPerLeg() {
+        Composite ok = new Composite();
+        ok.payment.markCanceled(ok.cancelLedgers(80000), NOW.plusSeconds(1));
+        assertThat(ok.payment.status()).isEqualTo(PaymentStatus.CANCELED);
+
+        Composite c = new Composite();
+        assertCompositeNotCanceled(c, c.cancelLedgers(70000));
+    }
+
+    @Test
+    void markCanceledRejectsMissingCancellation() {
+        Composite c = new Composite();
+        List<LegLedger> ledgers = c.cancelLedgers(80000);
+        LegLedger point = ledgers.get(1);
+        assertCompositeNotCanceled(c,
+                List.of(ledgers.get(0), new LegLedger(point.leg(), point.authorization(), null)));
+        assertCompositeNotCanceled(c,
+                List.of(ledgers.get(0), new LegLedger(point.leg(), null, point.cancellation())));
+    }
+
+    @Test
+    void recoveringFailsOnlyWithCompensated() {
+        Payment payment = startPayment(80000, 80000);
+        payment.startRecovering(NOW.plusSeconds(1));
+        assertThat(payment.status()).isEqualTo(PaymentStatus.RECOVERING);
+        assertThat(payment.updatedAt()).isEqualTo(NOW.plusSeconds(1));
+        assertThat(PaymentStatus.RECOVERING.isFinal()).isFalse();
+        for (FailureEvidence evidence : FailureEvidence.values()) {
+            if (evidence != FailureEvidence.COMPENSATED) {
+                assertThatThrownBy(() -> payment.markFailed(evidence, NOW)).isInstanceOf(IllegalStateException.class);
+            }
+        }
+        assertThatThrownBy(() -> payment.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> payment.markUnknown(NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(payment.status()).isEqualTo(PaymentStatus.RECOVERING);
+
+        payment.markFailed(FailureEvidence.COMPENSATED, NOW.plusSeconds(2));
+        assertThat(payment.status()).isEqualTo(PaymentStatus.FAILED);
+
+        Payment unknown = startPayment(80000, 80000);
+        unknown.markUnknown(NOW);
+        unknown.startRecovering(NOW);
+        assertThat(unknown.status()).isEqualTo(PaymentStatus.RECOVERING);
+        Payment paid = paidPayment();
+        assertThatThrownBy(() -> paid.startRecovering(NOW)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void compensatedIsRejectedOutsideRecovering() {
+        Payment processing = startPayment(80000, 80000);
+        assertThatThrownBy(() -> processing.markFailed(FailureEvidence.COMPENSATED, NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(processing.status()).isEqualTo(PaymentStatus.PROCESSING);
+        processing.markUnknown(NOW);
+        assertThatThrownBy(() -> processing.markFailed(FailureEvidence.COMPENSATED, NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(processing.status()).isEqualTo(PaymentStatus.UNKNOWN);
     }
 
     @Test

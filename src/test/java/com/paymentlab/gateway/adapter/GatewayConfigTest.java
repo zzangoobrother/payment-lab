@@ -100,6 +100,20 @@ class GatewayConfigTest {
     }
 
     @Test
+    void providerNamedPointIsRejected() {
+        for (String name : new String[] {"POINT", "point", "Point"}) {
+            assertFailsWith(runner.withPropertyValues(URL_A,
+                    "payment.gateway.providers." + name + ".base-url=https://pg.example.com"),
+                    "payment.gateway.providers");
+            GatewayProperties.Provider provider = new GatewayProperties.Provider(
+                    java.net.URI.create("https://pg.example.com"), null, null);
+            assertThatThrownBy(() -> new GatewayProperties(java.util.Map.of(name, provider), true))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("payment.gateway.providers: 예약된 결제사 이름입니다");
+        }
+    }
+
+    @Test
     void providerNameRejectsColonAndReservedWord() {
         // TestPropertyValues가 "키=값"을 나눌 때 첫 ':' 또는 첫 '=' 중 앞의 것을 구분자로 써서
         // 키가 "...providers[A"에서 잘린다. 그래서 키에 콜론이 든 경우는 설정 객체를 직접 만들어 확인한다

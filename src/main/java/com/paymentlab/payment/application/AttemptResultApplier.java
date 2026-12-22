@@ -2,7 +2,9 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.payment.domain.AttemptStatus;
 import com.paymentlab.payment.domain.CancelEvidence;
+import com.paymentlab.payment.domain.CardLedgerEvidence;
 import com.paymentlab.payment.domain.FailureEvidence;
+import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.NotSentReason;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
@@ -10,6 +12,7 @@ import com.paymentlab.payment.domain.PaymentEntry;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import java.time.Instant;
+import java.util.List;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,7 +41,8 @@ public class AttemptResultApplier {
         // 유일 제약(source_ref) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
         PaymentEntry entry = entries.saveAndFlush(PaymentEntry.authorized(attempt, now));
         leg.approve();
-        payment.markPaid(leg, attempt, entry, now);
+        CardLedgerEvidence.require(leg, attempt, entry, CardLedgerEvidence.AUTHORIZE);
+        payment.markPaid(List.of(new LegLedger(leg, entry, null)), now);
     }
 
     public void decline(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
@@ -103,7 +107,11 @@ public class AttemptResultApplier {
         // 유일 제약(source_ref, leg_id+action) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
         PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, now));
         leg.markCanceled();
-        payment.markCanceled(leg, attempt, entry, now);
+        CardLedgerEvidence.require(leg, attempt, entry, CardLedgerEvidence.CANCEL);
+        // 승인 원장이 없으면 Payment의 I-03 검사가 거부한다
+        PaymentEntry authorization = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE)
+                .orElse(null);
+        payment.markCanceled(List.of(new LegLedger(leg, authorization, entry)), now);
     }
 
     /** 결제사가 취소를 거절했다. 결제는 PAID로 돌아간다. 활성 Attempt는 취소 Attempt 그대로 둔다. */

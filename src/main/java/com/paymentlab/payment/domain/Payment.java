@@ -12,6 +12,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import org.hibernate.annotations.JdbcTypeCode;
@@ -114,13 +115,17 @@ public class Payment {
     }
 
     /**
-     * 불변식 I-02(단일 CARD 기준)를 검사한 뒤 PAID로 전이한다.
-     * 위반하면 예외를 던져 호출 측 트랜잭션 전체가 롤백되게 한다.
+     * 불변식 I-02(모든 Leg의 순승인 합계 = 결제 금액)를 검사한 뒤 PAID로 전이한다.
+     * 위반하면 상태를 바꾸지 않고 예외를 던져 호출 측 트랜잭션 전체가 롤백되게 한다.
+     * 카드 Attempt와 원장의 일치는 {@link CardLedgerEvidence}가 따로 검사한다.
      */
-    public void markPaid(PaymentLeg leg, PaymentAttempt attempt, PaymentEntry entry, Instant now) {
+    public void markPaid(List<LegLedger> ledgers, Instant now) {
         requireTransition(Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN), PaymentStatus.PAID);
-        requireLedgerEvidence(leg, attempt, entry, LegStatus.APPROVED, PaymentAttempt.AUTHORIZE,
-                "승인 근거 불일치(I-02): ");
+        String prefix = CardLedgerEvidence.APPROVAL_PREFIX;
+        requireLegLedgers(ledgers, LegStatus.APPROVED, prefix);
+        for (LegLedger ledger : ledgers) {
+            requireEvidence(ledger.cancellation() == null, "승인 확정에 취소 원장이 있습니다", prefix);
+        }
         this.status = PaymentStatus.PAID;
         this.updatedAt = now;
     }
@@ -131,12 +136,27 @@ public class Payment {
         this.updatedAt = now;
     }
 
-    /** 전액 취소 근거를 검사한 뒤 CANCELED로 전이한다. 하나라도 어긋나면 상태를 바꾸지 않는다. */
-    public void markCanceled(PaymentLeg leg, PaymentAttempt cancelAttempt, PaymentEntry cancelEntry, Instant now) {
+    /** 전액 취소 근거(I-03)를 검사한 뒤 CANCELED로 전이한다. 하나라도 어긋나면 상태를 바꾸지 않는다. */
+    public void markCanceled(List<LegLedger> ledgers, Instant now) {
         requireTransition(Set.of(PaymentStatus.CANCELING), PaymentStatus.CANCELED);
-        requireLedgerEvidence(leg, cancelAttempt, cancelEntry, LegStatus.CANCELED, PaymentAttempt.CANCEL,
-                "취소 근거 불일치(I-03): ");
+        String prefix = CardLedgerEvidence.CANCEL_PREFIX;
+        requireLegLedgers(ledgers, LegStatus.CANCELED, prefix);
+        for (LegLedger ledger : ledgers) {
+            PaymentEntry cancellation = ledger.cancellation();
+            requireEvidence(cancellation != null, "취소 원장이 없습니다", prefix);
+            requireEvidence(PaymentAttempt.CANCEL.equals(cancellation.action()), "CANCEL Entry가 아닙니다", prefix);
+            requireEvidence(sameId(cancellation.legId(), ledger.leg().id()), "Entry의 Leg가 일치하지 않습니다", prefix);
+            requireEvidence(cancellation.amount().equals(ledger.authorization().amount()),
+                    "취소 금액이 승인 금액과 다릅니다", prefix);
+        }
         this.status = PaymentStatus.CANCELED;
+        this.updatedAt = now;
+    }
+
+    /** 카드 승인 후 포인트를 확정할 수 없어 보상 취소를 시작한다. */
+    public void startRecovering(Instant now) {
+        requireTransition(Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN), PaymentStatus.RECOVERING);
+        this.status = PaymentStatus.RECOVERING;
         this.updatedAt = now;
     }
 
@@ -154,7 +174,11 @@ public class Payment {
         if (evidence == null) {
             throw new IllegalArgumentException("실패 확정에는 근거가 필요합니다");
         }
-        requireTransition(Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN), PaymentStatus.FAILED);
+        // RECOVERING은 보상 취소 확정(COMPENSATED)으로만 실패하고, COMPENSATED는 다른 상태에서 쓸 수 없다
+        Set<PaymentStatus> allowedFrom = evidence == FailureEvidence.COMPENSATED
+                ? Set.of(PaymentStatus.RECOVERING)
+                : Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN);
+        requireTransition(allowedFrom, PaymentStatus.FAILED);
         this.status = PaymentStatus.FAILED;
         this.updatedAt = now;
     }
@@ -170,23 +194,31 @@ public class Payment {
     }
 
     /**
-     * 승인·취소 확정이 공유하는 근거 검사. 검사 순서와 메시지는 호출 종류와 무관하게 같다.
-     * operation은 Attempt의 operation과 Entry의 action이 모두 같아야 하는 값이다(AUTHORIZE 또는 CANCEL).
+     * 승인·취소 확정이 공유하는 Leg별 검사. Leg 중복 없음, 소속, 상태, 승인 원장과 금액, 총액을 본다.
+     * 모든 Leg 금액이 양수라서 Leg를 빠뜨리면 총액 검사에서 드러난다.
      */
-    private void requireLedgerEvidence(PaymentLeg leg, PaymentAttempt attempt, PaymentEntry entry,
-            LegStatus expectedLegStatus, String operation, String prefix) {
-        requireEvidence(sameId(leg.paymentId(), id), "Leg가 이 Payment 소속이 아닙니다", prefix);
-        requireEvidence(leg.status() == expectedLegStatus, "Leg가 " + expectedLegStatus + "가 아닙니다", prefix);
-        requireEvidence(sameId(leg.activeAttemptId(), attempt.id()), "활성 Attempt가 일치하지 않습니다", prefix);
-        requireEvidence(sameId(attempt.legId(), leg.id()), "Attempt가 이 Leg 소속이 아닙니다", prefix);
-        requireEvidence(attempt.status() == AttemptStatus.SUCCEEDED, "Attempt가 SUCCEEDED가 아닙니다", prefix);
-        requireEvidence(operation.equals(attempt.operation()), operation + " Attempt가 아닙니다", prefix);
-        requireEvidence(operation.equals(entry.action()), operation + " Entry가 아닙니다", prefix);
-        requireEvidence(sameId(entry.legId(), leg.id()), "Entry의 Leg가 일치하지 않습니다", prefix);
-        requireEvidence(sameId(entry.attemptId(), attempt.id()), "Entry의 Attempt가 일치하지 않습니다", prefix);
-        requireEvidence(entry.sourceRef().equals(attempt.sourceRef()), "Entry의 sourceRef가 Attempt와 다릅니다", prefix);
-        requireEvidence(amount.equals(leg.amount()) && amount.equals(attempt.amount())
-                && amount.equals(entry.amount()), "Payment·Leg·Attempt·Entry 금액이 모두 같지 않습니다", prefix);
+    private void requireLegLedgers(List<LegLedger> ledgers, LegStatus expectedLegStatus, String prefix) {
+        requireEvidence(ledgers != null && !ledgers.isEmpty(), "Leg 근거가 없습니다", prefix);
+        Set<Long> legIds = new HashSet<>();
+        for (LegLedger ledger : ledgers) {
+            PaymentLeg leg = ledger.leg();
+            PaymentEntry authorization = ledger.authorization();
+            requireEvidence(leg.id() != null && legIds.add(leg.id()), "Leg ID가 없거나 중복됩니다", prefix);
+            requireEvidence(sameId(leg.paymentId(), id), "Leg가 이 Payment 소속이 아닙니다", prefix);
+            requireEvidence(leg.status() == expectedLegStatus, "Leg가 " + expectedLegStatus + "가 아닙니다", prefix);
+            requireEvidence(authorization != null, "승인 원장이 없습니다", prefix);
+            requireEvidence(PaymentAttempt.AUTHORIZE.equals(authorization.action()), "AUTHORIZE Entry가 아닙니다",
+                    prefix);
+            requireEvidence(sameId(authorization.legId(), leg.id()), "Entry의 Leg가 일치하지 않습니다", prefix);
+            requireEvidence(authorization.amount().equals(leg.amount()), "Leg·Entry 금액이 같지 않습니다", prefix);
+        }
+        Money legSum;
+        try {
+            legSum = Money.sum(ledgers.stream().map(ledger -> ledger.leg().amount()).toList());
+        } catch (ArithmeticException e) {
+            throw new IllegalStateException(prefix + "Leg 금액 합계가 표현 범위를 넘습니다", e);
+        }
+        requireEvidence(legSum.equals(amount), "Leg 금액 합계가 결제 금액과 다릅니다", prefix);
     }
 
     private void requireTransition(Set<PaymentStatus> allowedFrom, PaymentStatus to) {

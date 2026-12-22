@@ -68,6 +68,23 @@ public class PaymentEntry {
                 cancelAttempt.amount(), cancelAttempt.sourceRef(), now);
     }
 
+    /** 포인트 사용(승인) 원장. 결제사 Attempt가 없어 attemptId는 null이고 sourceRef는 Leg ID에서 파생한다. */
+    public static PaymentEntry pointUsed(long legId, Money amount, Instant now) {
+        return point(legId, PaymentAttempt.AUTHORIZE, amount, "POINT:USE:" + legId, now);
+    }
+
+    /** 포인트 복원(취소) 원장. */
+    public static PaymentEntry pointRestored(long legId, Money amount, Instant now) {
+        return point(legId, PaymentAttempt.CANCEL, amount, "POINT:RESTORE:" + legId, now);
+    }
+
+    private static PaymentEntry point(long legId, String action, Money amount, String sourceRef, Instant now) {
+        if (amount == null || !amount.isPositive()) {
+            throw new IllegalArgumentException("원장 금액은 0보다 커야 합니다");
+        }
+        return new PaymentEntry(legId, null, action, amount, sourceRef, now);
+    }
+
     public Long id() {
         return id;
     }

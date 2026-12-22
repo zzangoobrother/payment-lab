@@ -2,6 +2,7 @@ package com.paymentlab.gateway.adapter;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -30,8 +31,12 @@ public record GatewayProperties(Map<String, Provider> providers,
     /** 원장 참조("CANCEL:" + provider + ":" + extTxId)가 승인 참조와 겹치지 않도록 콜론을 금지한다. */
     private static final Pattern PROVIDER_NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,16}$");
 
-    /** 취소 원장 참조의 접두사와 같아 예약한다(대소문자 무시). */
-    private static final String RESERVED_PROVIDER_NAME = "CANCEL";
+    /** 취소·포인트 원장 참조의 접두사와 같아 예약한다(대소문자 무시). */
+    private static final List<String> RESERVED_PROVIDER_NAMES = List.of("CANCEL", "POINT");
+
+    public static boolean isReservedProviderName(String name) {
+        return RESERVED_PROVIDER_NAMES.stream().anyMatch(reserved -> reserved.equalsIgnoreCase(name));
+    }
 
     private static void requireProviderName(String name, String property) {
         if (name == null || name.isBlank() || name.length() > MAX_PROVIDER_NAME_LENGTH) {
@@ -42,7 +47,7 @@ public record GatewayProperties(Map<String, Provider> providers,
             throw new IllegalArgumentException(property
                     + ": 결제사 이름은 영문자·숫자·밑줄·하이픈만 쓸 수 있습니다 (콜론 금지)");
         }
-        if (RESERVED_PROVIDER_NAME.equalsIgnoreCase(name)) {
+        if (isReservedProviderName(name)) {
             throw new IllegalArgumentException(property + ": 예약된 결제사 이름입니다");
         }
     }

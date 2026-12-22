@@ -135,8 +135,8 @@ class PointSchemaTest extends IntegrationTest {
         long legId = insertPointLeg();
         transactions.executeWithoutResult(status -> {
             PointAccount account = PointAccount.open(MEMBER, NOW);
-            account.credit(Money.won(10_000));
-            account.reserve(Money.won(5_000));
+            account.credit(Money.won(10_000), NOW);
+            account.reserve(Money.won(5_000), NOW);
             accounts.save(account);
             PointLot lot = PointLot.earn(MEMBER, "earn-1", Money.won(10_000), LATER, NOW);
             lot.reserve(Money.won(5_000));

@@ -52,30 +52,40 @@ public class PointAccount {
         return new PointAccount(memberId, now.truncatedTo(ChronoUnit.MICROS));
     }
 
-    public void reserve(Money amount) {
+    public void reserve(Money amount, Instant now) {
         Amounts.requireWithin(amount, available(), "사용 가능 포인트가 부족합니다");
         this.reserved = reserved.plus(amount);
+        touch(now);
     }
 
     /** 예약을 확정한다. reserved와 balance가 함께 줄어든다. */
-    public void confirm(Money amount) {
+    public void confirm(Money amount, Instant now) {
         Amounts.requireWithin(amount, reserved, "예약된 포인트보다 많이 확정할 수 없습니다");
         this.reserved = reserved.minus(amount);
         this.balance = balance.minus(amount);
+        touch(now);
     }
 
-    public void release(Money amount) {
+    public void release(Money amount, Instant now) {
         Amounts.requireWithin(amount, reserved, "예약된 포인트보다 많이 해제할 수 없습니다");
         this.reserved = reserved.minus(amount);
+        touch(now);
     }
 
-    public void credit(Money amount) {
+    public void credit(Money amount, Instant now) {
         this.balance = balance.plus(Amounts.requirePositive(amount));
+        touch(now);
     }
 
-    public void debit(Money amount) {
+    public void debit(Money amount, Instant now) {
         Amounts.requireWithin(amount, available(), "예약분을 제외한 잔액보다 많이 차감할 수 없습니다");
         this.balance = balance.minus(amount);
+        touch(now);
+    }
+
+    /** 검사를 통과해 값이 바뀐 뒤에만 부른다. */
+    private void touch(Instant now) {
+        this.updatedAt = now.truncatedTo(ChronoUnit.MICROS);
     }
 
     public long memberId() {
@@ -92,5 +102,9 @@ public class PointAccount {
 
     public Money available() {
         return balance.minus(reserved);
+    }
+
+    public Instant updatedAt() {
+        return updatedAt;
     }
 }

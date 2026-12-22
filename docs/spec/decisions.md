@@ -189,7 +189,7 @@
 **이월 (설계 9절)**
 
 - **잘못 확정된 건의 정정**: 결제사 기록 유실로 FAILED가 된 실제 승인 같은 건을 바로잡는 기능. 확정 원장은 수정하지 않고 별도 조정으로 기록한다는 I-06과 함께 설계해야 하며, 이런 건을 발견하는 Phase 4 대사에서 다시 본다.
-- **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다.
+- **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다. → Phase 3 Task 1에서 해소(아래 "Phase 3 포인트 결정").
 - **선점 실패 행 식별·적체 감시**: Phase 5.
 
 
@@ -228,9 +228,15 @@
 - 취소 연결 실패의 NOT_SENT 판정(지금은 Unknown → 조회로 정리), `Retry-After` 헤더, 정책 관리 운영 API.
 - 결제사·채널별 승인율·지연 지표와 회로 상태 지표 → Phase 5.
 - 분산 인스턴스의 회로 상태 공유, Redis 정책 캐시.
-- M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 시작 전(2b 이월 그대로).
+- M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 Task 1에서 해소(아래 "Phase 3 포인트 결정").
 - 정책 버전 불변을 DB로 강제(트리거) → 정책 관리 API와 함께. 이때 `restoreSeed`·`RoutePolicyCacheTest`의 시드 규칙 직접 편집도 고친다.
 - 정책 규칙 값 형식 검증(`card_group`, `channel`) → 적재 시 `PolicyValidationException`.
 - V5 시드 `created_at`은 `NOW(6)`이라 세션 시간대를 따른다(정보성 컬럼, 적용된 마이그레이션은 바꾸지 않음).
 - 테스트 컨텍스트 캐시 상한(`spring.test.context.cache.maxSize`)을 두고 MySQL `--max-connections=600`을 기본값으로 되돌린다.
 - `restoreSeed`가 시드 규칙(편집분)까지 복구하도록 보강.
+
+### Phase 3 포인트 결정 (2026-12-23)
+
+설계 문서: `docs/superpowers/specs/2026-12-22-phase3-point-design.md`
+
+- **M-6 FK 추가(설계 §5.10)**: V6에서 `fk_idempotency_request_payment`(`idempotency_request.payment_id` → `payment.id`)와 `fk_orders_active_payment`(`orders.active_payment_id` → `payment.id`)를 추가했다. 부모 결제 행은 자식과 같은 TX1에서 생성되거나(결제) 같은 트랜잭션이 이미 잠그고 있어(취소) FK 검사의 공유 잠금이 새 경합을 만들지 않는다. 동시성 인수 테스트(T01·T02, `PaymentConcurrencyAcceptanceTest`)는 3회 반복에서 교착 없이 모두 통과했고 전체 테스트도 통과했다. 기존 데이터에 고아 행이 있으면 V6가 실패한다(정리 SQL은 넣지 않으며, 원인을 확인한 뒤 수동으로 바로잡는다). MySQL DDL은 트랜잭션이 아니므로 두 번째 `ALTER TABLE`만 실패하면 첫 번째 FK는 남는다. 이때는 남은 FK를 삭제하고 Flyway 이력을 복구한 뒤 다시 적용한다.

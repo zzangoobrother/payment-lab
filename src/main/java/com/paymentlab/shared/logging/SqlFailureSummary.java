@@ -47,7 +47,9 @@ public final class SqlFailureSummary {
             Map.entry("fk_route_policy_rule_version", "route_policy_rule"),
             Map.entry("uk_route_policy_rule_priority", "route_policy_rule"),
             Map.entry("uk_route_policy_rule_provider", "route_policy_rule"),
-            Map.entry("chk_payment_attempt_not_sent_reason", "payment_attempt"));
+            Map.entry("chk_payment_attempt_not_sent_reason", "payment_attempt"),
+            Map.entry("fk_idempotency_request_payment", "idempotency_request"),
+            Map.entry("fk_orders_active_payment", "orders"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

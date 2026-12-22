@@ -6,5 +6,6 @@ public enum OpsErrorCode {
     INVALID_REQUEST,
     TASK_NOT_FOUND,
     TASK_IN_PROGRESS,
-    TASK_DONE
+    TASK_DONE,
+    EARN_REF_CONFLICT
 }

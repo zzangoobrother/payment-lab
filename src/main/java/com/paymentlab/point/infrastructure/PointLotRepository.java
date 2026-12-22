@@ -33,4 +33,7 @@ public interface PointLotRepository extends JpaRepository<PointLot, Long> {
     List<PointLot> findAllByIdInForUpdate(@Param("ids") Collection<Long> ids);
 
     Optional<PointLot> findByEarnRef(String earnRef);
+
+    /** 조회용. 잠그지 않는다. */
+    List<PointLot> findByMemberIdOrderByExpiresAtAscIdAsc(long memberId);
 }

@@ -215,9 +215,9 @@ class PointReservationServiceTest extends IntegrationTest {
     void releaseRestoresAvailableWithoutLedger() {
         long legId = reservedLeg();
 
-        release(legId);
+        assertThat(release(legId)).isEqualTo(new ReleaseResult.Released());
         PointInvariants.Snapshot released = snapshot();
-        release(legId);
+        assertThat(release(legId)).isEqualTo(new ReleaseResult.Released());
 
         assertThat(snapshot()).isEqualTo(released);
         assertThat(account()).containsEntry("balance", 30_000L).containsEntry("reserved", 0L);
@@ -227,23 +227,43 @@ class PointReservationServiceTest extends IntegrationTest {
     }
 
     @Test
-    void releaseOfConfirmedReservationThrows() {
-        long legId = reservedLeg();
-        confirm(legId, 20_000);
-        PointInvariants.Snapshot before = snapshot();
+    void releaseSkipsCorruptedReservationWithoutChanges() {
+        testPoints.earn(MEMBER, 100_000, inDays(30));
+        long sumMismatch = insertPointLeg();
+        long sumMismatchReservation = reserve(sumMismatch, 20_000).id();
+        jdbcTemplate.update("UPDATE point_reservation_lot SET amount = amount - 1 WHERE reservation_id = ?",
+                sumMismatchReservation);
+        long amountChanged = insertPointLeg();
+        reserve(amountChanged, 20_000);
+        jdbcTemplate.update("UPDATE point_reservation SET amount = 19999 WHERE leg_id = ?", amountChanged);
+        long emptyAllocation = insertPointLeg();
+        long emptyReservation = reserve(emptyAllocation, 20_000).id();
+        jdbcTemplate.update("DELETE FROM point_reservation_lot WHERE reservation_id = ?", emptyReservation);
+        long confirmed = insertPointLeg();
+        reserve(confirmed, 20_000);
+        confirm(confirmed, 20_000);
 
-        assertThatThrownBy(() -> release(legId)).isInstanceOf(IllegalStateException.class);
-        assertThat(snapshot()).isEqualTo(before);
+        assertSkippedUnchanged(sumMismatch, ReleaseBlock.ALLOCATION_MISMATCH);
+        assertSkippedUnchanged(amountChanged, ReleaseBlock.ALLOCATION_MISMATCH);
+        assertSkippedUnchanged(emptyAllocation, ReleaseBlock.ALLOCATION_MISMATCH);
+        assertSkippedUnchanged(confirmed, ReleaseBlock.NOT_HELD);
+        assertSkippedUnchanged(insertPointLeg(), ReleaseBlock.NO_RESERVATION);
     }
 
     @Test
-    void releaseWithEmptyAllocationThrowsWithoutChanges() {
+    void releaseSkipsWhenLotReservedIsShort() {
         long legId = reservedLeg();
-        jdbcTemplate.update("DELETE FROM point_reservation_lot");
-        PointInvariants.Snapshot before = snapshot();
+        jdbcTemplate.update("UPDATE point_lot SET reserved = reserved - 1");
 
-        assertThatThrownBy(() -> release(legId)).isInstanceOf(IllegalStateException.class);
-        assertThat(snapshot()).isEqualTo(before);
+        assertSkippedUnchanged(legId, ReleaseBlock.RESERVED_UNDERFLOW);
+    }
+
+    @Test
+    void releaseSkipsWhenAccountReservedIsShort() {
+        long legId = reservedLeg();
+        jdbcTemplate.update("UPDATE point_account SET reserved = reserved - 1");
+
+        assertSkippedUnchanged(legId, ReleaseBlock.RESERVED_UNDERFLOW);
     }
 
     @Test
@@ -296,6 +316,24 @@ class PointReservationServiceTest extends IntegrationTest {
     }
 
     @Test
+    void restoreWithAllocationMismatchThrowsWithoutChanges() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+        jdbcTemplate.update("UPDATE point_reservation_lot SET amount = amount - 1");
+
+        assertRestoreThrowsUnchanged(legId);
+    }
+
+    @Test
+    void restoreOverEarnedAmountThrowsWithoutChanges() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+        jdbcTemplate.update("UPDATE point_lot SET remaining = earned_amount");
+
+        assertRestoreThrowsUnchanged(legId);
+    }
+
+    @Test
     void restoreOfHeldReservationThrows() {
         long legId = reservedLeg();
         PointInvariants.Snapshot before = snapshot();
@@ -323,8 +361,8 @@ class PointReservationServiceTest extends IntegrationTest {
         return inTransaction(() -> service.confirm(legId, MEMBER, Money.won(amount), testTime.now()));
     }
 
-    private void release(long legId) {
-        transactions.executeWithoutResult(status -> service.release(legId, testTime.now()));
+    private ReleaseResult release(long legId) {
+        return inTransaction(() -> service.release(legId, testTime.now()));
     }
 
     private void restore(long legId) {
@@ -342,6 +380,18 @@ class PointReservationServiceTest extends IntegrationTest {
         ConfirmResult result = inTransaction(
                 () -> service.confirm(legId, memberId, Money.won(amount), testTime.now()));
         assertThat(result).isEqualTo(new ConfirmResult.Blocked(reason));
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    private void assertSkippedUnchanged(long legId, ReleaseBlock reason) {
+        PointInvariants.Snapshot before = snapshot();
+        assertThat(release(legId)).isEqualTo(new ReleaseResult.Skipped(reason));
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    private void assertRestoreThrowsUnchanged(long legId) {
+        PointInvariants.Snapshot before = snapshot();
+        assertThatThrownBy(() -> restore(legId)).isInstanceOf(IllegalStateException.class);
         assertThat(snapshot()).isEqualTo(before);
     }
 

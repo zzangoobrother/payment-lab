@@ -94,9 +94,7 @@ public class PointReservationService {
             return blocked(ConfirmBlock.ALLOCATION_MISMATCH);
         }
         Map<Long, PointLot> locked = lockLots(allocations);
-        if (account == null || amount.isGreaterThan(account.reserved())
-                || allocations.stream().anyMatch(
-                        allocation -> allocation.amount().isGreaterThan(locked.get(allocation.lotId()).reserved()))) {
+        if (!isReservedEnough(account, amount, allocations, locked)) {
             return blocked(ConfirmBlock.RESERVED_UNDERFLOW);
         }
 
@@ -108,39 +106,71 @@ public class PointReservationService {
     }
 
     /**
-     * 예약을 해제한다. 원장에는 남기지 않는다. 이미 RELEASED면 아무것도 하지 않는다.
-     *
-     * @throws IllegalStateException 예약이 없거나 HELD·RELEASED가 아니거나 배분 합계가 예약 금액과 다를 때
+     * 예약을 해제한다. 원장에는 남기지 않는다. 이미 RELEASED면 아무것도 바꾸지 않고 Released다.
+     * 안전하게 해제할 수 없으면 아무것도 바꾸지 않고 Skipped를 돌려준다. 예외를 던지지 않는 것은
+     * 포인트 손상 때문에 호출자 트랜잭션의 카드 결과 기록이 롤백되지 않게 하기 위해서다(설계 5.7).
      */
-    public void release(long legId, Instant now) {
-        PointReservation reservation = lockReservation(legId);
-        if (!reservation.release(now)) {
-            return;
+    public ReleaseResult release(long legId, Instant now) {
+        PointReservation reservation = reservations.findByLegIdForUpdate(legId).orElse(null);
+        if (reservation == null) {
+            return skipped(ReleaseBlock.NO_RESERVATION);
         }
-        PointAccount account = lockAccount(reservation);
-        List<PointReservationLot> allocations = consistentAllocationsOf(reservation);
-        Map<Long, PointLot> locked = lockLots(allocations);
+        if (reservation.status() == PointReservationStatus.RELEASED) {
+            return new ReleaseResult.Released();
+        }
+        if (reservation.status() != PointReservationStatus.HELD) {
+            return skipped(ReleaseBlock.NOT_HELD);
+        }
 
+        PointAccount account = accounts.findForUpdate(reservation.memberId()).orElse(null);
+        List<PointReservationLot> allocations = allocationsOf(reservation);
+        if (!sumsTo(allocations, reservation.amount())) {
+            return skipped(ReleaseBlock.ALLOCATION_MISMATCH);
+        }
+        Map<Long, PointLot> locked = lockLots(allocations);
+        if (!isReservedEnough(account, reservation.amount(), allocations, locked)) {
+            return skipped(ReleaseBlock.RESERVED_UNDERFLOW);
+        }
+
+        reservation.release(now);
         allocations.forEach(allocation -> locked.get(allocation.lotId()).release(allocation.amount()));
         account.release(reservation.amount(), now);
+        return new ReleaseResult.Released();
     }
 
     /**
      * 확정한 포인트를 원래 Lot으로 복원한다(설계 5.6). 이미 만료된 Lot의 몫은 같은 트랜잭션에서 만료한다.
      * 이미 RESTORED면 아무것도 하지 않는다. 결제 원장(payment_entry)은 호출자가 쓴다.
+     * 검사를 모두 마친 뒤에 상태를 바꾼다.
      *
-     * @throws IllegalStateException 예약이 없거나 CONFIRMED·RESTORED가 아니거나 배분 합계가 예약 금액과 다를 때
+     * @throws IllegalStateException 예약·계정이 없거나, CONFIRMED·RESTORED가 아니거나, 배분 합계가 예약 금액과 다르거나,
+     *         Lot의 적립액을 넘겨 복원하게 될 때
      */
     public void restore(long legId, Instant now) {
-        PointReservation reservation = lockReservation(legId);
-        if (!reservation.restore(now)) {
+        PointReservation reservation = reservations.findByLegIdForUpdate(legId)
+                .orElseThrow(() -> new IllegalStateException("포인트 예약이 없습니다: legId=" + legId));
+        if (reservation.status() == PointReservationStatus.RESTORED) {
             return;
         }
+        if (reservation.status() != PointReservationStatus.CONFIRMED) {
+            throw new IllegalStateException("확정되지 않은 예약은 복원할 수 없습니다: reservationId=" + reservation.id());
+        }
         long memberId = reservation.memberId();
-        PointAccount account = lockAccount(reservation);
-        List<PointReservationLot> allocations = consistentAllocationsOf(reservation);
+        PointAccount account = accounts.findForUpdate(memberId)
+                .orElseThrow(() -> new IllegalStateException("포인트 계정이 없습니다: reservationId=" + reservation.id()));
+        List<PointReservationLot> allocations = allocationsOf(reservation);
+        if (!sumsTo(allocations, reservation.amount())) {
+            throw new IllegalStateException("배분 합계가 예약 금액과 다릅니다: reservationId=" + reservation.id());
+        }
         Map<Long, PointLot> locked = lockLots(allocations);
+        if (allocations.stream().anyMatch(allocation -> {
+            PointLot lot = locked.get(allocation.lotId());
+            return allocation.amount().isGreaterThan(lot.earnedAmount().minus(lot.remaining()));
+        })) {
+            throw new IllegalStateException("Lot의 적립액을 넘겨 복원할 수 없습니다: reservationId=" + reservation.id());
+        }
 
+        reservation.restore(now);
         allocations.forEach(allocation -> locked.get(allocation.lotId()).restore(allocation.amount()));
         account.credit(reservation.amount(), now);
         ledger.save(PointLedgerEntry.restore(memberId, reservation.amount(), legId, now));
@@ -155,27 +185,8 @@ public class PointReservationService {
         }
     }
 
-    private PointReservation lockReservation(long legId) {
-        return reservations.findByLegIdForUpdate(legId)
-                .orElseThrow(() -> new IllegalStateException("포인트 예약이 없습니다: legId=" + legId));
-    }
-
-    private PointAccount lockAccount(PointReservation reservation) {
-        return accounts.findForUpdate(reservation.memberId())
-                .orElseThrow(() -> new IllegalStateException("포인트 계정이 없습니다: reservationId=" + reservation.id()));
-    }
-
     private List<PointReservationLot> allocationsOf(PointReservation reservation) {
         return reservationLots.findByReservationIdOrderByLotIdAsc(reservation.id());
-    }
-
-    /** 배분 합계가 어긋난 채로 해제·복원하면 잔액 합계가 조용히 틀어지므로 거부한다. */
-    private List<PointReservationLot> consistentAllocationsOf(PointReservation reservation) {
-        List<PointReservationLot> allocations = allocationsOf(reservation);
-        if (!sumsTo(allocations, reservation.amount())) {
-            throw new IllegalStateException("배분 합계가 예약 금액과 다릅니다: reservationId=" + reservation.id());
-        }
-        return allocations;
     }
 
     private static boolean sumsTo(List<PointReservationLot> allocations, Money amount) {
@@ -187,8 +198,20 @@ public class PointReservationService {
         return byId(lots.findAllByIdInForUpdate(allocations.stream().map(PointReservationLot::lotId).toList()));
     }
 
+    /** 확정·해제로 빼더라도 계정과 Lot의 reserved가 음수가 되지 않는지 본다. 계정이 없으면 false. */
+    private static boolean isReservedEnough(PointAccount account, Money amount,
+            List<PointReservationLot> allocations, Map<Long, PointLot> locked) {
+        return account != null && !amount.isGreaterThan(account.reserved())
+                && allocations.stream().noneMatch(
+                        allocation -> allocation.amount().isGreaterThan(locked.get(allocation.lotId()).reserved()));
+    }
+
     private static Map<Long, PointLot> byId(List<PointLot> locked) {
         return locked.stream().collect(Collectors.toMap(PointLot::id, Function.identity()));
+    }
+
+    private static ReleaseResult skipped(ReleaseBlock reason) {
+        return new ReleaseResult.Skipped(reason);
     }
 
     private static ConfirmResult blocked(ConfirmBlock reason) {

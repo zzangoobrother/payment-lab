@@ -8,20 +8,22 @@
 
 **Tech Stack:** Java 21, Spring Boot 4.2.0, MySQL 9.7, Flyway, Spring Data JPA(Hibernate 7), Testcontainers, JUnit 5, AssertJ, MockMvc.
 
-**Spec:** `docs/superpowers/specs/2026-12-22-phase3-point-design.md` (설계 리뷰 반영본, 커밋 `1cd9f6d`). 각 Task는 표시한 절을 함께 읽는다. 리뷰 원문은 `docs/superpowers/reviews/2026-12-22-phase3-point-design-review.md`.
+**Spec:** `docs/superpowers/specs/2026-12-22-phase3-point-design.md` (설계 리뷰 반영본, 커밋 `1cd9f6d`). 각 Task는 표시한 절을 함께 읽는다. 리뷰 원문은 `docs/superpowers/reviews/2026-12-22-phase3-point-design-review.md`(설계 리뷰), `docs/superpowers/reviews/2026-12-23-phase3-point-plan-review.md`(계획 리뷰, 이 판에 반영).
 
 ## Global Constraints
 
 - 주석·문서·커밋 메시지는 한국어, 식별자는 영어. 커밋 메시지 끝에 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - 패키지 의존: `payment` → `point` 허용. `point`는 `payment`·`recovery`·`ops`를 import하지 않는다. `payment`는 `recovery`·`ops`를 import하지 않는다. `ops` → `point`·`payment` 허용.
-- 락 순서: 결제 쪽(`orders` 또는 `payment` → `payment_leg`(CARD) → `payment_attempt`, 복구 경로는 `recovery_task`까지) → POINT `payment_leg` → `point_reservation` → `point_account` → `point_lot`(ID 오름차순). 포인트 행을 먼저 잡고 결제 쪽 행을 잡는 경로 금지.
+- 락 순서: 결제 쪽(`orders` 또는 `payment` → `payment_leg`(CARD) → `payment_attempt`, 복구 경로는 `recovery_task`까지) → POINT `payment_leg` → `point_reservation` → `point_account` → `point_lot`. 포인트 행을 먼저 잡고 결제 쪽 행을 잡는 경로 금지.
+- 같은 회원의 Lot 변경(예약·확정·해제·복원·적립)은 모두 `point_account` 행 잠금을 먼저 쥔다. 이것이 Lot 잠금 교착이 없다는 근거다(계획 리뷰 P3-1). Lot은 그 아래에서 ID 오름차순으로 잠그되, 실제 잠금 순서는 인덱스 스캔 순서이므로 Task 2가 쿼리와 인덱스를 고정하고 EXPLAIN으로 확인한다.
 - 외부 호출 전에 SENDING Attempt와 복구 작업이 커밋돼 있어야 한다. 결제사 호출 중 트랜잭션·락을 잡지 않는다.
 - 금액은 `Money`(0 이상). 원장 `delta`의 부호는 엔티티가 DB 값을 만들 때만 붙인다(EARN·RESTORE +, USE·EXPIRE −).
 - 만료 경계: `expires_at > now`면 유효, `expires_at <= now`면 만료. 예약·`spendable`·복원 모두 같은 경계.
 - 예약 TTL(`point_reservation.expires_at`) = 예약 시각 + 30분. 이 값으로 해제하는 작업은 만들지 않는다.
 - 원장 참조: EARN(`EARN`, earnRef), USE·RESTORE(`PAYMENT_LEG`, POINT Leg ID), EXPIRE(`RESTORE_LOT`, `point_reservation_lot.id`). `payment_entry.source_ref`는 `POINT:USE:<legId>`, `POINT:RESTORE:<legId>`, `attempt_id` NULL.
 - 결제사 이름 예약어: `CANCEL`, `POINT`.
-- 보상 시도 상한 3회(`payment.compensation.max-attempts`, 기본 3), 2번째 +5초, 3번째 +15초(직전 보상 Attempt를 닫은 시각 기준).
+- 보상 시도 상한 3회(`payment.compensation.max-attempts`, 기본 3, 허용 범위 1~3. 범위 밖이면 기동 실패), 2번째 +5초, 3번째 +15초(직전 보상 Attempt를 닫은 시각 기준). 지연이 정의된 범위까지만 설정을 허용한다(계획 리뷰 P3-2).
+- 보상 취소는 전송 직전 짧은 트랜잭션에서 결제·Leg·Attempt·작업을 검증한 값으로만 요청을 만든다. 검증 실패면 전송하지 않는다(계획 리뷰 P1-1).
 - 보상 경로는 포인트 행(예약·계정·Lot·포인트 원장)을 하나도 바꾸지 않는다.
 - 응답 코드: 포인트 부족 422 `INSUFFICIENT_POINTS`, RECOVERING 202, RECOVERING 취소 409 `PAYMENT_NOT_CANCELABLE`, 운영 재시도 거부 409 `OPS_RETRY_NOT_ALLOWED`.
 - 로그에 금액·authToken·외부 거래 ID·운영 토큰을 남기지 않는다.
@@ -34,7 +36,7 @@
 1. 복합결제의 카드가 UNKNOWN인 동안 같은 키 재요청 → 새 예약·새 Attempt 없이 202, `point_reservation` 1행. → Task 6 `sameKeyReplayDuringUnknownDoesNotReserveAgain`.
 2. 포인트 단독 결제를 서로 다른 키로 동시에 취소 2건 → 둘 다 200 CANCELED, RESTORE·`payment_entry` CANCEL 각 1건. → Task 8 `concurrentPointOnlyCancelsRestoreOnce`.
 3. 계정이 없는 회원의 포인트 결제 → 422, `point_account`·`payment`·멱등 행 0개(계정을 만들지 않는다). → Task 6 `memberWithoutAccountIs422WithoutRows`.
-4. 같은 회원에 대해 새 복합결제 TX1(예약)과 다른 결제의 TX2(확정)가 동시에 실행 → 교착 없이 둘 다 완료, I-04 성립. → Task 7 `reserveAndConfirmOfSameMemberDoNotDeadlock`.
+4. 같은 회원에 대해 예약(새 복합결제 TX1)·확정(다른 결제 TX2)·복원(또 다른 결제 취소)·적립이 동시에 실행 → 교착 없이 모두 완료, I-04 성립. → Task 8 `pointMutationsOfSameMemberDoNotDeadlock`(복원까지 갖춘 Task에 둔다).
 5. 카드 Leg가 있는데 `authToken` 누락 → 400 `INVALID_REQUEST`. 포인트 단독은 `authToken` 없이 201. Leg 순서 `[POINT, CARD]`도 허용. → Task 6 `authTokenRequiredOnlyWithCardLeg`, `legOrderDoesNotMatter`.
 
 ---
@@ -85,10 +87,10 @@
   - `PointLedgerEntry.earn(long memberId, Money, String earnRef, Instant)`, `use(long memberId, Money, long legId, Instant)`, `restore(long memberId, Money, long legId, Instant)`, `expireRestored(long memberId, Money, long reservationLotId, Instant)`; `signedDelta()` (long)
   - `PointReservation.hold(long legId, long memberId, Money amount, Instant now)` (expiresAt = now + 30분), `confirm(Instant)`, `release(Instant)`, `restore(Instant)`. 같은 목표 상태 재요청은 무시하고 `false`, 전이하면 `true`, 허용 밖 전이는 `IllegalStateException`
   - `record LotAllocation(long lotId, Money amount)`; `LotAllocator.allocate(List<PointLot> lockedLots, Money amount, Instant now) -> List<LotAllocation>` — 만료 Lot 제외, `(expiresAt, id)` 오름차순 배분, 부족하면 빈 리스트가 아니라 `Optional.empty()`를 돌려준다: 시그니처는 `Optional<List<LotAllocation>>`
-  - 리포지토리: `PointAccountRepository.findForUpdate(long memberId)`, `PointLotRepository.findSpendableForUpdate(long memberId, Instant now)`(ID 오름차순 `FOR UPDATE`), `PointLotRepository.findAllByIdInForUpdate(Collection<Long>)`(ID 오름차순), `PointLotRepository.findByEarnRef(String)`, `PointReservationRepository.findByLegIdForUpdate(long legId)`, `PointReservationLotRepository.findByReservationIdOrderByLotIdAsc(long)`
+  - 리포지토리: `PointAccountRepository.findForUpdate(long memberId)`, `PointLotRepository.findAllOfMemberForUpdate(long memberId)` — 네이티브 `SELECT * FROM point_lot FORCE INDEX (idx_point_lot_member_id) WHERE member_id = ? ORDER BY id FOR UPDATE`(만료·가용 필터는 메모리에서. SQL에 `expires_at` 조건을 넣으면 `(member_id, expires_at, id)` 인덱스로 만료일 순서로 잠근다), `PointLotRepository.findAllByIdInForUpdate(Collection<Long>)`(PK 범위, ID 오름차순), `PointLotRepository.findByEarnRef(String)`, `PointReservationRepository.findByLegIdForUpdate(long legId)`, `PointReservationLotRepository.findByReservationIdOrderByLotIdAsc(long)`
   - 테스트 지원 `PointInvariants.check(JdbcTemplate, long memberId)` → 5.1의 네 등식(`balance = Σ ledger.delta`, `reserved = Σ HELD 예약 amount`, `Σ lot.remaining = balance`, `Σ lot.reserved = reserved`)과 `available ≥ 0`을 AssertJ로 단언. `PointInvariants.snapshot(JdbcTemplate, long memberId)` → 회원의 포인트 행 전체와 등식 결과를 값 객체로(P-6a·P-6b용)
 
-**V7 내용**: 설계 §5.1 표 그대로. `point_lot.earn_ref VARCHAR(64) utf8mb4_0900_bin UNIQUE NOT NULL`, `point_ledger.ref_id VARCHAR(64) utf8mb4_0900_bin`, `CHECK (delta <> 0)`, `point_reservation.status`에 4값 CHECK, `point_reservation.leg_id` UNIQUE + FK, `point_reservation_lot` FK 2개 + `U(reservation_id, lot_id)`, `CHECK (amount > 0)`.
+**V7 내용**: 설계 §5.1 표 그대로 + 인덱스 `idx_point_lot_member_id (member_id, id)`(잠금 순서용, 설계 §5.1 표에 없는 추가 인덱스). `point_lot.earn_ref VARCHAR(64) utf8mb4_0900_bin UNIQUE NOT NULL`, `point_ledger.ref_id VARCHAR(64) utf8mb4_0900_bin`, `CHECK (delta <> 0)`, `point_reservation.status`에 4값 CHECK, `point_reservation.leg_id` UNIQUE + FK, `point_reservation_lot` FK 2개 + `U(reservation_id, lot_id)`, `CHECK (amount > 0)`.
 
 - [ ] **Step 1: 실패 테스트**
 
@@ -117,6 +119,7 @@
 @Test void duplicateUseLedgerForSameLegIsRejected() { /* U(ref_type, ref_id, action) */ }
 @Test void duplicateEarnRefIsRejected() {}
 @Test void secondReservationForSameLegIsRejected() {}
+@Test void lotLockQueryScansMemberIndexInIdOrder() { /* EXPLAIN: key = idx_point_lot_member_id, Extra에 filesort 없음 */ }
 ```
 
 - [ ] **Step 2: 실패 확인** — `./gradlew --offline :test --tests 'com.paymentlab.point.*'` → 컴파일 실패.
@@ -136,7 +139,7 @@
 - Consumes: Task 2 엔티티·리포지토리.
 - Produces (`@Transactional(propagation = MANDATORY)`):
   - `PointReservation reserve(long legId, long memberId, Money amount, Instant now)` — §5.2 1~5단계. 계정 없음·`available` 부족·유효 Lot 가용 부족이면 `InsufficientPointsException`(아무 행도 만들지 않음. 계정이 없으면 계정도 만들지 않음)
-  - `ConfirmResult confirm(long legId, long memberId, Money amount, Instant now)` — 예약(`findByLegIdForUpdate`) → 계정 → 배분 Lot(ID 오름차순) 잠금 후 §5.7의 네 조건을 읽기만 해서 검사. 모두 맞으면 예약 CONFIRMED, Lot·계정 차감, `point_ledger` USE를 쓰고 `ConfirmResult.Confirmed(PointReservation)`; 하나라도 어긋나면 아무것도 바꾸지 않고 `ConfirmResult.Blocked(ConfirmBlock)`. 이미 CONFIRMED면 `Confirmed`(멱등). Lot 만료는 다시 검사하지 않는다(P3-1)
+  - `ConfirmResult confirm(long legId, long memberId, Money amount, Instant now)` — 예약(`findByLegIdForUpdate`) → 계정 → 배분 Lot(ID 오름차순) 잠금 후 §5.7의 네 조건을 읽기만 해서 검사. 모두 맞으면 예약 CONFIRMED, Lot·계정 차감, `point_ledger` USE를 쓰고 `ConfirmResult.Confirmed(PointReservation)`; 하나라도 어긋나면 아무것도 바꾸지 않고 `ConfirmResult.Blocked(ConfirmBlock)`. **CONFIRMED 재생은 없다**(계획 리뷰 P1-2): 이미 CONFIRMED·RELEASED·RESTORED면 `Blocked(NOT_HELD)`이고 아무 행도 바꾸지 않는다. 이 메서드를 같은 예약에 두 번 부르는 정상 경로가 없기 때문이다(포인트 단독 TX1은 한 번, 카드 반영은 Attempt 상태 가드로 한 번). 카드 반영 중 CONFIRMED 예약을 만나면 설계 §5.7의 "HELD가 아님" 영구 실패로 보상 경로에 간다. `payment_entry` 중복은 `Confirmed`일 때만 호출자가 AUTHORIZE를 쓰는 것으로 막고, `U(leg_id, action)`이 2차 방어다. Lot 만료는 다시 검사하지 않는다(설계 리뷰 P3-1)
   - `sealed interface ConfirmResult { record Confirmed(PointReservation reservation); record Blocked(ConfirmBlock reason); }`
   - `enum ConfirmBlock { NO_RESERVATION, NOT_HELD, MEMBER_MISMATCH, AMOUNT_MISMATCH, ALLOCATION_MISMATCH, RESERVED_UNDERFLOW }`
   - `void release(long legId, Instant now)` — HELD면 RELEASED + Lot·계정 `reserved` 감소(원장 없음), RELEASED면 무시, 그 밖은 `IllegalStateException`
@@ -149,7 +152,9 @@
 @Test void reserveLocksAccountAndAllocatesByExpiry() { /* 30,000 적립 후 20,000 예약: account (30,000, 20,000), 배분 행 합계 20,000 */ }
 @Test void reserveFailsWhenOnlyExpiredLotsRemain() { /* balance 10,000 중 8,000 만료 → 2,001 실패, 2,000 성공 (P-8c 서비스 수준) */ }
 @Test void memberWithoutAccountThrowsAndCreatesNothing() {}
-@Test void confirmWritesUseOnceAndIsIdempotent() { /* 두 번 호출해도 USE 1건, PointInvariants.check 통과 */ }
+@Test void confirmWritesUseOnce() { /* 첫 호출 Confirmed, USE 1건, PointInvariants.check 통과 */ }
+@Test void secondConfirmIsBlockedWithoutChanges() { /* 정상 확정 뒤 다시 호출 → Blocked(NOT_HELD), USE 1건 그대로, snapshot 동일 */ }
+@Test void confirmedWithoutUseIsBlocked() { /* SQL로 예약만 CONFIRMED(USE 없음) → Blocked(NOT_HELD), 포인트 행 불변 */ }
 @Test void confirmBlockedLeavesAllPointRowsUntouched() { /* 예약 amount만 SQL로 변경 → Blocked(AMOUNT_MISMATCH), snapshot 전후 동일 */ }
 @Test void confirmBlockedWhenAllocationSumDiffers() { /* ALLOCATION_MISMATCH */ }
 @Test void confirmBlockedWhenNotHeld() { /* 정합 해제 후 → NOT_HELD */ }
@@ -172,7 +177,8 @@
 
 **Files:**
 - Create (`com.paymentlab.point.application`): `PointEarnService`, `EarnCommand`, `EarnResult`, `EarnConflictException`, `PointBalanceQuery`, `PointBalanceView`
-- Create: `src/main/java/com/paymentlab/ops/api/OpsPointController.java`
+- Create: `src/main/java/com/paymentlab/ops/api/OpsPointController.java`, `src/main/java/com/paymentlab/ops/application/OpsPointService.java`, `src/main/java/com/paymentlab/ops/application/OpsPointEarnTransaction.java`
+- Create (test support): `src/test/java/com/paymentlab/support/TestPoints.java`
 - Modify: `ops/api/OpsErrorHandler.java`(`assignableTypes`에 `OpsPointController`), `ops/application/OpsErrorCode.java`(`EARN_REF_CONFLICT`), `ops/domain/OpsAuditLog.java`(동작 `EARN_POINTS`, 대상 `POINT_LOT`)
 - Test: `src/test/java/com/paymentlab/ops/api/OpsPointApiTest.java`, `src/test/java/com/paymentlab/point/application/PointEarnServiceTest.java`
 
@@ -180,7 +186,9 @@
 - Produces:
   - `record EarnCommand(long memberId, Money amount, Instant expiresAt, String earnRef)`
   - `record EarnResult(long lotId, long memberId, Money amount, Instant expiresAt, boolean replayed)`
-  - `PointEarnService.earn(EarnCommand, Instant now) -> EarnResult` — 진입점은 `Propagation.NEVER`. §5.8 판정 순서 1~5: 형식 검증은 컨트롤러(400), `expiresAt` 마이크로초 절삭 → `earn_ref` 재생 판정(같으면 `replayed=true`, 다르면 `EarnConflictException`) → 신규만 `expiresAt > now`(어기면 `IllegalArgumentException` → 400) → 계정 `INSERT ... ON DUPLICATE KEY UPDATE member_id = member_id` 후 `findForUpdate` → Lot·EARN·`credit`. `earn_ref` 유일 위반이면 새 트랜잭션에서 재생 판정부터 다시
+  - `PointEarnService.earn(EarnCommand, Instant now) -> EarnResult` — `Propagation.MANDATORY`(호출자 트랜잭션에 참여). §5.8 판정 순서 2~4: `expiresAt` 마이크로초 절삭 → `earn_ref` 재생 판정(같으면 `replayed=true`, 다르면 `EarnConflictException`) → 신규만 `expiresAt > now`(어기면 `IllegalArgumentException`) → 계정 `INSERT ... ON DUPLICATE KEY UPDATE member_id = member_id` 후 `findForUpdate` → Lot·EARN·`credit`. `earn_ref` 유일 위반은 그대로 전파한다
+  - 적립과 감사 로그는 같은 트랜잭션이다(계획 리뷰 P2-3). `OpsPointEarnTransaction.earn(EarnCommand, String operatorId, Instant now) -> EarnResult`(`@Transactional(READ_COMMITTED)`)이 `PointEarnService.earn`을 부르고, 신규(`replayed=false`)일 때만 같은 트랜잭션에서 감사 로그 1행을 저장한다. `OpsPointService.earn(EarnCommand, String operatorId) -> EarnResult`(`Propagation.NEVER`)이 시각을 읽어 이를 호출하고, `earn_ref` 유일 위반(`point_lot` 제약 이름으로만 판별)이면 롤백된 뒤 새 트랜잭션으로 한 번 더 호출한다(재생 판정으로 끝난다). `point`는 `ops`를 모르고, 트랜잭션 경계는 `ops`가 쥔다
+  - 테스트 지원 `TestPoints.earn(long memberId, long amount, Instant expiresAt)`은 `TransactionTemplate`으로 `PointEarnService.earn`을 감싸 부른다(감사 로그 없음). Task 3·6~10 테스트의 적립은 이것을 쓴다
   - `record PointBalanceView(long memberId, Money balance, Money reserved, Money available, Money spendable, List<LotView> lots)`; `PointBalanceQuery.view(long memberId, Instant now)` — 계정 없으면 모두 0, 빈 목록
   - `POST /v1/ops/points/earn` → 신규 201, 재생 200, 내용 상이 409 `EARN_REF_CONFLICT`, 형식·과거 만료 400 `INVALID_REQUEST`. 신규일 때만 감사 로그 1행
   - `GET /v1/ops/points/{memberId}` → 200 `PointBalanceView` JSON(`lots`는 `expiresAt`, `id` 오름차순)
@@ -196,6 +204,8 @@
 @Test void concurrentFirstEarnsOfSameMemberShareOneAccount() { /* P-8b: 서로 다른 earnRef 2건 동시 → 계정 1, Lot 2, balance = 합계 */ }
 @Test void balanceSeparatesAvailableAndSpendable() { /* P-8c: available 10,000, spendable 2,000 */ }
 @Test void pointsApiRequiresOpsToken() { /* 토큰 없음 401 */ }
+@Test void auditFailureRollsBackEarn() { /* 감사 로그 저장소를 @MockitoSpyBean으로 예외 → 500, 계정·Lot·EARN 0건. 이후 같은 요청 201, 감사 로그 1·EARN 1 */ }
+@Test void concurrentSameEarnRefWritesOneAuditLog() { /* 2건 동시 → 감사 로그 1, EARN 1 */ }
 ```
 
 - [ ] **Step 2: 실패 확인** — `./gradlew --offline :test --tests '*OpsPointApiTest' --tests '*PointEarnServiceTest'` → 컴파일 실패.
@@ -215,8 +225,10 @@
 - Produces:
   - `PaymentStatus.RECOVERING` (`isFinal()` false)
   - `FailureEvidence.POINT_CONFIRMATION_FAILED`, `FailureEvidence.COMPENSATED`
-  - `Payment.markPaid(List<PaymentLeg> legs, List<PaymentEntry> authorizations, Instant now)` — 모든 Leg가 이 결제 소속·APPROVED, AUTHORIZE 원장이 Leg당 1건이고 합계 = `amount`(I-02). 카드 Attempt 근거 검사는 `AttemptResultApplier`가 계속 한다
-  - `Payment.markCanceled(List<PaymentLeg> legs, List<PaymentEntry> cancellations, Instant now)` — 모든 Leg CANCELED, CANCEL 원장 Leg당 1건, Leg별 CANCEL = AUTHORIZE(I-03)
+  - `record LegLedger(PaymentLeg leg, PaymentEntry authorization, PaymentEntry cancellation)` (payment.domain, `cancellation`은 null 허용) — Leg 하나와 그 원장 근거를 묶는다(계획 리뷰 P1-3)
+  - `Payment.markPaid(List<LegLedger> ledgers, Instant now)` — PROCESSING|UNKNOWN → PAID. 검사(하나라도 어긋나면 상태 불변, `IllegalStateException`, 메시지 접두 `승인 근거 불일치(I-02): `): Leg ID 중복 없음, 모든 Leg가 이 결제 소속·APPROVED, `authorization`이 있고 action AUTHORIZE·`legId` = 그 Leg·금액 = Leg 금액, `cancellation`은 null, Σ Leg 금액 = 결제 금액(모든 Leg 금액이 양수라 Leg 누락도 여기서 드러난다)
+  - `Payment.markCanceled(List<LegLedger> ledgers, Instant now)` — CANCELING → CANCELED. 위 승인 검사에 더해 모든 Leg CANCELED, `cancellation`이 있고 action CANCEL·`legId` = 그 Leg·금액 = 그 Leg의 `authorization` 금액(I-03). 접두 `취소 근거 불일치(I-03): `
+  - 검사 계층: 결제 소속·Leg 집합·Leg별 원장·금액·총액은 `Payment`가, 카드 Attempt ↔ 원장(Attempt SUCCEEDED, 활성 Attempt, `entry.attemptId`, `sourceRef`, Attempt 금액)은 `AttemptResultApplier`가 `PaymentAttempt`와 원장을 받는 정적 검사 `CardLedgerEvidence.require(PaymentLeg, PaymentAttempt, PaymentEntry, String operation)`(payment.domain, 기존 `requireLedgerEvidence`의 Attempt 부분을 옮김)로 한다. 포인트 Leg는 Attempt가 없어 `Payment` 검사만 받는다
   - `Payment.startRecovering(Instant now)` — PROCESSING|UNKNOWN → RECOVERING
   - `Payment.markFailed(FailureEvidence, Instant)` — RECOVERING에서는 `COMPENSATED`만 허용, PROCESSING|UNKNOWN에서는 `COMPENSATED` 거부
   - `PaymentLeg.approvePoint()` (POINT, PROCESSING → APPROVED), `PaymentLeg.cancelPoint()` (POINT, APPROVED → CANCELED), `PaymentLeg.fail(FailureEvidence)`는 POINT에 `POINT_CONFIRMATION_FAILED`·기존 근거 허용, `PaymentLeg.switchActiveAttemptForCompensation(PaymentAttempt previous, PaymentAttempt next)` — CARD Leg CANCELING, 활성 = previous, previous NOT_SENT(`CONFIRMED_NOT_PROCESSED`)·CANCEL, next SENDING·CANCEL·같은 Leg일 때만
@@ -227,7 +239,12 @@
 
 ```java
 @Test void markPaidRequiresAllLegsApprovedAndSumEqualsAmount() { /* 카드 80,000 + 포인트 20,000 = 100,000 → PAID; 포인트 Leg PROCESSING이면 예외, 상태 불변 */ }
-@Test void markCanceledRequiresEveryLegNetZero() {}
+@Test void markPaidRejectsCrossedAmountsWithMatchingTotal() { /* Leg 80,000·20,000인데 원장 70,000·30,000 → 예외, 상태 불변 */ }
+@Test void markPaidRejectsEntryOfAnotherLeg() {}
+@Test void markPaidRejectsDuplicateOrMissingLeg() { /* 같은 Leg 두 번 / 포인트 Leg 누락 → 예외 */ }
+@Test void markCanceledRequiresCancelEqualToAuthorizationPerLeg() { /* 카드 CANCEL 금액 ≠ 카드 AUTHORIZE → 예외 */ }
+@Test void markCanceledRejectsMissingCancellation() {}
+@Test void cardLedgerEvidenceKeepsAttemptChecks() { /* 기존 PaymentTest의 Attempt 불일치 케이스를 CardLedgerEvidence로 옮겨 그대로 통과 */ }
 @Test void recoveringFailsOnlyWithCompensated() {}
 @Test void compensatedIsRejectedOutsideRecovering() {}
 @Test void pointLegSkipsCancelingAndUnknown() { /* approvePoint → cancelPoint; markUnknown·startCancel은 POINT에서 예외 */ }
@@ -237,7 +254,7 @@
 ```
 
 - [ ] **Step 2: 실패 확인** — 해당 테스트 클래스 실행 → 컴파일 실패.
-- [ ] **Step 3: 구현** — 기존 단일 Leg 호출부(`AttemptResultApplier.approve`·`cancel`)는 `List.of(leg)`·`List.of(entry)`로 바꿔 동작을 유지한다.
+- [ ] **Step 3: 구현** — 기존 단일 Leg 호출부(`AttemptResultApplier.approve`·`cancel`)는 `CardLedgerEvidence.require` 뒤 `List.of(new LegLedger(...))`로 바꿔 동작을 유지한다. 취소 반영은 카드 Leg의 AUTHORIZE 원장을 `PaymentEntryRepository`에서 읽어 `LegLedger`를 만든다.
 - [ ] **Step 4: 통과 확인** — 위 테스트와 전체 `:test --rerun-tasks` PASS.
 - [ ] **Step 5: 커밋** — "결제 도메인 다중 Leg 원장 검사와 RECOVERING".
 
@@ -247,7 +264,8 @@
 
 **Files:**
 - Modify: `payment/api/PaymentRequest.java`(`authToken`의 `@NotBlank` 제거, `@Size(max=512)` 유지), `payment/api/PaymentController.java`, `payment/api/PaymentErrorHandler.java`, `payment/domain/PaymentErrorCode.java`(`INSUFFICIENT_POINTS`), `payment/application/PaymentPreparation.java`, `payment/application/PreparedPayment.java`, `payment/application/PaymentService.java`
-- Test: `src/test/java/com/paymentlab/payment/PointPaymentTest.java`, `payment/api/PaymentApiTest.java`
+- Modify (test): `payment/application/PaymentServiceIntegrationTest.java` — `pointLegIsNotSupportedYet`를 `pointOnlyWithoutAccountIsInsufficientPoints`로 바꾼다: 계정 없는 회원의 POINT 단독 결제 → `PaymentException(INSUFFICIENT_POINTS)`, 승인 호출 0, `payment` 0행(계획 리뷰 P2-2)
+- Test: `src/test/java/com/paymentlab/payment/PointPaymentTest.java`(extends `RecoveryScenarios`), `payment/api/PaymentApiTest.java`
 
 **Interfaces:**
 - Consumes: `PointReservationService.reserve`, `.confirm`(Task 3), `Payment.markPaid`(Task 5), `PaymentEntry.pointUsed`.
@@ -260,18 +278,20 @@
 
 - [ ] **Step 1: 실패 테스트** — `PointPaymentTest extends IntegrationTest`(적립은 `PointEarnService` 직접 호출)
 
+이 Task에는 카드 결과 반영의 포인트 처리(Task 7)가 없다. 그래서 복합결제의 카드 결과는 `RecoveryScenarios`의 게이트웨이 스파이로 `Unknown`을 돌려 비최종(202, 예약 HELD)에서 멈춘 상태만 검증한다. 복합결제 201·PAID는 Task 7에서 검증한다(계획 리뷰 P2-1). 각 커밋의 전체 테스트가 다음 Task 코드 없이 통과해야 한다.
+
 ```java
 @Test void pointOnlyPaymentIsPaidInOneTransaction() { /* 201 PAID, Mock 호출 0, USE 1, payment_entry AUTHORIZE 1 */ }
-@Test void compositePaymentReservesBeforeCardCall() { /* Mock 지연 중 조회: reservation HELD, account (30,000, 20,000) (P-1 2단계) */ }
+@Test void compositePaymentReservesBeforeCardCall() { /* 카드 Unknown → 202 UNKNOWN, reservation HELD, account (30,000, 20,000) (P-1 2단계) */ }
 @Test void concurrentPointOnlyPaymentsReserveOnce() { /* T06: 10,000P, 8,000P 2건 동시 → 201 1건, 422 1건, available 2,000 */ }
-@Test void concurrentCompositePaymentsReserveOnce() { /* T06': 카드 Mock 지연, 422 건은 카드 호출 0, 전체 승인 호출 1 */ }
+@Test void concurrentCompositePaymentsReserveOnce() { /* T06': 두 요청 모두 카드 Unknown 고정. 먼저 예약한 건 202·HELD, 다른 건 422·카드 호출 0. 전체 승인 호출 1 */ }
 @Test void memberWithoutAccountIs422WithoutRows() { /* Review Focus 3 */ }
 @Test void insufficientPointsAllowsSameKeyRetry() { /* 422 → 적립 → 같은 키 201 */ }
 @Test void spendableNotAvailableDecides() { /* P-8c 결제 수준: 2,001 → 422, 2,000 → 201 */ }
 @Test void sameKeyReplayDuringUnknownDoesNotReserveAgain() { /* Review Focus 1 */ }
 // PaymentApiTest
 @Test void authTokenRequiredOnlyWithCardLeg() { /* Review Focus 5 */ }
-@Test void legOrderDoesNotMatter() { /* [POINT, CARD] 201 */ }
+@Test void legOrderDoesNotMatter() { /* 서로 다른 주문에 [CARD, POINT]와 [POINT, CARD], 카드 Unknown → 둘 다 202, 각 예약 1건 */ }
 @Test void unsupportedLegCombinationsAre400() { /* [POINT, POINT], [CARD, CARD] */ }
 ```
 
@@ -279,7 +299,7 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 
 - [ ] **Step 2: 실패 확인** — `./gradlew --offline :test --tests '*PointPaymentTest' --tests '*PaymentApiTest'` → FAIL(400 `UNSUPPORTED_PAYMENT_METHOD`).
 - [ ] **Step 3: 구현** — 위 Interfaces. 복합 TX1의 카드 Attempt·`AuthorizationRequest` 금액은 카드 Leg 금액이다.
-- [ ] **Step 4: 통과 확인** — 위 테스트와 전체 테스트 PASS.
+- [ ] **Step 4: 통과 확인** — 위 테스트와 전체 테스트 PASS(이 시점에 카드 APPROVED가 오는 복합결제 테스트는 없다).
 - [ ] **Step 5: 커밋** — "복합결제·포인트 단독 결제 TX1과 포인트 부족 422".
 
 ---
@@ -295,20 +315,21 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 - Consumes: `PointReservationService.confirm/release`, `Payment.markPaid`, `PaymentLeg.approvePoint/fail`.
 - Produces:
   - `PointLegSettlement`(`@Component`, MANDATORY): `Optional<PaymentLeg> lockPointLeg(long paymentId)`(`PaymentLegRepository.findForUpdateByPaymentIdAndMethod(paymentId, POINT)`), `ConfirmResult confirm(Payment, PaymentLeg pointLeg, Instant)`(성공 시 `PaymentEntry.pointUsed` 저장·flush, `approvePoint`), `void release(PaymentLeg pointLeg, FailureEvidence, Instant)`(`PointReservationService.release` + `leg.fail`)
-  - `AttemptResultApplier.approve(...)` 반환형 `ApproveOutcome { PAID, COMPENSATING }`. 순서: 카드 Attempt SUCCEEDED·AUTHORIZE 원장·카드 Leg APPROVED → POINT Leg가 있으면 `confirm` → `Confirmed`면 `payment.markPaid(전체 Leg, 전체 AUTHORIZE)` → `PAID`. `Blocked`는 이 Task에서 `IllegalStateException`(Task 9에서 보상으로 교체)
+  - `AttemptResultApplier.approve(...)` 반환형 `ApproveOutcome { PAID, COMPENSATING }`. 순서: 카드 Attempt SUCCEEDED·AUTHORIZE 원장·카드 Leg APPROVED → POINT Leg가 있으면 `confirm` → `Confirmed`면 `payment.markPaid(결제의 모든 Leg를 LegLedger로)` → `PAID`. `Blocked`는 이 Task에서 `IllegalStateException`(Task 9에서 보상으로 교체)
   - `decline`·`notSent`·`allRoutesNotSent`: 기존 처리 뒤 POINT Leg가 있으면 `release(pointLeg, 같은 근거, now)`
   - `unresolved`·`closeForFailover`: 포인트를 건드리지 않음
 
 - [ ] **Step 1: 실패 테스트** — `CompositeResultTest extends RecoveryScenarios`
 
 ```java
-@Test void approvedConfirmsPointsInSameTransaction() { /* P-1: (30,000, 0) → 예약 → PAID (10,000, 0), USE 1, AUTHORIZE 원장 2건 합계 100,000 */ }
+@Test void approvedConfirmsPointsInSameTransaction() { /* P-1: (30,000, 0) → 예약 → 201 PAID (10,000, 0), USE 1, AUTHORIZE 원장 2건 합계 100,000 */ }
+@Test void compositePaidRegardlessOfLegOrder() { /* Task 6에서 옮김: [POINT, CARD] 201 PAID */ }
+@Test void concurrentCompositePaymentsEndWithOnePaid() { /* T06' 최종: 카드 APPROVED, 201 PAID 1건·422 1건, USE 1, 승인 호출 1 */ }
 @Test void declineReleasesReservationWithoutUse() { /* T07 */ }
 @Test void lostResponseKeepsHoldUntilNotFoundFinal() { /* T07': UNKNOWN 동안 HELD, 작업자 조회 NOT_FOUND_FINAL 뒤 RELEASED, FAILED */ }
 @Test void lostResponseThenInquiryApprovedConfirms() { /* P-2 */ }
 @Test void allRoutesNotSentReleases() {}
 @Test void pointConfirmRollbackIsRetriedNotCompensated() { /* P-9: 첫 반영에서 PointLegSettlement.confirm 예외(@MockitoSpyBean) → 작업 재시도로 PAID, USE 1, RECOVERING 없음 */ }
-@Test void reserveAndConfirmOfSameMemberDoNotDeadlock() { /* Review Focus 4: 결제 X 반영 TX가 계정 잠금 대기 중에 새 복합결제 TX1 → 둘 다 완료(타임아웃 5초 안), I-04 */ }
 ```
 
 - [ ] **Step 2: 실패 확인** — `./gradlew --offline :test --tests '*CompositeResultTest'` → FAIL(포인트 미확정, PAID 전이 예외).
@@ -328,7 +349,7 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 - Consumes: `PointReservationService.restore`, `Payment.markCanceled`, `PaymentLeg.cancelPoint`, `PaymentEntry.pointRestored`.
 - Produces:
   - `PointLegSettlement.restore(PaymentLeg pointLeg, Instant now) -> PaymentEntry` — `restore` 후 `PaymentEntry.pointRestored(legId, 예약 금액)` 저장·flush, `cancelPoint()`
-  - `AttemptResultApplier.cancel(...)`: 카드 CANCEL 원장 → 카드 Leg CANCELED → POINT Leg가 있으면 `restore` → `payment.markCanceled(전체 Leg, 전체 CANCEL)`. `cancelRejected`·`cancelNotProcessed`·`cancelUnresolved`는 포인트 무변경
+  - `AttemptResultApplier.cancel(...)`: 카드 CANCEL 원장 → 카드 Leg CANCELED → POINT Leg가 있으면 `restore` → `payment.markCanceled(결제의 모든 Leg를 LegLedger로)`. `cancelRejected`·`cancelNotProcessed`·`cancelUnresolved`는 포인트 무변경
   - `CancelPreparation.start`: Leg 구성이 `{CARD}`·`{CARD, POINT}`면 CARD Leg로 기존 취소 시작(POINT Leg는 APPROVED 유지), `{POINT}`면 같은 TX에서 `restore` → `markCanceled` → 멱등 행 → `PreparedCancel.completedLocally(paymentId)`. `CANCEL_NOT_SUPPORTED`는 더 던지지 않는다(코드 유지)
   - `PreparedCancel.completedLocally(long paymentId)` — `ownedByCaller=true`, `cancelAttemptId=null`. `CancelService`는 이때 결제사를 부르지 않고 `CancelResultKind.CANCELED`로 응답
   - RECOVERING 결제 취소는 기존 `default` 분기로 409 `PAYMENT_NOT_CANCELABLE`
@@ -344,6 +365,7 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 @Test void restoreRollbackKeepsCancelingAndRecovers() { /* P-10: 첫 취소 반영에서 restore 예외 → CANCELING, 카드 CANCEL 원장 0·RESTORE 0 → 작업자 조회로 CANCELED, Mock 취소 전송 1회, RESTORE 1, Leg별 CANCEL 1 */ }
 @Test void reservedLotExpiredBeforeCancelIsExpiredOnRestore() { /* P-11: 예약 → UNKNOWN → Lot 만료 → 조회 APPROVED → USE 1·PAID → 취소 → RESTORE + EXPIRE */ }
 @Test void recoveringPaymentCannotBeCanceled() { /* 상태를 SQL로 RECOVERING → 409 */ }
+@Test void pointMutationsOfSameMemberDoNotDeadlock() { /* Review Focus 4: 같은 회원으로 예약(새 복합결제 TX1)·확정(다른 결제 카드 APPROVED 반영)·복원(또 다른 결제 취소)·적립을 CountDownLatch로 동시에 20회 반복 → 교착 예외 0, 모두 5초 안 완료, PointInvariants.check */ }
 // PointAcceptanceTest
 @Test void t08bLostCancelResponseRestoresExactlyOnce() { /* Mock 취소 응답 유실 장애 주입 → 202 CANCELING → 작업자 조회 → CANCELED, RESTORE 1, Mock 취소 기록 1, I-03·I-04 */ }
 ```
@@ -358,9 +380,9 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 ### Task 9: 보상 시작 (설계 §5.7 영구 실패·처리 1~6)
 
 **Files:**
-- Create: `payment/application/CompensationPolicy.java`(`@ConfigurationProperties("payment.compensation")`, `maxAttempts` 기본 3, 지연 `[0s, 5s, 15s]`)
+- Create: `payment/application/CompensationPolicy.java`(`@ConfigurationProperties("payment.compensation")`, `maxAttempts` 기본 3, 허용 1~3 — 범위 밖이면 생성자에서 `IllegalArgumentException`으로 기동 실패, 메시지에 속성 경로만. 지연 `[0s, 5s, 15s]`, `delayBefore(int attemptNo) -> Duration`)
 - Modify: `payment/application/AttemptResultApplier.java`, `payment/application/RecoveryScheduling.java`, `recovery/application/RecoveryTaskService.java`(스케줄링 구현), `recovery/domain/RecoveryTask.java`(`SEND_COMPENSATION_CANCEL` 상수·팩토리), `src/main/resources/application.yml`
-- Test: `src/test/java/com/paymentlab/payment/CompensationStartTest.java`, `recovery/application/RecoverySchedulingTaskTypeTest.java`
+- Test: `src/test/java/com/paymentlab/payment/CompensationStartTest.java`, `recovery/application/RecoverySchedulingTaskTypeTest.java`, `src/test/java/com/paymentlab/payment/application/CompensationPolicyTest.java`
 
 **Interfaces:**
 - Produces:
@@ -376,6 +398,9 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 @Test void consistentlyReleasedReservationStartsCompensation() { /* P-6 시작: 예약·계정·Lot reserved를 SQL로 정합 해제 → 카드 APPROVED 응답 → 202 RECOVERING, 카드 AUTHORIZE 1, 보상 Attempt SENDING, SEND 작업 PENDING, POINT Leg FAILED, USE 0, PointInvariants.check */ }
 @Test void reservationAmountMismatchCommitsCardRecordAndCompensation() { /* P-6a: snapshot 주입 직후 == 반영 후, 다른 회원 check 통과, 트랜잭션 커밋 확인 */ }
 @Test void allocationMismatchCommitsCardRecordAndCompensation() { /* P-6b */ }
+// CompensationPolicyTest (단위)
+@Test void maxAttemptsOutsideOneToThreeFailsStartup() { /* 0, 4 → 예외; 1, 3 허용 */ }
+@Test void delaysAreZeroFiveFifteen() {}
 ```
 
 - [ ] **Step 2: 실패 확인** — `./gradlew --offline :test --tests '*CompensationStartTest'` → FAIL(`IllegalStateException`으로 롤백, 결제 SENDING 유지).
@@ -388,18 +413,21 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 ### Task 10: 보상 전송 작업자와 조회 경로의 RECOVERING 분기 (설계 §5.7 보상 전송·상한)
 
 **Files:**
-- Create: `recovery/application/CompensationCancelHandler.java`, `recovery/application/CompensationApplier.java`
-- Modify: `recovery/application/ClaimedTask.java`(`Money amount`, `cancellationRequest()`), `recovery/application/RecoveryClaimer.java`, `recovery/application/RecoveryWorker.java`(`operationMatches`: SEND → CANCEL, 로그 라벨 "보상 취소"), `recovery/application/CancellationRecoveryApplier.java`, `recovery/domain/RecoveryTask.java`(`park(RecoveryOutcome, Instant)`), `recovery/domain/RecoveryOutcome.java`(`COMPENSATION_REJECTED`, `COMPENSATION_EXHAUSTED`), `payment/application/AttemptResultApplier.java`
+- Create: `recovery/application/CompensationCancelHandler.java`, `recovery/application/CompensationApplier.java`, `recovery/application/CompensationSendGuard.java`, `recovery/application/CompensationSend.java`, `recovery/application/SendPreparation.java`
+- Modify: `recovery/application/RecoveryWorker.java`(`operationMatches`: SEND → CANCEL, 로그 라벨 "보상 취소"), `recovery/application/CancellationRecoveryApplier.java`, `recovery/domain/RecoveryTask.java`(`park(RecoveryOutcome, Instant)`), `recovery/domain/RecoveryOutcome.java`(`COMPENSATION_REJECTED`, `COMPENSATION_EXHAUSTED`), `payment/application/AttemptResultApplier.java`
 - Test: `src/test/java/com/paymentlab/recovery/application/CompensationRecoveryTest.java`, `recovery/domain/RecoveryTaskTest.java`
 
 **Interfaces:**
 - Consumes: Task 9의 `startCompensation`, `CompensationPolicy`, 기존 `RecoveryLocker`, `RecoveryGuard`.
 - Produces:
-  - `CompensationCancelHandler implements RecoveryHandler<CancelResult>`: `taskType()` = `SEND_COMPENSATION_CANCEL`, `inquire(claimed)` = `gateway.cancel(claimed.cancellationRequest())`(이름은 인터페이스를 따르지만 전송이다. 회로 검사 없음), `apply` → `CompensationApplier.apply`
-  - `CompensationApplier.apply(ClaimedTask, CancelResult) -> Optional<ApplyFailure>`(READ_COMMITTED): `RecoveryGuard.check(..., Set.of(RECOVERING), Set.of(CANCELING))`, 원거래 extTxId 확인(취소 반영기와 같은 방식). 결과별:
+  - `sealed interface CompensationSend { record Sent(CancellationRequest request, CancelResult result); record Skipped(RecoveryGuard.Discard discard); }`
+  - `sealed interface SendPreparation { record Ready(CancellationRequest request); record Rejected(RecoveryGuard.Discard discard); }`(recovery.application), `CompensationSendGuard.prepare(ClaimedTask) -> SendPreparation`. 짧은 트랜잭션(READ_COMMITTED)에서 `RecoveryLocker.lock(claimed)`로 Payment → CARD Leg → Attempt → 작업을 잠그고 `RecoveryGuard.check(..., Set.of(RECOVERING), Set.of(CANCELING))`로 선점(version·owner), 작업 유형·operation, 활성 Attempt 소속, Payment RECOVERING·Leg CANCELING을 검사한다. 추가로 Attempt가 CANCEL·**SENDING**이어야 한다(UNKNOWN이면 이미 조회 경로 대상이라 `ATTEMPT_RESOLVED`와 같은 실패로 버린다). 원승인 extTxId는 `findAuthorizationReferenceByLegId`로 다시 읽어 선점 값과 같아야 한다(`REQUEST_MISMATCH`). 요청은 잠근 Attempt의 결제사·`merchantRequestId`·금액·`createdAt`과 다시 읽은 원승인 extTxId로 만든다(선점 정보로 만들지 않는다). 트랜잭션이 끝난 뒤에만 전송한다(계획 리뷰 P1-1)
+  - `CompensationCancelHandler implements RecoveryHandler<CompensationSend>`: `taskType()` = `SEND_COMPENSATION_CANCEL`. `inquire(claimed)` = `guard.prepare(claimed)`가 `Rejected`면 전송 없이 `Skipped(discard)`, `Ready`면 `Sent(request, gateway.cancel(request))`(회로 검사 없음). `apply`: `Skipped`면 정상 경합(`Discard.race`)은 빈 값, 데이터 불일치(`Discard.failure`)는 그 `ApplyFailure`를 돌려준다(기존 작업자가 기록·격리). `Sent`면 `CompensationApplier.apply`
+  - `ClaimedTask`에 `Money amount`를 더하지 않는다(요청은 가드가 잠근 행으로 만든다). 이전 판의 `ClaimedTask` 변경은 취소한다
+  - `CompensationApplier.apply(ClaimedTask, Sent) -> Optional<ApplyFailure>`(READ_COMMITTED): 가드와 같은 검사를 반영 시점에 다시 한다(SENDING 대신 SENDING·UNKNOWN 허용, 기존 `RecoveryGuard` 규칙). 결과별:
     - `Canceled`(금액 일치) → `AttemptResultApplier.compensated(payment, cardLeg, attempt, cancelExtTxId, now)`(카드 CANCEL 원장, Leg CANCELED, Payment FAILED(`COMPENSATED`)) + 작업 complete
     - `Rejected`(금액 일치) → `AttemptResultApplier.compensationRejected(...)`(Attempt REJECTED, Leg `restoreApproved`, Payment RECOVERING 유지) + `task.park(COMPENSATION_REJECTED, now)` + WARN
-    - `Unknown`·금액 불일치 → `cancelUnresolved(..., nextCheckAt = now + 5s)` + SEND 작업 complete + `scheduleInquiry(attemptId, INQUIRE_CANCELLATION, nextCheckAt, now)`. 설계의 "작업 유형을 바꾼다"를 `uk_recovery_task_attempt_type` 때문에 "SEND 작업 DONE + 같은 Attempt의 조회 작업 생성"으로 구현한다(동작 동일)
+    - `Unknown`·금액 불일치 → `cancelUnresolved(..., nextCheckAt = now + 5s)` + SEND 작업 complete + `scheduleInquiry(attemptId, INQUIRE_CANCELLATION, nextCheckAt, now)`. 설계의 "작업 유형을 바꾼다"를 `uk_recovery_task_attempt_type` 때문에 "SEND 작업 DONE + 같은 Attempt의 조회 작업 생성"으로 구현한다(동작 동일). 세 변경은 한 반영 트랜잭션이라 함께 커밋되거나 함께 롤백된다
   - `CancellationRecoveryApplier`: OPEN_PAYMENT에 RECOVERING 추가. Payment가 RECOVERING이면 `Canceled` → `compensated`, `Rejected` → `compensationRejected` + park, `NotFoundFinal`(WINDOWED) → `AttemptResultApplier.compensationNotProcessed(payment, cardLeg, attempt, now) -> CompensationRetry`; 나머지(NotFound·Pending·Failed·Conflict·금액 불일치)는 기존 재예약
   - `sealed interface CompensationRetry { record Scheduled(long attemptId); record Exhausted(); }` — `compensationNotProcessed`: Attempt NOT_SENT(`CONFIRMED_NOT_PROCESSED`) → CARD Leg의 CANCEL Attempt 수 < `maxAttempts`면 새 Attempt + `switchActiveAttemptForCompensation` + `scheduleInquiry(new, SEND_COMPENSATION_CANCEL, now + delay[n], now)` → `Scheduled`; 아니면 `Exhausted`(호출자가 `task.park(COMPENSATION_EXHAUSTED)` + WARN). 조회 작업 자신은 `Scheduled`면 complete
   - `RecoveryTask.park(RecoveryOutcome outcome, Instant now)` — PENDING(선점 중) → PARKED, `parked_at`·`last_outcome` 기록
@@ -413,12 +441,24 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 @Test void lostSendResponseThenInquiryCanceledFails() { /* P-7: 전송 1회, 조회 후 FAILED */ }
 @Test void repeatedNotProcessedIsCappedAtThreeAttempts() { /* P-7a: 매번 이전 Attempt NOT_SENT·새 merchantRequestId, 2·3번째 전송 시각이 닫은 시각+5s·+15s 이후, 3번째 뒤 새 Attempt 0·전송 0, PARKED(COMPENSATION_EXHAUSTED) */ }
 @Test void pendingAndNotFoundDoNotCreateNewAttempt() { /* P-7a 후반 */ }
+@Test void maxAttemptsOneParksAfterFirstNotProcessed() { /* payment.compensation.max-attempts=1: 전송 1, 확정 미처리 뒤 새 Attempt 0, PARKED(COMPENSATION_EXHAUSTED) */ }
+// 전송 직전 가드 (계획 리뷰 P1-1): 모두 Mock 취소 호출 0
+@Test void sendSkippedWhenPaymentNotRecovering() { /* SQL로 Payment를 FAILED → 실패 기록(PAYMENT_OR_LEG_NOT_OPEN) */ }
+@Test void sendSkippedWhenAttemptNotActive() { /* Leg 활성 Attempt를 다른 ID로 → MEMBERSHIP_MISMATCH */ }
+@Test void sendSkippedWhenAttemptAlreadyResolved() { /* Attempt REJECTED·UNKNOWN 각각 → ATTEMPT_RESOLVED */ }
+@Test void sendSkippedWhenLeaseLost() { /* 선점 뒤 다른 owner로 재선점 → 정상 경합, 실패 기록 없음 */ }
+@Test void sendTaskLinkedToCustomerCancelAttemptIsNotSent() { /* PAID→CANCELING 일반 취소 Attempt에 SEND 작업을 SQL로 연결 → PAYMENT_OR_LEG_NOT_OPEN, 전송 0 */ }
+// 전송 뒤 장애 (계획 리뷰 P2-4)
+@Test void applyRollbackAfterSuccessfulCancelResendsSameRequest() { /* 첫 반영 예외(@MockitoSpyBean) → 재선점 후 같은 Attempt·같은 cancelRequestId로 재전송, Mock 취소 HTTP 2·실제 취소 기록 1, 카드 CANCEL 원장 1, FAILED */ }
+@Test void leaseExpiryAfterSendAllowsResendWithoutDoubleEffect() { /* 전송 후 반영 전 lease 만료 → 다른 owner 재선점·전송 → Mock 실제 취소 1, CANCEL 원장 1 */ }
+@Test void lateResultOfPreviousWorkerIsDiscarded() { /* 이전 작업자 반영이 VERSION/OWNER 변경으로 버려지고 새 선점자 결과가 남음, 원장 중복 없음 */ }
+@Test void failureBetweenSendCompletionAndInquiryCreationRollsBackBoth() { /* Unknown 반영 중 scheduleInquiry 예외 → SEND 작업 DONE 아님(재시도 가능), 조회 작업 0, Attempt SENDING */ }
 // RecoveryTaskTest
 @Test void parkRecordsOutcomeAndTime() {}
 ```
 
 - [ ] **Step 2: 실패 확인** — `./gradlew --offline :test --tests '*CompensationRecoveryTest'` → FAIL(SEND 작업 처리기 없음 → `TASK_OPERATION_MISMATCH`).
-- [ ] **Step 3: 구현** — 위 Interfaces. 처리기 등록은 기존 핸들러처럼 빈 목록 주입(`RecoveryWorkerRegistrationTest`가 세 유형을 확인하도록 갱신).
+- [ ] **Step 3: 구현** — 위 Interfaces. 처리기 등록은 기존 핸들러처럼 빈 목록 주입(`RecoveryWorkerRegistrationTest`가 세 유형을 확인하도록 갱신). "Mock 실제 취소 기록"은 Mock의 취소 판정 행 수(요청 ID 기준), "HTTP 호출"은 `stats().cancelCalls()`로 구분한다.
 - [ ] **Step 4: 통과 확인** — 위 테스트와 전체 테스트 PASS.
 - [ ] **Step 5: 커밋** — "보상 취소 전송 작업과 시도 상한".
 

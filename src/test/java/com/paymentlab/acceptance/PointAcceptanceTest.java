@@ -1,7 +1,12 @@
 package com.paymentlab.acceptance;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mockingDetails;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
+import com.paymentlab.point.infrastructure.PointAccountRepository;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
@@ -10,15 +15,34 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Phase 3 인수 테스트(T08b). 결제·취소 API는 실제 HTTP로 호출하고, 작업자는 runOnce를 직접 부른다. */
+/**
+ * Phase 3 인수 테스트(T06·T07·T08b). T06·T07은 MockMvc로, T08b·P-5는 실제 HTTP로 API를 호출한다.
+ * 작업자는 runOnce를 직접 부른다. 모든 시나리오는 I-04 검사로 끝난다.
+ */
+@AutoConfigureMockMvc
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class PointAcceptanceTest extends IntegrationTest {
 
@@ -42,6 +66,11 @@ class PointAcceptanceTest extends IntegrationTest {
     JsonMapper jsonMapper;
     @Autowired
     RecoveryWorker worker;
+    @Autowired
+    MockMvc mockMvc;
+    /** 예약은 계정 행 잠금 조회로 시작하므로, 이 조회를 가로채 두 TX1을 겹치게 한다. */
+    @MockitoSpyBean
+    PointAccountRepository accounts;
 
     private final HttpClient client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(TIMEOUT_SECONDS)).build();
@@ -82,6 +111,99 @@ class PointAcceptanceTest extends IntegrationTest {
 
     private void earn(long amount) {
         testPoints.earn(MEMBER_ID, amount, testTime.now().plus(Duration.ofDays(30)));
+    }
+
+    private Reply payViaMockMvc(String orderRef, String legs, String extra) throws Exception {
+        String json = "{\"orderRef\":\"" + orderRef + "\",\"channel\":\"ONLINE\",\"legs\":[" + legs + "]" + extra
+                + "}";
+        MockHttpServletResponse response = mockMvc.perform(post("/v1/payments")
+                .header("Idempotency-Key", "pay-" + orderRef)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json))
+                .andReturn().getResponse();
+        return new Reply(response.getStatus(),
+                jsonMapper.readTree(response.getContentAsString(StandardCharsets.UTF_8)));
+    }
+
+    /** 처음 두 예약을 계정 잠금 직전에 서로 기다리게 한다. 반환값은 계정 잠금 조회 횟수다. */
+    private AtomicInteger gateReservations() {
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        AtomicInteger entries = new AtomicInteger();
+        // 저장소 프록시의 스파이는 실제 객체에 위임하는 기본 응답을 쓰므로 callRealMethod를 부를 수 없다
+        var delegate = mockingDetails(accounts).getMockCreationSettings().getDefaultAnswer();
+        doAnswer(invocation -> {
+            if (entries.incrementAndGet() <= 2) {
+                barrier.await(5, TimeUnit.SECONDS);
+            }
+            return delegate.answer(invocation);
+        }).when(accounts).findForUpdate(anyLong());
+        return entries;
+    }
+
+    /** T06: 잔액 10,000P에 8,000P 포인트 단독 결제 2건이 겹쳐도 하나만 성공하고 사용 가능 잔액은 음수가 되지 않는다. */
+    @Test
+    void t06ConcurrentPointUseKeepsAvailableNonNegative() throws Exception {
+        earn(10_000);
+        testOrders.create("O-T06-1", Channel.ONLINE, 8_000);
+        testOrders.create("O-T06-2", Channel.ONLINE, 8_000);
+        AtomicInteger entries = gateReservations();
+
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        List<Reply> replies = new ArrayList<>();
+        try {
+            List<Future<Reply>> futures = new ArrayList<>();
+            for (String orderRef : List.of("O-T06-1", "O-T06-2")) {
+                futures.add(executor.submit(() -> {
+                    start.await();
+                    return payViaMockMvc(orderRef, "{\"method\":\"POINT\",\"amount\":8000}", "");
+                }));
+            }
+            start.countDown();
+            for (Future<Reply> future : futures) {
+                replies.add(future.get(5, TimeUnit.SECONDS));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // 예약 2회(겹침) 뒤 성공한 쪽의 확정이 계정을 한 번 더 잠근다
+        assertThat(entries.get()).isEqualTo(3);
+        assertThat(replies).extracting(Reply::status).containsExactlyInAnyOrder(201, 422);
+        assertThat(replies).filteredOn(reply -> reply.status() == 201).singleElement()
+                .satisfies(reply -> assertThat(reply.paymentStatus()).isEqualTo("PAID"));
+        assertThat(replies).filteredOn(reply -> reply.status() == 422).singleElement()
+                .satisfies(reply -> assertThat(reply.json().get("code").stringValue())
+                        .isEqualTo("INSUFFICIENT_POINTS"));
+        assertThat(count("SELECT COUNT(*) FROM payment")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM point_ledger WHERE action = 'USE'")).isEqualTo(1);
+        assertThat(PointInvariants.snapshot(jdbcTemplate, MEMBER_ID).totals().available()).isEqualTo(2_000);
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    /** T07: 포인트를 예약한 뒤 카드가 거절되면 예약을 해제하고 USE 원장을 남기지 않는다. */
+    @Test
+    void t07CardDeclineAfterReservationLeavesNoUse() throws Exception {
+        earn(30_000);
+        testOrders.create("O-T07", Channel.ONLINE, 100_000);
+
+        Reply reply = payViaMockMvc("O-T07",
+                "{\"method\":\"CARD\",\"amount\":80000},{\"method\":\"POINT\",\"amount\":20000}",
+                ",\"authToken\":\"mock-decline\"");
+
+        assertThat(reply.status()).isEqualTo(201);
+        assertThat(reply.paymentStatus()).isEqualTo("FAILED");
+        assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+        // HELD에서만 RELEASED가 되므로, 예약이 만들어진 뒤 해제됐다는 뜻이다
+        assertThat(count("SELECT COUNT(*) FROM point_reservation WHERE status = 'RELEASED' AND amount = 20000"))
+                .isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM payment_leg WHERE status = 'FAILED'")).isEqualTo(2);
+        assertThat(count("SELECT COUNT(*) FROM point_ledger WHERE action = 'USE'")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM payment_entry")).isZero();
+        PointInvariants.Totals totals = PointInvariants.snapshot(jdbcTemplate, MEMBER_ID).totals();
+        assertThat(totals.balance()).isEqualTo(30_000);
+        assertThat(totals.available()).isEqualTo(30_000);
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
     }
 
     /** T08b: 복합결제의 카드 취소 응답 유실. 조회로 확정하면서 포인트를 정확히 한 번 복원한다. */

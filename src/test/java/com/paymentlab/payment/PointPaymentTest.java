@@ -45,8 +45,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /**
- * 복합결제·포인트 단독 결제 TX1(설계 5.3). 카드 결과의 포인트 반영은 아직 없으므로
- * 복합결제는 카드 결과를 Unknown으로 고정해 비최종(예약 HELD) 상태까지만 확인한다.
+ * 복합결제·포인트 단독 결제 TX1(설계 5.3). 복합결제는 카드 결과를 Unknown으로 고정해 비최종(예약 HELD) 상태까지
+ * 확인한다. 카드 결과의 포인트 반영은 {@link CompositeResultTest}가 본다.
  */
 class PointPaymentTest extends RecoveryScenarios {
 

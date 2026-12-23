@@ -5,6 +5,7 @@ import com.paymentlab.gateway.routing.RouteDecision;
 import com.paymentlab.gateway.routing.Router;
 import com.paymentlab.order.OrderStub;
 import com.paymentlab.order.OrderStubRepository;
+import com.paymentlab.payment.domain.CardLedgerEvidence;
 import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.Payment;
@@ -57,12 +58,13 @@ public class PaymentPreparation {
     private final RecoveryScheduling recovery;
     private final PointReservationService points;
     private final PaymentEntryRepository entries;
+    private final PointLegSettlement pointLegs;
     private final Clock clock;
 
     public PaymentPreparation(OrderStubRepository orders, PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
             Router router, RecoveryScheduling recovery, PointReservationService points,
-            PaymentEntryRepository entries, Clock clock) {
+            PaymentEntryRepository entries, PointLegSettlement pointLegs, Clock clock) {
         this.orders = orders;
         this.payments = payments;
         this.legs = legs;
@@ -72,6 +74,7 @@ public class PaymentPreparation {
         this.recovery = recovery;
         this.points = points;
         this.entries = entries;
+        this.pointLegs = pointLegs;
         this.clock = clock;
     }
 
@@ -144,14 +147,13 @@ public class PaymentPreparation {
         Payment payment = startPayment(command, order, now);
         PaymentLeg leg = legs.save(PaymentLeg.start(payment.id(), point.method(), point.amount()));
         reservePoints(leg, order, now);
-        ConfirmResult confirmed = points.confirm(leg.id(), order.memberId(), leg.amount(), now);
+        ConfirmResult confirmed = pointLegs.confirm(payment, leg, now);
         if (confirmed instanceof ConfirmResult.Blocked blocked) {
             // 같은 트랜잭션에서 만든 예약이므로 확정할 수 없는 상황은 있을 수 없다
             throw new IllegalStateException("방금 만든 포인트 예약을 확정할 수 없습니다: paymentId=" + payment.id()
                     + ", reason=" + blocked.reason());
         }
-        PaymentEntry entry = entries.save(PaymentEntry.pointUsed(leg.id(), leg.amount(), now));
-        leg.approvePoint();
+        PaymentEntry entry = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
         payment.markPaid(List.of(new LegLedger(leg, entry, null)), now);
         linkOrderAndSaveIdempotencyRow(command, order, payment, payloadHash, now);
         return PreparedPayment.completedLocally(payment.id());

@@ -19,7 +19,8 @@ class PaymentAttemptRoutingTest {
     private static final Instant NOW = Instant.parse("2026-12-20T00:00:00Z");
     private static final String VERSION = "2026-12-20.1";
 
-    private final AttemptResultApplier applier = new AttemptResultApplier(mock(PaymentEntryRepository.class));
+    private final AttemptResultApplier applier = new AttemptResultApplier(mock(PaymentEntryRepository.class),
+            mock(com.paymentlab.payment.application.PointLegSettlement.class));
 
     private static <T> T withId(T entity, long id) {
         ReflectionTestUtils.setField(entity, "id", id);

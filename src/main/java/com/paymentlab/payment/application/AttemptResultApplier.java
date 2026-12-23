@@ -11,8 +11,11 @@ import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentEntry;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
+import com.paymentlab.point.application.ConfirmResult;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,41 +26,62 @@ import org.springframework.transaction.annotation.Transactional;
  * 호출자가 Payment -> Leg -> Attempt를 잠근 트랜잭션 안에서 부른다.
  * 최초 변경 전에 세 엔티티의 소속·활성 Attempt 일치만 확인하며, 상태(SENDING·PROCESSING)와
  * 작업자의 version·lease_owner 검사는 호출자 책임이다.
+ * 복합결제면 카드 결과에 맞춰 POINT Leg도 같은 트랜잭션에서 확정·해제한다(설계 5.3). 미확정과 우회는 포인트를 건드리지 않는다.
  * 근거와 Attempt 상태의 짝은 여기서 고정한다: GATEWAY_DECLINED는 REJECTED, CONFIRMED_NOT_PROCESSED는 NOT_SENT.
  */
 @Component
 @Transactional(propagation = Propagation.MANDATORY)
 public class AttemptResultApplier {
 
-    private final PaymentEntryRepository entries;
-
-    public AttemptResultApplier(PaymentEntryRepository entries) {
-        this.entries = entries;
+    /** 승인 반영의 결과. COMPENSATING은 포인트를 확정할 수 없어 카드 승인을 되돌리는 경우다. */
+    public enum ApproveOutcome {
+        PAID, COMPENSATING
     }
 
-    public void approve(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String extTxId, Instant now) {
+    private final PaymentEntryRepository entries;
+    private final PointLegSettlement pointLegs;
+
+    public AttemptResultApplier(PaymentEntryRepository entries, PointLegSettlement pointLegs) {
+        this.entries = entries;
+        this.pointLegs = pointLegs;
+    }
+
+    public ApproveOutcome approve(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String extTxId, Instant now) {
         requireConsistent(payment, leg, attempt);
         attempt.markSucceeded(extTxId, now);
         // 유일 제약(source_ref) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
         PaymentEntry entry = entries.saveAndFlush(PaymentEntry.authorized(attempt, now));
         leg.approve();
         CardLedgerEvidence.require(leg, attempt, entry, CardLedgerEvidence.AUTHORIZE);
-        payment.markPaid(List.of(new LegLedger(leg, entry, null)), now);
+        List<LegLedger> ledgers = new ArrayList<>();
+        ledgers.add(new LegLedger(leg, entry, null));
+        pointLegs.lockPointLeg(payment.id())
+                .ifPresent(pointLeg -> ledgers.add(confirmPoint(payment, pointLeg, now)));
+        payment.markPaid(ledgers, now);
+        return ApproveOutcome.PAID;
+    }
+
+    private LegLedger confirmPoint(Payment payment, PaymentLeg pointLeg, Instant now) {
+        if (pointLegs.confirm(payment, pointLeg, now) instanceof ConfirmResult.Blocked blocked) {
+            // 보상 경로가 생기기 전까지는 반영 전체를 롤백해 결제를 미확정으로 남긴다
+            throw new IllegalStateException("포인트 예약을 확정할 수 없습니다: paymentId=" + payment.id()
+                    + ", reason=" + blocked.reason());
+        }
+        PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        return new LegLedger(pointLeg, use, null);
     }
 
     public void decline(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
         attempt.markRejected(now);
-        leg.fail(FailureEvidence.GATEWAY_DECLINED);
-        payment.markFailed(FailureEvidence.GATEWAY_DECLINED, now);
+        fail(payment, leg, FailureEvidence.GATEWAY_DECLINED, now);
     }
 
     /** 결제사에서 처리되지 않았음이 확정된 경우. LEGACY Attempt는 도메인이 상태 변경 전에 거부한다. */
     public void notSent(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
         attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, now);
-        leg.fail(FailureEvidence.CONFIRMED_NOT_PROCESSED);
-        payment.markFailed(FailureEvidence.CONFIRMED_NOT_PROCESSED, now);
+        fail(payment, leg, FailureEvidence.CONFIRMED_NOT_PROCESSED, now);
     }
 
     /** 모든 경로가 결제사에 전달되지 못했다. 시도는 NOT_SENT(사유), Leg·Payment는 FAILED로 확정한다. */
@@ -66,8 +90,15 @@ public class AttemptResultApplier {
         requireRoutingReason(reason);
         requireConsistent(payment, leg, attempt);
         attempt.markNotSent(reason, now);
-        leg.fail(FailureEvidence.ALL_ROUTES_NOT_SENT);
-        payment.markFailed(FailureEvidence.ALL_ROUTES_NOT_SENT, now);
+        fail(payment, leg, FailureEvidence.ALL_ROUTES_NOT_SENT, now);
+    }
+
+    /** 카드 Leg와 Payment를 실패시키고, POINT Leg가 있으면 같은 근거로 예약을 해제한다. */
+    private void fail(Payment payment, PaymentLeg leg, FailureEvidence evidence, Instant now) {
+        leg.fail(evidence);
+        payment.markFailed(evidence, now);
+        Optional<PaymentLeg> pointLeg = pointLegs.lockPointLeg(payment.id());
+        pointLeg.ifPresent(found -> pointLegs.release(payment, found, evidence, now));
     }
 
     /**

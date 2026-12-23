@@ -227,7 +227,8 @@ class SourceFileImporterTest extends RecoveryScenarios {
         long id = resumed.summary().importFileId();
         assertThat(files.findFirstLoadedId(SourceType.TRANSACTIONS, "A", DAY)).contains(id);
         assertThat(files.findLoadedUnreconciled()).extracting(ImportFile::id).containsExactly(id);
-        files.markReconciled(List.of(id), testTime.now());
+        new TransactionTemplate(transactionManager)
+                .executeWithoutResult(status -> files.markReconciled(List.of(id), testTime.now()));
         assertThat(files.findLoadedUnreconciled()).isEmpty();
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }

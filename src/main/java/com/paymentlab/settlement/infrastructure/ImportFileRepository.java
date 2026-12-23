@@ -11,6 +11,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 public interface ImportFileRepository extends JpaRepository<ImportFile, Long> {
@@ -55,7 +56,8 @@ public interface ImportFileRepository extends JpaRepository<ImportFile, Long> {
             + " and f.reconciledAt is null order by f.id")
     List<ImportFile> findLoadedUnreconciled();
 
-    @Transactional
+    /** 대사의 종료 트랜잭션 안에서만 부른다. 그 트랜잭션은 실행 소유를 먼저 확인한다. */
+    @Transactional(propagation = Propagation.MANDATORY)
     @Modifying
     @Query("update ImportFile f set f.reconciledAt = :now where f.id in :ids")
     void markReconciled(@Param("ids") Collection<Long> ids, @Param("now") Instant now);

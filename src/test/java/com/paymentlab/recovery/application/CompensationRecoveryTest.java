@@ -6,6 +6,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -21,6 +22,9 @@ import com.paymentlab.payment.application.PreparedCancel;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.shared.money.Money;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -294,6 +298,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
     private void assertNotSentWithFailure(long attemptId, String failure) {
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);
 
+        verify(gateway, never()).cancel(any());
         assertThat(mockGateway.stats().cancelCalls()).isZero();
         Map<String, Object> task = task(attemptId, SEND);
         assertThat(task.get("state")).isEqualTo("PENDING");
@@ -334,6 +339,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
         testTime.advance(Duration.ofSeconds(5));
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);
 
+        verify(gateway, never()).cancel(any());
         assertThat(mockGateway.stats().cancelCalls()).isZero();
         assertThat(task(s.attemptId(), SEND).get("apply_failure_count")).isEqualTo(2);
         assertThat(task(s.attemptId(), SEND).get("last_failure")).isEqualTo("ATTEMPT_RESOLVED");
@@ -349,6 +355,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
 
         assertThat(sendHandler.apply(claimed, result))
                 .contains(ApplyFailure.REQUEST_MISMATCH);
+        verify(gateway, never()).cancel(any());
         assertThat(mockGateway.stats().cancelCalls()).isZero();
         assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
     }
@@ -365,6 +372,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
 
         assertThat(result).isInstanceOf(CompensationSend.Skipped.class);
         assertThat(sendHandler.apply(a, result)).isEmpty();
+        verify(gateway, never()).cancel(any());
         assertThat(mockGateway.stats().cancelCalls()).isZero();
         assertThat(task(s.attemptId(), SEND)).isEqualTo(before);
         assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
@@ -383,6 +391,97 @@ class CompensationRecoveryTest extends CompensationScenarios {
         assertNotSentWithFailure(prepared.cancelAttemptId(), "PAYMENT_OR_LEG_NOT_OPEN");
 
         assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+    }
+
+    /** 원장이 가리키는 원승인이 어긋난 경우는 모두 REQUEST_MISMATCH로 막는다. */
+    @Test
+    void sendSkippedWhenAuthorizationEntryIsCrossLinkedBeforeClaim() throws Exception {
+        // B는 A와 결제사·카드 금액이 같은 정상 승인 결제다
+        long paymentB = paidPayment("X-B");
+        String extTxIdB = authorizationExtTxId(paymentB);
+        Started a = startCompensation("X-A");
+        assertThat(jdbcTemplate.queryForObject("""
+                SELECT COUNT(DISTINCT provider) FROM payment_attempt WHERE operation = 'AUTHORIZE'""", Long.class))
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.update("""
+                UPDATE payment_entry SET attempt_id =
+                    (SELECT t.id FROM payment_attempt t JOIN payment_leg l ON l.id = t.leg_id
+                     WHERE l.payment_id = ? AND t.operation = 'AUTHORIZE')
+                WHERE action = 'AUTHORIZE' AND leg_id =
+                    (SELECT id FROM payment_leg WHERE payment_id = ? AND method = 'CARD')""",
+                paymentB, a.paymentId())).isEqualTo(1);
+
+        assertNotSentWithFailure(a.attemptId(), "REQUEST_MISMATCH");
+
+        assertThat(mockCancellationsOfOriginal(extTxIdB)).isEmpty();
+        assertThat(paymentStatus(a.paymentId())).isEqualTo("RECOVERING");
+        assertThat(paymentStatus(paymentB)).isEqualTo("PAID");
+        assertThat(legStatus(paymentB)).isEqualTo("APPROVED");
+    }
+
+    private List<Map<String, Object>> mockCancellationsOfOriginal(String originalExtTxId) throws SQLException {
+        try (Connection connection = mockDbConnection("mockpg");
+                PreparedStatement statement = connection
+                        .prepareStatement("SELECT status FROM mock_cancellation WHERE original_ext_tx_id = ?")) {
+            statement.setString(1, originalExtTxId);
+            return readRows(statement.executeQuery());
+        }
+    }
+
+    @Test
+    void sendSkippedWhenProviderDiffersFromOriginal() {
+        Started s = startCompensation("G-7");
+        jdbcTemplate.update("UPDATE payment_attempt SET provider = 'B' WHERE id = ?", s.attemptId());
+
+        assertNotSentWithFailure(s.attemptId(), "REQUEST_MISMATCH");
+    }
+
+    @Test
+    void sendSkippedWhenLedgerSourceRefDiffers() {
+        Started s = startCompensation("G-8");
+        jdbcTemplate.update("UPDATE payment_entry SET source_ref = 'A:other' WHERE action = 'AUTHORIZE'");
+
+        assertNotSentWithFailure(s.attemptId(), "REQUEST_MISMATCH");
+    }
+
+    @Test
+    void sendSkippedWhenLedgerAmountDiffers() {
+        Started s = startCompensation("G-9");
+        jdbcTemplate.update("UPDATE payment_entry SET amount = amount - 1 WHERE action = 'AUTHORIZE'");
+
+        assertNotSentWithFailure(s.attemptId(), "REQUEST_MISMATCH");
+    }
+
+    @Test
+    void sendSkippedWhenCompensationAmountDiffers() {
+        Started s = startCompensation("G-10");
+        jdbcTemplate.update("UPDATE payment_attempt SET amount = amount - 1 WHERE id = ?", s.attemptId());
+
+        assertNotSentWithFailure(s.attemptId(), "REQUEST_MISMATCH");
+    }
+
+    @Test
+    void sendSkippedWhenLegIsNotCard() {
+        Started s = startCompensation("G-11");
+        // (payment_id, method) 유일 제약 때문에 POINT Leg를 먼저 비켜 놓는다
+        jdbcTemplate.update("UPDATE payment_leg SET method = 'OTHER' WHERE method = 'POINT'");
+        jdbcTemplate.update("UPDATE payment_leg SET method = 'POINT' WHERE method = 'CARD'");
+
+        assertNotSentWithFailure(s.attemptId(), "MEMBERSHIP_MISMATCH");
+    }
+
+    @Test
+    void sentResultIsNotAppliedWhenLedgerChangesBeforeApply() {
+        Started s = startCompensation("G-12");
+        ClaimedTask claimed = claimer.claimNext(OWNER).orElseThrow();
+        CompensationSend result = sendHandler.inquire(claimed);
+        jdbcTemplate.update("UPDATE payment_entry SET source_ref = 'A:other' WHERE action = 'AUTHORIZE'");
+
+        assertThat(sendHandler.apply(claimed, result)).contains(ApplyFailure.REQUEST_MISMATCH);
+
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
+        assertThat(paymentStatus(s.paymentId())).isEqualTo("RECOVERING");
+        assertThat(cancelEntries()).isZero();
     }
 
     // 전송 뒤 장애(계획 리뷰 P2-4)
@@ -418,6 +517,38 @@ class CompensationRecoveryTest extends CompensationScenarios {
         assertThat(mockGateway.stats().canceledCount()).isEqualTo(1);
         assertThat(mockCancellations(s.requestId())).hasSize(1);
         assertCompensated(s, s.attemptId());
+    }
+
+    @Test
+    void sendTaskParkedAfterRepeatedApplyRollbacksStopsSending() throws Exception {
+        Started s = startCompensation("F-6");
+        var delegate = mockingDetails(entries).getMockCreationSettings().getDefaultAnswer();
+        doAnswer(invocation -> {
+            delegate.answer(invocation);
+            throw new TransientDataAccessResourceException("반영 중 일시 오류");
+        }).when(entries).saveAndFlush(any());
+
+        for (Duration wait : List.of(Duration.ZERO, Duration.ofSeconds(5), Duration.ofSeconds(15))) {
+            testTime.advance(wait);
+            assertThat(worker.runOnce(OWNER)).isEqualTo(1);
+        }
+
+        Map<String, Object> send = task(s.attemptId(), SEND);
+        assertThat(send.get("state")).isEqualTo("PARKED");
+        assertThat(send.get("last_failure")).isEqualTo("APPLY_ROLLBACK");
+        assertThat(paymentStatus(s.paymentId())).isEqualTo("RECOVERING");
+        assertThat(cardLegStatus()).isEqualTo("CANCELING");
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
+        assertThat(taskCount(INQUIRE)).isZero();
+        assertThat(cancelEntries()).isZero();
+        assertThat(mockGateway.stats().canceledCount()).isEqualTo(1);
+        assertThat(mockCancellations(s.requestId())).hasSize(1);
+        for (int i = 0; i < 3; i++) {
+            testTime.advance(Duration.ofMinutes(10));
+            assertThat(worker.runOnce(OWNER)).isZero();
+        }
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(3);
+        assertPointRowsUnchanged(s);
     }
 
     @Test

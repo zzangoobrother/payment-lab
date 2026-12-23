@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -548,6 +550,71 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         }
         throw new AssertionError("5초 안에 recovery_task 행의 InnoDB 잠금 대기가 관측되지 않았다"
                 + "(재시도 요청이 findForUpdateById에 도달하지 못했거나 잠금이 걸리지 않았다)");
+    }
+
+    // ---- Phase 3 재시도 제한(설계 5.7 운영자 재시도) ----
+
+    private void setAttemptStatus(Sending s, String status) {
+        jdbcTemplate.update("UPDATE payment_attempt SET status = ?, lease_until = NULL,"
+                + " next_check_at = IF(? = 'UNKNOWN', created_at, NULL),"
+                + " not_sent_reason = IF(? = 'NOT_SENT', 'CONFIRMED_NOT_PROCESSED', NULL) WHERE id = ?",
+                status, status, status, s.attemptId());
+    }
+
+    private void assertRetryRefused(Sending s, String code) throws Exception {
+        Map<String, Object> before = task(s);
+
+        retry(taskId(s)).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value(code));
+
+        assertThat(task(s)).isEqualTo(before);
+        assertThat(auditCount()).isZero();
+    }
+
+    /** 2b 일반 조회 작업에도 적용된다. PARKED와 PENDING 모두 작업을 바꾸기 전에 거부한다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SUCCEEDED", "REJECTED", "NOT_SENT"})
+    void retryOfInquiryTaskWithTerminalAttemptIs409(String attemptStatus) throws Exception {
+        Sending parked = prepareSending("O-T1", "token");
+        setAttemptStatus(parked, attemptStatus);
+        park(parked);
+        Sending pending = prepareSending("O-T2", "token");
+        setAttemptStatus(pending, attemptStatus);
+        jdbcTemplate.update("UPDATE recovery_task SET next_run_at = ? WHERE attempt_id = ?",
+                utc(testTime.now().plus(Duration.ofHours(1))), pending.attemptId());
+
+        assertRetryRefused(parked, "OPS_RETRY_NOT_ALLOWED");
+        assertRetryRefused(pending, "OPS_RETRY_NOT_ALLOWED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SENDING", "UNKNOWN"})
+    void retryOfOpenInquiryTaskStillWorks(String attemptStatus) throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        setAttemptStatus(s, attemptStatus);
+        park(s);
+
+        retry(taskId(s)).andExpect(status().isOk()).andExpect(jsonPath("$.state").value("PENDING"));
+
+        assertThat(auditCount()).isEqualTo(1);
+    }
+
+    /** DONE과 유효한 lease의 응답은 재시도 제한보다 우선한다. */
+    @Test
+    void doneAndLeasedAnswersPrecedeRetryRestriction() throws Exception {
+        Sending done = prepareSending("O-D", "token");
+        setAttemptStatus(done, "REJECTED");
+        jdbcTemplate.update("UPDATE recovery_task SET state = 'DONE' WHERE attempt_id = ?", done.attemptId());
+        Sending leased = prepareSending("O-L", "token");
+        setAttemptStatus(leased, "REJECTED");
+        jdbcTemplate.update("UPDATE recovery_task SET lease_owner = 'w', lease_until = ? WHERE attempt_id = ?",
+                utc(testTime.now().plusSeconds(30)), leased.attemptId());
+
+        assertRetryRefused(done, "TASK_DONE");
+        assertRetryRefused(leased, "TASK_IN_PROGRESS");
+
+        // lease가 만료되면 종료된 Attempt 규칙이 적용된다
+        testTime.advance(Duration.ofSeconds(31));
+        assertRetryRefused(leased, "OPS_RETRY_NOT_ALLOWED");
     }
 
     // ---- 최종 리뷰 수정 회귀 (F-1) ----

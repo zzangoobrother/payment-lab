@@ -3,6 +3,7 @@ package com.paymentlab.ops.application;
 import com.paymentlab.ops.domain.OpsAuditLog;
 import com.paymentlab.ops.infrastructure.AttemptPaymentLookup;
 import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
+import com.paymentlab.payment.domain.AttemptStatus;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.recovery.domain.RecoveryTask.RetryResult;
 import com.paymentlab.recovery.domain.RecoveryTaskState;
@@ -21,7 +22,10 @@ import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/** 복구 작업 조회와 운영자 재시도. 재시도는 조회 작업만 예약하며 결제 요청을 다시 보내지 않는다. */
+/**
+ * 복구 작업 조회와 운영자 재시도. 재시도는 조회 작업만 예약하며 결제 요청을 다시 보내지 않는다.
+ * 그래서 보상 취소 전송 작업과, 유형과 무관하게 Attempt가 이미 종료된 작업은 재시도를 거부한다.
+ */
 @Service
 public class OpsRecoveryTaskService {
 
@@ -62,6 +66,10 @@ public class OpsRecoveryTaskService {
         // next_run_at은 DATETIME(6)이라 마이크로초까지만 저장된다. 나노초가 남은 now를 retryNow에 넘기면
         // 같은 시각의 두 번째 호출에서 nextRunAt.equals(now)가 거짓이 되어 변경 없음을 놓치고 감사 로그가 중복된다.
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        // 거부는 작업을 바꾸기 전에 한다. DONE·유효한 lease는 아래 retryNow의 거부 코드가 우선한다
+        if (isRetryableState(task, now) && !isRetryAllowed(task)) {
+            throw new OpsException(OpsErrorCode.OPS_RETRY_NOT_ALLOWED);
+        }
         RetryResult result;
         try {
             result = task.retryNow(now);
@@ -76,6 +84,26 @@ public class OpsRecoveryTaskService {
         }
         Long paymentId = paymentLookup.paymentIdsByAttemptId(List.of(task.attemptId())).get(task.attemptId());
         return toView(task, paymentId);
+    }
+
+    /** retryNow가 거부하지 않는 상태: PARKED이거나 lease가 없거나 만료된 PENDING. */
+    private static boolean isRetryableState(RecoveryTask task, Instant now) {
+        return task.state() == RecoveryTaskState.PARKED
+                || task.state() == RecoveryTaskState.PENDING
+                        && (task.leaseUntil() == null || task.leaseUntil().isBefore(now));
+    }
+
+    /**
+     * 전송 작업의 재시도는 카드 취소를 다시 보내고, 종료된 Attempt의 작업은 RecoveryGuard가 버리므로 둘 다 막는다.
+     * Attempt는 잠그지 않고 읽는다. 읽은 직후 종료되는 경합은 RecoveryGuard가 버리므로 무해하다.
+     */
+    private boolean isRetryAllowed(RecoveryTask task) {
+        if (RecoveryTask.SEND_COMPENSATION_CANCEL.equals(task.taskType())) {
+            return false;
+        }
+        return paymentLookup.attemptStatus(task.attemptId())
+                .map(status -> status == AttemptStatus.SENDING || status == AttemptStatus.UNKNOWN)
+                .orElse(true);
     }
 
     private static Specification<RecoveryTask> specificationOf(RecoveryTaskFilter filter) {

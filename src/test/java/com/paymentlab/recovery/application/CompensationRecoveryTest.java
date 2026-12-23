@@ -73,6 +73,78 @@ class CompensationRecoveryTest extends CompensationScenarios {
         doReturn(new CancelResult.Unknown("test")).when(gateway).cancel(any());
     }
 
+    private void parkSendByApplyRollbacks() {
+        var delegate = mockingDetails(entries).getMockCreationSettings().getDefaultAnswer();
+        doAnswer(invocation -> {
+            delegate.answer(invocation);
+            throw new TransientDataAccessResourceException("반영 중 일시 오류");
+        }).when(entries).saveAndFlush(any());
+
+        for (Duration wait : List.of(Duration.ZERO, Duration.ofSeconds(5), Duration.ofSeconds(15))) {
+            testTime.advance(wait);
+            assertThat(worker.runOnce(OWNER)).isEqualTo(1);
+        }
+    }
+
+    /** 보상 전송 응답이 유실되고 뒤이은 조회가 거절을 확인한다. */
+    private void loseSendResponseThenReject(Started s) {
+        mockGateway.armCancellationFault(authorizationExtTxId(s.paymentId()), "REJECT", 0);
+        loseSendResponse();
+        worker.runOnce(OWNER);
+        assertHandedOverToInquiry(s);
+        testTime.advance(Duration.ofSeconds(5));
+        worker.runOnce(OWNER);
+    }
+
+    // 운영자 재시도 제한(설계 5.7)
+
+    /** 409이며 작업·감사 로그가 그대로이고, 이후에도 결제사로 더 보내지 않는다. */
+    private void assertRetryRefused(long attemptId, String taskType) throws Exception {
+        Map<String, Object> before = task(attemptId, taskType);
+        long sends = mockGateway.stats().cancelCalls();
+
+        mockMvc.perform(post("/v1/ops/recovery-tasks/" + before.get("id") + "/retry")
+                        .header("X-Ops-Token", OPS_TOKEN)
+                        .header("X-Operator-Id", "op-kim"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("OPS_RETRY_NOT_ALLOWED"));
+
+        assertThat(task(attemptId, taskType)).isEqualTo(before);
+        assertThat(count("SELECT COUNT(*) FROM ops_audit_log")).isZero();
+        testTime.advance(Duration.ofMinutes(10));
+        assertThat(worker.runOnce(OWNER)).isZero();
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(sends);
+    }
+
+    @Test
+    void retryOfCompensationSendTaskIs409() throws Exception {
+        Started s = startCompensation("R-1");
+        mockGateway.armCancellationFault(authorizationExtTxId(s.paymentId()), "REJECT", 0);
+        worker.runOnce(OWNER);
+        assertThat(task(s.attemptId(), SEND).get("state")).isEqualTo("PARKED");
+
+        assertRetryRefused(s.attemptId(), SEND);
+    }
+
+    /** Attempt가 아직 SENDING이어도 전송 작업의 재시도는 카드 취소 재전송이라 거부한다. */
+    @Test
+    void retryOfCompensationSendTaskWithOpenAttemptIs409() throws Exception {
+        Started s = startCompensation("R-2");
+        parkSendByApplyRollbacks();
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
+
+        assertRetryRefused(s.attemptId(), SEND);
+    }
+
+    @Test
+    void retryOfInquiryTaskWithResolvedAttemptIs409() throws Exception {
+        Started s = startCompensation("R-3");
+        loseSendResponseThenReject(s);
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("REJECTED");
+
+        assertRetryRefused(s.attemptId(), INQUIRE);
+    }
+
     @Test
     void sendHandlerIsRegisteredWithOtherHandlers() {
         assertThat(handlers).extracting(RecoveryHandler::taskType)
@@ -149,14 +221,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
     @Test
     void lostSendResponseThenInquiryRejectedParks(CapturedOutput output) {
         Started s = startCompensation("P-6L");
-        mockGateway.armCancellationFault(authorizationExtTxId(s.paymentId()), "REJECT", 0);
-        loseSendResponse();
-
-        worker.runOnce(OWNER);
-
-        assertHandedOverToInquiry(s);
-        testTime.advance(Duration.ofSeconds(5));
-        worker.runOnce(OWNER);
+        loseSendResponseThenReject(s);
 
         assertRejectedAndParked(s, INQUIRE, output);
         testTime.advance(Duration.ofMinutes(10));
@@ -211,7 +276,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
     }
 
     @Test
-    void repeatedNotProcessedIsCappedAtThreeAttempts(CapturedOutput output) {
+    void repeatedNotProcessedIsCappedAtThreeAttempts(CapturedOutput output) throws Exception {
         Started s = startCompensation("P-7a");
         Duration[] delays = {Duration.ZERO, Duration.ofSeconds(5), Duration.ofSeconds(15)};
         for (int no = 1; no <= 3; no++) {
@@ -254,6 +319,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
                 assertThat(last.get("last_outcome")).isEqualTo("COMPENSATION_EXHAUSTED");
             }
         }
+        assertRetryRefused(cancelAttemptIds().getLast(), INQUIRE);
         assertThat(cancelAttemptIds()).hasSize(3).extracting(this::requestId).doesNotHaveDuplicates();
         assertThat(taskCount(SEND)).isEqualTo(3);
         testTime.advance(Duration.ofHours(1));
@@ -522,16 +588,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
     @Test
     void sendTaskParkedAfterRepeatedApplyRollbacksStopsSending() throws Exception {
         Started s = startCompensation("F-6");
-        var delegate = mockingDetails(entries).getMockCreationSettings().getDefaultAnswer();
-        doAnswer(invocation -> {
-            delegate.answer(invocation);
-            throw new TransientDataAccessResourceException("반영 중 일시 오류");
-        }).when(entries).saveAndFlush(any());
-
-        for (Duration wait : List.of(Duration.ZERO, Duration.ofSeconds(5), Duration.ofSeconds(15))) {
-            testTime.advance(wait);
-            assertThat(worker.runOnce(OWNER)).isEqualTo(1);
-        }
+        parkSendByApplyRollbacks();
 
         Map<String, Object> send = task(s.attemptId(), SEND);
         assertThat(send.get("state")).isEqualTo("PARKED");

@@ -382,6 +382,23 @@ class OpsPointApiTest extends IntegrationTest {
         PointInvariants.check(jdbcTemplate, winner);
     }
 
+    @Test
+    void concurrentSameEarnRefAtLimitDifferentAmountIs201And409() throws Exception {
+        Instant expiresAt = inDays(30);
+        AtomicInteger lookups = EarnRaceGate.arm(lots);
+
+        List<MockHttpServletResponse> responses = EarnRaceGate.together(
+                () -> earn(MEMBER, Long.MAX_VALUE, expiresAt, "E-1").andReturn().getResponse(),
+                () -> earn(MEMBER, Long.MAX_VALUE - 1, expiresAt, "E-1").andReturn().getResponse());
+
+        // 진 쪽은 잠금 뒤 한도 초과를 보지만, 재조회로 422가 아니라 내용 충돌로 답한다
+        long winner = assertOneCreatedOneConflict(responses, "$.amount");
+        assertThat(lookups).hasValue(3);
+        assertThat(count("SELECT balance FROM point_account")).isEqualTo(winner);
+        assertThat(rowCounts()).containsExactly(1L, 1L, 1L, 1L);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
     /** 계정·Lot·EARN·감사 로그의 행 수. */
     private List<Long> rowCounts() {
         return List.of(accounts(), lotCount(), earnEntries(), auditCount());

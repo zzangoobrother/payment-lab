@@ -25,4 +25,11 @@ public interface ProviderTransactionRecordRepository extends JpaRepository<Provi
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
             + " and r.importFileId in :importFileIds order by r.id")
     List<ProviderTransactionRecord> findLoadedByImportFileIds(@Param("importFileIds") Collection<Long> importFileIds);
+
+    @Query("select r from ProviderTransactionRecord r, ImportFile f where f.id = r.importFileId"
+            + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
+            + " and r.provider = :provider and r.kind = :kind and r.merchantRequestId = :merchantRequestId"
+            + " order by r.id")
+    List<ProviderTransactionRecord> findLoadedByKey(@Param("provider") String provider, @Param("kind") String kind,
+            @Param("merchantRequestId") String merchantRequestId);
 }

@@ -206,4 +206,32 @@ class PaymentLegTest {
         ReflectionTestUtils.setField(approved, "id", 10L);
         rejectsSwitch(approved, notProcessed(10L, 100L), cancelAttempt(10L, 201L));
     }
+
+    private static final String CARD_ONLY = "CARD Leg에서만 할 수 있습니다";
+
+    @Test
+    void pointLegRejectsCardAttemptAssignment() {
+        PaymentLeg point = pointLeg();
+        assertThatThrownBy(() -> point.assignActiveAttempt(100L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith(CARD_ONLY);
+        assertThat(point.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(point.activeAttemptId()).isNull();
+
+        // 상태 조건에 걸리는 Leg도 수단 검사가 먼저 거부한다
+        point.approvePoint();
+        assertThatThrownBy(() -> point.assignActiveAttempt(100L)).hasMessageStartingWith(CARD_ONLY);
+        assertThat(point.status()).isEqualTo(LegStatus.APPROVED);
+        assertThat(point.activeAttemptId()).isNull();
+    }
+
+    @Test
+    void pointLegRejectsCardApprove() {
+        PaymentLeg point = pointLeg();
+        assertThatThrownBy(point::approve)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith(CARD_ONLY);
+        assertThat(point.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(point.activeAttemptId()).isNull();
+    }
 }

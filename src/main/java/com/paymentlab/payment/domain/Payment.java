@@ -117,7 +117,8 @@ public class Payment {
     /**
      * 불변식 I-02(모든 Leg의 순승인 합계 = 결제 금액)를 검사한 뒤 PAID로 전이한다.
      * 위반하면 상태를 바꾸지 않고 예외를 던져 호출 측 트랜잭션 전체가 롤백되게 한다.
-     * 카드 Attempt와 원장의 일치는 {@link CardLedgerEvidence}가 따로 검사한다.
+     * 카드 Attempt와 원장의 일치는 {@link CardLedgerEvidence}가 따로 검사하고,
+     * Attempt가 없는 POINT 원장의 참조는 여기서 검사한다.
      */
     public void markPaid(List<LegLedger> ledgers, Instant now) {
         requireTransition(Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN), PaymentStatus.PAID);
@@ -148,6 +149,9 @@ public class Payment {
             requireEvidence(sameId(cancellation.legId(), ledger.leg().id()), "Entry의 Leg가 일치하지 않습니다", prefix);
             requireEvidence(cancellation.amount().equals(ledger.authorization().amount()),
                     "취소 금액이 승인 금액과 다릅니다", prefix);
+            if (ledger.leg().method() == PaymentMethod.POINT) {
+                requirePointReference(cancellation, PaymentEntry.pointRestoreRef(ledger.leg().id()), prefix);
+            }
         }
         this.status = PaymentStatus.CANCELED;
         this.updatedAt = now;
@@ -174,10 +178,16 @@ public class Payment {
         if (evidence == null) {
             throw new IllegalArgumentException("실패 확정에는 근거가 필요합니다");
         }
-        // RECOVERING은 보상 취소 확정(COMPENSATED)으로만 실패하고, COMPENSATED는 다른 상태에서 쓸 수 없다
-        Set<PaymentStatus> allowedFrom = evidence == FailureEvidence.COMPENSATED
-                ? Set.of(PaymentStatus.RECOVERING)
-                : Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN);
+        // default를 두지 않는다. 근거가 추가되면 허용 상태를 정하지 않고는 컴파일되지 않아야 한다
+        Set<PaymentStatus> allowedFrom = switch (evidence) {
+            case GATEWAY_DECLINED, CONFIRMED_NOT_PROCESSED, ALL_ROUTES_NOT_SENT ->
+                    Set.of(PaymentStatus.PROCESSING, PaymentStatus.UNKNOWN);
+            // RECOVERING은 보상 취소 확정으로만 실패하고, COMPENSATED는 다른 상태에서 쓸 수 없다
+            case COMPENSATED -> Set.of(PaymentStatus.RECOVERING);
+            // 카드 승인이 남은 결제가 FAILED가 되면 같은 주문의 새 결제가 열린다
+            case POINT_CONFIRMATION_FAILED ->
+                    throw new IllegalStateException("POINT_CONFIRMATION_FAILED는 POINT Leg 실패 근거입니다");
+        };
         requireTransition(allowedFrom, PaymentStatus.FAILED);
         this.status = PaymentStatus.FAILED;
         this.updatedAt = now;
@@ -211,6 +221,9 @@ public class Payment {
                     prefix);
             requireEvidence(sameId(authorization.legId(), leg.id()), "Entry의 Leg가 일치하지 않습니다", prefix);
             requireEvidence(authorization.amount().equals(leg.amount()), "Leg·Entry 금액이 같지 않습니다", prefix);
+            if (leg.method() == PaymentMethod.POINT) {
+                requirePointReference(authorization, PaymentEntry.pointUseRef(leg.id()), prefix);
+            }
         }
         Money legSum;
         try {
@@ -219,6 +232,12 @@ public class Payment {
             throw new IllegalStateException(prefix + "Leg 금액 합계가 표현 범위를 넘습니다", e);
         }
         requireEvidence(legSum.equals(amount), "Leg 금액 합계가 결제 금액과 다릅니다", prefix);
+    }
+
+    /** POINT 원장은 결제사 Attempt가 없고, sourceRef가 해당 Leg에서 파생된 값이어야 한다. */
+    private static void requirePointReference(PaymentEntry entry, String expectedSourceRef, String prefix) {
+        requireEvidence(entry.attemptId() == null, "POINT 원장에 Attempt가 연결돼 있습니다", prefix);
+        requireEvidence(expectedSourceRef.equals(entry.sourceRef()), "POINT 원장의 sourceRef가 다릅니다", prefix);
     }
 
     private void requireTransition(Set<PaymentStatus> allowedFrom, PaymentStatus to) {

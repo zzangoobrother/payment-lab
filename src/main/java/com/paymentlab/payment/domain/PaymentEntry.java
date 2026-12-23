@@ -70,12 +70,22 @@ public class PaymentEntry {
 
     /** 포인트 사용(승인) 원장. 결제사 Attempt가 없어 attemptId는 null이고 sourceRef는 Leg ID에서 파생한다. */
     public static PaymentEntry pointUsed(long legId, Money amount, Instant now) {
-        return point(legId, PaymentAttempt.AUTHORIZE, amount, "POINT:USE:" + legId, now);
+        return point(legId, PaymentAttempt.AUTHORIZE, amount, pointUseRef(legId), now);
     }
 
     /** 포인트 복원(취소) 원장. */
     public static PaymentEntry pointRestored(long legId, Money amount, Instant now) {
-        return point(legId, PaymentAttempt.CANCEL, amount, "POINT:RESTORE:" + legId, now);
+        return point(legId, PaymentAttempt.CANCEL, amount, pointRestoreRef(legId), now);
+    }
+
+    /** 포인트 사용 원장의 sourceRef. 생성과 검증이 함께 쓴다. */
+    public static String pointUseRef(long legId) {
+        return "POINT:USE:" + legId;
+    }
+
+    /** 포인트 복원 원장의 sourceRef. */
+    public static String pointRestoreRef(long legId) {
+        return "POINT:RESTORE:" + legId;
     }
 
     private static PaymentEntry point(long legId, String action, Money amount, String sourceRef, Instant now) {

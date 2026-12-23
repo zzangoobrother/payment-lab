@@ -101,4 +101,12 @@ class PaymentEntryTest {
         assertThatThrownBy(() -> PaymentEntry.pointRestored(7L, null, NOW))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void pointRefHelpersMatchFactories() {
+        assertThat(PaymentEntry.pointUseRef(7L)).isEqualTo("POINT:USE:7")
+                .isEqualTo(PaymentEntry.pointUsed(7L, Money.won(20000), NOW).sourceRef());
+        assertThat(PaymentEntry.pointRestoreRef(7L)).isEqualTo("POINT:RESTORE:7")
+                .isEqualTo(PaymentEntry.pointRestored(7L, Money.won(20000), NOW).sourceRef());
+    }
 }

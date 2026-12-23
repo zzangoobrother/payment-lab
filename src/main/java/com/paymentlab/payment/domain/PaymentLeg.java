@@ -66,6 +66,7 @@ public class PaymentLeg {
 
     /** Phase 1에서는 PROCESSING이고 활성 시도가 없을 때만 지정한다. 재시도 조건은 Phase 2에서 다시 정의한다. */
     public void assignActiveAttempt(long attemptId) {
+        requireMethod(PaymentMethod.CARD);
         if (status != LegStatus.PROCESSING || activeAttemptId != null) {
             throw new IllegalStateException("활성 Attempt를 지정할 수 없습니다: status=" + status
                     + ", activeAttemptId=" + activeAttemptId);
@@ -81,6 +82,7 @@ public class PaymentLeg {
         if (previous == null || next == null) {
             throw new IllegalArgumentException("우회 교체에는 앞·뒤 Attempt가 모두 필요합니다");
         }
+        requireMethod(PaymentMethod.CARD);
         if (status != LegStatus.PROCESSING) {
             throw new IllegalStateException("우회할 수 없는 Leg 상태: " + status);
         }
@@ -106,7 +108,9 @@ public class PaymentLeg {
         this.activeAttemptId = next.id();
     }
 
+    /** 카드 승인 확정. POINT Leg는 {@link #approvePoint}를 쓴다. */
     public void approve() {
+        requireMethod(PaymentMethod.CARD);
         requireStatus(LegStatus.APPROVED, LegStatus.PROCESSING, LegStatus.UNKNOWN);
         this.status = LegStatus.APPROVED;
     }

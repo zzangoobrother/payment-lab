@@ -7,6 +7,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -492,5 +493,83 @@ class PaymentTest {
     void canceledIsFinal() {
         assertThat(PaymentStatus.CANCELED.isFinal()).isTrue();
         assertThat(PaymentStatus.CANCELING.isFinal()).isFalse();
+    }
+
+    @Test
+    void cardFailureEvidenceFailsFromProcessingAndUnknown() {
+        for (FailureEvidence evidence : List.of(FailureEvidence.GATEWAY_DECLINED,
+                FailureEvidence.CONFIRMED_NOT_PROCESSED, FailureEvidence.ALL_ROUTES_NOT_SENT)) {
+            Payment processing = startPayment(80000, 80000);
+            processing.markFailed(evidence, NOW.plusSeconds(1));
+            assertThat(processing.status()).isEqualTo(PaymentStatus.FAILED);
+
+            Payment unknown = startPayment(80000, 80000);
+            unknown.markUnknown(NOW);
+            unknown.markFailed(evidence, NOW.plusSeconds(1));
+            assertThat(unknown.status()).isEqualTo(PaymentStatus.FAILED);
+        }
+    }
+
+    @Test
+    void pointConfirmationFailedCannotFailPayment() {
+        Payment processing = startPayment(80000, 80000);
+        Payment unknown = startPayment(80000, 80000);
+        unknown.markUnknown(NOW);
+        Payment recovering = startPayment(80000, 80000);
+        recovering.startRecovering(NOW);
+        for (Payment payment : List.of(processing, unknown, recovering)) {
+            PaymentStatus before = payment.status();
+            assertThatThrownBy(() -> payment.markFailed(FailureEvidence.POINT_CONFIRMATION_FAILED,
+                    NOW.plusSeconds(7))).isInstanceOf(IllegalStateException.class);
+            assertThat(payment.status()).isEqualTo(before);
+            assertThat(payment.updatedAt()).isEqualTo(NOW);
+        }
+    }
+
+    /** 실제 팩토리로 만든 원장의 필드 하나만 바꾼다. 운영 API에는 손상 원장을 만드는 경로를 두지 않는다. */
+    private static void corrupt(PaymentEntry entry, String field, Object value) {
+        ReflectionTestUtils.setField(entry, field, value);
+    }
+
+    @Test
+    void markPaidRejectsPointEntryWithAttemptOrWrongSourceRef() {
+        List<Map.Entry<String, Object>> corruptions = List.of(
+                Map.entry("attemptId", 100L),
+                Map.entry("sourceRef", "POINT:USE:12"),
+                Map.entry("sourceRef", "POINT:RESTORE:11"));
+        for (Map.Entry<String, Object> corruption : corruptions) {
+            Composite c = new Composite();
+            c.point.approvePoint();
+            LegLedger point = c.pointPaid(20000);
+            corrupt(point.authorization(), corruption.getKey(), corruption.getValue());
+            assertCompositeNotPaid(c, List.of(c.cardPaid(80000), point));
+        }
+    }
+
+    @Test
+    void markCanceledRejectsPointEntriesWithAttemptOrWrongSourceRef() {
+        List<Map.Entry<String, Object>> authorizationCorruptions = List.of(
+                Map.entry("attemptId", 100L),
+                Map.entry("sourceRef", "POINT:USE:12"),
+                Map.entry("sourceRef", "POINT:RESTORE:11"));
+        for (Map.Entry<String, Object> corruption : authorizationCorruptions) {
+            Composite c = new Composite();
+            List<LegLedger> ledgers = c.cancelLedgers(80000);
+            corrupt(ledgers.get(1).authorization(), corruption.getKey(), corruption.getValue());
+            assertCompositeNotCanceled(c, ledgers);
+            assertThat(c.payment.updatedAt()).isEqualTo(NOW);
+        }
+
+        List<Map.Entry<String, Object>> cancellationCorruptions = List.of(
+                Map.entry("attemptId", 200L),
+                Map.entry("sourceRef", "POINT:RESTORE:12"),
+                Map.entry("sourceRef", "POINT:USE:11"));
+        for (Map.Entry<String, Object> corruption : cancellationCorruptions) {
+            Composite c = new Composite();
+            List<LegLedger> ledgers = c.cancelLedgers(80000);
+            corrupt(ledgers.get(1).cancellation(), corruption.getKey(), corruption.getValue());
+            assertCompositeNotCanceled(c, ledgers);
+            assertThat(c.payment.updatedAt()).isEqualTo(NOW);
+        }
     }
 }

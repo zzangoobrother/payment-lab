@@ -235,9 +235,11 @@
   - `Payment.markCanceled(List<LegLedger> ledgers, Instant now)` — CANCELING → CANCELED. 위 승인 검사에 더해 모든 Leg CANCELED, `cancellation`이 있고 action CANCEL·`legId` = 그 Leg·금액 = 그 Leg의 `authorization` 금액(I-03). 접두 `취소 근거 불일치(I-03): `
   - 검사 계층: 결제 소속·Leg 집합·Leg별 원장·금액·총액은 `Payment`가, 카드 Attempt ↔ 원장(Attempt SUCCEEDED, 활성 Attempt, `entry.attemptId`, `sourceRef`, Attempt 금액)은 `AttemptResultApplier`가 `PaymentAttempt`와 원장을 받는 정적 검사 `CardLedgerEvidence.require(PaymentLeg, PaymentAttempt, PaymentEntry, String operation)`(payment.domain, 기존 `requireLedgerEvidence`의 Attempt 부분을 옮김)로 한다. 포인트 Leg는 Attempt가 없어 `Payment` 검사만 받는다
   - `Payment.startRecovering(Instant now)` — PROCESSING|UNKNOWN → RECOVERING
-  - `Payment.markFailed(FailureEvidence, Instant)` — RECOVERING에서는 `COMPENSATED`만 허용, PROCESSING|UNKNOWN에서는 `COMPENSATED` 거부
+  - `Payment.markFailed(FailureEvidence, Instant)` — 근거별 허용 상태를 default 없는 switch로 고정한다(Task 5 외부 리뷰 P1-1): `GATEWAY_DECLINED`·`CONFIRMED_NOT_PROCESSED`·`ALL_ROUTES_NOT_SENT`는 PROCESSING|UNKNOWN, `COMPENSATED`는 RECOVERING, `POINT_CONFIRMATION_FAILED`는 모든 상태에서 거부(POINT Leg의 `fail`에서만 쓰는 근거). 카드 승인이 남은 결제가 FAILED가 되어 같은 주문의 새 결제가 열리는 것을 막는다
   - `PaymentLeg.approvePoint()` (POINT, PROCESSING → APPROVED), `PaymentLeg.cancelPoint()` (POINT, APPROVED → CANCELED), `PaymentLeg.fail(FailureEvidence)`는 POINT에 `POINT_CONFIRMATION_FAILED`·기존 근거 허용, `PaymentLeg.switchActiveAttemptForCompensation(PaymentAttempt previous, PaymentAttempt next)` — CARD Leg CANCELING, 활성 = previous, previous NOT_SENT(`CONFIRMED_NOT_PROCESSED`)·CANCEL, next SENDING·CANCEL·같은 Leg일 때만
-  - `PaymentEntry.pointUsed(long legId, Money amount, Instant now)`, `PaymentEntry.pointRestored(long legId, Money amount, Instant now)` (`attemptId` null)
+  - `PaymentEntry.pointUsed(long legId, Money amount, Instant now)`, `PaymentEntry.pointRestored(long legId, Money amount, Instant now)` (`attemptId` null). 참조 문자열은 `PaymentEntry.pointUseRef(long legId)`·`PaymentEntry.pointRestoreRef(long legId)`가 만들고 팩토리와 검증이 함께 쓴다
+  - (Task 5 외부 리뷰 P2-1) `PaymentLeg.assignActiveAttempt`·`switchActiveAttemptForFailover`·`approve`는 CARD Leg 전용이다(수단 검사를 다른 검사보다 먼저 한다). POINT 승인은 `approvePoint`만 쓴다
+  - (Task 5 외부 리뷰 P2-2) `Payment.markPaid`·`markCanceled`는 POINT Leg의 원장에 대해 `attemptId == null`과 `sourceRef`(승인 `POINT:USE:<legId>`, 취소 `POINT:RESTORE:<legId>`)를 검사한다. `markCanceled`는 승인·취소 원장을 모두 본다. 어긋나면 I-02·I-03 접두 예외, 상태 불변
   - 결제사 이름 `POINT` 예약어(설정·정책 적재 모두 거부, 기존 `CANCEL`과 같은 메시지 형식)
 
 - [ ] **Step 1: 실패 테스트**

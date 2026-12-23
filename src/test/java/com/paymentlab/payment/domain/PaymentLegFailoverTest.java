@@ -121,4 +121,19 @@ class PaymentLegFailoverTest {
         assertThatThrownBy(() -> leg.assignActiveAttempt(101L)).isInstanceOf(IllegalStateException.class);
         assertThat(leg.activeAttemptId()).isEqualTo(100L);
     }
+
+    @Test
+    void pointLegRejectsFailoverSwitch() {
+        PaymentLeg point = PaymentLeg.start(1L, PaymentMethod.POINT, Money.won(1000));
+        ReflectionTestUtils.setField(point, "id", 10L);
+        // POINT Leg에는 활성 시도를 지정할 수 없으므로, 수단 외의 조건을 모두 맞추려고 직접 넣는다
+        ReflectionTestUtils.setField(point, "activeAttemptId", 100L);
+
+        assertThatThrownBy(() -> point.switchActiveAttemptForFailover(
+                closedPrevious(NotSentReason.CONNECT_FAILED), attempt(10L, 101L, 2, "B")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("CARD Leg에서만 할 수 있습니다");
+        assertThat(point.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(point.activeAttemptId()).isEqualTo(100L);
+    }
 }

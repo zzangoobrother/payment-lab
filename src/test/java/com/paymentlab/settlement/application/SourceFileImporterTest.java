@@ -1,0 +1,417 @@
+package com.paymentlab.settlement.application;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.reset;
+
+import com.paymentlab.gateway.port.SettlementFileResult;
+import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.settlement.domain.ImportFile;
+import com.paymentlab.settlement.domain.ImportFileStatus;
+import com.paymentlab.settlement.domain.IssueStage;
+import com.paymentlab.settlement.domain.IssueType;
+import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.ProviderTransactionRecord;
+import com.paymentlab.settlement.domain.ReconciliationIssue;
+import com.paymentlab.settlement.domain.SourceRef;
+import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.ImportFileRepository;
+import com.paymentlab.settlement.infrastructure.ProviderTransactionRecordRepository;
+import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.LedgerSnapshot;
+import com.paymentlab.support.RecoveryScenarios;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 원천 파일 적재(설계 5.5): 원본 보존, 중복·상충 구분, 중단 파일 선완료를 실제 MySQL로 검증한다. */
+// 여러 청크로 나뉘도록 청크를 작게 둔다
+@TestPropertySource(properties = "settlement.import.chunk-size=2")
+class SourceFileImporterTest extends RecoveryScenarios {
+
+    /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
+    private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
+    private static final LocalDate PREVIOUS_DAY = DAY.minusDays(1);
+
+    @Autowired
+    SourceFileImporter importer;
+    @Autowired
+    SettlementJobRunner runner;
+    @Autowired
+    SettlementGateway settlementGateway;
+    @Autowired
+    ImportFileRepository files;
+    @Autowired
+    ProviderTransactionRecordRepository transactions;
+    @Autowired
+    AcquisitionRecordRepository acquisitions;
+    @Autowired
+    ReconciliationIssueRepository issues;
+    @Autowired
+    SettlementJobRunRepository runs;
+    @Autowired
+    PlatformTransactionManager transactionManager;
+    @MockitoSpyBean
+    SettlementHooks hooks;
+
+    /** 적재 결과와 그 실행의 요약. */
+    private record Imported(ImportSummary summary, Map<String, Long> counts) {
+    }
+
+    private Imported load(SourceType type, LocalDate businessDate, byte[] content) {
+        AtomicReference<ImportSummary> summary = new AtomicReference<>();
+        JobType jobType = type == SourceType.TRANSACTIONS ? JobType.IMPORT_TRANSACTIONS : JobType.IMPORT_ACQUISITIONS;
+        JobRunSummary run = runner.run(new JobRequest(jobType, businessDate, "A", "ops", "테스트"),
+                context -> summary.set(importer.importFile(type, "A", businessDate, content, context)));
+        return new Imported(summary.get(), run.counts());
+    }
+
+    private Imported load(byte[] content) {
+        return load(SourceType.TRANSACTIONS, DAY, content);
+    }
+
+    private static List<String> auth(String extTxId, long amount) {
+        return auth(extTxId, amount, DAY);
+    }
+
+    private static List<String> auth(String extTxId, long amount, LocalDate day) {
+        return Arrays.asList("AUTH", extTxId, "REQ-" + extTxId.hashCode(), "", Long.toString(amount),
+                day + "T01:00:00Z");
+    }
+
+    @SafeVarargs
+    private static byte[] transactionFile(LocalDate day, List<String>... rows) {
+        CsvTamper csv = CsvTamper.of(("HEADER,TRANSACTIONS,A," + day + "\n"
+                + "kind,extTxId,merchantRequestId,originalExtTxId,amount,occurredAt\nTRAILER,0,0\n")
+                .getBytes(StandardCharsets.UTF_8));
+        for (List<String> row : rows) {
+            csv.addRow(row);
+        }
+        return csv.build();
+    }
+
+    @SafeVarargs
+    private static byte[] transactionFile(List<String>... rows) {
+        return transactionFile(DAY, rows);
+    }
+
+    private static List<String> acquisition(String externalId, String requestId, long amount) {
+        return Arrays.asList(externalId, requestId, "PURCHASE", Long.toString(amount), "ACQUIRED", "",
+                DAY + "T02:00:00Z", DAY.toString());
+    }
+
+    @SafeVarargs
+    private static byte[] acquisitionFile(List<String>... rows) {
+        CsvTamper csv = CsvTamper.of(("HEADER,ACQUISITIONS,A," + DAY + "\n"
+                + "externalAcquisitionId,requestId,kind,amount,status,rejectCode,acquiredAt,acquisitionDate\n"
+                + "TRAILER,0,0\n").getBytes(StandardCharsets.UTF_8));
+        for (List<String> row : rows) {
+            csv.addRow(row);
+        }
+        return csv.build();
+    }
+
+    /** 두 번째 청크(index 1)를 커밋한 직후에 적재를 끊는다. */
+    private void interruptAfterSecondChunk(byte[] content, LocalDate businessDate) {
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(1));
+        assertThatThrownBy(() -> load(SourceType.TRANSACTIONS, businessDate, content))
+                .isInstanceOf(IllegalStateException.class).hasMessage("중단");
+        reset(hooks);
+    }
+
+    private List<String> statuses() {
+        return jdbcTemplate.queryForList("SELECT status FROM import_file ORDER BY id", String.class);
+    }
+
+    private List<String> loadedExtTxIds() {
+        return transactions.findAllLoaded().stream().map(ProviderTransactionRecord::extTxId).toList();
+    }
+
+    private static Map<String, Long> counts(long files, long inserted, long duplicates, long conflicts) {
+        return Map.of("files", files, "inserted", inserted, "duplicates", duplicates, "conflicts", conflicts);
+    }
+
+    /** 첫 행 삽입, 중복, 상충, 다른 키가 청크 경계에 걸치는 파일. */
+    private static byte[] mixedFile() {
+        return transactionFile(auth("T1", 100), auth("T2", 200), auth("T1", 100), auth("T1", 110), auth("T3", 300));
+    }
+
+    @Test
+    void sameFileTwiceIsNoOpAndReturnsSameCounts() {
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        byte[] content = mixedFile();
+        Imported first = load(content);
+        LocalDateTime now = LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC);
+        testTime.advance(Duration.ofHours(1));
+
+        Imported second = load(content);
+
+        long id = first.summary().importFileId();
+        assertThat(first.summary()).isEqualTo(new ImportSummary(id, ImportFileStatus.LOADED, 3, 1, 1, false));
+        assertThat(second.summary()).isEqualTo(new ImportSummary(id, ImportFileStatus.LOADED, 3, 1, 1, true));
+        assertThat(first.counts()).isEqualTo(counts(1, 3, 1, 1));
+        assertThat(second.counts()).isEqualTo(counts(1, 3, 1, 1));
+        assertThat(statuses()).containsExactly("LOADED");
+        assertThat(loadedExtTxIds()).containsExactlyInAnyOrder("T1", "T2", "T3");
+        assertThat(issues.count()).isEqualTo(1);
+        // 원본 바이트와 시각(UTC)이 그대로 남는다
+        assertThat(files.findContentById(id)).isEqualTo(content);
+        assertThat(jdbcTemplate.queryForObject("SELECT created_at FROM import_file", LocalDateTime.class))
+                .isEqualTo(now);
+        assertThat(jdbcTemplate.queryForObject("SELECT completed_at FROM import_file", LocalDateTime.class))
+                .isEqualTo(now);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void resumedLoadReportsSameCountsAsUninterruptedLoad() {
+        byte[] content = mixedFile();
+        Imported uninterrupted = load(content);
+        jdbcTemplate.execute("DELETE FROM reconciliation_issue");
+        jdbcTemplate.execute("DELETE FROM provider_transaction_record");
+        jdbcTemplate.execute("DELETE FROM import_file");
+
+        interruptAfterSecondChunk(content, DAY);
+        // 두 번 끊겨도 건수가 쌓이지 않는다
+        interruptAfterSecondChunk(content, DAY);
+        Imported resumed = load(content);
+
+        assertThat(resumed.summary().status()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(resumed.summary().inserted()).isEqualTo(uninterrupted.summary().inserted());
+        assertThat(resumed.summary().duplicates()).isEqualTo(uninterrupted.summary().duplicates());
+        assertThat(resumed.summary().conflicts()).isEqualTo(uninterrupted.summary().conflicts());
+        // 선완료한 파일을 같은 호출이 다시 돌려줘도 실행 요약에는 한 번만 반영한다
+        assertThat(resumed.counts()).isEqualTo(uninterrupted.counts());
+        assertThat(issues.count()).isEqualTo(1);
+    }
+
+    @Test
+    void interruptedLoadIsInvisibleThenCompletedOnReimport() {
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        byte[] content = transactionFile(auth("T1", 100), auth("T2", 200), auth("T3", 300), auth("T4", 400),
+                auth("T5", 500));
+
+        interruptAfterSecondChunk(content, DAY);
+
+        assertThat(statuses()).containsExactly("LOADING");
+        assertThat(transactions.count()).isEqualTo(4);
+        assertThat(transactions.findAllLoaded()).isEmpty();
+        assertThat(files.findFirstLoadedId(SourceType.TRANSACTIONS, "A", DAY)).isEmpty();
+        assertThat(files.findLoadedUnreconciled()).isEmpty();
+
+        Imported resumed = load(content);
+
+        assertThat(statuses()).containsExactly("LOADED");
+        assertThat(loadedExtTxIds()).containsExactlyInAnyOrder("T1", "T2", "T3", "T4", "T5");
+        assertThat(resumed.counts()).isEqualTo(counts(1, 5, 0, 0));
+        long id = resumed.summary().importFileId();
+        assertThat(files.findFirstLoadedId(SourceType.TRANSACTIONS, "A", DAY)).contains(id);
+        assertThat(files.findLoadedUnreconciled()).extracting(ImportFile::id).containsExactly(id);
+        files.markReconciled(List.of(id), testTime.now());
+        assertThat(files.findLoadedUnreconciled()).isEmpty();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void laterFileFinishesEarlierLoadingFileFirst() {
+        byte[] a = transactionFile(auth("T1", 100), auth("T2", 200), auth("T3", 300), auth("T4", 400),
+                auth("T5", 500));
+        interruptAfterSecondChunk(a, DAY);
+
+        Imported b = load(transactionFile(auth("T5", 500), auth("T6", 600)));
+
+        assertThat(statuses()).containsExactly("LOADED", "LOADED");
+        // A가 먼저 끝났으므로 T5는 A의 행이고 B에게는 중복이다
+        assertThat(b.summary().inserted()).isEqualTo(1);
+        assertThat(b.summary().duplicates()).isEqualTo(1);
+        assertThat(b.summary().alreadyKnown()).isFalse();
+        assertThat(b.counts()).isEqualTo(counts(2, 6, 1, 0));
+        assertThat(loadedExtTxIds()).containsExactlyInAnyOrder("T1", "T2", "T3", "T4", "T5", "T6");
+        assertThat(files.findFirstLoadedId(SourceType.TRANSACTIONS, "A", DAY))
+                .get().isNotEqualTo(b.summary().importFileId());
+    }
+
+    @Test
+    void loadingFileOfAnotherBusinessDateIsFinishedFirst() {
+        byte[] earlier = transactionFile(PREVIOUS_DAY, auth("P1", 100, PREVIOUS_DAY), auth("P2", 200, PREVIOUS_DAY),
+                auth("P3", 300, PREVIOUS_DAY), auth("P4", 400, PREVIOUS_DAY), auth("P5", 500, PREVIOUS_DAY));
+        interruptAfterSecondChunk(earlier, PREVIOUS_DAY);
+
+        Imported today = load(transactionFile(auth("T1", 100)));
+
+        assertThat(statuses()).containsExactly("LOADED", "LOADED");
+        assertThat(today.counts()).isEqualTo(counts(2, 6, 0, 0));
+        assertThat(loadedExtTxIds()).containsExactlyInAnyOrder("P1", "P2", "P3", "P4", "P5", "T1");
+    }
+
+    @Test
+    void conflictingRowKeepsExistingAndRaisesOneIssuePerRow() {
+        load(transactionFile(auth("T1", 100_000)));
+        byte[] b = transactionFile(auth("T1", 110_000));
+        long bId = load(b).summary().importFileId();
+        List<String> changed = Arrays.asList("AUTH", "T1", "OTHER", "", "120000", DAY + "T02:00:00Z");
+        long cId = load(transactionFile(auth("T2", 1), changed)).summary().importFileId();
+
+        load(b);
+
+        ProviderTransactionRecord kept = transactions.findByProviderAndKindAndExtTxId("A", "AUTH", "T1").orElseThrow();
+        assertThat(kept.amount().value()).isEqualTo(100_000);
+        assertThat(issues.count()).isEqualTo(2);
+        ReconciliationIssue fromB = conflict(IssueStage.AUTHORIZATION,
+                SourceRef.of("SRC", "TRANSACTIONS", "A", "AUTH", "T1", bId, 3));
+        assertThat(fromB.expectedAmount().value()).isEqualTo(100_000);
+        assertThat(fromB.actualAmount().value()).isEqualTo(110_000);
+        assertThat(fromB.detail()).isNull();
+        assertThat(fromB.provider()).isEqualTo("A");
+        assertThat(fromB.businessDate()).isEqualTo(DAY);
+        ReconciliationIssue fromC = conflict(IssueStage.AUTHORIZATION,
+                SourceRef.of("SRC", "TRANSACTIONS", "A", "AUTH", "T1", cId, 4));
+        assertThat(fromC.actualAmount().value()).isEqualTo(120_000);
+        assertThat(fromC.detail()).isEqualTo("merchantRequestId, occurredAt");
+    }
+
+    private ReconciliationIssue conflict(IssueStage stage, String sourceRef) {
+        return issues.findByStageAndSourceRefAndIssueType(stage, sourceRef, IssueType.SOURCE_CONFLICT).orElseThrow();
+    }
+
+    @Test
+    void conflictsOfDifferentSourceTypesAndColonIdsDoNotCollide() {
+        String id = ":%".repeat(32);
+        load(transactionFile(auth(id, 100)));
+        long transactionFileId = load(transactionFile(auth(id, 200))).summary().importFileId();
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition(id, id, 100)));
+        List<String> changed = Arrays.asList(id, "R2", "REFUND", "100", "REJECTED", "CODE", DAY + "T03:00:00Z",
+                DAY.toString());
+        long acquisitionFileId = load(SourceType.ACQUISITIONS, DAY, acquisitionFile(changed)).summary()
+                .importFileId();
+
+        assertThat(issues.count()).isEqualTo(2);
+        conflict(IssueStage.AUTHORIZATION,
+                SourceRef.of("SRC", "TRANSACTIONS", "A", "AUTH", id, transactionFileId, 3));
+        assertThat(conflict(IssueStage.ACQUISITION,
+                SourceRef.of("SRC", "ACQUISITIONS", "A", id, acquisitionFileId, 3)).detail())
+                .isEqualTo("requestId, kind, status, rejectCode, acquiredAt");
+        assertThat(acquisitions.findAllLoaded()).hasSize(1);
+    }
+
+    @Test
+    void rejectedFileLeavesRejectedRowAndNoRecords() {
+        byte[] truncated = new String(transactionFile(auth("T1", 100)), StandardCharsets.UTF_8)
+                .replace("TRAILER,1,100\n", "").getBytes(StandardCharsets.UTF_8);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThatThrownBy(() -> load(truncated))
+                    .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                            e -> assertThat(e.reason()).isEqualTo(RejectReason.TRAILER_MISSING));
+        }
+
+        assertThat(statuses()).containsExactly("REJECTED");
+        assertThat(jdbcTemplate.queryForObject("SELECT reject_reason FROM import_file", String.class))
+                .isEqualTo("TRAILER_MISSING");
+        assertThat(files.findContentById(files.findAll().getFirst().id())).isEqualTo(truncated);
+        assertThat(transactions.count()).isZero();
+    }
+
+    @Test
+    void changedFileOfSameDayInsertsOnlyNewRows() {
+        load(transactionFile(auth("T1", 100), auth("T2", 200)));
+
+        Imported changed = load(transactionFile(auth("T1", 100), auth("T2", 200), auth("T3", 300)));
+
+        assertThat(statuses()).containsExactly("LOADED", "LOADED");
+        assertThat(changed.counts()).isEqualTo(counts(1, 1, 2, 0));
+        assertThat(transactions.count()).isEqualTo(3);
+        assertThat(issues.count()).isZero();
+    }
+
+    @Test
+    void caseDifferentIdsAreDifferentRecords() {
+        Imported imported = load(transactionFile(auth("tx-a", 100), auth("TX-A", 200)));
+
+        assertThat(imported.summary().inserted()).isEqualTo(2);
+        assertThat(loadedExtTxIds()).containsExactlyInAnyOrder("tx-a", "TX-A");
+    }
+
+    @Test
+    void specialCharacterRequestIdRoundTripsFromMock() {
+        String requestId = "R,\"1\"\n:%끝";
+        assertThat(mockGateway.authorizeStatus(requestId, 10_000, "mock-approve", testTime.now())).isEqualTo(200);
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        SettlementFileResult downloaded = settlementGateway.download("A", "transactions", DAY, 1_000_000);
+
+        Imported imported = load(((SettlementFileResult.Downloaded) downloaded).content());
+
+        assertThat(imported.summary().inserted()).isEqualTo(1);
+        assertThat(transactions.findAllLoaded()).singleElement()
+                .extracting(ProviderTransactionRecord::merchantRequestId).isEqualTo(requestId);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void acquisitionResultBeforeFirstSubmitIsFlagged() {
+        insertRequest("CREATED-0", paidPayment("O-1"), "CREATED", 0);
+        insertRequest("NETTED-0", paidPayment("O-2"), "NETTED", 0);
+        insertRequest("SENT-1", paidPayment("O-3"), "CREATED", 1);
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("E1", "NONE", 100),
+                acquisition("E2", "CREATED-0", 100), acquisition("E3", "NETTED-0", 100),
+                acquisition("E4", "SENT-1", 100)));
+
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT preceded_submission FROM acquisition_record ORDER BY external_acquisition_id", Boolean.class))
+                .containsExactly(true, true, true, false);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    private void insertRequest(String requestId, long paymentId, String status, int submitCount) {
+        long entryId = count("""
+                SELECT e.id FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id
+                WHERE l.payment_id = ?""", paymentId);
+        LocalDateTime now = LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC);
+        jdbcTemplate.update("""
+                INSERT INTO acquisition_request (request_id, payment_entry_id, kind, provider, merchant_id, amount,
+                    status, business_date, submit_count, version, created_at, updated_at)
+                VALUES (?, ?, 'PURCHASE', 'A', 'M001', 100, ?, ?, ?, 0, ?, ?)""",
+                requestId, entryId, status, DAY, submitCount, now, now);
+    }
+
+    @Test
+    void lostRunStopsLoading() {
+        TransactionTemplate separateTx = new TransactionTemplate(transactionManager);
+        separateTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        // 첫 청크 뒤에 다른 쪽이 이 실행을 중단 처리한다
+        doAnswer(invocation -> {
+            separateTx.executeWithoutResult(status -> runs.findAll().forEach(
+                    run -> runs.findForUpdateById(run.id()).orElseThrow().abandon(testTime.now())));
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+
+        assertThatThrownBy(() -> load(transactionFile(auth("T1", 100), auth("T2", 200), auth("T3", 300))))
+                .isInstanceOf(RunLostException.class);
+
+        assertThat(transactions.count()).isEqualTo(2);
+        assertThat(statuses()).containsExactly("LOADING");
+    }
+}

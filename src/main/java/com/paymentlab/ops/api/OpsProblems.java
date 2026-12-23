@@ -24,7 +24,8 @@ final class OpsProblems {
             case OPS_UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
             case INVALID_REQUEST -> HttpStatus.BAD_REQUEST;
             case TASK_NOT_FOUND -> HttpStatus.NOT_FOUND;
-            case TASK_IN_PROGRESS, TASK_DONE -> HttpStatus.CONFLICT;
+            case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT -> HttpStatus.CONFLICT;
+            case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
         };
     }
 
@@ -35,6 +36,9 @@ final class OpsProblems {
             case TASK_NOT_FOUND -> "복구 작업을 찾을 수 없습니다";
             case TASK_IN_PROGRESS -> "처리 중인 복구 작업은 재시도할 수 없습니다";
             case TASK_DONE -> "이미 완료된 복구 작업입니다";
+            case OPS_RETRY_NOT_ALLOWED -> "재시도할 수 없는 복구 작업입니다";
+            case EARN_REF_CONFLICT -> "같은 earnRef가 다른 내용으로 이미 적립되었습니다";
+            case POINT_BALANCE_LIMIT_EXCEEDED -> "포인트 잔액 한도를 넘는 적립입니다";
         };
     }
 }

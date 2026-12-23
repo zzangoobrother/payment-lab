@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.shared.money.Money;
+import java.time.Instant;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 class PaymentLegTest {
 
@@ -103,5 +105,133 @@ class PaymentLegTest {
 
         assertThatThrownBy(() -> leg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    private static PaymentLeg pointLeg() {
+        return PaymentLeg.start(1L, PaymentMethod.POINT, Money.won(20000));
+    }
+
+    @Test
+    void pointLegSkipsCancelingAndUnknown() {
+        PaymentLeg point = pointLeg();
+        assertThatThrownBy(point::markUnknown).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(point::cancelPoint).isInstanceOf(IllegalStateException.class);
+        point.approvePoint();
+        assertThat(point.status()).isEqualTo(LegStatus.APPROVED);
+        assertThatThrownBy(() -> point.startCancel(200L)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(point::approvePoint).isInstanceOf(IllegalStateException.class);
+        point.cancelPoint();
+        assertThat(point.status()).isEqualTo(LegStatus.CANCELED);
+
+        PaymentLeg card = leg();
+        assertThatThrownBy(card::approvePoint).isInstanceOf(IllegalStateException.class);
+        card.approve();
+        assertThatThrownBy(card::cancelPoint).isInstanceOf(IllegalStateException.class);
+        assertThat(card.status()).isEqualTo(LegStatus.APPROVED);
+    }
+
+    @Test
+    void pointConfirmationFailureIsPointOnlyAndCompensatedIsNotLegEvidence() {
+        PaymentLeg point = pointLeg();
+        point.fail(FailureEvidence.POINT_CONFIRMATION_FAILED);
+        assertThat(point.status()).isEqualTo(LegStatus.FAILED);
+        PaymentLeg declinedPoint = pointLeg();
+        declinedPoint.fail(FailureEvidence.GATEWAY_DECLINED);
+        assertThat(declinedPoint.status()).isEqualTo(LegStatus.FAILED);
+
+        PaymentLeg card = leg();
+        assertThatThrownBy(() -> card.fail(FailureEvidence.POINT_CONFIRMATION_FAILED))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> card.fail(FailureEvidence.COMPENSATED)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> pointLeg().fail(FailureEvidence.COMPENSATED))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(card.status()).isEqualTo(LegStatus.PROCESSING);
+    }
+
+    private static PaymentAttempt cancelAttempt(long legId, long id) {
+        PaymentAttempt attempt = PaymentAttempt.cancelSending(legId, 1, "MOCKPG", "mr-" + id, Money.won(80000),
+                Instant.parse("2026-12-14T00:00:00Z"));
+        ReflectionTestUtils.setField(attempt, "id", id);
+        return attempt;
+    }
+
+    private static PaymentAttempt notProcessed(long legId, long id) {
+        PaymentAttempt attempt = cancelAttempt(legId, id);
+        attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, Instant.parse("2026-12-14T00:01:00Z"));
+        return attempt;
+    }
+
+    private static PaymentLeg cancelingLeg(long activeAttemptId) {
+        PaymentLeg leg = approvedLeg();
+        ReflectionTestUtils.setField(leg, "id", 10L);
+        leg.startCancel(activeAttemptId);
+        return leg;
+    }
+
+    private static void rejectsSwitch(PaymentLeg leg, PaymentAttempt previous, PaymentAttempt next) {
+        Long active = leg.activeAttemptId();
+        assertThatThrownBy(() -> leg.switchActiveAttemptForCompensation(previous, next))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(leg.activeAttemptId()).isEqualTo(active);
+    }
+
+    @Test
+    void switchActiveAttemptForCompensationRequiresClosedPrevious() {
+        PaymentLeg leg = cancelingLeg(200L);
+        leg.switchActiveAttemptForCompensation(notProcessed(10L, 200L), cancelAttempt(10L, 201L));
+        assertThat(leg.activeAttemptId()).isEqualTo(201L);
+        assertThat(leg.status()).isEqualTo(LegStatus.CANCELING);
+
+        // 앞 시도가 닫히지 않음
+        rejectsSwitch(cancelingLeg(200L), cancelAttempt(10L, 200L), cancelAttempt(10L, 201L));
+        // 앞 시도가 활성 시도가 아님
+        rejectsSwitch(cancelingLeg(200L), notProcessed(10L, 199L), cancelAttempt(10L, 201L));
+        // 다른 Leg 소속
+        rejectsSwitch(cancelingLeg(200L), notProcessed(11L, 200L), cancelAttempt(10L, 201L));
+        rejectsSwitch(cancelingLeg(200L), notProcessed(10L, 200L), cancelAttempt(11L, 201L));
+        // 다음 시도가 SENDING이 아님
+        rejectsSwitch(cancelingLeg(200L), notProcessed(10L, 200L), notProcessed(10L, 201L));
+        // 승인 시도
+        PaymentAttempt authorize = PaymentAttempt.authorizeSending(10L, 2, "MOCKPG", "mr-a", Money.won(80000),
+                "2026-12-20.1", Instant.parse("2026-12-14T00:00:00Z"));
+        ReflectionTestUtils.setField(authorize, "id", 201L);
+        rejectsSwitch(cancelingLeg(200L), notProcessed(10L, 200L), authorize);
+        PaymentAttempt previousAuthorize = PaymentAttempt.authorizeSending(10L, 2, "MOCKPG", "mr-b",
+                Money.won(80000), "2026-12-20.1", Instant.parse("2026-12-14T00:00:00Z"));
+        ReflectionTestUtils.setField(previousAuthorize, "id", 200L);
+        previousAuthorize.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, Instant.parse("2026-12-14T00:01:00Z"));
+        rejectsSwitch(cancelingLeg(200L), previousAuthorize, cancelAttempt(10L, 201L));
+        // Leg가 CANCELING이 아님
+        PaymentLeg approved = approvedLeg();
+        ReflectionTestUtils.setField(approved, "id", 10L);
+        rejectsSwitch(approved, notProcessed(10L, 100L), cancelAttempt(10L, 201L));
+    }
+
+    private static final String CARD_ONLY = "CARD Leg에서만 할 수 있습니다";
+
+    @Test
+    void pointLegRejectsCardAttemptAssignment() {
+        PaymentLeg point = pointLeg();
+        assertThatThrownBy(() -> point.assignActiveAttempt(100L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith(CARD_ONLY);
+        assertThat(point.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(point.activeAttemptId()).isNull();
+
+        // 상태 조건에 걸리는 Leg도 수단 검사가 먼저 거부한다
+        point.approvePoint();
+        assertThatThrownBy(() -> point.assignActiveAttempt(100L)).hasMessageStartingWith(CARD_ONLY);
+        assertThat(point.status()).isEqualTo(LegStatus.APPROVED);
+        assertThat(point.activeAttemptId()).isNull();
+    }
+
+    @Test
+    void pointLegRejectsCardApprove() {
+        PaymentLeg point = pointLeg();
+        assertThatThrownBy(point::approve)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith(CARD_ONLY);
+        assertThat(point.status()).isEqualTo(LegStatus.PROCESSING);
+        assertThat(point.activeAttemptId()).isNull();
     }
 }

@@ -77,6 +77,15 @@ class RoutePolicyCacheTest extends IntegrationTest {
     }
 
     @Test
+    void providerNamedPointIsRejected() {
+        insertVersion("POINT", true);
+
+        assertThatThrownBy(() -> loader.load())
+                .isInstanceOf(RoutePolicyLoader.PolicyValidationException.class)
+                .hasMessage("라우팅 정책 " + TEST_VERSION + ": 예약된 결제사 이름입니다");
+    }
+
+    @Test
     void startupFailsOnUnconfiguredProvider() {
         insertVersion("ZZ", true);
 

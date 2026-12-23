@@ -2,8 +2,11 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.gateway.routing.ProviderCircuits;
+import com.paymentlab.payment.domain.CardLedgerEvidence;
+import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
+import com.paymentlab.payment.domain.PaymentEntry;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentLeg;
@@ -11,6 +14,7 @@ import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.shared.Channel;
@@ -29,6 +33,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 취소 TX1. 멱등 행을 확인하고 Payment → Leg를 잠근 뒤 취소 Attempt와 복구 작업을 만든다.
+ * 포인트 단독 결제는 결제사 호출이 없어 이 트랜잭션에서 복원까지 마치고 CANCELED로 끝낸다.
  * CancelService와 다른 빈이어야 프록시를 거쳐 트랜잭션 경계가 지켜진다.
  */
 @Service
@@ -43,11 +48,14 @@ public class CancelPreparation {
     private final RecoveryScheduling recovery;
     private final CancelHooks hooks;
     private final ProviderCircuits circuits;
+    private final PaymentEntryRepository entries;
+    private final PointLegSettlement pointLegs;
     private final Clock clock;
 
     public CancelPreparation(PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
-            RecoveryScheduling recovery, CancelHooks hooks, ProviderCircuits circuits, Clock clock) {
+            RecoveryScheduling recovery, CancelHooks hooks, ProviderCircuits circuits,
+            PaymentEntryRepository entries, PointLegSettlement pointLegs, Clock clock) {
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
@@ -55,6 +63,8 @@ public class CancelPreparation {
         this.recovery = recovery;
         this.hooks = hooks;
         this.circuits = circuits;
+        this.entries = entries;
+        this.pointLegs = pointLegs;
         this.clock = clock;
     }
 
@@ -108,10 +118,14 @@ public class CancelPreparation {
         long paymentId = payment.id();
         // Payment 잠금을 쥔 채 읽는다. Leg 상태는 Payment 잠금 아래에서만 바뀐다
         List<PaymentLeg> paymentLegs = legs.findByPaymentIdOrderByIdAsc(paymentId);
-        if (paymentLegs.size() != 1 || paymentLegs.getFirst().method() != PaymentMethod.CARD) {
-            throw new PaymentException(PaymentErrorCode.CANCEL_NOT_SUPPORTED, "카드 단일 결제만 취소할 수 있습니다");
+        // 허용 조합은 {CARD}, {CARD, POINT}, {POINT}다. CARD Leg가 있으면 카드 취소를 시작하고 POINT Leg는 결과 반영 때 복원한다
+        Optional<PaymentLeg> cardLeg = paymentLegs.stream()
+                .filter(found -> found.method() == PaymentMethod.CARD)
+                .findFirst();
+        if (cardLeg.isEmpty()) {
+            return cancelPointsOnly(command, payment, channel, payloadHash, now);
         }
-        PaymentLeg leg = legs.findForUpdateById(paymentLegs.getFirst().id()).orElseThrow();
+        PaymentLeg leg = legs.findForUpdateById(cardLeg.get().id()).orElseThrow();
 
         long legId = leg.id();
         AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
@@ -142,6 +156,19 @@ public class CancelPreparation {
         return PreparedCancel.started(paymentId, attempt.id(),
                 new CancellationRequest(reference.provider(), merchantRequestId, reference.extTxId(), leg.amount(),
                         attempt.createdAt()));
+    }
+
+    /** 포인트 단독 결제 취소. 회로 검사·Attempt·복구 작업 없이 복원 → CANCELED까지 이 트랜잭션에서 끝낸다. */
+    private PreparedCancel cancelPointsOnly(CancelCommand command, Payment payment, Channel channel,
+            String payloadHash, Instant now) {
+        PaymentLeg pointLeg = pointLegs.lockPointLeg(payment.id())
+                .orElseThrow(() -> new IllegalStateException("취소할 Leg가 없습니다: paymentId=" + payment.id()));
+        PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        payment.startCancel(now);
+        PaymentEntry restored = pointLegs.restore(payment, pointLeg, now);
+        payment.markCanceled(List.of(new LegLedger(pointLeg, use, restored)), now);
+        saveIdempotencyRow(command, channel, payloadHash, payment.id(), now);
+        return PreparedCancel.completedLocally(payment.id());
     }
 
     /** Payment 잠금을 쥔 채 잠근 Payment와 새로 읽은 Leg로 응답 본문을 만든다. */

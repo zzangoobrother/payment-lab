@@ -220,8 +220,8 @@ public class PaymentAttempt {
 
     /**
      * 원장 참조. 성공한 외부 거래만 제공하며 같은 외부 거래는 항상 같은 문자열이다.
-     * 취소는 "CANCEL:" 접두사를 붙여 승인과 구분한다. 결제사 이름에는 콜론과 예약어 CANCEL을 금지하므로
-     * 두 형식이 같은 문자열이 될 수 없다.
+     * 취소는 "CANCEL:" 접두사를 붙여 승인과 구분한다. 결제사 이름에는 콜론과 예약어 CANCEL·POINT를 금지하므로
+     * 두 형식과 포인트 원장 참조("POINT:...")가 같은 문자열이 될 수 없다.
      */
     public String sourceRef() {
         if (status != AttemptStatus.SUCCEEDED) {

@@ -47,7 +47,22 @@ public final class SqlFailureSummary {
             Map.entry("fk_route_policy_rule_version", "route_policy_rule"),
             Map.entry("uk_route_policy_rule_priority", "route_policy_rule"),
             Map.entry("uk_route_policy_rule_provider", "route_policy_rule"),
-            Map.entry("chk_payment_attempt_not_sent_reason", "payment_attempt"));
+            Map.entry("chk_payment_attempt_not_sent_reason", "payment_attempt"),
+            Map.entry("fk_idempotency_request_payment", "idempotency_request"),
+            Map.entry("fk_orders_active_payment", "orders"),
+            Map.entry("chk_point_account_amounts", "point_account"),
+            Map.entry("uk_point_lot_earn_ref", "point_lot"),
+            Map.entry("chk_point_lot_amounts", "point_lot"),
+            Map.entry("uk_point_ledger_ref_action", "point_ledger"),
+            Map.entry("chk_point_ledger_delta", "point_ledger"),
+            Map.entry("uk_point_reservation_leg", "point_reservation"),
+            Map.entry("fk_point_reservation_leg", "point_reservation"),
+            Map.entry("chk_point_reservation_status", "point_reservation"),
+            Map.entry("chk_point_reservation_amount", "point_reservation"),
+            Map.entry("uk_point_reservation_lot", "point_reservation_lot"),
+            Map.entry("fk_point_reservation_lot_reservation", "point_reservation_lot"),
+            Map.entry("fk_point_reservation_lot_lot", "point_reservation_lot"),
+            Map.entry("chk_point_reservation_lot_amount", "point_reservation_lot"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

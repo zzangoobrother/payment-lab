@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -137,6 +139,22 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
                 .andExpect(jsonPath("$.items[0].lastFailure").value("APPLY_ROLLBACK"))
                 .andExpect(jsonPath("$.items[0].applyFailureCount").value(3))
                 .andExpect(jsonPath("$.totalElements").value(1));
+    }
+
+    @Test
+    void listFiltersCompensationSendTaskByType() throws Exception {
+        Sending compensation = prepareSending("O-S", "token");
+        Sending inquiry = prepareSending("O-I", "token");
+        park(compensation);
+        park(inquiry);
+        jdbcTemplate.update("UPDATE recovery_task SET task_type = 'SEND_COMPENSATION_CANCEL' WHERE attempt_id = ?",
+                compensation.attemptId());
+
+        list("type=SEND_COMPENSATION_CANCEL&state=PARKED")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.items[0].taskId").value(taskId(compensation)))
+                .andExpect(jsonPath("$.items[0].taskType").value("SEND_COMPENSATION_CANCEL"));
     }
 
     @Test
@@ -548,6 +566,99 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         }
         throw new AssertionError("5초 안에 recovery_task 행의 InnoDB 잠금 대기가 관측되지 않았다"
                 + "(재시도 요청이 findForUpdateById에 도달하지 못했거나 잠금이 걸리지 않았다)");
+    }
+
+    // ---- Phase 3 재시도 제한(설계 5.7 운영자 재시도) ----
+
+    private void setAttemptStatus(Sending s, String status) {
+        jdbcTemplate.update("UPDATE payment_attempt SET status = ?, lease_until = NULL,"
+                + " next_check_at = IF(? = 'UNKNOWN', created_at, NULL),"
+                + " not_sent_reason = IF(? = 'NOT_SENT', 'CONFIRMED_NOT_PROCESSED', NULL) WHERE id = ?",
+                status, status, status, s.attemptId());
+    }
+
+    private void assertRetryRefused(Sending s, String code) throws Exception {
+        Map<String, Object> before = task(s);
+
+        retry(taskId(s)).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value(code));
+
+        assertThat(task(s)).isEqualTo(before);
+        assertThat(auditCount()).isZero();
+    }
+
+    /** 2b 일반 조회 작업에도 적용된다. PARKED와 PENDING 모두 작업을 바꾸기 전에 거부한다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SUCCEEDED", "REJECTED", "NOT_SENT"})
+    void retryOfInquiryTaskWithTerminalAttemptIs409(String attemptStatus) throws Exception {
+        Sending parked = prepareSending("O-T1", "token");
+        setAttemptStatus(parked, attemptStatus);
+        park(parked);
+        Sending pending = prepareSending("O-T2", "token");
+        setAttemptStatus(pending, attemptStatus);
+        jdbcTemplate.update("UPDATE recovery_task SET next_run_at = ? WHERE attempt_id = ?",
+                utc(testTime.now().plus(Duration.ofHours(1))), pending.attemptId());
+
+        assertRetryRefused(parked, "OPS_RETRY_NOT_ALLOWED");
+        assertRetryRefused(pending, "OPS_RETRY_NOT_ALLOWED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SENDING", "UNKNOWN"})
+    void retryOfOpenInquiryTaskStillWorks(String attemptStatus) throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        setAttemptStatus(s, attemptStatus);
+        park(s);
+
+        retry(taskId(s)).andExpect(status().isOk()).andExpect(jsonPath("$.state").value("PENDING"));
+
+        assertThat(auditCount()).isEqualTo(1);
+    }
+
+    /** DONE과 유효한 lease의 응답은 재시도 제한보다 우선한다. */
+    @Test
+    void doneAndLeasedAnswersPrecedeRetryRestriction() throws Exception {
+        Sending done = prepareSending("O-D", "token");
+        setAttemptStatus(done, "REJECTED");
+        jdbcTemplate.update("UPDATE recovery_task SET state = 'DONE' WHERE attempt_id = ?", done.attemptId());
+        Sending leased = prepareSending("O-L", "token");
+        setAttemptStatus(leased, "REJECTED");
+        jdbcTemplate.update("UPDATE recovery_task SET lease_owner = 'w', lease_until = ? WHERE attempt_id = ?",
+                utc(testTime.now().plusSeconds(30)), leased.attemptId());
+
+        assertRetryRefused(done, "TASK_DONE");
+        assertRetryRefused(leased, "TASK_IN_PROGRESS");
+
+        // lease가 만료되면 종료된 Attempt 규칙이 적용된다
+        testTime.advance(Duration.ofSeconds(31));
+        assertRetryRefused(leased, "OPS_RETRY_NOT_ALLOWED");
+    }
+
+    /** Attempt 상태는 잠그지 않고 읽는다. 다른 트랜잭션이 Attempt 행을 잠근 동안에도 재시도가 끝나야 한다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SENDING", "UNKNOWN"})
+    void retryDoesNotWaitForAttemptRowLock(String attemptStatus) throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        setAttemptStatus(s, attemptStatus);
+        park(s);
+        long taskId = taskId(s);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+            tx.executeWithoutResult(transaction -> {
+                jdbcTemplate.queryForObject("SELECT id FROM payment_attempt WHERE id = ? FOR UPDATE", Long.class,
+                        s.attemptId());
+                java.util.concurrent.Future<ResultActions> response = executor.submit(() -> retry(taskId));
+                // 잠금을 풀기 전(트랜잭션 안)에 응답이 와야 한다
+                try {
+                    response.get(5, java.util.concurrent.TimeUnit.SECONDS).andExpect(status().isOk());
+                } catch (Exception e) {
+                    throw new AssertionError("Attempt 행 잠금이 풀리기 전에 재시도가 끝나지 않았다", e);
+                }
+            });
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(task(s).get("state")).isEqualTo("PENDING");
     }
 
     // ---- 최종 리뷰 수정 회귀 (F-1) ----

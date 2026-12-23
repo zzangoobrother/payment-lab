@@ -77,6 +77,9 @@ public class RoutePolicyLoader {
         }
         for (List<String> providers : rules.values()) {
             for (String provider : providers) {
+                if (GatewayProperties.isReservedProviderName(provider)) {
+                    throw new PolicyValidationException("라우팅 정책 " + version + ": 예약된 결제사 이름입니다");
+                }
                 if (!gatewayProperties.providers().containsKey(provider)) {
                     throw new PolicyValidationException("라우팅 정책 " + version + ": 활성 정책에 설정되지 않은 결제사가 있습니다");
                 }

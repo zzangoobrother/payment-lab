@@ -11,7 +11,7 @@ public interface RecoveryHandler<R> {
     /** 이 처리기가 맡는 작업 유형. */
     String taskType();
 
-    /** 외부 조회. 트랜잭션 밖에서 호출된다. */
+    /** 외부 조회(보상 취소 작업은 검증 뒤 전송). 트랜잭션 밖에서 호출된다. */
     R inquire(ClaimedTask claimed);
 
     /**

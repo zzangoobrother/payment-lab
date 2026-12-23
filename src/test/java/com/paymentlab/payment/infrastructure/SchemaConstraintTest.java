@@ -195,6 +195,30 @@ class SchemaConstraintTest extends IntegrationTest {
     }
 
     @Test
+    void idempotencyRowWithUnknownPaymentIsRejected() {
+        String insert = "INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash,"
+                + " payment_id, created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-FK', ?, ?, NOW(6))";
+
+        assertThatThrownBy(() -> jdbcTemplate.update(insert, "0".repeat(64), 999_999L))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_FK_CHILD_ROW, "fk_idempotency_request_payment"));
+        assertThat(idempotencyRepository.count()).isZero();
+    }
+
+    @Test
+    void orderActivePaymentMustExist() {
+        testOrders.create("O-1", Channel.ONLINE, 1_000);
+        String update = "UPDATE orders SET active_payment_id = ? WHERE order_ref = 'O-1'";
+
+        assertThatThrownBy(() -> jdbcTemplate.update(update, 999_999L))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_FK_CHILD_ROW, "fk_orders_active_payment"));
+
+        // 존재하는 결제는 가리킬 수 있다
+        assertThat(jdbcTemplate.update(update, savedPaymentId("O-1"))).isEqualTo(1);
+    }
+
+    @Test
     void findForUpdateLocksOrderRow() throws Exception {
         testOrders.create("O-LOCK", Channel.ONLINE, 1_000);
         TransactionTemplate tx = new TransactionTemplate(transactionManager);

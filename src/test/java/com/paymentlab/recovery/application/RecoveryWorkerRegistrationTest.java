@@ -1,5 +1,7 @@
 package com.paymentlab.recovery.application;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.recovery.domain.ApplyFailure;
@@ -19,6 +21,17 @@ class RecoveryWorkerRegistrationTest {
         assertThatThrownBy(() -> new RecoveryWorker(null, List.of(first, second), null, null))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("INQUIRE_AUTHORIZATION");
+    }
+
+    /** 처리기 세 개의 작업 유형이 서로 달라 함께 등록된다. 생성자는 협력 객체를 쓰지 않는다. */
+    @Test
+    void threeHandlerTypesRegisterTogether() {
+        List<RecoveryHandler<?>> handlers = List.of(new AuthorizationInquiryHandler(null, null),
+                new CancellationInquiryHandler(null, null), new CompensationCancelHandler(null, null, null));
+
+        assertThat(handlers).extracting(RecoveryHandler::taskType).containsExactlyInAnyOrder(
+                "INQUIRE_AUTHORIZATION", "INQUIRE_CANCELLATION", "SEND_COMPENSATION_CANCEL");
+        assertThatCode(() -> new RecoveryWorker(null, handlers, null, null)).doesNotThrowAnyException();
     }
 
     private static RecoveryHandler<Object> stubHandler(String taskType) {

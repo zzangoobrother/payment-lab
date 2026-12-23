@@ -13,7 +13,10 @@ import jakarta.persistence.Version;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
-/** 결제 수단별 한 줄. Phase 1에서는 CARD 하나만 쓴다. */
+/**
+ * 결제 수단별 한 줄. POINT Leg는 Attempt가 없어 PROCESSING → APPROVED | FAILED, APPROVED → CANCELED만 거치며
+ * UNKNOWN·CANCELING이 되지 않는다.
+ */
 @Entity
 @Table(name = "payment_leg")
 public class PaymentLeg {
@@ -63,6 +66,7 @@ public class PaymentLeg {
 
     /** Phase 1에서는 PROCESSING이고 활성 시도가 없을 때만 지정한다. 재시도 조건은 Phase 2에서 다시 정의한다. */
     public void assignActiveAttempt(long attemptId) {
+        requireMethod(PaymentMethod.CARD);
         if (status != LegStatus.PROCESSING || activeAttemptId != null) {
             throw new IllegalStateException("활성 Attempt를 지정할 수 없습니다: status=" + status
                     + ", activeAttemptId=" + activeAttemptId);
@@ -78,6 +82,7 @@ public class PaymentLeg {
         if (previous == null || next == null) {
             throw new IllegalArgumentException("우회 교체에는 앞·뒤 Attempt가 모두 필요합니다");
         }
+        requireMethod(PaymentMethod.CARD);
         if (status != LegStatus.PROCESSING) {
             throw new IllegalStateException("우회할 수 없는 Leg 상태: " + status);
         }
@@ -103,7 +108,9 @@ public class PaymentLeg {
         this.activeAttemptId = next.id();
     }
 
+    /** 카드 승인 확정. POINT Leg는 {@link #approvePoint}를 쓴다. */
     public void approve() {
+        requireMethod(PaymentMethod.CARD);
         requireStatus(LegStatus.APPROVED, LegStatus.PROCESSING, LegStatus.UNKNOWN);
         this.status = LegStatus.APPROVED;
     }
@@ -112,12 +119,19 @@ public class PaymentLeg {
         if (evidence == null) {
             throw new IllegalArgumentException("실패 확정에는 근거가 필요합니다");
         }
+        if (evidence == FailureEvidence.COMPENSATED) {
+            throw new IllegalStateException("COMPENSATED는 Leg 실패 근거가 아닙니다");
+        }
+        if (evidence == FailureEvidence.POINT_CONFIRMATION_FAILED) {
+            requireMethod(PaymentMethod.POINT);
+        }
         requireStatus(LegStatus.FAILED, LegStatus.PROCESSING, LegStatus.UNKNOWN);
         this.status = LegStatus.FAILED;
     }
 
     /** 이미 UNKNOWN이면 상태를 유지한다(멱등). */
     public void markUnknown() {
+        requireMethod(PaymentMethod.CARD);
         if (status == LegStatus.UNKNOWN) {
             return;
         }
@@ -127,6 +141,7 @@ public class PaymentLeg {
 
     /** 취소를 시작한다. 활성 Attempt를 취소 Attempt로 바꾼다. */
     public void startCancel(long cancelAttemptId) {
+        requireMethod(PaymentMethod.CARD);
         requireStatus(LegStatus.CANCELING, LegStatus.APPROVED);
         this.status = LegStatus.CANCELING;
         this.activeAttemptId = cancelAttemptId;
@@ -144,6 +159,58 @@ public class PaymentLeg {
         }
         requireStatus(LegStatus.APPROVED, LegStatus.CANCELING);
         this.status = LegStatus.APPROVED;
+    }
+
+    /** 포인트 확정. 결제사 호출이 없어 PROCESSING에서 바로 APPROVED가 된다. */
+    public void approvePoint() {
+        requireMethod(PaymentMethod.POINT);
+        requireStatus(LegStatus.APPROVED, LegStatus.PROCESSING);
+        this.status = LegStatus.APPROVED;
+    }
+
+    /** 포인트 복원. 결제사 호출이 없어 APPROVED에서 바로 CANCELED가 된다. */
+    public void cancelPoint() {
+        requireMethod(PaymentMethod.POINT);
+        requireStatus(LegStatus.CANCELED, LegStatus.APPROVED);
+        this.status = LegStatus.CANCELED;
+    }
+
+    /**
+     * 보상 취소 전용 활성 시도 교체. 앞 보상 취소가 처리되지 않았음이 확정된 경우에만 새 취소 시도로 바꾼다.
+     * 하나라도 어긋나면 아무것도 바꾸지 않고 거부한다.
+     */
+    public void switchActiveAttemptForCompensation(PaymentAttempt previous, PaymentAttempt next) {
+        if (previous == null || next == null) {
+            throw new IllegalArgumentException("보상 교체에는 앞·뒤 Attempt가 모두 필요합니다");
+        }
+        requireMethod(PaymentMethod.CARD);
+        if (status != LegStatus.CANCELING) {
+            throw new IllegalStateException("보상 시도를 교체할 수 없는 Leg 상태: " + status);
+        }
+        if (previous.id() == null || !previous.id().equals(activeAttemptId)) {
+            throw new IllegalStateException("앞 Attempt가 활성 Attempt가 아닙니다: activeAttemptId=" + activeAttemptId);
+        }
+        if (id == null || previous.legId() != id || next.legId() != id) {
+            throw new IllegalStateException("이 Leg 소속이 아닌 Attempt가 있습니다: legId=" + id);
+        }
+        if (!PaymentAttempt.CANCEL.equals(previous.operation()) || !PaymentAttempt.CANCEL.equals(next.operation())) {
+            throw new IllegalStateException("취소 Attempt만 보상 교체할 수 있습니다");
+        }
+        if (previous.status() != AttemptStatus.NOT_SENT
+                || previous.notSentReason() != NotSentReason.CONFIRMED_NOT_PROCESSED) {
+            throw new IllegalStateException("앞 Attempt가 확정 미처리 상태가 아닙니다: " + previous.status()
+                    + ", reason=" + previous.notSentReason());
+        }
+        if (next.status() != AttemptStatus.SENDING || next.id() == null) {
+            throw new IllegalStateException("다음 Attempt가 SENDING이 아닙니다: " + next.status());
+        }
+        this.activeAttemptId = next.id();
+    }
+
+    private void requireMethod(PaymentMethod expected) {
+        if (method != expected) {
+            throw new IllegalStateException(expected + " Leg에서만 할 수 있습니다: " + method);
+        }
     }
 
     private void requireStatus(LegStatus to, LegStatus... allowedFrom) {

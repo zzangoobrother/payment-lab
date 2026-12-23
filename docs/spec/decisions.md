@@ -45,13 +45,24 @@
 | 취소(`POST /v1/payments/{id}/cancel`), 결과가 CANCELED이거나 이미 CANCELED | 200 |
 | 취소, 처리 중(CANCELING): 결제사 미확정(`Unknown`·금액 불일치), 이미 진행 중인 취소를 만남 | 202 |
 | 취소, 결제사가 거절(`Rejected`). 같은 키 재요청이 거절·미처리로 PAID에 돌아온 것을 볼 때도 같다(다시 취소하려면 새 키) | 422 `CANCEL_REJECTED` (본문에 결제사 거절 코드는 넣지 않는다) |
-| 취소, PROCESSING·UNKNOWN·FAILED 결제 (PDF "미확정 결제에 대한 취소 409") | 409 `PAYMENT_NOT_CANCELABLE` |
-| 취소, POINT Leg를 포함한 결제 (Phase 3) | 409 `CANCEL_NOT_SUPPORTED` |
+| 취소, PROCESSING·UNKNOWN·RECOVERING·FAILED 결제 (PDF "미확정 결제에 대한 취소 409") | 409 `PAYMENT_NOT_CANCELABLE` |
+| 취소, 포인트 단독 결제(결제사 호출 없이 한 트랜잭션에서 복원, Phase 3) | 200 CANCELED |
+| 결제 생성, 포인트 부족(계정 없음, 사용 가능 잔액 부족, 유효 Lot 가용액 부족). 결제·멱등 행을 만들지 않아 같은 키로 재시도할 수 있다(Phase 3) | 422 `INSUFFICIENT_POINTS` |
 | 취소, 같은 Idempotency-Key에 다른 paymentId | 409 `IDEMPOTENCY_KEY_REUSED` |
+
+위 표는 결제 API다. Phase 3에서 더한 운영 API(`/v1/ops/**`) 응답은 다음과 같다.
+
+| 상황 | 코드 |
+|---|---|
+| 운영 재시도, 보상 취소 전송 작업 또는 Attempt가 종료된 작업. PARKED이거나 유효한 lease가 없는 PENDING일 때(DONE은 `TASK_DONE`, 유효한 lease가 있는 PENDING은 `TASK_IN_PROGRESS`가 먼저다) | 409 `OPS_RETRY_NOT_ALLOWED` |
+| 포인트 적립, 신규 / 같은 `earnRef` 같은 내용의 재전송 | 201 / 200 |
+| 포인트 적립, 같은 `earnRef` 다른 내용 | 409 `EARN_REF_CONFLICT` |
+| 포인트 적립, 잔액이 `long` 범위를 넘음 | 422 `POINT_BALANCE_LIMIT_EXCEEDED` |
+| 포인트 적립·조회, 형식 오류·0 이하 회원 ID·신규 적립의 과거 만료 시각 | 400 `INVALID_REQUEST` |
 
 ### 테스트 시나리오 T08 분할 (PDF p.19 보완)
 - T08a 카드 단독 결제의 취소 응답 유실 → CANCELING, 조회 후 CANCELED. Phase 2.
-- T08b 복합결제의 취소 응답 유실 → 조회 후 CANCELED, 포인트 복원 정확히 1회. Phase 3.
+- T08b 복합결제의 취소 응답 유실 → 조회 후 CANCELED, 포인트 복원 정확히 1회. Phase 3에서 검증했다(`PointAcceptanceTest.t08bLostCancelResponseRestoresExactlyOnce`).
 
 ### Phase 1 구현 결정 (Phase 1 계획 작성 시 확정)
 - Mock Gateway는 별도 Gradle 서브프로젝트 `mock-gateway`(패키지 `com.mockpg`)로 만들고, 테스트에서는 Testcontainers 컨테이너로 띄운다. PDF p.3·p.16 "별도 프로세스/컨테이너, 외부 호출은 mock만 사용"을 따른다.
@@ -189,7 +200,7 @@
 **이월 (설계 9절)**
 
 - **잘못 확정된 건의 정정**: 결제사 기록 유실로 FAILED가 된 실제 승인 같은 건을 바로잡는 기능. 확정 원장은 수정하지 않고 별도 조정으로 기록한다는 I-06과 함께 설계해야 하며, 이런 건을 발견하는 Phase 4 대사에서 다시 본다.
-- **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다.
+- **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다. → Phase 3 Task 1에서 해소(아래 "Phase 3 포인트 결정").
 - **선점 실패 행 식별·적체 감시**: Phase 5.
 
 
@@ -228,9 +239,115 @@
 - 취소 연결 실패의 NOT_SENT 판정(지금은 Unknown → 조회로 정리), `Retry-After` 헤더, 정책 관리 운영 API.
 - 결제사·채널별 승인율·지연 지표와 회로 상태 지표 → Phase 5.
 - 분산 인스턴스의 회로 상태 공유, Redis 정책 캐시.
-- M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 시작 전(2b 이월 그대로).
+- M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 Task 1에서 해소(아래 "Phase 3 포인트 결정").
 - 정책 버전 불변을 DB로 강제(트리거) → 정책 관리 API와 함께. 이때 `restoreSeed`·`RoutePolicyCacheTest`의 시드 규칙 직접 편집도 고친다.
 - 정책 규칙 값 형식 검증(`card_group`, `channel`) → 적재 시 `PolicyValidationException`.
 - V5 시드 `created_at`은 `NOW(6)`이라 세션 시간대를 따른다(정보성 컬럼, 적용된 마이그레이션은 바꾸지 않음).
 - 테스트 컨텍스트 캐시 상한(`spring.test.context.cache.maxSize`)을 두고 MySQL `--max-connections=600`을 기본값으로 되돌린다.
 - `restoreSeed`가 시드 규칙(편집분)까지 복구하도록 보강.
+
+### Phase 3 포인트 결정 (2026-12-23)
+
+설계 문서: `docs/superpowers/specs/2026-12-22-phase3-point-design.md`
+
+- **M-6 FK 추가(설계 §5.10)**: V6에서 `fk_idempotency_request_payment`(`idempotency_request.payment_id` → `payment.id`)와 `fk_orders_active_payment`(`orders.active_payment_id` → `payment.id`)를 추가했다. 부모 결제 행은 자식과 같은 TX1에서 생성되거나(결제) 같은 트랜잭션이 이미 잠그고 있어(취소) FK 검사의 공유 잠금이 새 경합을 만들지 않는다. 동시성 인수 테스트(T01·T02, `PaymentConcurrencyAcceptanceTest`)는 3회 반복에서 교착 없이 모두 통과했고 전체 테스트도 통과했다. 기존 데이터에 고아 행이 있으면 V6가 실패한다(정리 SQL은 넣지 않으며, 원인을 확인한 뒤 수동으로 바로잡는다). MySQL DDL은 트랜잭션이 아니므로 두 번째 `ALTER TABLE`만 실패하면 첫 번째 FK는 남는다. 이때는 남은 FK를 삭제하고 Flyway 이력을 복구한 뒤 다시 적용한다.
+
+**Task 4 외부 리뷰 반영 (2026-12-23, `docs/superpowers/reviews/2026-12-23-phase3-task4-review.md`)**
+
+채택한 정책
+
+- **적립 한도 초과는 422 `POINT_BALANCE_LIMIT_EXCEEDED`(P2-1)**: 적립 뒤 잔액이 `long` 범위를 넘으면 거부한다. 한도는 표현 한계(`Long.MAX_VALUE − balance`)이며 업무상 보유 한도는 두지 않는다.
+  - 기존 설계와의 대조: 설계 §5.8의 운영 적립 API는 400(형식·과거 만료)과 409(같은 `earnRef` 다른 내용)만 정했고 한도는 다루지 않았다. 이 프로젝트에서 422는 "형식은 올바르지만 현재 상태 때문에 처리할 수 없는 요청"에 쓴다(`AMOUNT_MISMATCH`, `CANCEL_REJECTED`, 설계 §5.8의 `INSUFFICIENT_POINTS`). 한도 초과는 계정의 현재 잔액에 따라 달라지는 거부라 같은 부류다. 400은 요청만 보고 판정할 수 있는 형식 오류에, 409는 같은 참조의 내용 충돌에 이미 쓰고 있어 섞지 않는다.
+  - 판정 순서: 설계 §5.8의 순서(형식 → 재생 → 신규만 만료 검사 → 계정 잠금)는 그대로 두고, 한도 검사는 계정 잠금 뒤에 둔다. 한도 초과로 판정하기 직전에 `earnRef`를 한 번 더 조회한다. 같은 `earnRef`의 동시 요청이 계정 잠금을 기다리는 동안 먼저 커밋돼 한도를 채웠을 수 있고, 그때는 한도 초과가 아니라 재생(200)이나 내용 충돌(409)로 답해야 하기 때문이다(설계 §5.8 "기존 요청의 재생에는 유효기간 검사를 하지 않는다"와 같은 원칙: 재생 판정이 상태 검사보다 먼저다). 이 재조회는 호출자 트랜잭션이 READ_COMMITTED일 때만 뜻이 있다.
+  - 거부되면 트랜잭션이 롤백되어 계정(신규 생성분 포함)·Lot·EARN·감사 로그가 남지 않는다. 업무상 보유 한도는 약관이 정할 값이라 두지 않았다(PDF p.20 "포인트 약관"은 실제 시스템에서 확정할 대상).
+- **운영 포인트 API의 회원 ID는 양수만(P3-1)**: `POST /v1/ops/points/earn`의 `memberId`와 `GET /v1/ops/points/{memberId}`에 0 이하가 오면 400 `INVALID_REQUEST`이고 아무 행도 만들지 않는다.
+  - 기존 설계와의 대조: 설계서와 스키마 어디에도 회원 ID의 범위 규칙은 없다. `orders.member_id`·`payment.member_id`는 `BIGINT NOT NULL`뿐이고 `OrderStub.of`도 검사하지 않는다. 결제 API는 회원 ID를 입력받지 않고 주문에서 가져온다. 회원은 이 프로젝트가 모델링하지 않는 외부 식별자다.
+  - 채택 근거: 기존 계약에서 끌어낸 규칙이 아니라 **운영자 오입력을 줄이려고 새로 채택한 입력 정책**이다. 운영 적립은 사람이 값을 입력해 고객 자산(PDF p.11)을 만드는 유일한 경로이고, 0이나 음수는 누락·오타에서 나오기 쉬운 값이다. 외부 회원 ID가 실제로 0 이하일 수 없다는 보장은 이 프로젝트 안에 없으므로(스키마는 `BIGINT NOT NULL`뿐), 실제 회원 서비스가 그런 ID를 쓴다면 이 규칙을 풀어야 한다. 조회도 같은 규칙을 써서 두 API의 계약을 맞춘다.
+  - 범위: 운영 API 입력에만 적용한다. 주문·결제·포인트 예약 쪽에는 규칙을 더하지 않는다(`point_account.member_id`에도 양수 CHECK가 없고 `PointReservationService.reserve`는 회원 ID의 부호를 보지 않는다). 주문은 외부 주문 서비스를 대신하는 Stub이라 회원 ID 검증은 그 서비스의 책임이고, 적용된 스키마에 CHECK를 더하려면 기존 데이터 확인이 필요하다.
+  - 결과: 이 규칙 뒤로는 운영 API로 0 이하 회원의 계정을 새로 만들 수 없으므로, 그런 회원의 주문이 포인트로 결제하면 계정이 없어 422 `INSUFFICIENT_POINTS`다. 다만 규칙 도입 전에 만들어졌거나 SQL로 직접 넣은 0 이하 계정은 정리하지 않으며, 그 계정의 만료되지 않은 Lot에 예약되지 않은 잔액이 요청 금액 이상 있으면 **결제의 포인트 예약은 그대로 성공한다**. 그런 계정은 운영 조회 API로는 볼 수 없고 SQL로만 확인할 수 있다. 기존 0 이하 계정의 처리(이관·정리·조회 허용)는 정하지 않았다.
+
+보류한 결정
+
+- **적립 한도와 복원 여유분**: 적립 한도는 적립 시점의 잔액만 본다. 그래서 포인트를 쓴 뒤 다시 적립해 표현 한계까지 남은 여유분(`Long.MAX_VALUE − balance`)이 복원액보다 작아진 계정은, 이전 결제를 취소할 때 복원(RESTORE)의 `account.credit`이 `long` 범위를 넘는다. 복원은 만료 Lot의 즉시 만료(차감)보다 먼저 잔액을 올리므로(설계 §5.6의 3단계 → 4단계), 복원분이 곧바로 만료될 Lot이어도 같은 오버플로가 난다. 어느 경우든 예외로 트랜잭션이 롤백되어 잘못된 값이 기록되지는 않는다. 남는 상태는 결제 유형에 따라 다르다(취소 흐름은 설계 §5.5 기준이며 구현은 Task 8).
+  - 복합결제: 취소 TX1이 이미 커밋된 뒤라 결제가 CANCELING에 남고, 취소 조회 작업의 반영이 계속 실패해 격리(PARKED)된다(설계 §5.5).
+  - 포인트 단독 결제: 취소가 트랜잭션 하나라 전체가 롤백되어 결제는 PAID 그대로이고 취소 요청은 실패로 끝난다.
+  - 충분조건: 적립 한도를 "회원의 모든 Lot `earned_amount` 합 ≤ `Long.MAX_VALUE`"로 잡으면 이 문제가 없어진다. 복원은 Lot별로 `earned_amount − remaining` 안에서만 일어나므로(Task 3) 어떤 복원 뒤에도 잔액이 그 합을 넘지 않는다. 다만 이는 평생 누적 적립 한도라는 새 업무 규칙이고 적립마다 합계 조회가 더해진다.
+  - 보류 이유: 누적 한도를 둘지, 약관의 보유·적립 한도와 어떻게 묶을지는 업무 결정이다. 보유 한도만으로는 충분조건이 되지 않는다(쓰고 다시 적립하기를 반복하면 미복원 금액이 누적될 수 있다). 지금은 적립 시점의 표현 한계만 막는다. 현재 운영 API는 한 번에 표현 한계까지의 적립을 받으므로, 이 상태는 운영자가 그 규모(약 9.22×10^18P)의 값을 넣을 때 재현된다.
+
+**사용자 결정 (2026-12-22)**
+
+- 범위는 B다. 핵심 정합성과 보상 취소까지 구현하고 만료 배치는 이월한다.
+- 구현 방식은 ①(설계 §4)이다. 포인트 예약은 TX1에서 하고, 확정·해제·복원은 카드 결과를 반영하는 트랜잭션과 같은 로컬 트랜잭션에서 한다. 별도 단계(②)나 외부 포트(③)는 택하지 않았다.
+- 리뷰 기록: `docs/superpowers/reviews/`의 `2026-12-22-phase3-point-design-review.md`, `2026-12-23-phase3-point-plan-review.md`, `2026-12-23-phase3-task1-review.md` ~ `2026-12-23-phase3-task5-review.md`.
+
+**원장 참조와 예약어 (설계 §5.1)**
+
+| action | `ref_type` | `ref_id` | `payment_entry` |
+|---|---|---|---|
+| EARN | `EARN` | 운영 요청의 `earnRef` | 없음 |
+| USE | `PAYMENT_LEG` | POINT Leg ID | AUTHORIZE, `POINT:USE:<legId>` |
+| RESTORE | `PAYMENT_LEG` | POINT Leg ID | CANCEL, `POINT:RESTORE:<legId>` |
+| EXPIRE(복원 직후 만료) | `RESTORE_LOT` | `point_reservation_lot.id` | 없음 |
+
+- 원장은 `uk_point_ledger_ref_action (ref_type, ref_id, action)`으로 참조당 1건이다. POINT Leg의 `payment_entry.attempt_id`는 NULL이고, 기존 `(leg_id, action)` 유일 제약이 POINT Leg에도 그대로 맞는다.
+- `POINT`는 `CANCEL`처럼 결제사 이름 예약어다(대소문자 무시, `GatewayProperties.isReservedProviderName`). 설정 검증과 `RoutePolicyLoader`가 함께 쓴다.
+
+**설계자 판단**
+
+- **예약 TTL 미사용(설계 §5.4)**: `point_reservation.expires_at`은 예약 시각 + 30분으로 저장만 하며, 이 값으로 해제하는 작업은 없다. 예약은 결제가 PAID·FAILED가 될 때 함께 정리되고, 카드가 SENDING·UNKNOWN인 동안은 HELD로 남는다. 예외는 이상 예약이다. 카드 실패 반영에서 안전하게 해제하지 못했거나 보상 취소를 거쳐 FAILED가 된 결제는 예약이 HELD로 남을 수 있다.
+- **복원과 즉시 만료(설계 §5.6)**: 원래 Lot으로 복원(RESTORE)하고, 복원한 Lot이 이미 만료됐으면(`expires_at <= now`) 같은 트랜잭션에서 그 배분액을 EXPIRE한다. `payment_entry`의 CANCEL 금액은 만료분을 빼지 않은 예약 금액 전체다.
+- **보상의 정의(설계 §5.7)**: 카드 승인을 반영하는 트랜잭션에서 포인트를 확정할 수 없으면(`ConfirmBlock`: `NO_RESERVATION`, `NOT_HELD`, `MEMBER_MISMATCH`, `AMOUNT_MISMATCH`, `ALLOCATION_MISMATCH`, `LOT_MISMATCH`, `RESERVED_UNDERFLOW`) 영구 실패다. 카드 승인 기록은 남기고, POINT Leg는 FAILED(`POINT_CONFIRMATION_FAILED`), Payment는 RECOVERING(202), CARD Leg는 보상 취소 Attempt와 함께 CANCELING이 된다. 보상 취소가 확정되면 Payment는 FAILED(`COMPENSATED`)다. DB 오류·잠금 대기 초과 같은 일시 오류는 영구 실패가 아니며 반영 롤백 후 재시도한다.
+- **"복구는 조회만" 원칙의 첫 예외**: 보상 취소는 복구 작업자(`SEND_COMPENSATION_CANCEL`)가 결제사에 명령을 보낸다. 근거는 (1) 보내기 전에 SENDING Attempt와 작업이 커밋돼 있고, (2) 같은 Attempt의 재전송은 같은 `cancelRequestId`라 결제사에서 멱등이며, (3) 이미 승인된 돈을 돌려주는 방향이라 이중 승인을 만들 수 없다는 것이다. 승인 재전송 금지는 그대로다. 보상 취소 전송은 회로 상태를 보지 않는다.
+
+**설계 리뷰 반영 정책**
+
+- **P1-1**: 보상 경로는 포인트 행(예약·계정·Lot·포인트 원장)을 바꾸지 않는다. 그 결과 남는 이상 예약의 후보는 "POINT Leg FAILED + 예약 HELD"로 식별하며, 금액은 계정·Lot·예약·배분을 대조해 확인한다(README "포인트 이상 예약 대조").
+- **P1-2**: 운영자 재시도는 `SEND_COMPENSATION_CANCEL` 작업과 Attempt가 종료된 작업을 409 `OPS_RETRY_NOT_ALLOWED`로 거부한다(아래 "운영자 재시도 제한").
+- **P2-1**: 보상 시도는 원승인(CARD Leg)당 `payment.compensation.max-attempts`회(기본 3, 허용 1~3, 범위 밖이면 기동 실패)다. 새 Attempt는 확정 미처리(조회 `NOT_FOUND_FINAL` → NOT_SENT)일 때만 만들고, 2번째는 직전 Attempt를 닫은 시각 + 5초, 3번째는 + 15초다. 미확정은 같은 Attempt를 계속 조회한다. 상한에 닿으면 작업을 PARKED(`COMPENSATION_EXHAUSTED`)로 둔다.
+- **P2-2**: 적립은 형식 검증 → `earnRef` 재생 판정 → 신규 적립만 유효기간 검사 순서다. 재생·충돌 판정의 `expiresAt`은 마이크로초로 절삭해 비교한다. 적립 뒤 만료된 요청의 재전송도 200이다.
+- **P2-3**: 운영 조회는 `available`(= `balance − reserved`)과 `spendable`(유효 Lot의 `remaining − reserved` 합)을 구분하고, 만료 경계는 예약·조회·복원 모두 `expires_at > now`가 유효다.
+- **P3-1**: 사용 자격은 예약 시점에 확정한다. 확정할 때 Lot 만료를 다시 검사하지 않는다.
+
+**구현 중 확정한 규칙 (설계서와 다르거나 설계서에 없던 것)**
+
+- **마이그레이션 분리(§5.10 "V6 첫 부분")**: V6(FK), V7(포인트 스키마), V8(`point_reservation`의 `amount > 0` CHECK와 `status` 컬럼 `utf8mb4_0900_bin`, Task 2 외부 리뷰)로 나눴다. FK만 따로 되돌릴 수 있게 하고, 적용된 마이그레이션은 수정하지 않기 위해서다. V8은 기존 데이터가 제약을 어기면 실패하며 데이터를 고치지 않는다.
+- **Lot 잠금 쿼리(§5.2 2단계)**: SQL에 만료·가용 필터를 넣지 않는다. 회원의 Lot 전체를 `idx_point_lot_member_id (member_id, id)`로 ID 순 잠금한 뒤 메모리에서 거르고 `(expires_at, id)` 순으로 배분한다(`PointLotRepository.findAllOfMemberForUpdate`, `LotAllocator`). 만료일 인덱스를 쓰는 실행 계획에서는 잠금 순서가 ID 순서와 달라질 수 있어, 쿼리는 `FORCE INDEX (idx_point_lot_member_id)`와 `ORDER BY id`를 고정한다. 이 인덱스는 설계 §5.1 표에 없는 추가 인덱스다. 교착이 없다는 근거는 같은 회원의 Lot 변경이 모두 `point_account` 행을 먼저 잠근다는 것이다. 확정·해제·복원은 `findAllOfMemberByIdInForUpdate`로 예약 회원이 소유한 배분 Lot만 잠근다.
+- **확정 재생 제거(§5.9)**: `PointReservationService.confirm`은 HELD가 아니면 이미 CONFIRMED여도 `Blocked(NOT_HELD)`이며 아무것도 바꾸지 않는다. 도메인(`PointReservation`)의 "같은 목표 상태 재요청 무시"는 그대로다.
+- **해제와 복원의 실패 방식(설계 공백)**: 손상된 예약의 `release`는 예외 대신 `Skipped(사유)`를 돌려주고 아무것도 바꾸지 않는다. 카드 실패 기록은 커밋되고 POINT Leg는 FAILED가 되며 WARN을 남긴다. 예약은 손대지 않으므로, HELD였던 경우에는 HELD 이상 예약으로 남는다(`NO_RESERVATION`은 예약이 없고 `NOT_HELD`는 HELD가 아니다). 이상 예약의 `amount`가 계정·Lot의 `reserved`에 묶인 금액과 같다는 보장은 없다. `restore`는 설계 §5.6대로 예외다. 복합결제 취소는 CANCELING에 남아 복구가 다시 시도하고(계속 실패하면 PARKED), 포인트 단독 취소는 전체가 롤백되어 PAID를 유지한다.
+- **해제·복원의 기대값 대조(Task 3 외부 리뷰)**: `release`·`restore`는 결제의 회원과 POINT Leg 금액을 인자로 받아 예약과 대조한다. 복원은 USE 원장(회원, 참조, 차감액)까지 확인하며, `ref_type` 컬럼이 대소문자를 구분하지 않아 조회한 값을 Java에서 다시 비교한다. 배분 합계는 빼 나가며 비교한다(오버플로 방어). 해제 사유에 `MEMBER_MISMATCH`·`AMOUNT_MISMATCH`·`LOT_MISMATCH`가 있다.
+- **결제 도메인(Task 5와 외부 리뷰)**: `Payment.markPaid`·`markCanceled`는 `LegLedger`로 Leg별 승인·취소 원장을 묶어 검사하고, 카드 Attempt 근거는 `CardLedgerEvidence`가 본다. POINT 원장은 `attempt_id` NULL과 참조(`POINT:USE:<legId>`, `POINT:RESTORE:<legId>`)를 검사한다. `markFailed`는 근거별 허용 상태를 `default` 없는 switch로 고정한다(`COMPENSATED`는 RECOVERING에서만, `POINT_CONFIRMATION_FAILED`는 Payment에 쓸 수 없다). `assignActiveAttempt`·`switchActiveAttemptForFailover`·`approve`는 CARD Leg 전용이다.
+- **복합결제 TX1의 시각(Task 6 리뷰)**: 포인트 예약이 잠금을 기다릴 수 있어, 카드 Attempt와 복구 작업의 시각은 예약 뒤에 다시 읽는다. 대기 시간이 SENDING lease(10초)를 깎지 않게 한다.
+- **보상 작업 전환(§5.7 "작업 유형을 바꾼다")**: `uk_recovery_task_attempt_type (attempt_id, task_type)`을 가진 작업 행의 유형은 바꾸지 않고, "SEND 작업 DONE + 같은 Attempt의 `INQUIRE_CANCELLATION` 작업 생성"을 한 트랜잭션으로 한다(첫 조회는 5초 뒤).
+- **보상 전송 전 검증(계획 리뷰 P1-1)**: `CompensationSendGuard`가 짧은 트랜잭션에서 선점(작업 PENDING·version·owner·요청 식별), 작업 유형과 operation, Payment RECOVERING, CARD Leg CANCELING, 활성 Attempt, Attempt SENDING, 원승인(같은 Leg의 성공한 AUTHORIZE, 거래 ID, 결제사, `source_ref`, 금액)을 확인한 뒤 요청을 만든다. 비관적 잠금 대상은 Payment, CARD Leg, 보상 Attempt, 복구 작업(`RecoveryLocker`)이다. 원승인 참조(`findAuthorizationReferenceByLegId`), AUTHORIZE 원장, 승인 Attempt는 잠그지 않고 다시 읽어 검증하며, 요청의 원거래 ID는 이 참조에서 가져온다. 앱 코드에는 SUCCEEDED Attempt나 원장 행을 바꾸는 경로가 없어 잠그지 않는다(수기 SQL 변경까지 막지는 않는다). 원승인 조회(`findAuthorizationReferenceByLegId`)의 조건 강화는 고객 취소 경로에도 적용된다.
+- **보상 시작 WARN**: 커밋 뒤 한 번 남긴다(paymentId, legId, reservationId, 사유. 금액 없음).
+
+**운영자 재시도 제한 (Task 11, 2b 동작 변경)**
+
+- 거부 대상은 `SEND_COMPENSATION_CANCEL` 작업(재시도하면 카드 취소를 다시 보낸다)과, 유형과 무관하게 대상 Attempt가 SENDING·UNKNOWN이 아닌 작업(`RecoveryGuard`가 `ATTEMPT_RESOLVED`로 버린다)이다. 2b의 일반 조회 작업에도 적용된다.
+- 판정 순서: 작업 없음 404 `TASK_NOT_FOUND` → DONE 409 `TASK_DONE` → 유효한 lease가 있는 PENDING 409 `TASK_IN_PROGRESS` → 그 밖(PARKED, lease가 없거나 만료된 PENDING)에서 거부 대상이면 409 `OPS_RETRY_NOT_ALLOWED` → 기존 동작(200). 거부는 작업과 감사 로그를 바꾸지 않는다.
+- `next_run_at`이 이미 현재 시각이라 기존에 변경 없이 200이던 호출도 거부 대상이면 409다.
+- 운영 작업 목록의 `type` 필터는 `SEND_COMPENSATION_CANCEL`을 포함한 세 작업 유형을 받는다.
+- Attempt 상태는 잠그지 않고 읽는다. 읽은 직후 종료되는 경합은 `RecoveryGuard`가 버리므로 무해하다.
+
+**최종 리뷰 반영** (2026-12-23, Phase 3 병합 전 최종 리뷰)
+
+- **만료 판정 시각(M-1)**: 예약과 복원은 계정·Lot 잠금을 모두 얻은 뒤에 `Clock`을 읽어 만료를 판정하고, 그 호출이 쓰는 포인트 행의 시각에도 같은 값을 쓴다. 호출자가 잠금 전에 읽은 시각을 쓰면 잠금을 기다리는 사이 만료된 Lot이 배분되거나 복원 직후 EXPIRE가 빠진다. `reserve`·`restore`는 시각 매개변수를 받지 않는다. 확정·해제는 만료를 판정하지 않으므로 그대로 받는다. 포인트 단독 결제는 예약 뒤에 시각을 다시 읽어 확정한다.
+- **RESTORED 근거 확인(M-2)**: 이미 RESTORED인 예약은 회원·금액이 결제 기대값과 같고 그 Leg의 RESTORE 원장(`PAYMENT_LEG`, legId, 회원, +금액)이 있을 때만 `ALREADY_RESTORED`로 본다. 근거가 없으면 `IllegalStateException`으로 반영 전체를 롤백한다. 복합결제는 CANCELING에 남고(복구가 다시 시도하고 계속 실패하면 PARKED) 포인트 단독 결제는 PAID를 유지한다.
+- **해제 실패 WARN(L-1)**: 보상 시작 WARN처럼 커밋 뒤에만 남긴다.
+
+**알려진 잔존 상태** (운영 절차는 README)
+
+- **이상 예약**: "POINT Leg FAILED + 예약 HELD". 자동 정정은 없고 Phase 4 대사 대상이다.
+- **보상 REJECTED**: Payment RECOVERING, 보상 Attempt REJECTED, CARD Leg APPROVED, 작업 PARKED(`COMPENSATION_REJECTED`). 운영 재시도는 409이고 같은 주문의 새 결제도 409 `ORDER_ALREADY_HAS_ACTIVE_PAYMENT`다.
+- **보상 시도 소진**: Payment RECOVERING, CARD Leg CANCELING, 마지막 Attempt NOT_SENT, 작업 PARKED(`COMPENSATION_EXHAUSTED`).
+- **반영 실패로 PARKED된 전송 작업**: 작업자의 연속 반영 실패(`payment.recovery.max-apply-failures`, 기본 3)로 격리되면 Attempt는 SENDING, Payment는 RECOVERING이고 조회 작업이 없다. 결제사에는 이미 취소됐을 수 있다. 운영 재시도는 409라 자동 경로가 없고, 결제사 대조 후 수기 조치가 필요하다.
+
+**이월** (설계 §9에 더해)
+
+- 보상 REJECTED·시도 소진·전송 작업 PARKED 건의 운영 조치 API(새 보상 Attempt 생성 또는 조회 전환).
+- 이상 예약의 정정(예약 해제·합계 보정). 확정 원장 불변(I-06)과 함께 Phase 4 대사에서 설계한다.
+- 적립 한도와 복원 여유분(누적 적립 한도), 기존 0 이하 회원 계정 처리: 위 "Task 4 외부 리뷰 반영"에 있다.
+- `point_ledger.action`·`ref_type` 컬럼의 정렬 규칙(지금은 테이블 기본값이라 대소문자를 구분하지 않음) → 다음 마이그레이션 후보.
+- V8이 위반 데이터에서 실패하는지 검증하는 마이그레이션 테스트.
+- 테스트 격리: 메서드 필터로 `ProviderReferenceGuardTest` 일부만 실행하면 SENDING 행이 남아 뒤 컨텍스트 기동이 실패할 수 있다(전체 실행은 통과).
+- 만료 배치와 만료 임박 예약 우선 조회, 예약 TTL 해제, 부분 취소와 환불 배분 순서, 포인트 지표(Phase 5). 설계 §9 그대로다.

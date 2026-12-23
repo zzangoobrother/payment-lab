@@ -6,6 +6,8 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -16,7 +18,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
  * 요청 값과 예외 원문은 응답에 넣지 않는다.
  */
 @Order(Ordered.HIGHEST_PRECEDENCE)
-@RestControllerAdvice(assignableTypes = OpsRecoveryTaskController.class)
+@RestControllerAdvice(assignableTypes = {OpsRecoveryTaskController.class, OpsPointController.class})
 public class OpsErrorHandler {
 
     @ExceptionHandler(OpsException.class)
@@ -24,7 +26,8 @@ public class OpsErrorHandler {
         return problem(e.code());
     }
 
-    @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class})
+    @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class,
+            HttpMessageNotReadableException.class, MethodArgumentNotValidException.class})
     ResponseEntity<ProblemDetail> handleInvalidRequest(Exception e) {
         return problem(OpsErrorCode.INVALID_REQUEST);
     }

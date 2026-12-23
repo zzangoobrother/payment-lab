@@ -31,4 +31,14 @@ public interface AcquisitionRecordRepository extends JpaRepository<AcquisitionRe
             + " and r.provider = :provider and r.externalAcquisitionId = :externalAcquisitionId")
     Optional<AcquisitionRecord> findLoadedByKey(@Param("provider") String provider,
             @Param("externalAcquisitionId") String externalAcquisitionId);
+
+    @Query("select r from AcquisitionRecord r, ImportFile f where f.id = r.importFileId"
+            + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
+            + " and r.provider = :provider and r.requestId = :requestId order by r.id")
+    List<AcquisitionRecord> findLoadedByProviderAndRequestId(@Param("provider") String provider,
+            @Param("requestId") String requestId);
+
+    @Query("select r from AcquisitionRecord r, ImportFile f where f.id = r.importFileId"
+            + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED and r.id = :id")
+    Optional<AcquisitionRecord> findLoadedById(@Param("id") long id);
 }

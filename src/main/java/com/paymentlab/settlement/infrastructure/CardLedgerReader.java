@@ -54,6 +54,11 @@ public class CardLedgerReader {
         return findEntryId(legId, "AUTHORIZE");
     }
 
+    /** Leg의 카드 취소 원장 ID. */
+    public Optional<Long> findCancelEntryId(long legId) {
+        return findEntryId(legId, "CANCEL");
+    }
+
     public Optional<CardEntry> findEntry(long entryId) {
         return jdbcTemplate.query(SELECT + "WHERE e.id = ?", CardLedgerReader::map, entryId).stream().findFirst();
     }

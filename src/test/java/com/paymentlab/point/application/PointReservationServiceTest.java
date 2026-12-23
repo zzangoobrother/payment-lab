@@ -436,6 +436,28 @@ class PointReservationServiceTest extends IntegrationTest {
     }
 
     @Test
+    void restoreThrowsWhenUseLedgerRefTypeDiffersOnlyInCase() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+        jdbcTemplate.update("UPDATE point_ledger SET ref_type = 'payment_leg' WHERE action = 'USE'");
+
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "USE 원장");
+    }
+
+    @Test
+    void releaseSkippedWhenReservationAndAllocationInflatedTogether() {
+        testPoints.earn(MEMBER, 40_000, inDays(30));
+        long legId = insertPointLeg();
+        long reservationId = reserve(legId, 20_000).id();
+        reserve(insertPointLeg(), 20_000);
+        jdbcTemplate.update("UPDATE point_reservation SET amount = 30000 WHERE id = ?", reservationId);
+        jdbcTemplate.update("UPDATE point_reservation_lot SET amount = 30000 WHERE reservation_id = ?",
+                reservationId);
+
+        assertSkippedUnchanged(legId, ReleaseBlock.AMOUNT_MISMATCH);
+    }
+
+    @Test
     void allocationSumOverflowIsMismatch() {
         for (int i = 0; i < 3; i++) {
             testPoints.earn(MEMBER, 15_000, inDays(10 + i));

@@ -19,6 +19,9 @@ import org.hibernate.type.SqlTypes;
 @Table(name = "point_ledger")
 public class PointLedgerEntry {
 
+    /** 결제 Leg에서 생긴 USE·RESTORE 항목의 ref_type. */
+    public static final String PAYMENT_LEG_REF_TYPE = "PAYMENT_LEG";
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -65,12 +68,12 @@ public class PointLedgerEntry {
     }
 
     public static PointLedgerEntry use(long memberId, Money amount, long legId, Instant now) {
-        return new PointLedgerEntry(memberId, PointLedgerAction.USE, amount, "PAYMENT_LEG",
+        return new PointLedgerEntry(memberId, PointLedgerAction.USE, amount, PAYMENT_LEG_REF_TYPE,
                 Long.toString(legId), now);
     }
 
     public static PointLedgerEntry restore(long memberId, Money amount, long legId, Instant now) {
-        return new PointLedgerEntry(memberId, PointLedgerAction.RESTORE, amount, "PAYMENT_LEG",
+        return new PointLedgerEntry(memberId, PointLedgerAction.RESTORE, amount, PAYMENT_LEG_REF_TYPE,
                 Long.toString(legId), now);
     }
 

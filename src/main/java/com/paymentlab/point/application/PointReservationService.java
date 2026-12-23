@@ -176,9 +176,12 @@ public class PointReservationService {
         }
         PointAccount account = accounts.findForUpdate(memberId)
                 .orElseThrow(() -> new IllegalStateException("포인트 계정이 없습니다: reservationId=" + reservation.id()));
+        // ref_type 열은 대소문자를 구분하지 않는 정렬이라 조회된 값을 Java에서 다시 비교한다
         boolean used = ledger
-                .findByRefTypeAndRefIdAndAction("PAYMENT_LEG", Long.toString(legId), PointLedgerAction.USE)
-                .filter(entry -> entry.memberId() == memberId && entry.signedDelta() == -amount.value())
+                .findByRefTypeAndRefIdAndAction(PointLedgerEntry.PAYMENT_LEG_REF_TYPE, Long.toString(legId),
+                        PointLedgerAction.USE)
+                .filter(entry -> PointLedgerEntry.PAYMENT_LEG_REF_TYPE.equals(entry.refType())
+                        && entry.memberId() == memberId && entry.signedDelta() == -amount.value())
                 .isPresent();
         if (!used) {
             throw new IllegalStateException("USE 원장이 없거나 예약과 다릅니다: reservationId=" + reservation.id());

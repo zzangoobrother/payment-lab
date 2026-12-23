@@ -1,0 +1,198 @@
+package com.paymentlab.settlement.domain;
+
+import com.paymentlab.shared.money.Money;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
+/**
+ * 대사 이슈(설계 5.7). (stage, sourceRef, issueType)로 하나이며 지우지 않는다.
+ * firstSeenAt과 businessDate는 처음 발견한 때의 값을 유지한다.
+ */
+@Entity
+@Table(name = "reconciliation_issue")
+public class ReconciliationIssue {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(nullable = false, length = 16)
+    private IssueStage stage;
+
+    @Column(name = "source_ref", nullable = false, length = 400)
+    private String sourceRef;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(name = "issue_type", nullable = false, length = 40)
+    private IssueType issueType;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(nullable = false, length = 16)
+    private IssueStatus status;
+
+    @Column(name = "expected_amount")
+    private Money expectedAmount;
+
+    @Column(name = "actual_amount")
+    private Money actualAmount;
+
+    /** actual − expected. 둘 중 하나라도 없으면 null. */
+    @Column
+    private Long difference;
+
+    @Column(length = 16)
+    private String provider;
+
+    @Column(name = "payment_id")
+    private Long paymentId;
+
+    @Column(name = "business_date", nullable = false)
+    private LocalDate businessDate;
+
+    @Column(length = 500)
+    private String detail;
+
+    @Column(name = "first_seen_at", nullable = false)
+    private Instant firstSeenAt;
+
+    @Column(name = "last_seen_at", nullable = false)
+    private Instant lastSeenAt;
+
+    @Column(name = "resolved_at")
+    private Instant resolvedAt;
+
+    @Column(name = "resolution_ref", length = 400)
+    private String resolutionRef;
+
+    @Version
+    @Column(nullable = false)
+    private long version;
+
+    protected ReconciliationIssue() {
+    }
+
+    private ReconciliationIssue(IssueStage stage, String sourceRef, IssueType issueType, LocalDate businessDate) {
+        this.stage = stage;
+        this.sourceRef = sourceRef;
+        this.issueType = issueType;
+        this.businessDate = businessDate;
+    }
+
+    public static ReconciliationIssue raise(IssueStage stage, String sourceRef, IssueType issueType,
+            Verdict.Raise verdict, LocalDate businessDate, Instant now) {
+        ReconciliationIssue issue = new ReconciliationIssue(stage, sourceRef, issueType, businessDate);
+        issue.observe(verdict, now);
+        issue.firstSeenAt = issue.lastSeenAt;
+        return issue;
+    }
+
+    /** 다시 발견했다. 상태와 근거를 그때의 값으로 바꾸고, 해소된 이슈였으면 해소 기록을 비운다. */
+    public void observe(Verdict.Raise verdict, Instant now) {
+        status = verdict.status();
+        expectedAmount = verdict.expectedAmount();
+        actualAmount = verdict.actualAmount();
+        difference = expectedAmount == null || actualAmount == null
+                ? null
+                : actualAmount.value() - expectedAmount.value();
+        detail = verdict.detail();
+        provider = verdict.provider();
+        paymentId = verdict.paymentId();
+        lastSeenAt = truncate(now);
+        resolvedAt = null;
+        resolutionRef = null;
+    }
+
+    /** WAITING, OPEN일 때만 RESOLVED로 바꾼다. 이미 해소된 이슈의 기록은 그대로 둔다. */
+    public void resolve(String resolutionRef, Instant now) {
+        if (status == IssueStatus.RESOLVED) {
+            return;
+        }
+        this.status = IssueStatus.RESOLVED;
+        this.resolvedAt = truncate(now);
+        this.resolutionRef = resolutionRef;
+    }
+
+    private static Instant truncate(Instant instant) {
+        return instant.truncatedTo(ChronoUnit.MICROS);
+    }
+
+    public Long id() {
+        return id;
+    }
+
+    public IssueStage stage() {
+        return stage;
+    }
+
+    public String sourceRef() {
+        return sourceRef;
+    }
+
+    public IssueType issueType() {
+        return issueType;
+    }
+
+    public IssueStatus status() {
+        return status;
+    }
+
+    public Money expectedAmount() {
+        return expectedAmount;
+    }
+
+    public Money actualAmount() {
+        return actualAmount;
+    }
+
+    public Long difference() {
+        return difference;
+    }
+
+    public String provider() {
+        return provider;
+    }
+
+    public Long paymentId() {
+        return paymentId;
+    }
+
+    public LocalDate businessDate() {
+        return businessDate;
+    }
+
+    public String detail() {
+        return detail;
+    }
+
+    public Instant firstSeenAt() {
+        return firstSeenAt;
+    }
+
+    public Instant lastSeenAt() {
+        return lastSeenAt;
+    }
+
+    public Instant resolvedAt() {
+        return resolvedAt;
+    }
+
+    public String resolutionRef() {
+        return resolutionRef;
+    }
+}

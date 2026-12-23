@@ -194,6 +194,10 @@ class PointAcceptanceTest extends IntegrationTest {
         assertThat(reply.status()).isEqualTo(201);
         assertThat(reply.paymentStatus()).isEqualTo("FAILED");
         assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(1);
+        // 미전송(NOT_SENT)이 아니라 결제사 거절 경로로 실패했다
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT status FROM payment_attempt WHERE operation = 'AUTHORIZE'", String.class))
+                .containsExactly("REJECTED");
         // HELD에서만 RELEASED가 되므로, 예약이 만들어진 뒤 해제됐다는 뜻이다
         assertThat(count("SELECT COUNT(*) FROM point_reservation WHERE status = 'RELEASED' AND amount = 20000"))
                 .isEqualTo(1);

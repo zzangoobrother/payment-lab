@@ -142,6 +142,22 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
     }
 
     @Test
+    void listFiltersCompensationSendTaskByType() throws Exception {
+        Sending compensation = prepareSending("O-S", "token");
+        Sending inquiry = prepareSending("O-I", "token");
+        park(compensation);
+        park(inquiry);
+        jdbcTemplate.update("UPDATE recovery_task SET task_type = 'SEND_COMPENSATION_CANCEL' WHERE attempt_id = ?",
+                compensation.attemptId());
+
+        list("type=SEND_COMPENSATION_CANCEL&state=PARKED")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.items[0].taskId").value(taskId(compensation)))
+                .andExpect(jsonPath("$.items[0].taskType").value("SEND_COMPENSATION_CANCEL"));
+    }
+
+    @Test
     void listPaginates() throws Exception {
         Sending[] t = mixedTasks();
         long a = taskId(t[0]);

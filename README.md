@@ -83,8 +83,8 @@ curl -s http://localhost:8080/v1/ops/points/1 \
 | 적립 응답 | 의미 |
 |---|---|
 | 201 | 새로 적립했다 |
-| 200 | 같은 `earnRef`·같은 내용의 재전송. 기존 결과를 돌려준다(`replayed: true`). 그사이 만료 시각이 지났어도 200이다 |
-| 409 `EARN_REF_CONFLICT` | 같은 `earnRef`를 다른 회원·금액·만료 시각으로 보냈다 |
+| 200 | 같은 `earnRef`·같은 내용의 재전송(`expiresAt`은 마이크로초까지만 비교하고 그 아래는 버린다). 기존 결과를 돌려준다(`replayed: true`). 그사이 만료 시각이 지났어도 200이다 |
+| 409 `EARN_REF_CONFLICT` | 같은 `earnRef`를 다른 회원·금액·만료 시각(마이크로초 절삭 후 비교)으로 보냈다 |
 | 422 `POINT_BALANCE_LIMIT_EXCEEDED` | 적립 뒤 잔액이 `long` 범위를 넘는다 |
 | 400 `INVALID_REQUEST` | 형식 오류, 0 이하 회원 ID·금액, 신규 적립인데 만료 시각이 현재 이후가 아님 |
 
@@ -94,7 +94,7 @@ curl -s http://localhost:8080/v1/ops/points/1 \
 
 ### 복합결제와 포인트 단독 결제
 
-`legs`는 `[CARD]`, `[CARD, POINT]`, `[POINT]`만 허용하며 합계가 주문 금액과 같아야 한다. 포인트 단독이면 `authToken`을 생략한다. 주문은 "로컬 실행"의 방법으로 먼저 넣고(아래 예시는 100,000원과 20,000원, `member_id` 1), 포인트를 먼저 적립한다(위 예시의 50,000P).
+`legs`는 CARD 단독, CARD와 POINT, POINT 단독 조합만 허용하며(배열 순서는 상관없어 `[POINT, CARD]`도 된다) 합계가 주문 금액과 같아야 한다. 포인트 단독이면 `authToken`을 생략한다. 주문은 "로컬 실행"의 방법으로 먼저 넣고(아래 예시는 100,000원과 20,000원, `member_id` 1), 포인트를 먼저 적립한다(위 예시의 50,000P).
 
 ```bash
 # 복합결제: 카드 80,000 + 포인트 20,000
@@ -213,7 +213,7 @@ Mock DB 유실이나 복원 시점 불일치가 의심되면:
 | 조회 중 앱 예외 | `복구 조회 실패: taskId=..., attemptId=...` (ERROR) | `INQUIRY_EXCEPTION` 기록 후 재예약 또는 격리 |
 | 반영 트랜잭션 롤백 | `복구 반영 실패: taskId=..., attemptId=...` (ERROR) | `APPLY_ROLLBACK` 기록 후 재예약 또는 격리 |
 | 실패 기록기까지 실패 | `복구 실패 기록 실패` (ERROR) | 기록이 없으므로 lease 만료 뒤 다시 선점 |
-| 연속 실패가 상한에 도달 | `복구 작업을 격리했습니다: taskId=..., taskType=..., paymentId=..., attemptId=..., lastFailure=...` (WARN) | PARKED로 바뀌어 자동 선점이 멈춘다. 원인을 확인하고 운영자가 재시도한다 |
+| 연속 실패가 상한에 도달 | `복구 작업을 격리했습니다: taskId=..., taskType=..., paymentId=..., attemptId=..., lastFailure=...` (WARN) | PARKED로 바뀌어 자동 선점이 멈춘다. 원인을 확인한 뒤 작업 유형·상태에 따라 대응한다. 보상 취소 전송 작업은 재시도할 수 없다(아래 "격리(PARKED) 작업 점검 절차") |
 
 운영 재시도가 성공해도 조회가 예약된 것뿐이다. 이후 작업 상태(DONE 여부)와 결제 결과를 다시 확인한다(아래 "운영 API").
 
@@ -257,8 +257,17 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 
 1. 목록 조회: `GET /v1/ops/recovery-tasks?state=PARKED`로 격리 작업을 찾는다.
 2. 원인 확인: 응답의 `lastFailure`(`APPLY_ROLLBACK`, `INQUIRY_EXCEPTION`, `ATTEMPT_RESOLVED` 등)와 격리 시점의 WARN 로그(taskId, paymentId, attemptId, lastFailure)를 본다. 원장 유일 제약 위반 같은 롤백 원인은 앱 로그의 `constraint=` 요약에 나온다.
-3. 원인 제거: 코드나 데이터 결함을 고친 뒤에 재시도한다. 원인이 남아 있으면 다시 3회 실패하고 격리된다.
-4. 재시도: `POST /v1/ops/recovery-tasks/{id}/retry`를 호출하면 작업자가 다음 실행에서 조회해 확정한다. 409 `OPS_RETRY_NOT_ALLOWED`면 아래 "보상 취소"의 수기 조치를 따른다.
+3. 대상 구분: 응답의 `taskType`, 결제 상태(`GET /v1/payments/{paymentId}`), Attempt 상태(`SELECT status FROM payment_attempt WHERE id = <attemptId>`)를 먼저 확인한다.
+
+   | 대상 | 대응 |
+   |---|---|
+   | 보상 취소 전송 작업(`SEND_COMPENSATION_CANCEL`) | 재시도할 수 없다(409). 아래 "보상 취소" 절차를 따른다 |
+   | 결제가 `RECOVERING`인 `INQUIRE_CANCELLATION`, Attempt가 종료 상태 | 보상 취소의 거절·시도 상한 등이다. 재시도할 수 없다(409). 아래 "보상 취소" 절차를 따른다 |
+   | 그 밖의 조회 작업(승인·고객 취소·보상 취소 조회), Attempt가 SENDING·UNKNOWN | 4·5번대로 원인을 없애고 재시도한다 |
+   | 일반 승인·고객 취소 조회 작업, Attempt가 종료 상태 | 조회할 것이 없어 재시도할 수 없다(409). 결제·Leg·Attempt·원장 상태가 서로 맞는지 데이터 정합성 문제로 대조한다. 보상 취소의 수기 환불 절차 대상이 아니다 |
+
+4. 원인 제거: 코드나 데이터 결함을 고친다. 원인이 남아 있으면 재시도해도 다시 3회 실패하고 격리된다.
+5. 재시도: `POST /v1/ops/recovery-tasks/{id}/retry`를 호출하면 작업자가 다음 실행에서 조회해 확정한다.
 
 ### CONFLICT 건의 운영자 대조
 
@@ -270,7 +279,7 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 
 ## 포인트 이상 예약 대조
 
-"POINT Leg는 FAILED인데 예약이 HELD"인 행은 이상 예약이다. 데이터 불일치 때문에 보상 취소로 갔거나, 카드 실패를 반영할 때 예약을 안전하게 해제할 수 없었던 경우다. 그만큼의 포인트가 `reserved`에 묶인 채 남으며 자동으로 풀지 않는다. 아래 읽기 전용 SQL로 찾는다.
+"POINT Leg는 FAILED인데 예약이 HELD"인 행은 이상 예약이다. 데이터 불일치 때문에 보상 취소로 갔거나, 카드 실패를 반영할 때 예약을 안전하게 해제할 수 없었던 경우다. 자동으로 풀지 않는다. 아래 읽기 전용 SQL로 **후보**를 찾는다. 원인에 예약 금액 불일치, 배분 합계 불일치, `reserved` 부족이 포함되므로 조회된 예약의 `amount`만큼 계정·Lot의 `reserved`가 묶여 있다고 볼 수 없다.
 
 ```sql
 SELECT r.id AS reservation_id, r.member_id, l.payment_id, p.status
@@ -281,7 +290,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 ```
 
 1. 앱 로그에서 `보상 취소를 시작합니다` 또는 `이상 예약으로 남깁니다` WARN의 사유를 확인한다.
-2. 결제사 측 승인·취소 원장과 앱의 `payment`·`payment_entry`·`point_ledger`·`point_reservation_lot`을 대조한다. `status`가 `RECOVERING`이면 보상 취소가 아직 끝나지 않은 것이다(아래 "보상 취소").
+2. 결제사 측 승인·취소 원장과 앱의 `payment`·`payment_entry`·`point_ledger`를 대조하고, `point_account.reserved`, 배분 Lot의 `point_lot.reserved`, `point_reservation.amount`, `point_reservation_lot.amount`가 서로 맞는지 확인한다. `status`가 `RECOVERING`이면 보상 취소가 아직 끝나지 않은 것이다(아래 "보상 취소").
 3. 결과를 Phase 4 정정 대상으로 기록한다. **예약·계정·Lot·원장을 손으로 고치지 않는다.**
 
 위 SQL은 HELD로 남은 예약만 찾는다. 예약이 없거나 이미 다른 상태라 보상 취소로 간 건은 1의 WARN으로 확인한다.
@@ -290,10 +299,12 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 카드 승인을 반영할 때 포인트 예약을 확정할 수 없으면(예약·계정·Lot의 불일치) 카드 승인을 기록한 채 결제를 `RECOVERING`으로 두고, 복구 작업자가 카드 취소를 보낸다. 포인트 행은 건드리지 않는다. `RECOVERING`은 비최종 상태라 결제 응답은 202이고, 고객 취소는 409, 같은 주문의 새 결제도 409다. 취소가 확정되면 `FAILED`가 된다.
 
-- 작업 `SEND_COMPENSATION_CANCEL`이 취소를 보낸다. 응답이 미확정이면 다시 보내지 않고 `INQUIRE_CANCELLATION` 조회로 넘긴다.
-- 결제사가 요청을 처리하지 않았음이 확정되면 새 요청 ID로 다시 보낸다(5초, 15초 뒤). 상한은 `payment.compensation.max-attempts`(기본 3)다.
+- 작업 `SEND_COMPENSATION_CANCEL`이 취소를 보낸다. 응답이 미확정이면 `INQUIRE_CANCELLATION` 조회로 넘기며, 이 전환이 커밋된 뒤에는 그 Attempt를 다시 보내지 않는다.
+- **같은 Attempt의 재전송**: 전송 결과 반영이나 조회 작업 생성이 롤백되거나, 작업자가 전송 뒤 반영 전에 멈춰 lease가 만료되면 SEND 작업이 남아 **같은 `cancelRequestId`**로 다시 보낸다. 결제사에서 멱등이라 호출이 2회 이상이어도 실제 취소는 최대 1건이다.
+- **새 Attempt**: 결제사가 요청을 처리하지 않았음이 확정된 경우(Attempt `NOT_SENT`)에만 새 `cancelRequestId`로 다시 보낸다(5초, 15초 뒤). 상한은 `payment.compensation.max-attempts`(기본 3)다.
+- 전송 기록이 여러 건이면 `cancelRequestId`부터 본다. 같은 값이면 한 취소의 재전송이고, 다른 값이면 앞 Attempt가 미처리로 닫힌 뒤의 새 시도다.
 
-자동으로 끝나지 않는 경우는 다음과 같다. 모두 결제는 `RECOVERING`에 남고 운영 재시도는 409 `OPS_RETRY_NOT_ALLOWED`다. 작업 목록은 `state=PARKED`로 조회한다(`outcome=COMPENSATION_REJECTED`·`COMPENSATION_EXHAUSTED` 필터 가능. `type` 필터는 `SEND_COMPENSATION_CANCEL`을 받지 않는다).
+자동으로 끝나지 않는 경우는 다음과 같다. 모두 결제는 `RECOVERING`에 남고 운영 재시도는 409 `OPS_RETRY_NOT_ALLOWED`다. 작업 목록은 `state=PARKED`로 조회한다(`outcome=COMPENSATION_REJECTED`·`COMPENSATION_EXHAUSTED`, `type=SEND_COMPENSATION_CANCEL` 필터 가능).
 
 | 구분 | 상태 | 운영자가 할 일 |
 |---|---|---|
@@ -367,7 +378,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | 상황 | 응답 | 같은 키 재요청 |
 |---|---|---|
 | 승인 경로 없음: 정책 후보가 모두 OPEN(`FORCED_OPEN` 포함) | 503 `PROVIDER_UNAVAILABLE`, 결제·멱등 행 없음 | 다시 처리된다(회로가 회복되면 같은 키로 승인된다) |
-| 결제 생성 뒤 모든 후보가 NotSent(연결 실패, HALF_OPEN 허가 소진, Bulkhead 포화) | 201 FAILED, 주문의 활성 결제 해제, 이유는 시도들의 `not_sent_reason` | FAILED 재생. 다시 결제하려면 새 키 |
+| 결제 생성 뒤 모든 후보가 NotSent(연결 실패, HALF_OPEN 허가 소진, Bulkhead 포화) | 201 FAILED. `orders.active_payment_id`는 그대로지만 그 결제가 FAILED라 새 결제가 허용되고 그때 교체된다. 이유는 시도들의 `not_sent_reason` | FAILED 재생. 다시 결제하려면 새 키 |
 | 취소 대상(원승인) 결제사 회로 OPEN | 503 `PROVIDER_UNAVAILABLE`, 상태 변경 없음 | 회로가 회복되면 같은 키로 취소된다 |
 
 503은 "새 결제나 새 취소를 만들려 했으나 보낼 곳이 없다"는 경우에만 나간다. 멱등 재생, 입력 검증, 활성 결제 검사, 취소 상태 판정이 503보다 먼저라서 장애 중에도 같은 키 재요청은 저장된 결과로, 없는 주문은 404로 응답한다. 취소 결제사는 활성 시도가 아니라 승인 원장에 연결된 시도로 정한다.

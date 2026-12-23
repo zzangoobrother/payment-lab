@@ -30,8 +30,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class OpsRecoveryTaskController {
 
     private static final int MAX_PAGE_SIZE = 100;
-    private static final Set<String> TASK_TYPES =
-            Set.of(RecoveryTask.INQUIRE_AUTHORIZATION, RecoveryTask.INQUIRE_CANCELLATION);
+    private static final Set<String> TASK_TYPES = Set.of(RecoveryTask.INQUIRE_AUTHORIZATION,
+            RecoveryTask.INQUIRE_CANCELLATION, RecoveryTask.SEND_COMPENSATION_CANCEL);
 
     /** MySQL DATETIME(6)가 저장할 수 있는 UTC 범위(양끝 포함). */
     private static final Instant MIN_DATETIME = Instant.parse("1000-01-01T00:00:00Z");

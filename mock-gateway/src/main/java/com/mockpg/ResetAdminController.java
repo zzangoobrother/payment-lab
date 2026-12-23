@@ -7,7 +7,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * 승인·취소 기록 초기화 API. 승인과 취소 판정, 취소 장애 예약을 모두 지우므로 mockpg.admin.reset-enabled=true일 때만 등록된다.
+ * 승인·취소·매입 기록 초기화 API. 승인·취소 판정, 매입 접수, 취소 장애 예약을 모두 지우므로 mockpg.admin.reset-enabled=true일 때만 등록된다.
  * 꺼져 있으면(기본) 404이며, 테스트 환경에서만 명시적으로 켠다.
  */
 @RestController
@@ -18,7 +18,11 @@ public class ResetAdminController {
     private final AuthorizationStore store;
     private final CancellationStore cancellationStore;
 
-    public ResetAdminController(AuthorizationStore store, CancellationStore cancellationStore) {
+    private final AcquisitionStore acquisitionStore;
+
+    public ResetAdminController(AuthorizationStore store, CancellationStore cancellationStore,
+            AcquisitionStore acquisitionStore) {
+        this.acquisitionStore = acquisitionStore;
         this.store = store;
         this.cancellationStore = cancellationStore;
     }
@@ -27,6 +31,7 @@ public class ResetAdminController {
     public ResponseEntity<Void> reset() {
         store.reset();
         cancellationStore.reset();
+        acquisitionStore.reset();
         return ResponseEntity.noContent().build();
     }
 }

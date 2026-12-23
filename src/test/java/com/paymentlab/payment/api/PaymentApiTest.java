@@ -3,6 +3,7 @@ package com.paymentlab.payment.api;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -10,11 +11,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -177,9 +180,7 @@ class PaymentApiTest extends IntegrationTest {
         List<String> invalidLegs = List.of(
                 "[null]",
                 "[" + card + "," + card + "]",
-                "[" + card + "," + point + "]",
                 "[" + point + "," + point + "]",
-                "[" + point + "]",
                 "[{\"method\":\"CARD\",\"amount\":0}]");
 
         int i = 0;
@@ -189,6 +190,112 @@ class PaymentApiTest extends IntegrationTest {
         }
         assertThat(paymentCount()).isZero();
         assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    /** authToken 필드 자체를 뺀 요청 본문. */
+    private static String bodyWithoutToken(String orderRef, String legs) {
+        return "{\"orderRef\":\"" + orderRef + "\",\"channel\":\"ONLINE\",\"legs\":" + legs + "}";
+    }
+
+    private static String leg(String method, long amount) {
+        return "{\"method\":\"" + method + "\",\"amount\":" + amount + "}";
+    }
+
+    private void earnPoints(long amount) {
+        testPoints.earn(1L, amount, testTime.now().plus(Duration.ofDays(30)));
+    }
+
+    @Test
+    void authTokenRequiredOnlyWithCardLeg() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        testOrders.create("O-2002", Channel.ONLINE, 8000);
+        testOrders.create("O-2003", Channel.ONLINE, 8000);
+        earnPoints(30000);
+
+        String composite = "[" + leg("CARD", 60000) + "," + leg("POINT", 20000) + "]";
+        for (String legs : List.of("[" + CARD_80000 + "]", composite)) {
+            assertRejected(bodyWithoutToken(ORDER_REF, legs));
+            assertRejected(bodyWithoutToken(ORDER_REF, legs).replace("}]}", "}],\"authToken\":null}"));
+            assertRejected(body(ORDER_REF, "\"ONLINE\"", legs, ""));
+            assertRejected(body(ORDER_REF, "\"ONLINE\"", legs, "  "));
+        }
+
+        // 포인트 단독은 생략할 수 있고, 보내도 무시한다
+        pay("k-p1", bodyWithoutToken("O-2002", "[" + leg("POINT", 8000) + "]"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PAID"))
+                .andExpect(jsonPath("$.legs[0].method").value("POINT"))
+                .andExpect(jsonPath("$.legs[0].status").value("APPROVED"));
+        pay("k-p1", bodyWithoutToken("O-2002", "[" + leg("POINT", 8000) + "]"))
+                .andExpect(status().isOk());
+        pay("k-p2", body("O-2003", "\"ONLINE\"", "[" + leg("POINT", 8000) + "]", "ignored"))
+                .andExpect(status().isCreated());
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
+
+    @Test
+    void insufficientPointsReturns422() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+
+        pay("k-1", bodyWithoutToken(ORDER_REF, "[" + leg("POINT", 80000) + "]"))
+                .andExpect(problem(HttpStatus.UNPROCESSABLE_CONTENT, "INSUFFICIENT_POINTS"))
+                .andExpect(jsonPath("$.detail").value("사용 가능한 포인트가 부족합니다"));
+        assertThat(paymentCount()).isZero();
+    }
+
+    @Test
+    void legOrderDoesNotMatter() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        testOrders.create("O-2002", Channel.ONLINE, 80000);
+        earnPoints(40000);
+        doReturn(new GatewayResult.Unknown("test")).when(gateway).authorize(any());
+        String cardFirst = "[" + leg("CARD", 60000) + "," + leg("POINT", 20000) + "]";
+        String pointFirst = "[" + leg("POINT", 20000) + "," + leg("CARD", 60000) + "]";
+
+        long first = idOf(pay("k-1", body(ORDER_REF, "\"ONLINE\"", cardFirst, "t"))
+                .andExpect(status().isAccepted()));
+        long second = idOf(pay("k-2", body("O-2002", "\"ONLINE\"", pointFirst, "t"))
+                .andExpect(status().isAccepted()));
+        // 멱등 해시는 Leg 순서와 무관하다
+        pay("k-2", body("O-2002", "\"ONLINE\"", cardFirst, "t")).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.paymentId").value(second));
+
+        for (long id : List.of(first, second)) {
+            assertThat(jdbcTemplate.queryForObject("""
+                    SELECT COUNT(*) FROM point_reservation r JOIN payment_leg l ON l.id = r.leg_id
+                    WHERE l.payment_id = ? AND l.method = 'POINT' AND r.status = 'HELD'""", Long.class, id))
+                    .isEqualTo(1);
+        }
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM point_reservation", Long.class))
+                .isEqualTo(2);
+    }
+
+    @Test
+    void unsupportedLegCombinationsAre400() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        earnPoints(80000);
+
+        int i = 0;
+        for (String method : List.of("POINT", "CARD")) {
+            String legs = "[" + leg(method, 40000) + "," + leg(method, 40000) + "]";
+            pay("k-" + i++, body(ORDER_REF, "\"ONLINE\"", legs, "mock-approve"))
+                    .andExpect(problem(HttpStatus.BAD_REQUEST, "UNSUPPORTED_PAYMENT_METHOD"));
+        }
+        assertThat(paymentCount()).isZero();
+    }
+
+    @Test
+    void compositeAmountProblemsReturn422() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        earnPoints(80000);
+
+        for (String legs : List.of(
+                "[" + leg("CARD", 60000) + "," + leg("POINT", 10000) + "]",
+                "[" + leg("CARD", Long.MAX_VALUE) + "," + leg("POINT", Long.MAX_VALUE) + "]")) {
+            pay("k-" + System.nanoTime(), body(ORDER_REF, "\"ONLINE\"", legs, "mock-approve"))
+                    .andExpect(problem(HttpStatus.UNPROCESSABLE_CONTENT, "AMOUNT_MISMATCH"));
+        }
+        assertThat(paymentCount()).isZero();
     }
 
     @Test

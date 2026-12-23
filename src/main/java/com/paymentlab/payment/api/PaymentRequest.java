@@ -16,8 +16,9 @@ public record PaymentRequest(
         @NotBlank @Size(max = 64) String orderRef,
         @NotNull Channel channel,
         @NotEmpty List<@NotNull @Valid LegRequest> legs,
+        // CARD Leg가 있을 때만 필수다(TX1에서 검사). 포인트 단독이면 생략할 수 있고 보내도 무시한다.
         // Mock Gateway는 토큰 길이를 제한하지 않아 임의 상한 512자를 둔다
-        @NotBlank @Size(max = 512) String authToken,
+        @Size(max = 512) String authToken,
         // 선택. 생략하면 GENERAL로 본다. 빈 문자열·소문자·'*'는 거부한다
         @Pattern(regexp = CardGroups.REGEX) String cardGroup) {
 

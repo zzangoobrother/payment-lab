@@ -685,16 +685,17 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     }
 
     @Test
-    void pointLegIsNotSupportedYet() {
+    void pointOnlyWithoutAccountIsInsufficientPoints() {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
         PayCommand pointOnly = new PayCommand("K-1", ORDER_REF, Channel.ONLINE,
-                List.of(new LegSpec(PaymentMethod.POINT, Money.won(80_000))), "token");
+                List.of(new LegSpec(PaymentMethod.POINT, Money.won(80_000))), null);
 
         assertThatThrownBy(() -> paymentService.pay(pointOnly))
                 .isInstanceOfSatisfying(PaymentException.class,
-                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.UNSUPPORTED_PAYMENT_METHOD));
+                        e -> assertThat(e.code().name()).isEqualTo("INSUFFICIENT_POINTS"));
 
         assertThat(mockGateway.stats().authorizeCalls()).isZero();
+        assertThat(count("SELECT COUNT(*) FROM payment")).isZero();
     }
 
     @Test

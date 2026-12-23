@@ -151,6 +151,22 @@ public class RecoveryTask {
         this.updatedAt = now;
     }
 
+    /**
+     * 반영은 끝났지만 자동으로 더 진행할 수 없어 격리한다(보상 취소 거절·시도 상한). 반영에 성공한 것이므로
+     * 반영 실패 횟수는 0으로 돌린다.
+     */
+    public void park(RecoveryOutcome outcome, Instant now) {
+        Objects.requireNonNull(outcome, "outcome이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("park");
+        this.state = RecoveryTaskState.PARKED;
+        this.lastOutcome = outcome;
+        this.parkedAt = now;
+        this.applyFailureCount = 0;
+        clearLease();
+        this.updatedAt = now;
+    }
+
     /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 늘리고 lease를 비운다. */
     public void reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now) {
         Objects.requireNonNull(outcome, "outcome이 필요합니다");

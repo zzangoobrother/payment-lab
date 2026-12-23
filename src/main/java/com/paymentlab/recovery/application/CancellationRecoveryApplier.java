@@ -2,6 +2,7 @@ package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancellationInquiryResult;
 import com.paymentlab.payment.application.AttemptResultApplier;
+import com.paymentlab.payment.application.AttemptResultApplier.CompensationRetry;
 import com.paymentlab.payment.domain.GatewayContract;
 import com.paymentlab.payment.domain.LegStatus;
 import com.paymentlab.payment.domain.Payment;
@@ -26,7 +27,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 취소 조회 결과 반영(짧은 TX). 잠금 순서와 공통 검사는 승인 반영기와 같고({@link RecoveryLocker},
- * {@link RecoveryGuard}), Payment·Leg는 CANCELING이어야 한다. 확정 전이는 TX2(CancelCompletion)와 같은
+ * {@link RecoveryGuard}), Leg는 CANCELING, Payment는 CANCELING(고객 취소) 또는 RECOVERING(보상 취소)이어야 한다.
+ * RECOVERING이면 확정 결과의 도착 상태가 다르다(설계 5.7). 확정 전이는 TX2(CancelCompletion)와 같은
  * {@link AttemptResultApplier} 메서드를 쓴다. 다만 이 경로는 AttemptLocker를 쓰지 않는다. AttemptLocker는
  * SENDING만 허용하고 작업의 version·lease_owner를 보지 않기 때문에, 복구는 UNKNOWN까지 받는 자기 검사를 쓴다.
  * 설계 5.5 "취소 조회 반영" 표를 따른다. 불변식 위반으로 결과를 버리면 사유를 돌려주고, 재예약·격리 기록(5.6)은 작업자가 반영 트랜잭션이 끝난 뒤 {@link RecoveryFailureRecorder}로 한다.
@@ -37,7 +39,8 @@ public class CancellationRecoveryApplier {
     private static final Logger log = LoggerFactory.getLogger(CancellationRecoveryApplier.class);
 
     /** 취소 조회 결과를 반영할 수 있는 Payment·Leg 상태. */
-    private static final Set<PaymentStatus> OPEN_PAYMENT = Set.of(PaymentStatus.CANCELING);
+    private static final Set<PaymentStatus> OPEN_PAYMENT = Set.of(PaymentStatus.CANCELING,
+            PaymentStatus.RECOVERING);
     private static final Set<LegStatus> OPEN_LEG = Set.of(LegStatus.CANCELING);
 
     private final RecoveryLocker locker;
@@ -79,13 +82,18 @@ public class CancellationRecoveryApplier {
         }
 
         Instant now = clock.instant();
+        boolean compensating = payment.status() == PaymentStatus.RECOVERING;
         switch (result) {
             case CancellationInquiryResult.Canceled canceled -> {
                 if (!matches(canceled.amount(), attempt)) {
                     amountMismatch(payment, leg, attempt, task, now);
                     return Optional.empty();
                 }
-                applier.cancel(payment, leg, attempt, canceled.cancelExtTxId(), now);
+                if (compensating) {
+                    applier.compensated(payment, leg, attempt, canceled.cancelExtTxId(), now);
+                } else {
+                    applier.cancel(payment, leg, attempt, canceled.cancelExtTxId(), now);
+                }
                 task.complete(now);
             }
             case CancellationInquiryResult.Rejected rejected -> {
@@ -93,8 +101,13 @@ public class CancellationRecoveryApplier {
                     amountMismatch(payment, leg, attempt, task, now);
                     return Optional.empty();
                 }
-                applier.cancelRejected(payment, leg, attempt, now);
-                task.complete(now);
+                if (compensating) {
+                    applier.compensationRejected(payment, leg, attempt, now);
+                    CompensationApplier.parkRejected(task, payment.id(), attempt.id(), now);
+                } else {
+                    applier.cancelRejected(payment, leg, attempt, now);
+                    task.complete(now);
+                }
             }
             case CancellationInquiryResult.NotFoundFinal ignored -> {
                 if (attempt.gatewayContract() != GatewayContract.WINDOWED) {
@@ -103,8 +116,12 @@ public class CancellationRecoveryApplier {
                     reschedule(RecoveryOutcome.LEGACY_NOT_FOUND_FINAL, payment, leg, attempt, task, now);
                     return Optional.empty();
                 }
-                applier.cancelNotProcessed(payment, leg, attempt, now);
-                task.complete(now);
+                if (compensating) {
+                    retryCompensation(payment, leg, attempt, task, now);
+                } else {
+                    applier.cancelNotProcessed(payment, leg, attempt, now);
+                    task.complete(now);
+                }
             }
             case CancellationInquiryResult.Conflict ignored ->
                 // 결제사 상태이지 반영 실패가 아니므로 격리하지 않고 진입 시 한 번만 경고한다
@@ -119,6 +136,18 @@ public class CancellationRecoveryApplier {
                     reschedule(RecoveryOutcome.INQUIRY_FAILED, payment, leg, attempt, task, now);
         }
         return Optional.empty();
+    }
+
+    private void retryCompensation(Payment payment, PaymentLeg leg, PaymentAttempt attempt, RecoveryTask task,
+            Instant now) {
+        switch (applier.compensationNotProcessed(payment, leg, attempt, now)) {
+            case CompensationRetry.Scheduled ignored -> task.complete(now);
+            case CompensationRetry.Exhausted ignored -> {
+                task.park(RecoveryOutcome.COMPENSATION_EXHAUSTED, now);
+                RecoveryGuard.warnAfterCommit(log, "보상 취소 시도 상한에 도달해 작업을 격리합니다", payment.id(),
+                        attempt.id());
+            }
+        }
     }
 
     /** 반영 시점에 다시 읽은 원거래 외부 거래 ID가 선점 때 값과 같은지. 승인 Attempt는 따로 잠그지 않는다. */

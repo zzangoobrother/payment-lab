@@ -104,12 +104,17 @@ final class RecoveryGuard {
         boolean first = task.lastOutcome() != outcome;
         reschedule.run();
         if (first) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    log.warn("{}: paymentId={}, attemptId={}", message, paymentId, attemptId);
-                }
-            });
+            warnAfterCommit(log, message, paymentId, attemptId);
         }
+    }
+
+    /** 커밋이 확정된 뒤에만 WARN을 남긴다. 금액·외부 거래 ID는 넣지 않는다. */
+    static void warnAfterCommit(Logger log, String message, long paymentId, long attemptId) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                log.warn("{}: paymentId={}, attemptId={}", message, paymentId, attemptId);
+            }
+        });
     }
 }

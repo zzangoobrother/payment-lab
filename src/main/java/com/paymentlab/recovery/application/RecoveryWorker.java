@@ -17,7 +17,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 복구 작업자. 작업을 한 건씩 선점 -> 조회(트랜잭션 밖) -> 반영 순서로 처리한다.
+ * 복구 작업자. 작업을 한 건씩 선점 -> 조회(보상 취소는 전송, 트랜잭션 밖) -> 반영 순서로 처리한다.
  * 여러 건을 한꺼번에 선점하면 앞 작업을 처리하는 동안 뒤 작업의 lease가 만료돼 중복 조회가 생긴다.
  * 이 메서드는 트랜잭션을 열지 않고(NEVER로 상위 트랜잭션 합류도 거부), 선점·반영이 각자 짧은 트랜잭션을 연다. 로그에는 ID·예외 클래스명만 남기고 메시지·금액·외부 값은 남기지 않는다.
  */
@@ -101,11 +101,12 @@ public class RecoveryWorker {
         run(handler, claimed).ifPresent(failure -> recordFailure(claimed, failure));
     }
 
-    /** 허용되는 조합은 승인 조회-AUTHORIZE, 취소 조회-CANCEL뿐이다. */
+    /** 허용되는 조합은 승인 조회-AUTHORIZE, 취소 조회·보상 취소 전송-CANCEL뿐이다. */
     private static boolean operationMatches(ClaimedTask claimed) {
         return switch (claimed.taskType()) {
             case RecoveryTask.INQUIRE_AUTHORIZATION -> "AUTHORIZE".equals(claimed.operation());
-            case RecoveryTask.INQUIRE_CANCELLATION -> "CANCEL".equals(claimed.operation());
+            case RecoveryTask.INQUIRE_CANCELLATION, RecoveryTask.SEND_COMPENSATION_CANCEL ->
+                    "CANCEL".equals(claimed.operation());
             default -> false;
         };
     }
@@ -152,6 +153,7 @@ public class RecoveryWorker {
         String subject = switch (alert.taskType()) {
             case RecoveryTask.INQUIRE_AUTHORIZATION -> "승인";
             case RecoveryTask.INQUIRE_CANCELLATION -> "취소";
+            case RecoveryTask.SEND_COMPENSATION_CANCEL -> "보상 취소";
             default -> "복구 대상";
         };
         log.warn("{} 결과가 장기 미확정입니다: paymentId={}, attemptId={}, retryCount={}, elapsed={}, lastOutcome={}",

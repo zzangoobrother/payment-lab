@@ -380,4 +380,22 @@ class RecoveryTaskTest {
         assertThatThrownBy(() -> done.retryNow(NOW.plusSeconds(50))).isInstanceOf(IllegalStateException.class);
         assertThat(done.state()).isEqualTo(RecoveryTaskState.DONE);
     }
+
+    @Test
+    void parkRecordsOutcomeAndTime() {
+        RecoveryTask task = claimed();
+        Instant at = NOW.plusSeconds(40);
+
+        task.park(RecoveryOutcome.COMPENSATION_REJECTED, at);
+
+        assertThat(task.state()).isEqualTo(RecoveryTaskState.PARKED);
+        assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.COMPENSATION_REJECTED);
+        assertThat(task.parkedAt()).isEqualTo(at);
+        assertThat(task.updatedAt()).isEqualTo(at);
+        assertThat(task.leaseOwner()).isNull();
+        assertThat(task.leaseUntil()).isNull();
+        assertThatThrownBy(() -> task.park(RecoveryOutcome.COMPENSATION_EXHAUSTED, at))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.COMPENSATION_REJECTED);
+    }
 }

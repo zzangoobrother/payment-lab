@@ -28,4 +28,7 @@ public interface PaymentAttemptRepository extends JpaRepository<PaymentAttempt, 
     /** Leg의 해당 operation 시도 중 가장 큰 번호. 시도가 없으면 0. */
     @Query("select coalesce(max(a.attemptNo), 0) from PaymentAttempt a where a.legId = :legId and a.operation = :operation")
     int maxAttemptNo(@Param("legId") long legId, @Param("operation") String operation);
+
+    /** Leg의 해당 operation 시도 수. 보상 취소 상한은 이 값으로 센다. */
+    long countByLegIdAndOperation(long legId, String operation);
 }

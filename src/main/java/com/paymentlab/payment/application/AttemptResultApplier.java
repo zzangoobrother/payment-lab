@@ -56,13 +56,27 @@ public class AttemptResultApplier {
     private final PointLegSettlement pointLegs;
     private final PaymentAttemptRepository attempts;
     private final RecoveryScheduling recovery;
+    private final CompensationPolicy compensationPolicy;
 
     public AttemptResultApplier(PaymentEntryRepository entries, PointLegSettlement pointLegs,
-            PaymentAttemptRepository attempts, RecoveryScheduling recovery) {
+            PaymentAttemptRepository attempts, RecoveryScheduling recovery, CompensationPolicy compensationPolicy) {
         this.entries = entries;
         this.pointLegs = pointLegs;
         this.attempts = attempts;
         this.recovery = recovery;
+        this.compensationPolicy = compensationPolicy;
+    }
+
+    /** 확정 미처리로 닫은 보상 시도 뒤의 처리. */
+    public sealed interface CompensationRetry {
+
+        /** 새 보상 시도를 만들고 전송 작업을 예약했다. */
+        record Scheduled(long attemptId) implements CompensationRetry {
+        }
+
+        /** 상한에 도달해 새 시도를 만들지 않았다. 호출자가 작업을 격리한다. */
+        record Exhausted() implements CompensationRetry {
+        }
     }
 
     public ApproveOutcome approve(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String extTxId, Instant now) {
@@ -115,15 +129,59 @@ public class AttemptResultApplier {
      * 전송 작업을 예약한다. 결제사 호출은 하지 않는다.
      */
     void startCompensation(Payment payment, PaymentLeg cardLeg, Instant now) {
+        PaymentAttempt attempt = saveCompensationAttempt(payment, cardLeg, now);
+        cardLeg.startCancel(attempt.id());
+        recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.SEND_COMPENSATION_CANCEL, now, now);
+    }
+
+    private PaymentAttempt saveCompensationAttempt(Payment payment, PaymentLeg cardLeg, Instant now) {
         long legId = cardLeg.id();
         AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
                 .orElseThrow(() -> new IllegalStateException(
                         "승인 원장이 없습니다: paymentId=" + payment.id() + ", legId=" + legId));
         int attemptNo = attempts.maxAttemptNo(legId, "CANCEL") + 1;
-        PaymentAttempt attempt = attempts.save(PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(),
+        return attempts.save(PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(),
                 UUID.randomUUID().toString(), cardLeg.amount(), now));
-        cardLeg.startCancel(attempt.id());
-        recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.SEND_COMPENSATION_CANCEL, now, now);
+    }
+
+    /**
+     * 보상 취소 확정. 카드 CANCEL 원장을 기록하고 CARD Leg를 CANCELED, Payment를 FAILED(COMPENSATED)로 옮긴다.
+     * 결제는 CANCELING이 아니라 RECOVERING이므로 {@link #cancel}을 쓰지 않으며, 포인트 행은 건드리지 않는다.
+     */
+    public void compensated(Payment payment, PaymentLeg cardLeg, PaymentAttempt attempt, String cancelExtTxId,
+            Instant now) {
+        requireConsistent(payment, cardLeg, attempt);
+        attempt.markSucceeded(cancelExtTxId, now);
+        // 유일 제약 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
+        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, now));
+        cardLeg.markCanceled();
+        CardLedgerEvidence.require(cardLeg, attempt, entry, CardLedgerEvidence.CANCEL);
+        payment.markFailed(FailureEvidence.COMPENSATED, now);
+    }
+
+    /** 결제사가 보상 취소를 거절했다. 카드 승인은 남고 결제는 RECOVERING을 유지하며 다시 보내지 않는다. */
+    public void compensationRejected(Payment payment, PaymentLeg cardLeg, PaymentAttempt attempt, Instant now) {
+        requireConsistent(payment, cardLeg, attempt);
+        attempt.markRejected(now);
+        cardLeg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
+    }
+
+    /**
+     * 보상 취소가 처리되지 않았음이 확정됐다. 시도를 NOT_SENT로 닫고, 상한 안이면 새 요청 ID의 시도를 만들어
+     * 지연 뒤 전송하도록 예약한다. 새 시도는 이 경로(확정 미처리)에서만 만든다.
+     */
+    public CompensationRetry compensationNotProcessed(Payment payment, PaymentLeg cardLeg, PaymentAttempt attempt,
+            Instant now) {
+        requireConsistent(payment, cardLeg, attempt);
+        attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, now);
+        if (attempts.countByLegIdAndOperation(cardLeg.id(), "CANCEL") >= compensationPolicy.maxAttempts()) {
+            return new CompensationRetry.Exhausted();
+        }
+        PaymentAttempt next = saveCompensationAttempt(payment, cardLeg, now);
+        cardLeg.switchActiveAttemptForCompensation(attempt, next);
+        recovery.scheduleInquiry(next.id(), RecoveryScheduling.SEND_COMPENSATION_CANCEL,
+                now.plus(compensationPolicy.delayBefore(next.attemptNo())), now);
+        return new CompensationRetry.Scheduled(next.id());
     }
 
     public void decline(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {

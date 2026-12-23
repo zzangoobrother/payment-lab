@@ -2,7 +2,9 @@ package com.paymentlab.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -11,14 +13,17 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.InquiryResult;
+import com.paymentlab.payment.application.CompensationPolicy;
 import com.paymentlab.recovery.application.ClaimedTask;
 import com.paymentlab.recovery.application.RecoveryApplier;
+import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -26,7 +31,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 
@@ -49,6 +56,10 @@ class CompensationStartTest extends RecoveryScenarios {
     private MockMvc mockMvc;
     @Autowired
     private RecoveryApplier recoveryApplier;
+    @Autowired
+    private CompensationPolicy compensationPolicy;
+    @MockitoSpyBean
+    private RecoveryTaskRepository tasks;
 
     /** 손상을 주입한 직후의 포인트 상태. */
     private final AtomicReference<PointInvariants.Snapshot> injected = new AtomicReference<>();
@@ -60,8 +71,12 @@ class CompensationStartTest extends RecoveryScenarios {
     }
 
     private ResultActions requestPay(String orderRef) throws Exception {
+        return requestPay(orderRef, "K-" + orderRef);
+    }
+
+    private ResultActions requestPay(String orderRef, String idempotencyKey) throws Exception {
         return mockMvc.perform(post("/v1/payments")
-                .header("Idempotency-Key", "K-" + orderRef)
+                .header("Idempotency-Key", idempotencyKey)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                         {"orderRef":"%s","channel":"ONLINE","authToken":"mock-approve",
@@ -186,8 +201,46 @@ class CompensationStartTest extends RecoveryScenarios {
         mockMvc.perform(post("/v1/payments/{id}/cancel", paymentId()).header("Idempotency-Key", "C-P-6"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("PAYMENT_NOT_CANCELABLE"));
+        // 주문의 활성 결제로 남아 새 키로도 결제할 수 없다
+        requestPay("P-6", "K2-P-6")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ORDER_ALREADY_HAS_ACTIVE_PAYMENT"));
         verify(gateway, times(1)).authorize(any());
         assertCompensationStarted();
+    }
+
+    @Test
+    void warnIsLoggedOnlyWhenCompensationCommits(CapturedOutput output) throws Exception {
+        prepareOrder("P-6W");
+        corruptBeforeApply(this::corruptReservationAmount);
+        // 반영 트랜잭션의 작업 잠금은 승인 반영 전후로 두 번이다. 보상을 시작한 뒤인 두 번째에서 실패시켜 전체를 롤백한다
+        var delegate = mockingDetails(tasks).getMockCreationSettings().getDefaultAnswer();
+        AtomicInteger locks = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (locks.incrementAndGet() == 2) {
+                throw new TransientDataAccessResourceException("작업 완료 중 일시 오류");
+            }
+            return delegate.answer(invocation);
+        }).when(tasks).findForUpdateById(anyLong());
+
+        requestPay("P-6W").andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("PROCESSING"));
+
+        assertThat(locks).hasValue(2);
+        assertThat(count("SELECT COUNT(*) FROM payment_attempt WHERE operation = 'CANCEL'")).isZero();
+        assertThat(output.getAll()).doesNotContain("보상 취소를 시작합니다");
+
+        // 조회 복구가 같은 결제의 보상을 커밋하면 그때 한 번만 남는다
+        testTime.advance(Duration.ofSeconds(31));
+        ClaimedTask claimed = claimer.claimNext("compensation-worker").orElseThrow();
+        assertThat(recoveryApplier.apply(claimed, gateway.inquire(claimed.authorizationInquiry()))).isEmpty();
+
+        assertCompensationStarted();
+        assertWarnedOnce(output, "AMOUNT_MISMATCH");
+    }
+
+    @Test
+    void compensationPolicyIsRegisteredWithConfiguredDefault() {
+        assertThat(compensationPolicy.maxAttempts()).isEqualTo(3);
     }
 
     @Test

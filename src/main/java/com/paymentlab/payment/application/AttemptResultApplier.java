@@ -13,6 +13,7 @@ import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
+import com.paymentlab.point.application.ConfirmBlock;
 import com.paymentlab.point.application.ConfirmResult;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -25,6 +26,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Attempt 결과를 Leg·Payment·원장에 반영하는 공용 로직. TX2와 복구 작업자가 함께 쓴다.
@@ -91,8 +94,20 @@ public class AttemptResultApplier {
         pointLeg.fail(FailureEvidence.POINT_CONFIRMATION_FAILED);
         payment.startRecovering(now);
         startCompensation(payment, cardLeg, now);
-        log.warn("카드 승인 후 포인트 확정 불가, 보상 취소를 시작합니다: paymentId={}, legId={}, reservationId={}, reason={}",
-                payment.id(), pointLeg.id(), pointLegs.reservationId(pointLeg).orElse(null), blocked.reason());
+        warnCompensationAfterCommit(payment.id(), pointLeg.id(), pointLegs.reservationId(pointLeg).orElse(null),
+                blocked.reason());
+    }
+
+    /** 커밋이 확정된 뒤에만 남긴다. 롤백된 시도는 남기지 않고, 금액은 로그에 넣지 않는다. */
+    private static void warnCompensationAfterCommit(long paymentId, long legId, Long reservationId,
+            ConfirmBlock reason) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                log.warn("카드 승인 후 포인트 확정 불가, 보상 취소를 시작합니다: paymentId={}, legId={}, reservationId={}, reason={}",
+                        paymentId, legId, reservationId, reason);
+            }
+        });
     }
 
     /**

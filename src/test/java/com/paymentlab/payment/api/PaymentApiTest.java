@@ -625,4 +625,37 @@ class PaymentApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.status").value("CANCELED"))
                 .andExpect(jsonPath("$.legs[0].status").value("CANCELED"));
     }
+
+    private static String compositeBody() {
+        return body(ORDER_REF, "\"ONLINE\"", "[" + leg("CARD", 60000) + "," + leg("POINT", 20000) + "]",
+                "mock-approve");
+    }
+
+    @Test
+    void approvedCompositePaymentReturns201WithBothLegs() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        earnPoints(30000);
+
+        pay("k-1", compositeBody()).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PAID"))
+                .andExpect(jsonPath("$.amount").value(80000))
+                .andExpect(jsonPath("$.legs.length()").value(2))
+                .andExpect(jsonPath("$.legs[0].method").value("CARD"))
+                .andExpect(jsonPath("$.legs[0].amount").value(60000))
+                .andExpect(jsonPath("$.legs[0].status").value("APPROVED"))
+                .andExpect(jsonPath("$.legs[1].method").value("POINT"))
+                .andExpect(jsonPath("$.legs[1].amount").value(20000))
+                .andExpect(jsonPath("$.legs[1].status").value("APPROVED"));
+    }
+
+    @Test
+    void compositePaymentWithInsufficientPointsReturns422() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        earnPoints(10000);
+
+        pay("k-1", compositeBody()).andExpect(problem(HttpStatus.UNPROCESSABLE_CONTENT, "INSUFFICIENT_POINTS"));
+
+        assertThat(paymentCount()).isZero();
+        assertThat(mockGateway.stats().authorizeCalls()).isZero();
+    }
 }

@@ -15,12 +15,16 @@ import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PayOutcome;
+import com.paymentlab.payment.application.PaymentCompletion;
+import com.paymentlab.payment.application.PreparedPayment;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.point.infrastructure.PointAccountRepository;
 import com.paymentlab.point.infrastructure.PointLedgerRepository;
+import com.paymentlab.recovery.application.ClaimedTask;
+import com.paymentlab.recovery.application.RecoveryApplier;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
@@ -57,6 +61,10 @@ class CompositeResultTest extends RecoveryScenarios {
 
     @Autowired
     private RecoveryWorker worker;
+    @Autowired
+    private PaymentCompletion completion;
+    @Autowired
+    private RecoveryApplier recoveryApplier;
     @MockitoSpyBean
     private PointAccountRepository accounts;
     @MockitoSpyBean
@@ -197,14 +205,19 @@ class CompositeResultTest extends RecoveryScenarios {
             }
             start.countDown();
             for (Future<Object> future : futures) {
-                results.add(future.get(10, TimeUnit.SECONDS));
+                results.add(future.get(5, TimeUnit.SECONDS));
             }
         } finally {
             executor.shutdownNow();
         }
 
         assertThat(results).filteredOn(PayOutcome.class::isInstance).singleElement()
-                .satisfies(result -> assertPaidWithPoints(((PayOutcome) result).view().paymentId()));
+                .satisfies(result -> {
+                    PayOutcome outcome = (PayOutcome) result;
+                    assertThat(outcome.created()).isTrue();
+                    assertThat(outcome.view().status()).isEqualTo(PaymentStatus.PAID);
+                    assertPaidWithPoints(outcome.view().paymentId());
+                });
         assertThat(results).filteredOn(String.class::isInstance).containsExactly("INSUFFICIENT_POINTS");
         verify(gateway, times(1)).authorize(any());
         PointInvariants.check(jdbcTemplate, MEMBER_ID);
@@ -306,6 +319,90 @@ class CompositeResultTest extends RecoveryScenarios {
         assertPaidWithPoints(paymentId);
         verify(gateway, times(1)).authorize(any());
         assertThat(count("SELECT COUNT(*) FROM payment_attempt WHERE operation = 'CANCEL'")).isZero();
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    /** TX1만 실행해 SENDING으로 만들고, 결제사에는 요청을 보내 요청 경로가 아직 반영하지 않은 결과를 얻는다. */
+    private Sending sendComposite(String orderRef, String token) {
+        orderWithPoints(orderRef);
+        PreparedPayment prepared = preparation.prepareAndClaim(composite("K-" + orderRef, orderRef, token));
+        return new Sending(prepared.paymentId(), prepared.attemptId(), prepared);
+    }
+
+    /** 포인트 행과 결제 원장을 함께 떠서 늦은 결과가 아무것도 바꾸지 않았음을 비교한다. */
+    private List<Object> settledState() {
+        return List.of(PointInvariants.snapshot(jdbcTemplate, MEMBER_ID),
+                jdbcTemplate.queryForList("SELECT * FROM payment_entry ORDER BY id"),
+                jdbcTemplate.queryForList("SELECT * FROM payment"),
+                jdbcTemplate.queryForList("SELECT * FROM payment_leg ORDER BY id"));
+    }
+
+    /** 요청 경로의 응답이 늦어 Unknown으로 처리되고 복구가 먼저 확정한 뒤, 원래 결과를 다시 반영한다. */
+    private void lateRequestResultAfterRecovery(Sending sending) {
+        GatewayResult original = authorizeAtGateway(sending);
+        completion.applyResult(sending.attemptId(), new GatewayResult.Unknown("test"));
+        assertThat(paymentStatus(sending.paymentId())).isEqualTo("UNKNOWN");
+        assertThat(reservationStatus()).isEqualTo("HELD");
+        runRecovery();
+        List<Object> settled = settledState();
+
+        completion.applyResult(sending.attemptId(), original);
+
+        assertThat(settledState()).isEqualTo(settled);
+    }
+
+    /** 복구 작업자가 선점한 뒤 요청 경로가 먼저 확정하고, 작업자의 조회 결과가 늦게 반영된다. */
+    private void lateRecoveryResultAfterRequest(Sending sending, Class<? extends InquiryResult> expectedInquiry) {
+        GatewayResult original = authorizeAtGateway(sending);
+        testTime.advance(Duration.ofSeconds(11));
+        ClaimedTask claimed = claimer.claimNext(OWNER).orElseThrow();
+        InquiryResult late = gateway.inquire(claimed.authorizationInquiry());
+        assertThat(late).isInstanceOf(expectedInquiry);
+        completion.applyResult(sending.attemptId(), original);
+        List<Object> settled = settledState();
+
+        assertThat(recoveryApplier.apply(claimed, late)).isEmpty();
+
+        assertThat(settledState()).isEqualTo(settled);
+    }
+
+    @Test
+    void lateRequestResultAfterRecoveryConfirmedIsIgnored() {
+        Sending sending = sendComposite("O-12", "mock-approve");
+
+        lateRequestResultAfterRecovery(sending);
+
+        assertPaidWithPoints(sending.paymentId());
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    @Test
+    void lateRecoveryResultAfterRequestConfirmedIsDiscarded() {
+        Sending sending = sendComposite("O-13", "mock-approve");
+
+        lateRecoveryResultAfterRequest(sending, InquiryResult.Approved.class);
+
+        assertPaidWithPoints(sending.paymentId());
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    @Test
+    void lateRequestDeclineAfterRecoveryDeclinedIsIgnored() {
+        Sending sending = sendComposite("O-14", "mock-decline");
+
+        lateRequestResultAfterRecovery(sending);
+
+        assertFailedAndReleased(sending.paymentId());
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    @Test
+    void lateRecoveryDeclineAfterRequestDeclinedIsDiscarded() {
+        Sending sending = sendComposite("O-15", "mock-decline");
+
+        lateRecoveryResultAfterRequest(sending, InquiryResult.Declined.class);
+
+        assertFailedAndReleased(sending.paymentId());
         PointInvariants.check(jdbcTemplate, MEMBER_ID);
     }
 

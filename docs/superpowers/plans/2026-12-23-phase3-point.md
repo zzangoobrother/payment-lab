@@ -141,10 +141,11 @@
   - `PointReservation reserve(long legId, long memberId, Money amount, Instant now)` — §5.2 1~5단계. 계정 없음·`available` 부족·유효 Lot 가용 부족이면 `InsufficientPointsException`(아무 행도 만들지 않음. 계정이 없으면 계정도 만들지 않음)
   - `ConfirmResult confirm(long legId, long memberId, Money amount, Instant now)` — 예약(`findByLegIdForUpdate`) → 계정 → 배분 Lot(ID 오름차순) 잠금 후 §5.7의 네 조건을 읽기만 해서 검사. 모두 맞으면 예약 CONFIRMED, Lot·계정 차감, `point_ledger` USE를 쓰고 `ConfirmResult.Confirmed(PointReservation)`; 하나라도 어긋나면 아무것도 바꾸지 않고 `ConfirmResult.Blocked(ConfirmBlock)`. **CONFIRMED 재생은 없다**(계획 리뷰 P1-2): 이미 CONFIRMED·RELEASED·RESTORED면 `Blocked(NOT_HELD)`이고 아무 행도 바꾸지 않는다. 이 메서드를 같은 예약에 두 번 부르는 정상 경로가 없기 때문이다(포인트 단독 TX1은 한 번, 카드 반영은 Attempt 상태 가드로 한 번). 카드 반영 중 CONFIRMED 예약을 만나면 설계 §5.7의 "HELD가 아님" 영구 실패로 보상 경로에 간다. `payment_entry` 중복은 `Confirmed`일 때만 호출자가 AUTHORIZE를 쓰는 것으로 막고, `U(leg_id, action)`이 2차 방어다. Lot 만료는 다시 검사하지 않는다(설계 리뷰 P3-1)
   - `sealed interface ConfirmResult { record Confirmed(PointReservation reservation); record Blocked(ConfirmBlock reason); }`
-  - `enum ConfirmBlock { NO_RESERVATION, NOT_HELD, MEMBER_MISMATCH, AMOUNT_MISMATCH, ALLOCATION_MISMATCH, RESERVED_UNDERFLOW }`
-  - `ReleaseResult release(long legId, Instant now)` — 예약 → 계정 → 배분 Lot을 잠근 뒤 **읽기만으로** 해제 안전 조건(예약 HELD, 배분 합계 = 예약 금액, 각 Lot `reserved` ≥ 배분액, 계정 `reserved` ≥ 예약 금액)을 검사한다. 맞으면 RELEASED + Lot·계정 `reserved` 감소(원장 없음) → `ReleaseResult.Released`. 이미 RELEASED면 아무것도 바꾸지 않고 `Released`. 그 밖(예약 없음, CONFIRMED 등, 합계·`reserved` 불일치)은 아무것도 바꾸지 않고 `ReleaseResult.Skipped(ReleaseBlock)` — 예외를 던지지 않는다(Task 3 리뷰 판정: §5.7 원칙을 거절 경로에도 적용, 카드 실패 사실이 포인트 손상 때문에 롤백되지 않게 한다). 남은 HELD 예약은 §5.4 이상 예약("POINT Leg FAILED + 예약 HELD")이 된다
-  - `sealed interface ReleaseResult { record Released(); record Skipped(ReleaseBlock reason); }`, `enum ReleaseBlock { NO_RESERVATION, NOT_HELD, ALLOCATION_MISMATCH, RESERVED_UNDERFLOW }`
-  - `void restore(long legId, Instant now)` — §5.6 1~5단계 중 포인트 쪽(1~4와 예약 RESTORED). RESTORED면 무시. 만료 Lot 배분액은 같은 트랜잭션에서 EXPIRE(`RESTORE_LOT`)
+  - `enum ConfirmBlock { NO_RESERVATION, NOT_HELD, MEMBER_MISMATCH, AMOUNT_MISMATCH, ALLOCATION_MISMATCH, LOT_MISMATCH, RESERVED_UNDERFLOW }`
+  - **배분 Lot 검사(Task 3 외부 리뷰 P1-1·P2-2 반영)**: 확정·해제·복원 공통으로, 배분 합계는 예약 금액에서 배분액을 하나씩 빼는 방식으로 비교한다(남은 금액보다 큰 배분을 만나면 즉시 불일치, 마지막 잔액이 0일 때만 일치 — long 오버플로 없음, 빈 배분은 불일치). Lot은 `PointLotRepository.findAllOfMemberByIdInForUpdate(long memberId, Collection<Long> ids)`(`FORCE INDEX (PRIMARY) WHERE id IN (:ids) AND member_id = :memberId ORDER BY id FOR UPDATE`, 빈 목록이면 호출하지 않음)로 예약 회원 소유만 잠그고, 배분 Lot ID가 하나라도 결과에 없으면(없거나 다른 회원 소유) `LOT_MISMATCH`다. 계정 선잠금과 ID 오름차순은 그대로다
+  - `ReleaseResult release(long legId, long memberId, Money amount, Instant now)` — `memberId`·`amount`는 호출자가 결제 원본(Payment 회원, POINT Leg 금액)에서 넘긴다(Task 3 외부 리뷰 P2-1). 예약 → 계정 → 배분 Lot을 잠근 뒤 **읽기만으로** 해제 안전 조건(예약 HELD, 예약 회원 = `memberId`, 예약 금액 = `amount`, 배분 합계 = 예약 금액, 각 Lot `reserved` ≥ 배분액, 계정 `reserved` ≥ 예약 금액)을 검사한다. 맞으면 RELEASED + Lot·계정 `reserved` 감소(원장 없음) → `ReleaseResult.Released`. 이미 RELEASED면 아무것도 바꾸지 않고 `Released`. 그 밖(예약 없음, CONFIRMED 등, 합계·`reserved` 불일치)은 아무것도 바꾸지 않고 `ReleaseResult.Skipped(ReleaseBlock)` — 예외를 던지지 않는다(Task 3 리뷰 판정: §5.7 원칙을 거절 경로에도 적용, 카드 실패 사실이 포인트 손상 때문에 롤백되지 않게 한다). 남은 HELD 예약은 §5.4 이상 예약("POINT Leg FAILED + 예약 HELD")이 된다
+  - `sealed interface ReleaseResult { record Released(); record Skipped(ReleaseBlock reason); }`, `enum ReleaseBlock { NO_RESERVATION, NOT_HELD, MEMBER_MISMATCH, AMOUNT_MISMATCH, ALLOCATION_MISMATCH, LOT_MISMATCH, RESERVED_UNDERFLOW }`
+  - `void restore(long legId, long memberId, Money amount, Instant now)` — §5.6 1~5단계 중 포인트 쪽(1~4와 예약 RESTORED). RESTORED면 무시. 복원 전에 예약 회원·금액이 `memberId`·`amount`와 같고, 그 POINT Leg의 USE 원장(`PAYMENT_LEG`, legId, USE)이 있으며 회원·차감액(−`amount`)이 일치하는지 확인한다. 어긋나면(배분 Lot 불일치 포함) 아무것도 바꾸지 않고 `IllegalStateException`(Task 3 외부 리뷰 P2-1). 만료 Lot 배분액은 같은 트랜잭션에서 EXPIRE(`RESTORE_LOT`)
 - 확정·복원 결과의 금액은 호출자가 `payment_entry`에 쓰도록 `PointReservation.amount()`로 얻는다.
 
 - [ ] **Step 1: 실패 테스트**
@@ -317,9 +318,9 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 **Interfaces:**
 - Consumes: `PointReservationService.confirm/release`, `Payment.markPaid`, `PaymentLeg.approvePoint/fail`.
 - Produces:
-  - `PointLegSettlement`(`@Component`, MANDATORY): `Optional<PaymentLeg> lockPointLeg(long paymentId)`(`PaymentLegRepository.findForUpdateByPaymentIdAndMethod(paymentId, POINT)`), `ConfirmResult confirm(Payment, PaymentLeg pointLeg, Instant)`(성공 시 `PaymentEntry.pointUsed` 저장·flush, `approvePoint`), `void release(PaymentLeg pointLeg, FailureEvidence, Instant)`(`PointReservationService.release` + `leg.fail`. `Skipped`여도 `leg.fail`은 하고, WARN `"카드 실패 반영 중 포인트 예약을 해제하지 못해 이상 예약으로 남깁니다: paymentId={}, legId={}, reason={}"`을 남긴다(금액 없음))
+  - `PointLegSettlement`(`@Component`, MANDATORY): `Optional<PaymentLeg> lockPointLeg(long paymentId)`(`PaymentLegRepository.findForUpdateByPaymentIdAndMethod(paymentId, POINT)`), `ConfirmResult confirm(Payment, PaymentLeg pointLeg, Instant)`(성공 시 `PaymentEntry.pointUsed` 저장·flush, `approvePoint`), `void release(Payment, PaymentLeg pointLeg, FailureEvidence, Instant)`(`PointReservationService.release(pointLeg.id(), payment.memberId(), pointLeg.amount(), now)` + `leg.fail`. `Skipped`여도 `leg.fail`은 하고, WARN `"카드 실패 반영 중 포인트 예약을 해제하지 못해 이상 예약으로 남깁니다: paymentId={}, legId={}, reason={}"`을 남긴다(금액 없음))
   - `AttemptResultApplier.approve(...)` 반환형 `ApproveOutcome { PAID, COMPENSATING }`. 순서: 카드 Attempt SUCCEEDED·AUTHORIZE 원장·카드 Leg APPROVED → POINT Leg가 있으면 `confirm` → `Confirmed`면 `payment.markPaid(결제의 모든 Leg를 LegLedger로)` → `PAID`. `Blocked`는 이 Task에서 `IllegalStateException`(Task 9에서 보상으로 교체)
-  - `decline`·`notSent`·`allRoutesNotSent`: 기존 처리 뒤 POINT Leg가 있으면 `release(pointLeg, 같은 근거, now)`
+  - `decline`·`notSent`·`allRoutesNotSent`: 기존 처리 뒤 POINT Leg가 있으면 `PointLegSettlement.release(payment, pointLeg, 같은 근거, now)`
   - `unresolved`·`closeForFailover`: 포인트를 건드리지 않음
 
 - [ ] **Step 1: 실패 테스트** — `CompositeResultTest extends RecoveryScenarios`
@@ -351,9 +352,9 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 **Interfaces:**
 - Consumes: `PointReservationService.restore`, `Payment.markCanceled`, `PaymentLeg.cancelPoint`, `PaymentEntry.pointRestored`.
 - Produces:
-  - `PointLegSettlement.restore(PaymentLeg pointLeg, Instant now) -> PaymentEntry` — `restore` 후 `PaymentEntry.pointRestored(legId, 예약 금액)` 저장·flush, `cancelPoint()`
-  - `AttemptResultApplier.cancel(...)`: 카드 CANCEL 원장 → 카드 Leg CANCELED → POINT Leg가 있으면 `restore` → `payment.markCanceled(결제의 모든 Leg를 LegLedger로)`. `cancelRejected`·`cancelNotProcessed`·`cancelUnresolved`는 포인트 무변경
-  - `CancelPreparation.start`: Leg 구성이 `{CARD}`·`{CARD, POINT}`면 CARD Leg로 기존 취소 시작(POINT Leg는 APPROVED 유지), `{POINT}`면 같은 TX에서 `restore` → `markCanceled` → 멱등 행 → `PreparedCancel.completedLocally(paymentId)`. `CANCEL_NOT_SUPPORTED`는 더 던지지 않는다(코드 유지)
+  - `PointLegSettlement.restore(Payment, PaymentLeg pointLeg, Instant now) -> PaymentEntry` — `PointReservationService.restore(pointLeg.id(), payment.memberId(), pointLeg.amount(), now)` 후 `PaymentEntry.pointRestored(legId, 예약 금액)` 저장·flush, `cancelPoint()`
+  - `AttemptResultApplier.cancel(...)`: 카드 CANCEL 원장 → 카드 Leg CANCELED → POINT Leg가 있으면 `PointLegSettlement.restore(payment, pointLeg, now)` → `payment.markCanceled(결제의 모든 Leg를 LegLedger로)`. `cancelRejected`·`cancelNotProcessed`·`cancelUnresolved`는 포인트 무변경
+  - `CancelPreparation.start`: Leg 구성이 `{CARD}`·`{CARD, POINT}`면 CARD Leg로 기존 취소 시작(POINT Leg는 APPROVED 유지), `{POINT}`면 같은 TX에서 `PointLegSettlement.restore(payment, pointLeg, now)` → `markCanceled` → 멱등 행 → `PreparedCancel.completedLocally(paymentId)`. `CANCEL_NOT_SUPPORTED`는 더 던지지 않는다(코드 유지)
   - `PreparedCancel.completedLocally(long paymentId)` — `ownedByCaller=true`, `cancelAttemptId=null`. `CancelService`는 이때 결제사를 부르지 않고 `CancelResultKind.CANCELED`로 응답
   - RECOVERING 결제 취소는 기존 `default` 분기로 409 `PAYMENT_NOT_CANCELABLE`
 

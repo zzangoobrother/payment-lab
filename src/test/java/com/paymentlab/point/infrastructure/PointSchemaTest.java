@@ -147,7 +147,8 @@ class PointSchemaTest extends IntegrationTest {
         assertThat(plan.get("key")).isEqualTo("idx_point_lot_member_id");
         assertThat(String.valueOf(plan.get("Extra"))).doesNotContain("filesort");
 
-        Map<String, Object> byIds = explain(PointLotRepository.LOCK_BY_IDS_SQL.replace(":ids", "?, ?"), 1L, 2L);
+        Map<String, Object> byIds = explain(PointLotRepository.LOCK_BY_IDS_SQL.replace(":ids", "?, ?").replace(":memberId", "?"),
+                1L, 2L, MEMBER);
         assertThat(byIds.get("key")).isEqualTo("PRIMARY");
         assertThat(String.valueOf(byIds.get("Extra"))).doesNotContain("filesort");
 
@@ -187,7 +188,7 @@ class PointSchemaTest extends IntegrationTest {
                     reservationLots.findByReservationIdOrderByLotIdAsc(reservation.id());
             assertThat(allocations).extracting(PointReservationLot::amount).containsExactly(Money.won(5_000));
             List<Long> lotIds = allocations.stream().map(PointReservationLot::lotId).toList();
-            assertThat(lots.findAllByIdInForUpdate(lotIds)).extracting(PointLot::earnRef).containsExactly("earn-1");
+            assertThat(lots.findAllOfMemberByIdInForUpdate(MEMBER, lotIds)).extracting(PointLot::earnRef).containsExactly("earn-1");
             assertThat(lots.findByEarnRef("earn-1")).isPresent();
         });
 

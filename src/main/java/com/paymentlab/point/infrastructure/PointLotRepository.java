@@ -22,15 +22,16 @@ public interface PointLotRepository extends JpaRepository<PointLot, Long> {
     String LOCK_ALL_OF_MEMBER_SQL = "SELECT * FROM point_lot FORCE INDEX (idx_point_lot_member_id)"
             + " WHERE member_id = :memberId ORDER BY id FOR UPDATE";
 
-    /** PK를 강제해 전체 스캔으로 무관한 Lot까지 잠그지 않게 한다. */
+    /** PK를 강제해 전체 스캔으로 무관한 Lot까지 잠그지 않게 한다. 다른 회원의 Lot은 결과에서 빠진다. */
     String LOCK_BY_IDS_SQL = "SELECT * FROM point_lot FORCE INDEX (PRIMARY)"
-            + " WHERE id IN (:ids) ORDER BY id FOR UPDATE";
+            + " WHERE id IN (:ids) AND member_id = :memberId ORDER BY id FOR UPDATE";
 
     @Query(value = LOCK_ALL_OF_MEMBER_SQL, nativeQuery = true)
     List<PointLot> findAllOfMemberForUpdate(@Param("memberId") long memberId);
 
     @Query(value = LOCK_BY_IDS_SQL, nativeQuery = true)
-    List<PointLot> findAllByIdInForUpdate(@Param("ids") Collection<Long> ids);
+    List<PointLot> findAllOfMemberByIdInForUpdate(@Param("memberId") long memberId,
+            @Param("ids") Collection<Long> ids);
 
     Optional<PointLot> findByEarnRef(String earnRef);
 

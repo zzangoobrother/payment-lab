@@ -23,6 +23,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 class PointReservationServiceTest extends IntegrationTest {
 
     private static final long MEMBER = 7L;
+    private static final long OTHER = 8L;
 
     @Autowired
     private PointReservationService service;
@@ -78,7 +79,7 @@ class PointReservationServiceTest extends IntegrationTest {
 
     @Test
     void callWithoutTransactionIsRejected() {
-        assertThatThrownBy(() -> service.release(1L, testTime.now()))
+        assertThatThrownBy(() -> service.release(1L, MEMBER, Money.won(1), testTime.now()))
                 .isInstanceOf(IllegalTransactionStateException.class);
     }
 
@@ -244,7 +245,7 @@ class PointReservationServiceTest extends IntegrationTest {
         confirm(confirmed, 20_000);
 
         assertSkippedUnchanged(sumMismatch, ReleaseBlock.ALLOCATION_MISMATCH);
-        assertSkippedUnchanged(amountChanged, ReleaseBlock.ALLOCATION_MISMATCH);
+        assertSkippedUnchanged(amountChanged, ReleaseBlock.AMOUNT_MISMATCH);
         assertSkippedUnchanged(emptyAllocation, ReleaseBlock.ALLOCATION_MISMATCH);
         assertSkippedUnchanged(confirmed, ReleaseBlock.NOT_HELD);
         assertSkippedUnchanged(insertPointLeg(), ReleaseBlock.NO_RESERVATION);
@@ -342,6 +343,146 @@ class PointReservationServiceTest extends IntegrationTest {
         assertThat(snapshot()).isEqualTo(before);
     }
 
+    @Test
+    void confirmBlockedWhenAllocationPointsToAnotherMembersLot() {
+        long legId = redirectedToOtherMembersLot(false);
+        PointInvariants.Snapshot mine = snapshot();
+        PointInvariants.Snapshot others = snapshot(OTHER);
+
+        ConfirmResult result = confirm(legId, 5_000);
+
+        assertThat(result).isEqualTo(new ConfirmResult.Blocked(ConfirmBlock.LOT_MISMATCH));
+        assertThat(snapshot()).isEqualTo(mine);
+        assertThat(snapshot(OTHER)).isEqualTo(others);
+    }
+
+    @Test
+    void releaseSkippedWhenAllocationPointsToAnotherMembersLot() {
+        long legId = redirectedToOtherMembersLot(false);
+        PointInvariants.Snapshot mine = snapshot();
+        PointInvariants.Snapshot others = snapshot(OTHER);
+
+        ReleaseResult result = release(legId, MEMBER, 5_000);
+
+        assertThat(result).isEqualTo(new ReleaseResult.Skipped(ReleaseBlock.LOT_MISMATCH));
+        assertThat(snapshot()).isEqualTo(mine);
+        assertThat(snapshot(OTHER)).isEqualTo(others);
+    }
+
+    @Test
+    void restoreThrowsWhenAllocationPointsToAnotherMembersLot() {
+        long legId = redirectedToOtherMembersLot(true);
+        PointInvariants.Snapshot mine = snapshot();
+        PointInvariants.Snapshot others = snapshot(OTHER);
+
+        assertThatThrownBy(() -> restore(legId, MEMBER, 5_000))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("배분 Lot");
+        assertThat(snapshot()).isEqualTo(mine);
+        assertThat(snapshot(OTHER)).isEqualTo(others);
+    }
+
+    @Test
+    void releaseSkippedOnMemberOrAmountMismatch() {
+        long legId = reservedLeg();
+        PointInvariants.Snapshot before = snapshot();
+
+        assertThat(release(legId, MEMBER + 1, 20_000))
+                .isEqualTo(new ReleaseResult.Skipped(ReleaseBlock.MEMBER_MISMATCH));
+        assertThat(release(legId, MEMBER, 19_999))
+                .isEqualTo(new ReleaseResult.Skipped(ReleaseBlock.AMOUNT_MISMATCH));
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    void restoreThrowsOnMemberMismatch() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+
+        assertRestoreThrowsUnchanged(legId, MEMBER + 1, 20_000, "결제 기대값");
+    }
+
+    @Test
+    void restoreThrowsWhenReservationAndAllocationInflatedTogether() {
+        testPoints.earn(MEMBER, 40_000, inDays(30));
+        long legId = insertPointLeg();
+        long reservationId = reserve(legId, 20_000).id();
+        confirm(legId, 20_000);
+        long otherLeg = insertPointLeg();
+        reserve(otherLeg, 20_000);
+        confirm(otherLeg, 20_000);
+        jdbcTemplate.update("UPDATE point_reservation SET amount = 30000 WHERE id = ?", reservationId);
+        jdbcTemplate.update("UPDATE point_reservation_lot SET amount = 30000 WHERE reservation_id = ?",
+                reservationId);
+
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "결제 기대값");
+        // 기대값까지 부풀려져도 USE 원장의 차감액과 맞지 않는다
+        assertRestoreThrowsUnchanged(legId, MEMBER, 30_000, "USE 원장");
+    }
+
+    @Test
+    void restoreThrowsWhenUseLedgerMissingOrDifferent() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+
+        jdbcTemplate.update("UPDATE point_ledger SET delta = -19999 WHERE action = 'USE'");
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "USE 원장");
+
+        jdbcTemplate.update("UPDATE point_ledger SET delta = -20000, member_id = ? WHERE action = 'USE'", OTHER);
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "USE 원장");
+
+        jdbcTemplate.update("DELETE FROM point_ledger WHERE action = 'USE'");
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "USE 원장");
+    }
+
+    @Test
+    void allocationSumOverflowIsMismatch() {
+        for (int i = 0; i < 3; i++) {
+            testPoints.earn(MEMBER, 15_000, inDays(10 + i));
+        }
+        long confirmedLeg = insertPointLeg();
+        long confirmedReservation = reserve(confirmedLeg, 20_000).id();
+        confirm(confirmedLeg, 20_000);
+        long heldLeg = insertPointLeg();
+        long heldReservation = reserve(heldLeg, 20_000).id();
+        overflowAllocations(confirmedReservation);
+        overflowAllocations(heldReservation);
+
+        assertBlockedUnchanged(heldLeg, MEMBER, 20_000, ConfirmBlock.ALLOCATION_MISMATCH);
+        assertSkippedUnchanged(heldLeg, ReleaseBlock.ALLOCATION_MISMATCH);
+        assertRestoreThrowsUnchanged(confirmedLeg, MEMBER, 20_000, "배분 합계");
+    }
+
+    /** 두 Lot에 걸친 배분액을 합산이 long 범위를 넘는 값으로 바꾼다. */
+    private void overflowAllocations(long reservationId) {
+        List<Long> ids = jdbcTemplate.queryForList(
+                "SELECT id FROM point_reservation_lot WHERE reservation_id = ? ORDER BY lot_id", Long.class,
+                reservationId);
+        assertThat(ids).hasSize(2);
+        jdbcTemplate.update("UPDATE point_reservation_lot SET amount = ? WHERE id = ?", Long.MAX_VALUE, ids.get(0));
+        jdbcTemplate.update("UPDATE point_reservation_lot SET amount = 1 WHERE id = ?", ids.get(1));
+    }
+
+    /**
+     * 두 회원이 5,000P씩 예약(confirmed면 확정까지)한 뒤, MEMBER의 배분이 OTHER의 Lot을 가리키게 한다.
+     * OTHER의 Lot에도 예약분·복원 여유가 있어 금액 검사로는 걸러지지 않는다.
+     */
+    private long redirectedToOtherMembersLot(boolean confirmed) {
+        testPoints.earn(MEMBER, 10_000, inDays(30));
+        long othersLot = testPoints.earn(OTHER, 10_000, inDays(30));
+        long legId = insertPointLeg();
+        long reservationId = reserve(legId, 5_000).id();
+        long othersLeg = insertPointLeg();
+        inTransaction(() -> service.reserve(othersLeg, OTHER, Money.won(5_000), testTime.now()));
+        if (confirmed) {
+            confirm(legId, 5_000);
+            inTransaction(() -> service.confirm(othersLeg, OTHER, Money.won(5_000), testTime.now()));
+        }
+        jdbcTemplate.update("UPDATE point_reservation_lot SET lot_id = ? WHERE reservation_id = ?", othersLot,
+                reservationId);
+        return legId;
+    }
+
     private long reservedLeg() {
         testPoints.earn(MEMBER, 30_000, inDays(30));
         long legId = insertPointLeg();
@@ -362,11 +503,20 @@ class PointReservationServiceTest extends IntegrationTest {
     }
 
     private ReleaseResult release(long legId) {
-        return inTransaction(() -> service.release(legId, testTime.now()));
+        return release(legId, MEMBER, 20_000);
+    }
+
+    private ReleaseResult release(long legId, long memberId, long amount) {
+        return inTransaction(() -> service.release(legId, memberId, Money.won(amount), testTime.now()));
     }
 
     private void restore(long legId) {
-        transactions.executeWithoutResult(status -> service.restore(legId, testTime.now()));
+        restore(legId, MEMBER, 20_000);
+    }
+
+    private void restore(long legId, long memberId, long amount) {
+        transactions.executeWithoutResult(
+                status -> service.restore(legId, memberId, Money.won(amount), testTime.now()));
     }
 
     private void assertInsufficient(long legId, long amount) {
@@ -395,8 +545,20 @@ class PointReservationServiceTest extends IntegrationTest {
         assertThat(snapshot()).isEqualTo(before);
     }
 
+    private void assertRestoreThrowsUnchanged(long legId, long memberId, long amount, String message) {
+        PointInvariants.Snapshot before = snapshot();
+        assertThatThrownBy(() -> restore(legId, memberId, amount))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(message);
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
     private PointInvariants.Snapshot snapshot() {
-        return PointInvariants.snapshot(jdbcTemplate, MEMBER);
+        return snapshot(MEMBER);
+    }
+
+    private PointInvariants.Snapshot snapshot(long memberId) {
+        return PointInvariants.snapshot(jdbcTemplate, memberId);
     }
 
     private Instant inDays(int days) {

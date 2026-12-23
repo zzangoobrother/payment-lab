@@ -23,4 +23,11 @@ class FaultInjectionDisabledTest extends MockDatabaseTest {
                 .content("{\"cancelRequestId\":\"c\"}"))
                 .andExpect(status().isNotFound());
     }
+
+    @Test
+    void faultApiIsAbsentWhenDisabled() throws Exception {
+        mockMvc.perform(post("/admin/acquisition-faults").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"requestId\":\"ACQ-x\",\"action\":\"DROP\"}"))
+                .andExpect(status().isNotFound());
+    }
 }

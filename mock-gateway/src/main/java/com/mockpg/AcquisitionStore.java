@@ -30,6 +30,8 @@ public class AcquisitionStore {
     static final String REJECTED = "REJECTED";
 
     static final String ACQUIRED = "ACQUIRED";
+    /** 매입 결과를 내지 않는다(DROP 장애). */
+    static final String NONE = "NONE";
 
     static final String ALREADY_CANCELED = "ALREADY_CANCELED";
     static final String ORIGINAL_NOT_FOUND = "ORIGINAL_NOT_FOUND";
@@ -45,6 +47,10 @@ public class AcquisitionStore {
     }
 
     public record AcquisitionView(String requestId, String status, String rejectCode, LocalDate acquisitionDate) {
+    }
+
+    /** 접수 응답과, 커밋 뒤 응답을 늦출 시간(DELAY_RESPONSE 장애). */
+    public record Accepted(AcquisitionView view, long delayMillis) {
     }
 
     /** 같은 requestId에 다른 내용이 들어왔을 때 던진다. */
@@ -68,12 +74,13 @@ public class AcquisitionStore {
     private final MockClock clock;
     private final MockBusinessDays businessDays;
     private final StoreHooks hooks;
+    private final AcquisitionFaults faults;
     private final String providerId;
     // 호출 카운터는 메모리에만 있어 재시작하면 초기화된다(acceptedCount는 DB에서 읽는다)
     private final AtomicLong acquisitionCalls = new AtomicLong();
 
     public AcquisitionStore(JdbcTemplate jdbc, PlatformTransactionManager txManager, MockClock clock,
-            MockBusinessDays businessDays, StoreHooks hooks,
+            MockBusinessDays businessDays, StoreHooks hooks, AcquisitionFaults faults,
             @Value("${mockpg.provider-id:A}") String providerId) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(txManager);
@@ -81,20 +88,21 @@ public class AcquisitionStore {
         this.clock = clock;
         this.businessDays = businessDays;
         this.hooks = hooks;
+        this.faults = faults;
         this.providerId = providerId;
     }
 
-    public AcquisitionView accept(Claim claim) {
+    public Accepted accept(Claim claim) {
         acquisitionCalls.incrementAndGet();
         // 시각은 한 번만 읽어 매입 영업일과 접수 시각에 같은 값을 쓴다
         Instant now = clock.now().truncatedTo(ChronoUnit.MICROS);
         return tx.execute(status -> decide(claim, now));
     }
 
-    private AcquisitionView decide(Claim claim, Instant now) {
+    private Accepted decide(Claim claim, Instant now) {
         Row existing = findRow(claim.requestId());
         if (existing != null) {
-            return replay(existing, claim);
+            return new Accepted(replay(existing, claim), 0);
         }
         hooks.beforeOriginalLock(claim.requestId());
         Original original = lockOriginal(claim.originalExtTxId());
@@ -102,23 +110,38 @@ public class AcquisitionStore {
         // 잠금을 기다리는 사이 같은 id 요청이 들어갔을 수 있다
         existing = findRow(claim.requestId());
         if (existing != null) {
-            return replay(existing, claim);
+            return new Accepted(replay(existing, claim), 0);
         }
         String rejectCode = PURCHASE.equals(claim.kind()) ? judgePurchase(claim, original) : judgeRefund(claim);
         Row row = rejectCode == null
                 ? new Row(claim, ACCEPTED, null, acquisitionDate(claim.businessDate(), now))
                 : new Row(claim, REJECTED, rejectCode, null);
+        String resultStatus = null;
+        long delayMillis = 0;
+        if (rejectCode == null) {
+            resultStatus = ACQUIRED;
+            // 장애는 접수가 처음 ACCEPTED로 기록될 때만 소비한다. 재전송은 위에서 끝난다
+            AcquisitionFaults.Fault fault = faults.take(claim.requestId());
+            if (fault != null) {
+                switch (fault.action()) {
+                    case DELAY_RESPONSE -> delayMillis = fault.value();
+                    case DROP -> resultStatus = NONE;
+                    case REJECT -> resultStatus = REJECTED;
+                    case DELAY -> row = new Row(claim, ACCEPTED, null, row.acquisitionDate().plusDays(fault.value()));
+                }
+            }
+        }
         try {
-            insert(row, now);
+            insert(row, resultStatus, now);
         } catch (DuplicateKeyException e) {
             // 원거래 행이 없으면 잠금이 없어, 같은 requestId가 먼저 들어갈 수 있다
             Row loaded = findRow(claim.requestId());
             if (loaded == null) {
                 throw e;
             }
-            return replay(loaded, claim);
+            return new Accepted(replay(loaded, claim), 0);
         }
-        return view(row);
+        return new Accepted(view(row), delayMillis);
     }
 
     private String judgePurchase(Claim claim, Original original) {
@@ -192,7 +215,7 @@ public class AcquisitionStore {
                 requestId).stream().findFirst().orElse(null);
     }
 
-    private void insert(Row row, Instant now) {
+    private void insert(Row row, String resultStatus, Instant now) {
         Claim claim = row.claim();
         boolean accepted = ACCEPTED.equals(row.status());
         jdbc.update("""
@@ -203,7 +226,7 @@ public class AcquisitionStore {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, claim.requestId(), claim.kind(), claim.originalExtTxId(), claim.cancelExtTxId(), claim.amount(),
                 claim.merchantId(), claim.businessDate(), row.status(), row.rejectCode(), row.acquisitionDate(),
-                accepted ? ACQUIRED : null, accepted ? providerId + "-ACQ-" + UUID.randomUUID() : null,
+                resultStatus, accepted ? providerId + "-ACQ-" + UUID.randomUUID() : null,
                 // JVM 기본 시간대를 거치지 않도록 UTC LocalDateTime을 그대로 바인딩한다
                 LocalDateTime.ofInstant(now, ZoneOffset.UTC));
     }

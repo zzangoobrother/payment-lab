@@ -16,7 +16,7 @@ import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/** 매입 청구 접수 API. 판정은 저장소가 한다. */
+/** 매입 청구 접수 API. 판정은 저장소가 하고, 응답 지연 장애만 커밋 뒤 여기서 적용한다. */
 @RestController
 @RequestMapping("/v1/acquisitions")
 public class AcquisitionController {
@@ -36,12 +36,17 @@ public class AcquisitionController {
     }
 
     @PostMapping
-    public ResponseEntity<?> accept(@RequestBody String body) {
+    public ResponseEntity<?> accept(@RequestBody String body) throws InterruptedException {
         AcquisitionStore.Claim claim = parse(body);
         if (claim == null) {
             return ResponseEntity.badRequest().build();
         }
-        return ResponseEntity.ok(store.accept(claim));
+        AcquisitionStore.Accepted accepted = store.accept(claim);
+        // 접수를 커밋한 뒤 지연시켜, 청구 후 응답 유실 상황을 재현한다
+        if (accepted.delayMillis() > 0) {
+            Thread.sleep(accepted.delayMillis());
+        }
+        return ResponseEntity.ok(accepted.view());
     }
 
     /** 형식이 맞지 않으면 null이다. */

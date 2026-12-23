@@ -617,6 +617,34 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
         assertRetryRefused(leased, "OPS_RETRY_NOT_ALLOWED");
     }
 
+    /** Attempt 상태는 잠그지 않고 읽는다. 다른 트랜잭션이 Attempt 행을 잠근 동안에도 재시도가 끝나야 한다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SENDING", "UNKNOWN"})
+    void retryDoesNotWaitForAttemptRowLock(String attemptStatus) throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        setAttemptStatus(s, attemptStatus);
+        park(s);
+        long taskId = taskId(s);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+            tx.executeWithoutResult(transaction -> {
+                jdbcTemplate.queryForObject("SELECT id FROM payment_attempt WHERE id = ? FOR UPDATE", Long.class,
+                        s.attemptId());
+                java.util.concurrent.Future<ResultActions> response = executor.submit(() -> retry(taskId));
+                // 잠금을 풀기 전(트랜잭션 안)에 응답이 와야 한다
+                try {
+                    response.get(5, java.util.concurrent.TimeUnit.SECONDS).andExpect(status().isOk());
+                } catch (Exception e) {
+                    throw new AssertionError("Attempt 행 잠금이 풀리기 전에 재시도가 끝나지 않았다", e);
+                }
+            });
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(task(s).get("state")).isEqualTo("PENDING");
+    }
+
     // ---- 최종 리뷰 수정 회귀 (F-1) ----
 
     @Test

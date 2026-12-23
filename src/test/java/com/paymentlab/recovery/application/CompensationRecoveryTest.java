@@ -127,6 +127,30 @@ class CompensationRecoveryTest extends CompensationScenarios {
     }
 
     /** Attempt가 아직 SENDING이어도 전송 작업의 재시도는 카드 취소 재전송이라 거부한다. */
+    /**
+     * 첫 전송을 기다리는 PENDING 작업도 거부한다. next_run_at이 요청 시각과 같은 경계에서는 retryNow가 아무것도
+     * 바꾸지 않아 이전에는 200이었다.
+     */
+    @Test
+    void retryOfPendingCompensationSendTaskIs409() throws Exception {
+        Started s = startCompensation("R-4");
+        Map<String, Object> before = task(s.attemptId(), SEND);
+        assertThat(before.get("state")).isEqualTo("PENDING");
+        assertThat(instant(before, "next_run_at")).isEqualTo(testTime.now());
+        assertThat(attemptStatus(s.attemptId())).isEqualTo("SENDING");
+
+        mockMvc.perform(post("/v1/ops/recovery-tasks/" + before.get("id") + "/retry")
+                        .header("X-Ops-Token", OPS_TOKEN)
+                        .header("X-Operator-Id", "op-kim"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("OPS_RETRY_NOT_ALLOWED"));
+
+        assertThat(task(s.attemptId(), SEND)).isEqualTo(before);
+        assertThat(count("SELECT COUNT(*) FROM ops_audit_log")).isZero();
+        verify(gateway, never()).cancel(any());
+        assertThat(mockGateway.stats().cancelCalls()).isZero();
+    }
+
     @Test
     void retryOfCompensationSendTaskWithOpenAttemptIs409() throws Exception {
         Started s = startCompensation("R-2");

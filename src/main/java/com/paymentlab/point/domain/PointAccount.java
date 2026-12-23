@@ -72,6 +72,11 @@ public class PointAccount {
         touch(now);
     }
 
+    /** 적립해도 잔액이 long 범위를 넘지 않는지. 오버플로를 피하려고 남은 여유분과 비교한다. */
+    public boolean canCredit(Money amount) {
+        return amount.value() <= Long.MAX_VALUE - balance.value();
+    }
+
     public void credit(Money amount, Instant now) {
         this.balance = balance.plus(Amounts.requirePositive(amount));
         touch(now);

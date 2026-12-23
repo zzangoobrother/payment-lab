@@ -196,6 +196,7 @@
   - `record PointBalanceView(long memberId, Money balance, Money reserved, Money available, Money spendable, List<LotView> lots)`; `PointBalanceQuery.view(long memberId, Instant now)` — 계정 없으면 모두 0, 빈 목록
   - `POST /v1/ops/points/earn` → 신규 201, 재생 200, 내용 상이 409 `EARN_REF_CONFLICT`, 형식·과거 만료 400 `INVALID_REQUEST`. 신규일 때만 감사 로그 1행
   - `GET /v1/ops/points/{memberId}` → 200 `PointBalanceView` JSON(`lots`는 `expiresAt`, `id` 오름차순)
+  - (Task 4 외부 리뷰 반영) 적립 뒤 잔액이 `long` 범위를 넘으면 422 `POINT_BALANCE_LIMIT_EXCEEDED`(`PointEarnService.BalanceLimitExceededException` → `OpsErrorCode.POINT_BALANCE_LIMIT_EXCEEDED`). 계정 잠금 뒤 `amount > Long.MAX_VALUE − balance`면 `earnRef`를 다시 조회해 재생·충돌 판정을 먼저 하고, 없을 때만 거부한다. `memberId`는 POST·GET 모두 양수만 받고 0 이하는 400 `INVALID_REQUEST`. 근거는 `docs/spec/decisions.md` "Task 4 외부 리뷰 반영"
 
 - [ ] **Step 1: 실패 테스트**
 
@@ -502,7 +503,7 @@ T06·T06'은 `PointInvariants.check`로 끝낸다.
 
 - [ ] **Step 1: 인수 테스트** — `t06ConcurrentPointUseKeepsAvailableNonNegative`, `t07CardDeclineAfterReservationLeavesNoUse`를 HTTP(MockMvc)로 작성하고 `PointInvariants.check`로 끝낸다. 실행: `./gradlew --offline :test --tests '*PointAcceptanceTest'` PASS.
 - [ ] **Step 2: decisions.md** — "HTTP 응답 코드" 표에서 `CANCEL_NOT_SUPPORTED` 행 삭제, `INSUFFICIENT_POINTS` 422·RECOVERING 취소 409·운영 재시도 409 추가. "Phase 3 포인트 결정" 절에 설계 §8 목록(접근 방식, 원장 참조 표와 `POINT` 예약어, 예약 TTL 미사용, 복원·즉시 만료, 보상 정의와 "복구는 조회만"의 첫 예외, 리뷰 반영 정책 6개, V6/V7 분리, SEND→조회 전환을 작업 교체로 구현한 것)을 적는다. T08 분할 절의 T08b를 "Phase 3에서 검증"으로 갱신.
-- [ ] **Step 3: README** — "포인트" 절: 적립·잔액 조회 운영 API 예시(curl), `available`과 `spendable`의 차이, 만료 배치 미구현. "포인트 이상 예약 대조" 절: 식별 SQL(아래)과 절차(결제사·원장 대조 후 Phase 4 정정 대상으로 기록, 수기 수정 금지). "보상 취소" 절: RECOVERING 의미, PARKED 사유 `COMPENSATION_REJECTED`·`COMPENSATION_EXHAUSTED`, 운영 재시도 409.
+- [ ] **Step 3: README** — "포인트" 절: 적립·잔액 조회 운영 API 예시(curl)와 응답 코드(201·200·409 `EARN_REF_CONFLICT`·422 `POINT_BALANCE_LIMIT_EXCEEDED`·400, 회원 ID 양수), `available`과 `spendable`의 차이, 만료 배치 미구현. "포인트 이상 예약 대조" 절: 식별 SQL(아래)과 절차(결제사·원장 대조 후 Phase 4 정정 대상으로 기록, 수기 수정 금지). "보상 취소" 절: RECOVERING 의미, PARKED 사유 `COMPENSATION_REJECTED`·`COMPENSATION_EXHAUSTED`, 운영 재시도 409.
 
 ```sql
 SELECT r.id AS reservation_id, r.member_id, l.payment_id, p.status

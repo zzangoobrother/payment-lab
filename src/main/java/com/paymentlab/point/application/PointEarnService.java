@@ -29,6 +29,14 @@ public class PointEarnService {
         }
     }
 
+    /** 적립하면 잔액이 long 범위를 넘는다. */
+    public static class BalanceLimitExceededException extends RuntimeException {
+
+        BalanceLimitExceededException() {
+            super("포인트 잔액 한도를 넘는 적립입니다");
+        }
+    }
+
     private final PointAccountRepository accounts;
     private final PointLotRepository lots;
     private final PointLedgerRepository ledger;
@@ -39,6 +47,14 @@ public class PointEarnService {
         this.ledger = ledger;
     }
 
+    /**
+     * 호출자 트랜잭션은 READ_COMMITTED여야 한다. 한도 초과로 판정하기 전의 earnRef 재조회가, 계정 잠금을
+     * 기다리는 동안 다른 트랜잭션이 커밋한 Lot을 볼 수 있어야 하기 때문이다.
+     *
+     * @throws EarnConflictException 같은 earnRef가 다른 내용으로 이미 적립된 경우
+     * @throws PastExpiryException 신규 적립의 만료 시각이 현재 이후가 아닌 경우
+     * @throws BalanceLimitExceededException 신규 적립 뒤 잔액이 long 범위를 넘는 경우
+     */
     @Transactional(propagation = Propagation.MANDATORY)
     public EarnResult earn(EarnCommand command, Instant now) {
         Instant expiresAt = command.expiresAt().truncatedTo(ChronoUnit.MICROS);
@@ -55,6 +71,12 @@ public class PointEarnService {
         accounts.insertIfAbsent(command.memberId(), at);
         PointAccount account = accounts.findForUpdate(command.memberId())
                 .orElseThrow(() -> new IllegalStateException("삽입한 포인트 계정을 찾을 수 없습니다"));
+        if (!account.canCredit(command.amount())) {
+            // 같은 earnRef의 동시 요청이 먼저 커밋해 한도를 채웠을 수 있다. 재생·충돌 판정이 한도 검사보다 먼저다
+            PointLot committed = lots.findByEarnRef(command.earnRef())
+                    .orElseThrow(BalanceLimitExceededException::new);
+            return replay(committed, command, expiresAt);
+        }
         PointLot lot = lots.save(PointLot.earn(command.memberId(), command.earnRef(), command.amount(),
                 expiresAt, at));
         ledger.save(PointLedgerEntry.earn(command.memberId(), command.amount(), command.earnRef(), at));

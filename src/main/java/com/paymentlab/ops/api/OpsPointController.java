@@ -46,6 +46,10 @@ public class OpsPointController {
 
     @GetMapping("/{memberId}")
     public PointBalanceView balance(@PathVariable("memberId") long memberId) {
+        // 적립 본문의 memberId와 같은 계약(양수)
+        if (memberId <= 0) {
+            throw new OpsException(OpsErrorCode.INVALID_REQUEST);
+        }
         return service.balance(memberId);
     }
 

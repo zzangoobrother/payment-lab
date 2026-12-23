@@ -10,11 +10,13 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.jayway.jsonpath.JsonPath;
 import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
 import com.paymentlab.point.infrastructure.PointLotRepository;
 import com.paymentlab.support.EarnRaceGate;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.PointInvariants;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -267,12 +270,136 @@ class OpsPointApiTest extends IntegrationTest {
         String body = body(MEMBER, 10_000, inDays(30), "E-1");
         EarnRaceGate.arm(lots);
 
-        EarnRaceGate.together(
+        List<Integer> statuses = EarnRaceGate.together(
                 () -> earnRaw(body).andReturn().getResponse().getStatus(),
                 () -> earnRaw(body).andReturn().getResponse().getStatus());
 
+        assertThat(statuses).containsExactlyInAnyOrder(201, 200);
         assertThat(auditCount()).isEqualTo(1);
         assertThat(earnEntries()).isEqualTo(1);
         PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void earnUpToBalanceLimitSucceedsAndOneMoreIs422() throws Exception {
+        Instant expiresAt = inDays(30);
+        earn(MEMBER, 10_000, expiresAt, "E-1").andExpect(status().isCreated());
+        earn(MEMBER, Long.MAX_VALUE - 10_000, expiresAt, "E-max").andExpect(status().isCreated());
+        assertThat(count("SELECT balance FROM point_account")).isEqualTo(Long.MAX_VALUE);
+        PointInvariants.Snapshot before = PointInvariants.snapshot(jdbcTemplate, MEMBER);
+        List<Long> countsBefore = rowCounts();
+
+        earn(MEMBER, 1, expiresAt, "E-over").andExpect(status().isUnprocessableContent())
+                .andExpect(jsonPath("$.code").value("POINT_BALANCE_LIMIT_EXCEEDED"))
+                .andExpect(jsonPath("$.detail").value("포인트 잔액 한도를 넘는 적립입니다"));
+
+        assertThat(rowCounts()).isEqualTo(countsBefore);
+        assertThat(PointInvariants.snapshot(jdbcTemplate, MEMBER)).isEqualTo(before);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void limitFillingEarnReplaysAs200() throws Exception {
+        Instant expiresAt = inDays(30);
+        earn(MEMBER, 10_000, expiresAt, "E-1").andExpect(status().isCreated());
+        earn(MEMBER, Long.MAX_VALUE - 10_000, expiresAt, "E-max").andExpect(status().isCreated());
+
+        earn(MEMBER, Long.MAX_VALUE - 10_000, expiresAt, "E-max").andExpect(status().isOk())
+                .andExpect(jsonPath("$.replayed").value(true));
+        earn(MEMBER, Long.MAX_VALUE - 9_999, expiresAt, "E-max").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("EARN_REF_CONFLICT"));
+
+        assertThat(earnEntries()).isEqualTo(2);
+        assertThat(auditCount()).isEqualTo(2);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void concurrentSameEarnRefFillingLimitIs201And200() throws Exception {
+        Instant expiresAt = inDays(30);
+        earn(MEMBER, 10_000, expiresAt, "E-1").andExpect(status().isCreated());
+        String body = body(MEMBER, Long.MAX_VALUE - 10_000, expiresAt, "E-max");
+        AtomicInteger lookups = EarnRaceGate.arm(lots);
+
+        List<Integer> statuses = EarnRaceGate.together(
+                () -> earnRaw(body).andReturn().getResponse().getStatus(),
+                () -> earnRaw(body).andReturn().getResponse().getStatus());
+
+        assertThat(statuses).containsExactlyInAnyOrder(201, 200);
+        // 두 요청의 첫 조회 + 진 쪽이 계정 잠금 뒤 한도를 판정하기 전의 재조회
+        assertThat(lookups).hasValue(3);
+        assertThat(count("SELECT COUNT(*) FROM point_lot WHERE earn_ref = 'E-max'")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM point_ledger WHERE action = 'EARN' AND ref_id = 'E-max'"))
+                .isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM ops_audit_log a JOIN point_lot l ON l.id = a.target_id"
+                + " WHERE l.earn_ref = 'E-max'")).isEqualTo(1);
+        assertThat(auditCount()).isEqualTo(2);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void nonPositiveMemberIdIs400OnEarnAndBalance() throws Exception {
+        for (long memberId : new long[] {0, -1}) {
+            earn(memberId, 1_000, inDays(1), "E-1").andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+            balance(memberId).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+
+        assertThat(rowCounts()).containsExactly(0L, 0L, 0L, 0L);
+    }
+
+    @Test
+    void concurrentSameEarnRefDifferentAmountIs201And409() throws Exception {
+        Instant expiresAt = inDays(30);
+        AtomicInteger lookups = EarnRaceGate.arm(lots);
+
+        List<MockHttpServletResponse> responses = EarnRaceGate.together(
+                () -> earn(MEMBER, 10_000, expiresAt, "E-1").andReturn().getResponse(),
+                () -> earn(MEMBER, 5_000, expiresAt, "E-1").andReturn().getResponse());
+
+        long winner = assertOneCreatedOneConflict(responses, "$.amount");
+        assertThat(lookups).hasValue(3);
+        assertThat(count("SELECT balance FROM point_account")).isEqualTo(winner);
+        assertThat(rowCounts()).containsExactly(1L, 1L, 1L, 1L);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void concurrentSameEarnRefDifferentNewMembersIs201And409() throws Exception {
+        Instant expiresAt = inDays(30);
+        AtomicInteger lookups = EarnRaceGate.arm(lots);
+
+        List<MockHttpServletResponse> responses = EarnRaceGate.together(
+                () -> earn(MEMBER, 10_000, expiresAt, "E-1").andReturn().getResponse(),
+                () -> earn(MEMBER + 1, 10_000, expiresAt, "E-1").andReturn().getResponse());
+
+        long winner = assertOneCreatedOneConflict(responses, "$.memberId");
+        assertThat(lookups).hasValue(3);
+        // 진 쪽이 만든 신규 계정까지 롤백되어 이긴 회원의 계정만 남는다
+        assertThat(count("SELECT member_id FROM point_account")).isEqualTo(winner);
+        assertThat(rowCounts()).containsExactly(1L, 1L, 1L, 1L);
+        PointInvariants.check(jdbcTemplate, winner);
+    }
+
+    /** 계정·Lot·EARN·감사 로그의 행 수. */
+    private List<Long> rowCounts() {
+        return List.of(accounts(), lotCount(), earnEntries(), auditCount());
+    }
+
+    /** 201과 409 EARN_REF_CONFLICT가 하나씩인지 확인하고, 201 본문에서 이긴 요청의 값을 읽는다. */
+    private static long assertOneCreatedOneConflict(List<MockHttpServletResponse> responses, String winnerPath)
+            throws Exception {
+        assertThat(responses).extracting(MockHttpServletResponse::getStatus).containsExactlyInAnyOrder(201, 409);
+        long winner = 0;
+        for (MockHttpServletResponse response : responses) {
+            String content = response.getContentAsString(StandardCharsets.UTF_8);
+            if (response.getStatus() == 201) {
+                winner = ((Number) JsonPath.read(content, winnerPath)).longValue();
+            } else {
+                assertThat(JsonPath.<String>read(content, "$.code")).isEqualTo("EARN_REF_CONFLICT");
+            }
+        }
+        return winner;
     }
 }

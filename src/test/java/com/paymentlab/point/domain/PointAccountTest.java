@@ -58,6 +58,15 @@ class PointAccountTest {
     }
 
     @Test
+    void canCreditUpToLongRangeWithoutOverflow() {
+        PointAccount account = account(10_000);
+
+        assertThat(account.canCredit(Money.won(Long.MAX_VALUE - 10_000))).isTrue();
+        assertThat(account.canCredit(Money.won(Long.MAX_VALUE - 9_999))).isFalse();
+        assertThat(account.canCredit(Money.won(Long.MAX_VALUE))).isFalse();
+    }
+
+    @Test
     void updatedAtAdvancesOnSuccessfulChange() {
         PointAccount account = PointAccount.open(1L, NOW);
 

@@ -106,6 +106,18 @@ class PointEarnServiceTest extends IntegrationTest {
     }
 
     @Test
+    void balanceLimitExceededThrowsAndWritesNothing() {
+        earn(command(MEMBER, 10_000, inDays(1), "E-1"));
+        PointInvariants.Snapshot before = PointInvariants.snapshot(jdbcTemplate, MEMBER);
+
+        assertThatThrownBy(() -> earn(command(MEMBER, Long.MAX_VALUE - 9_999, inDays(1), "E-over")))
+                .isInstanceOf(PointEarnService.BalanceLimitExceededException.class);
+
+        assertThat(PointInvariants.snapshot(jdbcTemplate, MEMBER)).isEqualTo(before);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
     void balanceOfUnknownMemberIsZero() {
         assertThat(balanceQuery.view(MEMBER, testTime.now())).isEqualTo(new PointBalanceView(MEMBER, Money.ZERO,
                 Money.ZERO, Money.ZERO, Money.ZERO, List.of()));

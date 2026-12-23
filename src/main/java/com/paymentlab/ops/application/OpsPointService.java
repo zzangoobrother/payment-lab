@@ -51,6 +51,8 @@ public class OpsPointService {
             throw new OpsException(OpsErrorCode.EARN_REF_CONFLICT);
         } catch (PointEarnService.PastExpiryException e) {
             throw new OpsException(OpsErrorCode.INVALID_REQUEST);
+        } catch (PointEarnService.BalanceLimitExceededException e) {
+            throw new OpsException(OpsErrorCode.POINT_BALANCE_LIMIT_EXCEEDED);
         }
     }
 

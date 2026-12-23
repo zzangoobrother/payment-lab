@@ -1,6 +1,7 @@
 package com.paymentlab.gateway.adapter;
 
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.gateway.routing.ResilienceProperties;
 import java.net.http.HttpClient;
@@ -13,7 +14,8 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 @Configuration
-@EnableConfigurationProperties({GatewayProperties.class, ResilienceProperties.class})
+@EnableConfigurationProperties({GatewayProperties.class, ResilienceProperties.class,
+        SettlementGatewayProperties.class})
 public class GatewayConfig {
 
     /** 결제사별 회로·Bulkhead. 설정된 결제사마다 하나씩 만든다. */
@@ -29,6 +31,16 @@ public class GatewayConfig {
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(provider)));
         return new ResilientPaymentGateway(new HttpPaymentGateway(clients, properties.connectFailureAsNotSent()), circuits);
+    }
+
+    /** 청구 전송·파일 내려받기 포트. 승인용 회로·Bulkhead를 거치지 않고 timeout만 따로 둔다. */
+    @Bean
+    SettlementGateway settlementGateway(GatewayProperties properties, SettlementGatewayProperties settlement) {
+        Map<String, RestClient> clients = new HashMap<>();
+        properties.providers().forEach((name, provider) -> clients.put(name, restClient(
+                new GatewayProperties.Provider(provider.baseUrl(), settlement.connectTimeout(),
+                        settlement.readTimeout()))));
+        return new HttpSettlementGateway(clients);
     }
 
     /**

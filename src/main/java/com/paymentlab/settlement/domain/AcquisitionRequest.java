@@ -128,8 +128,16 @@ public class AcquisitionRequest {
         updatedAt = submittedAt;
     }
 
-    /** 현재 CREATED, UNKNOWN일 때만 반영하고 true. 최종 상태는 덮어쓰지 않는다. */
+    /**
+     * 현재 CREATED, UNKNOWN일 때만 반영하고 true. 최종 상태는 덮어쓰지 않는다.
+     *
+     * @param result 전송 결과인 ACCEPTED, REJECTED, UNKNOWN. 그 밖의 값은 거부한다
+     */
     public boolean applyResult(AcquisitionRequestStatus result, String rejectCode, Instant now) {
+        if (result != AcquisitionRequestStatus.ACCEPTED && result != AcquisitionRequestStatus.REJECTED
+                && result != AcquisitionRequestStatus.UNKNOWN) {
+            throw new IllegalArgumentException("전송 결과가 아닌 상태입니다: " + result);
+        }
         if (status != AcquisitionRequestStatus.CREATED && status != AcquisitionRequestStatus.UNKNOWN) {
             return false;
         }

@@ -244,9 +244,9 @@ public class HttpPaymentGateway implements PaymentGateway {
     }
 
     /** 응답 원문. 본문은 상한+1바이트까지만 읽으며, 상한을 넘으면 bodyBytes 대신 tooLarge만 표시한다. */
-    private record RawResponse(int statusCode, String contentType, byte[] bodyBytes, boolean tooLarge) {}
+    record RawResponse(int statusCode, String contentType, byte[] bodyBytes, boolean tooLarge) {}
 
-    private static RawResponse readRaw(RestClient.RequestHeadersSpec.ConvertibleClientHttpResponse res)
+    static RawResponse readRaw(RestClient.RequestHeadersSpec.ConvertibleClientHttpResponse res)
             throws IOException {
         InputStream body = res.getBody();
         byte[] bytes = body.readNBytes(MAX_RESPONSE_BYTES + 1);
@@ -280,7 +280,7 @@ public class HttpPaymentGateway implements PaymentGateway {
     }
 
     /** 승인·조회가 함께 쓰는 검증 결과. 실패면 reason, 성공이면 문자열 필드가 채워진다. */
-    private record Envelope(String reason, JsonNode root, String status, String extTxId, String declineCode) {
+    record Envelope(String reason, JsonNode root, String status, String extTxId, String declineCode) {
 
         static Envelope failure(String reason) {
             return new Envelope(reason, null, null, null, null);
@@ -294,7 +294,7 @@ public class HttpPaymentGateway implements PaymentGateway {
     }
 
     /** 요청 ID 필드명과 문자열이어야 하는 필드 목록만 다르고 나머지 검증은 승인·조회·취소가 공유한다. */
-    private static Envelope parseEnvelope(String idField, List<String> stringFields, String expectedRequestId,
+    static Envelope parseEnvelope(String idField, List<String> stringFields, String expectedRequestId,
             RawResponse raw) {
         // 상한 초과가 최우선이다(이미 읽은 본문 크기로 판단하며 파싱하지 않는다)
         if (raw.tooLarge()) {
@@ -536,7 +536,7 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
     }
 
-    private static String text(JsonNode root, String field) {
+    static String text(JsonNode root, String field) {
         JsonNode node = root.get(field);
         return node == null || node.isNull() ? null : node.asString();
     }

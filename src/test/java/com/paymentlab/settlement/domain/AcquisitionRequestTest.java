@@ -108,6 +108,17 @@ class AcquisitionRequestTest {
     }
 
     @Test
+    void applyResultRejectsNonResponseStatuses() {
+        for (AcquisitionRequestStatus result : new AcquisitionRequestStatus[] {CREATED, NETTED}) {
+            AcquisitionRequest request = submitted(CREATED);
+
+            assertThatThrownBy(() -> request.applyResult(result, null, T1)).as(result.name())
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(request.status()).isEqualTo(CREATED);
+        }
+    }
+
+    @Test
     void everyTransitionTouchesUpdatedAt() {
         AcquisitionRequest netted = create(CREATED);
         netted.net(T1.plusNanos(789));

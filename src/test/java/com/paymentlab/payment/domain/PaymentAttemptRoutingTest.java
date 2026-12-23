@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 import com.paymentlab.payment.application.AttemptResultApplier;
+import com.paymentlab.payment.application.RecoveryScheduling;
+import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
@@ -20,7 +22,8 @@ class PaymentAttemptRoutingTest {
     private static final String VERSION = "2026-12-20.1";
 
     private final AttemptResultApplier applier = new AttemptResultApplier(mock(PaymentEntryRepository.class),
-            mock(com.paymentlab.payment.application.PointLegSettlement.class));
+            mock(com.paymentlab.payment.application.PointLegSettlement.class), mock(PaymentAttemptRepository.class),
+            mock(RecoveryScheduling.class));
 
     private static <T> T withId(T entity, long id) {
         ReflectionTestUtils.setField(entity, "id", id);

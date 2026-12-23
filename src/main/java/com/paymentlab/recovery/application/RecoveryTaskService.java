@@ -11,7 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
-/** 결제 흐름의 트랜잭션에 합류해 승인·취소 조회 작업을 만들고 바꾼다. 호출자가 먼저 Payment -> Leg -> Attempt를 잠가야 한다. */
+/** 결제 흐름의 트랜잭션에 합류해 승인·취소 조회 작업과 보상 취소 전송 작업을 만들고 바꾼다. 호출자가 먼저 Payment -> Leg -> Attempt를 잠가야 한다. */
 @Service
 public class RecoveryTaskService implements RecoveryScheduling {
 
@@ -27,6 +27,8 @@ public class RecoveryTaskService implements RecoveryScheduling {
         RecoveryTask task = switch (taskType) {
             case RecoveryTask.INQUIRE_AUTHORIZATION -> RecoveryTask.inquireAuthorization(attemptId, nextRunAt, now);
             case RecoveryTask.INQUIRE_CANCELLATION -> RecoveryTask.inquireCancellation(attemptId, nextRunAt, now);
+            case RecoveryTask.SEND_COMPENSATION_CANCEL ->
+                    RecoveryTask.sendCompensationCancel(attemptId, nextRunAt, now);
             default -> throw new IllegalArgumentException("알 수 없는 작업 유형: " + taskType);
         };
         tasks.save(task);

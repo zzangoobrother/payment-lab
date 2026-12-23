@@ -14,13 +14,17 @@ import java.util.Objects;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
-/** 미확정 Attempt를 결제사에 조회해 확정하는 복구 작업. Attempt당 작업 유형별로 하나만 둔다. */
+/**
+ * Attempt 하나를 끝까지 처리하는 복구 작업. 미확정 결과를 결제사에 조회하거나 보상 취소를 전송한다.
+ * Attempt당 작업 유형별로 하나만 둔다.
+ */
 @Entity
 @Table(name = "recovery_task")
 public class RecoveryTask {
 
     public static final String INQUIRE_AUTHORIZATION = "INQUIRE_AUTHORIZATION";
     public static final String INQUIRE_CANCELLATION = "INQUIRE_CANCELLATION";
+    public static final String SEND_COMPENSATION_CANCEL = "SEND_COMPENSATION_CANCEL";
 
     private static final int MAX_LEASE_OWNER_LENGTH = 64;
 
@@ -103,6 +107,13 @@ public class RecoveryTask {
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
         Objects.requireNonNull(now, "now가 필요합니다");
         return new RecoveryTask(attemptId, INQUIRE_CANCELLATION, nextRunAt, now);
+    }
+
+    /** 보상 취소 Attempt를 결제사에 전송할 작업. */
+    public static RecoveryTask sendCompensationCancel(long attemptId, Instant nextRunAt, Instant now) {
+        Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        return new RecoveryTask(attemptId, SEND_COMPENSATION_CANCEL, nextRunAt, now);
     }
 
     /**

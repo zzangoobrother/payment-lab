@@ -56,6 +56,11 @@ public class PointLegSettlement {
         return result;
     }
 
+    /** POINT Leg의 예약 ID. 예약이 없으면 빈 값이다. 운영 로그에서 이상 예약을 가리키는 데만 쓴다. */
+    public Optional<Long> reservationId(PaymentLeg pointLeg) {
+        return points.reservationId(pointLeg.id());
+    }
+
     /**
      * 확정한 포인트를 복원하고 취소 원장과 Leg 취소를 남긴다. 복원할 수 없으면 예외로 호출자 트랜잭션 전체를 롤백한다.
      * 승인 쪽 해제와 달리, 카드 취소만 기록되고 포인트가 남는 상태를 만들지 않는다(결제는 CANCELING에 남아 복구가 다시 시도한다).

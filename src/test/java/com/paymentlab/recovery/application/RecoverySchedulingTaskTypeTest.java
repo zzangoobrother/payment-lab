@@ -13,5 +13,6 @@ class RecoverySchedulingTaskTypeTest {
     void taskTypeConstantsMatchRecoveryDomain() {
         assertThat(RecoveryScheduling.INQUIRE_AUTHORIZATION).isEqualTo(RecoveryTask.INQUIRE_AUTHORIZATION);
         assertThat(RecoveryScheduling.INQUIRE_CANCELLATION).isEqualTo(RecoveryTask.INQUIRE_CANCELLATION);
+        assertThat(RecoveryScheduling.SEND_COMPENSATION_CANCEL).isEqualTo(RecoveryTask.SEND_COMPENSATION_CANCEL);
     }
 }

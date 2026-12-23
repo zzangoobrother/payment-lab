@@ -18,6 +18,7 @@ import com.paymentlab.shared.money.Money;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
@@ -68,6 +69,11 @@ public class PointReservationService {
         }
         account.reserve(amount, now);
         return reservation;
+    }
+
+    /** Leg의 예약 ID. 예약이 없으면 빈 값이다. 아무것도 바꾸지 않는다. */
+    public Optional<Long> reservationId(long legId) {
+        return reservations.findByLegIdForUpdate(legId).map(PointReservation::id);
     }
 
     /**

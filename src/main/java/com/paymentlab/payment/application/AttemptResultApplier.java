@@ -10,12 +10,18 @@ import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentEntry;
 import com.paymentlab.payment.domain.PaymentLeg;
+import com.paymentlab.payment.infrastructure.AuthorizationReference;
+import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.point.application.ConfirmResult;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,11 +34,15 @@ import org.springframework.transaction.annotation.Transactional;
  * 작업자의 version·lease_owner 검사는 호출자 책임이다.
  * 복합결제면 카드 결과에 맞춰 POINT Leg도 같은 트랜잭션에서 확정·해제·복원한다(설계 5.3, 5.5).
  * 미확정, 우회, 취소 거절·미처리는 포인트를 건드리지 않는다.
+ * 카드는 승인됐는데 포인트를 확정할 수 없으면 롤백하지 않고 보상 취소를 시작한다(설계 5.7). 이 경로는 포인트 행을 바꾸지 않는다.
  * 근거와 Attempt 상태의 짝은 여기서 고정한다: GATEWAY_DECLINED는 REJECTED, CONFIRMED_NOT_PROCESSED는 NOT_SENT.
  */
 @Component
 @Transactional(propagation = Propagation.MANDATORY)
+@EnableConfigurationProperties(CompensationPolicy.class)
 public class AttemptResultApplier {
+
+    private static final Logger log = LoggerFactory.getLogger(AttemptResultApplier.class);
 
     /** 승인 반영의 결과. COMPENSATING은 포인트를 확정할 수 없어 카드 승인을 되돌리는 경우다. */
     public enum ApproveOutcome {
@@ -41,10 +51,15 @@ public class AttemptResultApplier {
 
     private final PaymentEntryRepository entries;
     private final PointLegSettlement pointLegs;
+    private final PaymentAttemptRepository attempts;
+    private final RecoveryScheduling recovery;
 
-    public AttemptResultApplier(PaymentEntryRepository entries, PointLegSettlement pointLegs) {
+    public AttemptResultApplier(PaymentEntryRepository entries, PointLegSettlement pointLegs,
+            PaymentAttemptRepository attempts, RecoveryScheduling recovery) {
         this.entries = entries;
         this.pointLegs = pointLegs;
+        this.attempts = attempts;
+        this.recovery = recovery;
     }
 
     public ApproveOutcome approve(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String extTxId, Instant now) {
@@ -56,20 +71,44 @@ public class AttemptResultApplier {
         CardLedgerEvidence.require(leg, attempt, entry, CardLedgerEvidence.AUTHORIZE);
         List<LegLedger> ledgers = new ArrayList<>();
         ledgers.add(new LegLedger(leg, entry, null));
-        pointLegs.lockPointLeg(payment.id())
-                .ifPresent(pointLeg -> ledgers.add(confirmPoint(payment, pointLeg, now)));
+        Optional<PaymentLeg> pointLeg = pointLegs.lockPointLeg(payment.id());
+        if (pointLeg.isPresent()) {
+            PaymentLeg point = pointLeg.get();
+            if (pointLegs.confirm(payment, point, now) instanceof ConfirmResult.Blocked blocked) {
+                compensate(payment, leg, point, blocked, now);
+                return ApproveOutcome.COMPENSATING;
+            }
+            PaymentEntry use = entries.findByLegIdAndAction(point.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+            ledgers.add(new LegLedger(point, use, null));
+        }
         payment.markPaid(ledgers, now);
         return ApproveOutcome.PAID;
     }
 
-    private LegLedger confirmPoint(Payment payment, PaymentLeg pointLeg, Instant now) {
-        if (pointLegs.confirm(payment, pointLeg, now) instanceof ConfirmResult.Blocked blocked) {
-            // 보상 경로가 생기기 전까지는 반영 전체를 롤백해 결제를 미확정으로 남긴다
-            throw new IllegalStateException("포인트 예약을 확정할 수 없습니다: paymentId=" + payment.id()
-                    + ", reason=" + blocked.reason());
-        }
-        PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
-        return new LegLedger(pointLeg, use, null);
+    /** 카드 승인 기록은 둔 채 POINT Leg만 실패시키고 보상 취소를 시작한다. 예약·계정·Lot·포인트 원장은 건드리지 않는다. */
+    private void compensate(Payment payment, PaymentLeg cardLeg, PaymentLeg pointLeg, ConfirmResult.Blocked blocked,
+            Instant now) {
+        pointLeg.fail(FailureEvidence.POINT_CONFIRMATION_FAILED);
+        payment.startRecovering(now);
+        startCompensation(payment, cardLeg, now);
+        log.warn("카드 승인 후 포인트 확정 불가, 보상 취소를 시작합니다: paymentId={}, legId={}, reservationId={}, reason={}",
+                payment.id(), pointLeg.id(), pointLegs.reservationId(pointLeg).orElse(null), blocked.reason());
+    }
+
+    /**
+     * 승인한 결제사로 보낼 보상 취소 시도를 SENDING으로 저장하고 CARD Leg의 활성 시도로 지정한 뒤, 즉시 실행할
+     * 전송 작업을 예약한다. 결제사 호출은 하지 않는다.
+     */
+    void startCompensation(Payment payment, PaymentLeg cardLeg, Instant now) {
+        long legId = cardLeg.id();
+        AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "승인 원장이 없습니다: paymentId=" + payment.id() + ", legId=" + legId));
+        int attemptNo = attempts.maxAttemptNo(legId, "CANCEL") + 1;
+        PaymentAttempt attempt = attempts.save(PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(),
+                UUID.randomUUID().toString(), cardLeg.amount(), now));
+        cardLeg.startCancel(attempt.id());
+        recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.SEND_COMPENSATION_CANCEL, now, now);
     }
 
     public void decline(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {

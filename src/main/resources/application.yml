@@ -41,6 +41,10 @@ payment:
     # 연속 반영 실패(앱 쪽 결함)가 이 횟수에 닿으면 작업을 PARKED로 격리한다. 결제사 미확정은 세지 않는다
     max-apply-failures: 3
 
+  compensation:
+    # 카드 승인 후 포인트를 확정하지 못했을 때의 보상 취소 시도 상한. 1~3만 허용하며 범위 밖이면 기동에 실패한다
+    max-attempts: 3
+
   ops:
     # 운영 API 인증 토큰. 비어 있으면 운영 API 전체가 401이다. 값은 환경 변수로만 주입한다
     token: ${PAYMENT_OPS_TOKEN:}

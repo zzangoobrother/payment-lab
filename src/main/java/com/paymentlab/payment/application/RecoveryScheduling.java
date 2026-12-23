@@ -15,7 +15,10 @@ public interface RecoveryScheduling {
     /** 취소 조회 작업 유형. 값은 recovery 쪽 {@code RecoveryTask.INQUIRE_CANCELLATION}과 같아야 한다(단위 테스트로 고정). */
     String INQUIRE_CANCELLATION = "INQUIRE_CANCELLATION";
 
-    /** TX1: 조회 작업을 PENDING으로 만든다. taskType은 위의 {@code INQUIRE_*} 상수다. */
+    /** 보상 취소 전송 작업 유형. 값은 recovery 쪽 {@code RecoveryTask.SEND_COMPENSATION_CANCEL}과 같아야 한다(단위 테스트로 고정). */
+    String SEND_COMPENSATION_CANCEL = "SEND_COMPENSATION_CANCEL";
+
+    /** 작업을 PENDING으로 만든다. taskType은 위의 {@code INQUIRE_*} 또는 {@code SEND_COMPENSATION_CANCEL} 상수다. */
     void scheduleInquiry(long attemptId, String taskType, Instant nextRunAt, Instant now);
 
     /**

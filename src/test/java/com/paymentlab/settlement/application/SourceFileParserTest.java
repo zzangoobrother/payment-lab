@@ -151,7 +151,9 @@ class SourceFileParserTest {
         assertRejected(SourceType.TRANSACTIONS, TX_HEADER + TX_COLUMNS
                 + "AUTH,tx-1,req-1,," + max + "," + AT + "\n"
                 + "AUTH,tx-2,req-2,," + max + "," + AT + "\n"
-                + "TRAILER,2," + max + "\n", RejectReason.AMOUNT_SUM_MISMATCH);
+                + "AUTH,tx-3,req-3,,3," + AT + "\n"
+                // 넘침을 막지 않으면 합이 돌아 1이 되어 꼬리행과 맞아 버린다
+                + "TRAILER,3,1\n", RejectReason.AMOUNT_SUM_MISMATCH);
     }
 
     @Test

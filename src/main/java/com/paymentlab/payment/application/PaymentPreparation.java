@@ -119,13 +119,15 @@ public class PaymentPreparation {
             PaymentLeg pointLeg = legs.save(PaymentLeg.start(payment.id(), point.method(), point.amount()));
             reservePoints(pointLeg, order, now);
         }
+        // 예약은 계정·Lot 잠금을 기다릴 수 있다. SENDING lease와 첫 조회 시각은 대기가 끝난 지금부터 센다
+        Instant sendingAt = clock.instant();
         String provider = route.candidates().getFirst();
         String merchantRequestId = UUID.randomUUID().toString();
         PaymentAttempt attempt = attempts.save(
                 PaymentAttempt.authorizeSending(leg.id(), FIRST_ATTEMPT_NO, provider, merchantRequestId,
-                        card.amount(), route.policyVersion(), now));
+                        card.amount(), route.policyVersion(), sendingAt));
         // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
-        recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_AUTHORIZATION, attempt.leaseUntil(), now);
+        recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_AUTHORIZATION, attempt.leaseUntil(), sendingAt);
         leg.assignActiveAttempt(attempt.id());
         linkOrderAndSaveIdempotencyRow(command, order, payment, payloadHash, now);
 

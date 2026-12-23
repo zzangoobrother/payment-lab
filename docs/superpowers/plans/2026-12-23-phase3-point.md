@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 주석·문서·커밋 메시지는 한국어, 식별자는 영어. 커밋 메시지 끝에 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- 주석·문서·커밋 메시지는 한국어, 식별자는 영어. 커밋 메시지 끝에는 작성 세션이 지정한 `Co-Authored-By` 트레일러를 붙인다(모델명은 실제 작성 모델을 따른다).
 - 패키지 의존: `payment` → `point` 허용. `point`는 `payment`·`recovery`·`ops`를 import하지 않는다. `payment`는 `recovery`·`ops`를 import하지 않는다. `ops` → `point`·`payment` 허용.
 - 락 순서: 결제 쪽(`orders` 또는 `payment` → `payment_leg`(CARD) → `payment_attempt`, 복구 경로는 `recovery_task`까지) → POINT `payment_leg` → `point_reservation` → `point_account` → `point_lot`. 포인트 행을 먼저 잡고 결제 쪽 행을 잡는 경로 금지.
 - 같은 회원의 Lot 변경(예약·확정·해제·복원·적립)은 모두 `point_account` 행 잠금을 먼저 쥔다. 이것이 Lot 잠금 교착이 없다는 근거다(계획 리뷰 P3-1). Lot은 그 아래에서 ID 오름차순으로 잠그되, 실제 잠금 순서는 인덱스 스캔 순서이므로 Task 2가 쿼리와 인덱스를 고정하고 EXPLAIN으로 확인한다.
@@ -278,7 +278,7 @@
 - Consumes: `PointReservationService.reserve`, `.confirm`(Task 3), `Payment.markPaid`(Task 5), `PaymentEntry.pointUsed`.
 - Produces:
   - Leg 조합 검증(`validatePhase1` 대체 `validateLegs`): `{CARD}`, `{CARD, POINT}`, `{POINT}`만 허용(순서 무관), 합계 = 주문 금액. 카드 Leg가 있으면 `authToken` 공백 불가 → `INVALID_REQUEST`
-  - 복합 TX1: 기존 순서에서 라우팅 뒤, Attempt 저장 전에 `reserve(pointLeg.id(), order.memberId(), pointAmount, now)`. `InsufficientPointsException` → `PaymentException(INSUFFICIENT_POINTS)`(TX1 롤백)
+  - 복합 TX1: 기존 순서에서 라우팅 뒤, Attempt 저장 전에 `reserve(pointLeg.id(), order.memberId(), pointAmount, now)`. 예약이 계정·Lot 잠금을 기다릴 수 있으므로, 카드 Attempt(`authorizeSending`)와 복구 작업의 시각은 **예약이 끝난 뒤 다시 읽은 시각**을 쓴다(SENDING lease 10초가 잠금 대기로 줄지 않게, Task 6 Codex 리뷰). `InsufficientPointsException` → `PaymentException(INSUFFICIENT_POINTS)`(TX1 롤백)
   - 포인트 단독 TX1: 라우팅·Attempt·복구 작업 없이 Leg 저장 → reserve → confirm → `PaymentEntry.pointUsed` → `leg.approvePoint()` → `payment.markPaid` → 멱등 행. `confirm`이 `Blocked`면 `IllegalStateException`(같은 TX에서 만든 예약이라 불가능)
   - `PreparedPayment.completedLocally(long paymentId)` — `ownedByCaller=true`, `attemptId=null`. `PaymentService.pay`는 `attemptId == null`이면 결제사를 부르지 않고 현재 view를 돌려준다(201)
   - `PaymentErrorCode.INSUFFICIENT_POINTS` → HTTP 422, 메시지 "사용 가능한 포인트가 부족합니다"

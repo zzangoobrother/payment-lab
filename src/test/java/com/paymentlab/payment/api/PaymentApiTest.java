@@ -234,6 +234,28 @@ class PaymentApiTest extends IntegrationTest {
     }
 
     @Test
+    void missingTokenWinsOverMissingIdempotencyKeyOnlyWithCardLeg() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
+        testOrders.create("O-2002", Channel.ONLINE, 8000);
+        earnPoints(30000);
+        String composite = "[" + leg("CARD", 60000) + "," + leg("POINT", 20000) + "]";
+
+        for (String legs : List.of("[" + CARD_80000 + "]", composite)) {
+            for (String json : List.of(bodyWithoutToken(ORDER_REF, legs),
+                    body(ORDER_REF, "\"ONLINE\"", legs, "  "))) {
+                for (String key : new String[] {null, "  "}) {
+                    pay(key, json).andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
+                }
+            }
+        }
+        assertThat(paymentCount()).isZero();
+
+        String pointOnly = bodyWithoutToken("O-2002", "[" + leg("POINT", 8000) + "]");
+        pay(null, pointOnly).andExpect(problem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED"));
+        pay("k-1", pointOnly).andExpect(status().isCreated());
+    }
+
+    @Test
     void insufficientPointsReturns422() throws Exception {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
 

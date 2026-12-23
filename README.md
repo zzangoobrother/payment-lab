@@ -299,7 +299,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 카드 승인을 반영할 때 포인트 예약을 확정할 수 없으면(예약·계정·Lot의 불일치) 카드 승인을 기록한 채 결제를 `RECOVERING`으로 두고, 복구 작업자가 카드 취소를 보낸다. 포인트 행은 건드리지 않는다. `RECOVERING`은 비최종 상태라 결제 응답은 202이고, 고객 취소는 409, 같은 주문의 새 결제도 409다. 취소가 확정되면 `FAILED`가 된다.
 
-- 작업 `SEND_COMPENSATION_CANCEL`이 취소를 보낸다. 응답이 미확정이면 `INQUIRE_CANCELLATION` 조회로 넘기며, 이 전환이 커밋된 뒤에는 그 Attempt를 다시 보내지 않는다.
+- 작업 `SEND_COMPENSATION_CANCEL`이 취소를 보낸다. 응답이 미확정이면 `INQUIRE_CANCELLATION` 조회로 넘기며, 이 전환이 커밋된 뒤에는 그 SEND 작업을 다시 선점하지 않는다. 다만 전환 전에 사전 검증을 통과하고 멈춰 있던 작업자가 늦게 재개하면 같은 `cancelRequestId`의 전송이 한 번 더 나갈 수 있다(결제사에서 멱등이고, 그 결과 반영은 선점 검사에서 버려진다).
 - **같은 Attempt의 재전송**: 전송 결과 반영이나 조회 작업 생성이 롤백되거나, 작업자가 전송 뒤 반영 전에 멈춰 lease가 만료되면 SEND 작업이 남아 **같은 `cancelRequestId`**로 다시 보낸다. 결제사에서 멱등이라 호출이 2회 이상이어도 실제 취소는 최대 1건이다.
 - **새 Attempt**: 결제사가 요청을 처리하지 않았음이 확정된 경우(Attempt `NOT_SENT`)에만 새 `cancelRequestId`로 다시 보낸다(5초, 15초 뒤). 상한은 `payment.compensation.max-attempts`(기본 3)다.
 - 전송 기록이 여러 건이면 `cancelRequestId`부터 본다. 같은 값이면 한 취소의 재전송이고, 다른 값이면 앞 Attempt가 미처리로 닫힌 뒤의 새 시도다.

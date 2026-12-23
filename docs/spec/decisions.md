@@ -54,7 +54,7 @@
 
 | 상황 | 코드 |
 |---|---|
-| 운영 재시도, 보상 취소 전송 작업 또는 Attempt가 종료된 작업 | 409 `OPS_RETRY_NOT_ALLOWED` |
+| 운영 재시도, 보상 취소 전송 작업 또는 Attempt가 종료된 작업. PARKED이거나 유효한 lease가 없는 PENDING일 때(DONE은 `TASK_DONE`, 유효한 lease가 있는 PENDING은 `TASK_IN_PROGRESS`가 먼저다) | 409 `OPS_RETRY_NOT_ALLOWED` |
 | 포인트 적립, 신규 / 같은 `earnRef` 같은 내용의 재전송 | 201 / 200 |
 | 포인트 적립, 같은 `earnRef` 다른 내용 | 409 `EARN_REF_CONFLICT` |
 | 포인트 적립, 잔액이 `long` 범위를 넘음 | 422 `POINT_BALANCE_LIMIT_EXCEEDED` |

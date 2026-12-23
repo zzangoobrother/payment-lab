@@ -19,8 +19,8 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * POINT Leg의 확정·해제. 호출자의 트랜잭션에 참여한다.
- * 호출자가 결제 쪽 행(Payment, CARD Leg, Attempt, 복구 작업)을 먼저 잠근 뒤에 부른다.
+ * POINT Leg의 확정·해제·복원. 호출자의 트랜잭션에 참여한다.
+ * 호출자가 결제 쪽 행(Payment, CARD Leg, Attempt, 복구 작업 중 그 경로가 쓰는 것)을 먼저 잠근 뒤에 부른다.
  * 잠금 순서는 POINT Leg → 예약 → 계정 → Lot이다.
  */
 @Component
@@ -54,6 +54,18 @@ public class PointLegSettlement {
             pointLeg.approvePoint();
         }
         return result;
+    }
+
+    /**
+     * 확정한 포인트를 복원하고 취소 원장과 Leg 취소를 남긴다. 복원할 수 없으면 예외로 호출자 트랜잭션 전체를 롤백한다.
+     * 승인 쪽 해제와 달리, 카드 취소만 기록되고 포인트가 남는 상태를 만들지 않는다(결제는 CANCELING에 남아 복구가 다시 시도한다).
+     */
+    public PaymentEntry restore(Payment payment, PaymentLeg pointLeg, Instant now) {
+        points.restore(pointLeg.id(), payment.memberId(), pointLeg.amount(), now);
+        // 유일 제약(source_ref, leg_id+action) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
+        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.pointRestored(pointLeg.id(), pointLeg.amount(), now));
+        pointLeg.cancelPoint();
+        return entry;
     }
 
     /**

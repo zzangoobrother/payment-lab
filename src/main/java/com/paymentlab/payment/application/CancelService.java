@@ -12,8 +12,9 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 카드 전액 취소 진입점. 이 클래스에는 트랜잭션이 없다.
+ * 전액 취소 진입점. 이 클래스에는 트랜잭션이 없다.
  * TX1(준비) → 트랜잭션 밖 결제사 호출 → TX2(결과 반영) 순서로 각각 별도 빈에 위임한다.
+ * 포인트 단독 결제는 TX1에서 취소가 끝난다.
  * 상위 트랜잭션 안에서 호출되면 TX1·TX2가 거기에 합류하므로 NEVER로 막는다.
  */
 @Service
@@ -44,7 +45,9 @@ public class CancelService {
         hooks.afterPrepare(prepared.paymentId());
         // TX2가 반영한 종류. 호출자 자신의 결과이므로 응답 직전에 다른 요청이 끼어들어도 바뀌지 않는다
         Optional<CancelResultKind> applied = Optional.empty();
-        if (prepared.ownedByCaller()) {
+        if (prepared.isCompletedLocally()) {
+            applied = Optional.of(CancelResultKind.CANCELED);
+        } else if (prepared.ownedByCaller()) {
             try {
                 CancelResult result = gateway.cancel(prepared.request());
                 applied = completion.applyResult(prepared.cancelAttemptId(), result);

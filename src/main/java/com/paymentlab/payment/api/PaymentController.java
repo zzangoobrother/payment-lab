@@ -56,7 +56,7 @@ public class PaymentController {
         return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
     }
 
-    /** 카드 전액 취소. 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다. */
+    /** 전액 취소. 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다. */
     @PostMapping("/{id}/cancel")
     public ResponseEntity<PaymentView> cancel(@PathVariable long id,
             @RequestHeader HttpHeaders headers) {

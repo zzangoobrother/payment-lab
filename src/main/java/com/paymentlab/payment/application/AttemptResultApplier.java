@@ -26,7 +26,8 @@ import org.springframework.transaction.annotation.Transactional;
  * 호출자가 Payment -> Leg -> Attempt를 잠근 트랜잭션 안에서 부른다.
  * 최초 변경 전에 세 엔티티의 소속·활성 Attempt 일치만 확인하며, 상태(SENDING·PROCESSING)와
  * 작업자의 version·lease_owner 검사는 호출자 책임이다.
- * 복합결제면 카드 결과에 맞춰 POINT Leg도 같은 트랜잭션에서 확정·해제한다(설계 5.3). 미확정과 우회는 포인트를 건드리지 않는다.
+ * 복합결제면 카드 결과에 맞춰 POINT Leg도 같은 트랜잭션에서 확정·해제·복원한다(설계 5.3, 5.5).
+ * 미확정, 우회, 취소 거절·미처리는 포인트를 건드리지 않는다.
  * 근거와 Attempt 상태의 짝은 여기서 고정한다: GATEWAY_DECLINED는 REJECTED, CONFIRMED_NOT_PROCESSED는 NOT_SENT.
  */
 @Component
@@ -131,7 +132,10 @@ public class AttemptResultApplier {
         payment.markUnknown(now);
     }
 
-    /** 취소 확정. 취소 Attempt를 SUCCEEDED로, 원장에 CANCEL을 기록하고 Leg·Payment를 CANCELED로 옮긴다. */
+    /**
+     * 취소 확정. 취소 Attempt를 SUCCEEDED로, 원장에 CANCEL을 기록하고 Leg·Payment를 CANCELED로 옮긴다.
+     * POINT Leg가 있으면 같은 트랜잭션에서 포인트를 복원한다.
+     */
     public void cancel(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String cancelExtTxId, Instant now) {
         requireConsistent(payment, leg, attempt);
         attempt.markSucceeded(cancelExtTxId, now);
@@ -142,7 +146,16 @@ public class AttemptResultApplier {
         // 승인 원장이 없으면 Payment의 I-03 검사가 거부한다
         PaymentEntry authorization = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE)
                 .orElse(null);
-        payment.markCanceled(List.of(new LegLedger(leg, authorization, entry)), now);
+        List<LegLedger> ledgers = new ArrayList<>();
+        ledgers.add(new LegLedger(leg, authorization, entry));
+        pointLegs.lockPointLeg(payment.id())
+                .ifPresent(pointLeg -> ledgers.add(restorePoint(payment, pointLeg, now)));
+        payment.markCanceled(ledgers, now);
+    }
+
+    private LegLedger restorePoint(Payment payment, PaymentLeg pointLeg, Instant now) {
+        PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        return new LegLedger(pointLeg, use, pointLegs.restore(payment, pointLeg, now));
     }
 
     /** 결제사가 취소를 거절했다. 결제는 PAID로 돌아간다. 활성 Attempt는 취소 Attempt 그대로 둔다. */

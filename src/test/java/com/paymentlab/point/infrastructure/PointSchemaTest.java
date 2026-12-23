@@ -12,6 +12,7 @@ import com.paymentlab.point.domain.PointLedgerEntry;
 import com.paymentlab.point.domain.PointLot;
 import com.paymentlab.point.domain.PointReservation;
 import com.paymentlab.point.domain.PointReservationLot;
+import com.paymentlab.point.domain.PointReservationStatus;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.PointInvariants;
@@ -101,6 +102,36 @@ class PointSchemaTest extends IntegrationTest {
         assertViolation(catchThrowable(() -> reservations.saveAndFlush(
                 PointReservation.hold(legId, MEMBER, Money.won(100), NOW))),
                 MYSQL_DUPLICATE_ENTRY, "uk_point_reservation_leg");
+    }
+
+    @Test
+    void reservationAmountMustBePositive() {
+        long id = reservations.saveAndFlush(
+                PointReservation.hold(insertPointLeg(), MEMBER, Money.won(100), NOW)).id();
+
+        for (long amount : new long[] {0, -1}) {
+            assertViolation(catchThrowable(() -> jdbcTemplate.update(
+                    "UPDATE point_reservation SET amount = ? WHERE id = ?", amount, id)),
+                    MYSQL_CHECK_VIOLATED, "chk_point_reservation_amount");
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT amount FROM point_reservation WHERE id = ?", Long.class, id)).isEqualTo(100L);
+        }
+    }
+
+    @Test
+    void reservationStatusCheckIsCaseSensitive() {
+        long id = reservations.saveAndFlush(
+                PointReservation.hold(insertPointLeg(), MEMBER, Money.won(100), NOW)).id();
+
+        for (String status : List.of("held", "Held", "INVALID")) {
+            assertViolation(catchThrowable(() -> jdbcTemplate.update(
+                    "UPDATE point_reservation SET status = ? WHERE id = ?", status, id)),
+                    MYSQL_CHECK_VIOLATED, "chk_point_reservation_status");
+        }
+        for (PointReservationStatus status : PointReservationStatus.values()) {
+            jdbcTemplate.update("UPDATE point_reservation SET status = ? WHERE id = ?", status.name(), id);
+            assertThat(reservations.findById(id).orElseThrow().status()).isEqualTo(status);
+        }
     }
 
     @Test

@@ -58,6 +58,7 @@ public final class SqlFailureSummary {
             Map.entry("uk_point_reservation_leg", "point_reservation"),
             Map.entry("fk_point_reservation_leg", "point_reservation"),
             Map.entry("chk_point_reservation_status", "point_reservation"),
+            Map.entry("chk_point_reservation_amount", "point_reservation"),
             Map.entry("uk_point_reservation_lot", "point_reservation_lot"),
             Map.entry("fk_point_reservation_lot_reservation", "point_reservation_lot"),
             Map.entry("fk_point_reservation_lot_lot", "point_reservation_lot"),

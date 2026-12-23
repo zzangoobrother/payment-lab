@@ -10,21 +10,26 @@ import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.ops.application.OpsPointService;
 import com.paymentlab.payment.application.CancelCommand;
+import com.paymentlab.payment.application.CancelCompletion;
 import com.paymentlab.payment.application.CancelHooks;
 import com.paymentlab.payment.application.CancelOutcome;
+import com.paymentlab.payment.application.CancelPreparation;
 import com.paymentlab.payment.application.CancelResultKind;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PaymentCompletion;
+import com.paymentlab.payment.application.PreparedCancel;
 import com.paymentlab.payment.application.PreparedPayment;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.point.application.EarnCommand;
+import com.paymentlab.point.infrastructure.PointAccountRepository;
 import com.paymentlab.point.infrastructure.PointLedgerRepository;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
@@ -34,6 +39,7 @@ import com.paymentlab.support.RecoveryScenarios;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -41,7 +47,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -64,6 +73,12 @@ class PointCancelTest extends RecoveryScenarios {
     private RecoveryWorker worker;
     @Autowired
     private OpsPointService opsPoints;
+    @Autowired
+    private CancelPreparation cancelPreparation;
+    @Autowired
+    private CancelCompletion cancelCompletion;
+    @MockitoSpyBean
+    private PointAccountRepository accounts;
     @MockitoSpyBean
     private PointLedgerRepository ledger;
     @MockitoSpyBean
@@ -113,6 +128,12 @@ class PointCancelTest extends RecoveryScenarios {
 
     private long cancelEntries() {
         return count("SELECT COUNT(*) FROM payment_entry WHERE action = 'CANCEL'");
+    }
+
+    private List<String> cancelKeyRows() {
+        return jdbcTemplate.queryForList(
+                "SELECT idem_key FROM idempotency_request WHERE operation = 'CANCEL_PAYMENT' ORDER BY idem_key",
+                String.class);
     }
 
     private void assertAccount(long balance, long reserved) {
@@ -166,6 +187,33 @@ class PointCancelTest extends RecoveryScenarios {
     }
 
     @Test
+    void notProcessedCardCancelLeavesPointsUsed() {
+        earn(30_000);
+        long paymentId = paidComposite("O-8");
+        PointInvariants.Snapshot before = PointInvariants.snapshot(jdbcTemplate, MEMBER_ID);
+        // 취소 요청이 결제사에 전달되지 않는다
+        doThrow(new IllegalStateException("전송 전 중단 재현")).when(gateway).cancel(any());
+
+        assertThat(cancel(paymentId, "C-8").kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        assertThat(mockGateway.stats().cancelCalls()).isZero();
+
+        // 유효 기한을 넘긴 뒤 조회하면 NOT_FOUND_FINAL로 미처리가 확정된다
+        testTime.advance(Duration.ofMinutes(6));
+        assertThat(worker.runOnce(OWNER)).isEqualTo(1);
+
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        assertThat(count("SELECT COUNT(*) FROM payment_attempt WHERE operation = 'CANCEL'"
+                + " AND status = 'NOT_SENT'")).isEqualTo(1);
+        assertThat(legStatus(paymentId, PaymentMethod.CARD)).isEqualTo("APPROVED");
+        assertThat(legStatus(paymentId, PaymentMethod.POINT)).isEqualTo("APPROVED");
+        assertThat(reservationStatus()).isEqualTo("CONFIRMED");
+        assertThat(cancelEntries()).isZero();
+        assertThat(ledgerCount("RESTORE")).isZero();
+        assertThat(PointInvariants.snapshot(jdbcTemplate, MEMBER_ID)).isEqualTo(before);
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    @Test
     void pointOnlyCancelIsImmediate() {
         earn(30_000);
         long paymentId = paidPointOnly("O-3");
@@ -179,12 +227,24 @@ class PointCancelTest extends RecoveryScenarios {
         assertThat(count("SELECT COUNT(*) FROM payment_attempt")).isZero();
         assertThat(count("SELECT COUNT(*) FROM recovery_task")).isZero();
         assertAccount(30_000, 0);
+        assertThat(cancelKeyRows()).containsExactly("C-3");
 
         CancelOutcome replay = cancel(paymentId, "C-3");
-        CancelOutcome newKey = cancel(paymentId, "C-3b");
 
         assertThat(replay.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(cancelKeyRows()).containsExactly("C-3");
+
+        CancelOutcome newKey = cancel(paymentId, "C-3b");
+
         assertThat(newKey.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(cancelKeyRows()).containsExactly("C-3", "C-3b");
+
+        // 같은 취소 키를 다른 결제에 쓰면 거절하고 그 결제는 그대로 둔다
+        long other = paidPointOnly("O-3x");
+        assertThatThrownBy(() -> cancel(other, "C-3"))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED));
+        assertThat(paymentStatus(other)).isEqualTo("PAID");
         assertThat(ledgerCount("RESTORE")).isEqualTo(1);
         assertThat(cancelEntries()).isEqualTo(1);
         PointInvariants.check(jdbcTemplate, MEMBER_ID);
@@ -257,6 +317,13 @@ class PointCancelTest extends RecoveryScenarios {
         assertThat(paymentStatus(paymentId)).isEqualTo("UNKNOWN");
 
         testTime.advance(Duration.ofHours(2));
+
+        // 만료됐어도 확정 전까지는 예약이 그대로다
+        assertThat(reservationStatus()).isEqualTo("HELD");
+        assertAccount(30_000, POINT);
+        assertThat(ledgerCount("USE")).isZero();
+        assertThat(ledgerCount("EXPIRE")).isZero();
+
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
         assertThat(ledgerCount("USE")).isEqualTo(1);
@@ -286,9 +353,33 @@ class PointCancelTest extends RecoveryScenarios {
         PointInvariants.check(jdbcTemplate, MEMBER_ID);
     }
 
+    /**
+     * 네 변경이 각자 계정 행 잠금을 잡기 직전에 모이게 한다. 복원·예약·확정은 계정 잠금 조회에서,
+     * 적립은 계정을 처음 잠그는 insertIfAbsent에서 기다린다(적립의 뒤이은 잠금 조회는 다시 기다리지 않는다).
+     */
+    private AtomicReference<CyclicBarrier> gateAccountLocks(AtomicInteger arrivals) {
+        AtomicReference<CyclicBarrier> gate = new AtomicReference<>();
+        ThreadLocal<CyclicBarrier> passed = new ThreadLocal<>();
+        var delegate = mockingDetails(accounts).getMockCreationSettings().getDefaultAnswer();
+        Answer<Object> awaitThenDelegate = invocation -> {
+            CyclicBarrier barrier = gate.get();
+            if (barrier != null && passed.get() != barrier) {
+                passed.set(barrier);
+                arrivals.incrementAndGet();
+                barrier.await(5, TimeUnit.SECONDS);
+            }
+            return delegate.answer(invocation);
+        };
+        doAnswer(awaitThenDelegate).when(accounts).findForUpdate(anyLong());
+        doAnswer(awaitThenDelegate).when(accounts).insertIfAbsent(anyLong(), any());
+        return gate;
+    }
+
     @Test
     void pointMutationsOfSameMemberDoNotDeadlock() throws Exception {
         int rounds = 20;
+        AtomicInteger arrivals = new AtomicInteger();
+        AtomicReference<CyclicBarrier> gate = gateAccountLocks(arrivals);
         // 작은 Lot을 많이 만들어 예약이 여러 Lot에 걸치게 한다. 라운드마다 결제 3건이 20,000원씩 쓴다
         for (int i = 0; i < 90; i++) {
             earn(15_000);
@@ -297,6 +388,9 @@ class PointCancelTest extends RecoveryScenarios {
             testOrders.create("O-R" + round, Channel.ONLINE, TOTAL);
             testOrders.create("O-A" + round, Channel.ONLINE, TOTAL);
             long toCancel = paidComposite("O-C" + round);
+            // 취소 TX1과 결제사 취소를 미리 끝내 두고, 동시 구간에서는 복원이 있는 결과 반영만 실행한다
+            PreparedCancel canceling = cancelPreparation.prepare(new CancelCommand("C-R" + round, toCancel));
+            CancelResult canceled = gateway.cancel(canceling.request());
             PreparedPayment toConfirm = preparation.prepareAndClaim(composite("O-A" + round));
             GatewayResult approved = gateway.authorize(toConfirm.request());
             String reserveRef = "O-R" + round;
@@ -309,13 +403,16 @@ class PointCancelTest extends RecoveryScenarios {
                         completion.applyResult(toConfirm.attemptId(), approved);
                         return null;
                     },
-                    // 취소는 반영 실패를 삼키고 진행 중으로 응답하므로 종류까지 확인해야 교착이 드러난다
-                    () -> cancel(toCancel, "C-R" + toCancel),
+                    () -> cancelCompletion.applyResult(canceling.cancelAttemptId(), canceled),
                     () -> opsPoints.earn(earnCommand, "op-deadlock"));
+            arrivals.set(0);
+            gate.set(new CyclicBarrier(mutations.size()));
             List<Object> results = concurrently(mutations);
+            gate.set(null);
 
-            assertThat(((CancelOutcome) results.get(2)).kind()).as("round %d", round)
-                    .isEqualTo(CancelResultKind.CANCELED);
+            assertThat(arrivals.get()).as("round %d", round).isEqualTo(mutations.size());
+            assertThat(results.get(2)).as("round %d", round).isEqualTo(Optional.of(CancelResultKind.CANCELED));
+            assertThat(paymentStatus(toCancel)).as("round %d", round).isEqualTo("CANCELED");
             assertThat(paymentStatus(toConfirm.paymentId())).as("round %d", round).isEqualTo("PAID");
         }
 

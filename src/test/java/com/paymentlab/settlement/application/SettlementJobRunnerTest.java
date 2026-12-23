@@ -1,0 +1,497 @@
+package com.paymentlab.settlement.application;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.paymentlab.settlement.domain.JobRunStatus;
+import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.support.IntegrationTest;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 정산 작업의 배타, lease, 실행 소유 확인을 실제 MySQL에서 검증한다. 모든 대기는 5초로 제한한다. */
+class SettlementJobRunnerTest extends IntegrationTest {
+
+    private static final LocalDate DAY = LocalDate.of(2026, 12, 15);
+
+    @Autowired
+    SettlementJobRunner runner;
+    @Autowired
+    RunGuard guard;
+    @Autowired
+    SettlementJobRunRepository repository;
+    @Autowired
+    SettlementProperties properties;
+    @Autowired
+    PlatformTransactionManager transactionManager;
+
+    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final List<CountDownLatch> releases = new ArrayList<>();
+
+    @AfterEach
+    void releaseHeldRuns() throws InterruptedException {
+        releases.forEach(CountDownLatch::countDown);
+        pool.shutdown();
+        assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void sameTypeAndScopeConflictsEvenOnDifferentBusinessDates() throws Exception {
+        HeldRun first = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+
+        assertThatThrownBy(() -> runner.run(
+                new JobRequest(JobType.IMPORT_TRANSACTIONS, DAY.plusDays(1), "A", "ops", "재실행"), run -> { }))
+                .isInstanceOf(SettlementJobRunningException.class);
+
+        assertThat(runCount()).isEqualTo(1);
+        first.finish();
+        // 앞선 실행이 끝나면 다시 시작할 수 있다
+        assertThat(runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }).status())
+                .isEqualTo(JobRunStatus.SUCCEEDED);
+    }
+
+    @Test
+    void differentScopeOrTypeRunsTogether() throws Exception {
+        HeldRun transactionsA = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+        HeldRun transactionsB = hold(request(JobType.IMPORT_TRANSACTIONS, "B"));
+        HeldRun acquisitionsA = hold(request(JobType.IMPORT_ACQUISITIONS, "A"));
+
+        assertThat(statusCount("RUNNING")).isEqualTo(3);
+
+        transactionsA.finish();
+        transactionsB.finish();
+        acquisitionsA.finish();
+        assertThat(statusCount("SUCCEEDED")).isEqualTo(3);
+    }
+
+    @Test
+    void reconcileExcludesAndIsExcludedByEverything() throws Exception {
+        HeldRun reconcile = hold(request(JobType.RECONCILE, "*"));
+        for (JobType type : JobType.values()) {
+            String scope = type == JobType.RECONCILE ? "*" : "A";
+            assertThatThrownBy(() -> runner.run(request(type, scope), run -> { }))
+                    .as("대사 중 %s", type)
+                    .isInstanceOf(SettlementJobRunningException.class);
+        }
+        reconcile.finish();
+
+        for (JobType type : List.of(JobType.SUBMIT_ACQUISITION, JobType.IMPORT_TRANSACTIONS,
+                JobType.IMPORT_ACQUISITIONS)) {
+            HeldRun other = hold(request(type, "A"));
+            assertThatThrownBy(() -> runner.run(request(JobType.RECONCILE, "*"), run -> { }))
+                    .as("%s 중 대사", type)
+                    .isInstanceOf(SettlementJobRunningException.class);
+            other.finish();
+        }
+    }
+
+    @Test
+    void expiredLeaseIsAbandonedAndNewRunStarts() throws Exception {
+        HeldRun first = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+        Duration lease = properties.job().lease();
+
+        testTime.advance(lease.minusSeconds(1));
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }))
+                .isInstanceOf(SettlementJobRunningException.class);
+        assertThat(column(first.runId(), "status")).isEqualTo("RUNNING");
+
+        // lease_until ≤ now 경계: 정확히 lease가 지난 시각부터 중단된 실행으로 본다
+        testTime.advance(Duration.ofSeconds(1));
+        HeldRun second = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+
+        assertThat(column(first.runId(), "status")).isEqualTo("ABANDONED");
+        assertThat(time(first.runId(), "finished_at")).isEqualTo(utc(testTime.now()));
+        assertThat(column(second.runId(), "status")).isEqualTo("RUNNING");
+        assertThat(time(second.runId(), "lease_until")).isEqualTo(utc(testTime.now().plus(lease)));
+
+        first.release();
+        assertThatThrownBy(first::await).hasCauseInstanceOf(RunLostException.class);
+        second.finish();
+    }
+
+    @Test
+    void bodyFailureMarksFailedWithCountsSoFarAndRethrows() {
+        AtomicLong runId = new AtomicLong();
+        IllegalStateException failure = new IllegalStateException("본문 실패");
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            runId.set(run.runId());
+            commitCounts(run, "processed", 2);
+            testTime.advance(Duration.ofSeconds(3));
+            throw failure;
+        })).isSameAs(failure);
+
+        assertThat(column(runId.get(), "status")).isEqualTo("FAILED");
+        assertThat(column(runId.get(), "summary")).isEqualTo("{\"processed\":2}");
+        assertThat(time(runId.get(), "finished_at")).isEqualTo(utc(testTime.now()));
+    }
+
+    @Test
+    void abandonedRunKeepsLastCommittedCountsAndGetsFinishedAt() throws Exception {
+        List<String> callbacks = new ArrayList<>();
+        HeldRun first = hold(request(JobType.IMPORT_TRANSACTIONS, "A"),
+                run -> commitCounts(run, "processed", 5), run -> { }, run -> callbacks.add("called"));
+
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+        Instant abandonedAt = testTime.now();
+
+        assertThat(column(first.runId(), "status")).isEqualTo("ABANDONED");
+        assertThat(column(first.runId(), "summary")).isEqualTo("{\"processed\":5}");
+        assertThat(time(first.runId(), "finished_at")).isEqualTo(utc(abandonedAt));
+
+        // 뒤늦게 정상 종료하려 해도 콜백을 부르지 않고 기록도 바꾸지 않는다
+        testTime.advance(Duration.ofSeconds(3));
+        first.release();
+        assertThatThrownBy(first::await).hasCauseInstanceOf(RunLostException.class);
+        assertThat(callbacks).isEmpty();
+        assertThat(column(first.runId(), "status")).isEqualTo("ABANDONED");
+        assertThat(time(first.runId(), "finished_at")).isEqualTo(utc(abandonedAt));
+    }
+
+    @Test
+    void rolledBackWriteDoesNotLeaveItsCountsEvenAfterFailedFinish() {
+        AtomicLong runId = new AtomicLong();
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            runId.set(run.runId());
+            commitCounts(run, "processed", 5);
+            tx().executeWithoutResult(status -> {
+                guard.requireOwned(run);
+                run.counters().add("processed", 3);
+                guard.saveProgress(run);
+                throw new IllegalStateException("커밋 전 실패");
+            });
+        })).isInstanceOf(IllegalStateException.class).hasMessage("커밋 전 실패");
+
+        assertThat(column(runId.get(), "status")).isEqualTo("FAILED");
+        assertThat(column(runId.get(), "summary")).isEqualTo("{\"processed\":5}");
+    }
+
+    @Test
+    void successCallbackAndSucceededCommitTogether() {
+        AtomicLong runId = new AtomicLong();
+
+        JobRunSummary summary = runner.run(request(JobType.RECONCILE, "*"), run -> runId.set(run.runId()), run -> {
+            insertImportFile("ok");
+            run.counters().add("reconciled", 1);
+            // 콜백의 쓰기와 성공 표시는 아직 커밋 전이라 다른 연결에서 보이지 않는다
+            assertThat(inOtherThread(() -> column(run.runId(), "status"))).isEqualTo("RUNNING");
+            assertThat(inOtherThread(this::importFileCount)).isZero();
+        });
+
+        assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(summary.counts()).containsExactly(Map.entry("reconciled", 1L));
+        assertThat(column(runId.get(), "status")).isEqualTo("SUCCEEDED");
+        assertThat(column(runId.get(), "summary")).isEqualTo("{\"reconciled\":1}");
+        assertThat(importFileCount()).isEqualTo(1);
+
+        AtomicLong failedRunId = new AtomicLong();
+        IllegalStateException failure = new IllegalStateException("콜백 실패");
+        assertThatThrownBy(() -> runner.run(request(JobType.RECONCILE, "*"),
+                run -> failedRunId.set(run.runId()), run -> {
+                    insertImportFile("rolled-back");
+                    run.counters().add("reconciled", 1);
+                    throw failure;
+                })).isSameAs(failure);
+
+        assertThat(column(failedRunId.get(), "status")).isEqualTo("FAILED");
+        assertThat(column(failedRunId.get(), "summary")).isNull();
+        assertThat(importFileCount()).isEqualTo(1);
+    }
+
+    @Test
+    void summaryAndOperatorAndReasonAreStored() {
+        Instant startedAt = testTime.now();
+
+        JobRunSummary summary = runner.run(
+                new JobRequest(JobType.SUBMIT_ACQUISITION, DAY, "A", "operator-1", "일일 청구"), run -> {
+                    run.counters().add("submitted", 3);
+                    run.counters().add("skipped", 1);
+                    run.counters().add("submitted", 1);
+                    testTime.advance(Duration.ofSeconds(2));
+                });
+
+        assertThat(summary.jobType()).isEqualTo(JobType.SUBMIT_ACQUISITION);
+        assertThat(summary.businessDate()).isEqualTo(DAY);
+        assertThat(summary.scope()).isEqualTo("A");
+        assertThat(summary.counts()).containsExactly(Map.entry("submitted", 4L), Map.entry("skipped", 1L));
+        long id = summary.runId();
+        assertThat(column(id, "job_type")).isEqualTo("SUBMIT_ACQUISITION");
+        assertThat(column(id, "business_date")).isEqualTo("2026-12-15");
+        assertThat(column(id, "scope")).isEqualTo("A");
+        assertThat(column(id, "triggered_by")).isEqualTo("operator-1");
+        assertThat(column(id, "reason")).isEqualTo("일일 청구");
+        assertThat(column(id, "summary")).isEqualTo("{\"submitted\":4,\"skipped\":1}");
+        assertThat(time(id, "started_at")).isEqualTo(utc(startedAt));
+        assertThat(time(id, "finished_at")).isEqualTo(utc(testTime.now()));
+    }
+
+    @Test
+    void lastSuccessfulStartIgnoresFailedRunsAndOtherTypes() {
+        assertThat(repository.lastSuccessfulStart(JobType.RECONCILE)).isEmpty();
+
+        runner.run(request(JobType.RECONCILE, "*"), run -> { });
+        testTime.advance(Duration.ofMinutes(1));
+        Instant lastSuccess = testTime.now();
+        runner.run(request(JobType.RECONCILE, "*"), run -> { });
+        testTime.advance(Duration.ofMinutes(1));
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+        assertThatThrownBy(() -> runner.run(request(JobType.RECONCILE, "*"), run -> {
+            throw new IllegalStateException("실패");
+        })).isInstanceOf(IllegalStateException.class);
+
+        assertThat(repository.lastSuccessfulStart(JobType.RECONCILE)).contains(lastSuccess);
+    }
+
+    @Test
+    void abandonedRunFailsGuardAndWritesNothing() throws Exception {
+        HeldRun first = hold(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }, run ->
+                tx().executeWithoutResult(status -> {
+                    guard.requireOwned(run);
+                    insertImportFile("late");
+                }), run -> { });
+
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+        Instant abandonedAt = testTime.now();
+        testTime.advance(Duration.ofSeconds(3));
+
+        first.release();
+        assertThatThrownBy(first::await).hasCauseInstanceOf(RunLostException.class);
+        assertThat(importFileCount()).isZero();
+        assertThat(column(first.runId(), "status")).isEqualTo("ABANDONED");
+        assertThat(time(first.runId(), "finished_at")).isEqualTo(utc(abandonedAt));
+    }
+
+    @Test
+    void abandonedRunThatThrowsIsNotMarkedFailed() throws Exception {
+        IllegalStateException failure = new IllegalStateException("뒤늦은 실패");
+        HeldRun first = hold(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }, run -> {
+            throw failure;
+        }, run -> { });
+
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+
+        first.release();
+        assertThatThrownBy(first::await).hasCause(failure);
+        assertThat(column(first.runId(), "status")).isEqualTo("ABANDONED");
+    }
+
+    @Test
+    void guardExtendsLease() {
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            testTime.advance(Duration.ofMinutes(7));
+            tx().executeWithoutResult(status -> guard.requireOwned(run));
+
+            assertThat(time(run.runId(), "lease_until"))
+                    .isEqualTo(utc(testTime.now().plus(properties.job().lease())));
+        });
+    }
+
+    @Test
+    void concurrentStartsOfSameJobInsertOneRunningRow() throws Exception {
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        CountDownLatch release = newRelease();
+        List<Future<JobRunSummary>> futures = new ArrayList<>();
+        // 잠금 행을 테스트가 먼저 쥐어, 두 시작 트랜잭션이 확실히 겹친 상태에서 풀리게 한다
+        tx().executeWithoutResult(status -> {
+            jdbcTemplate.queryForList("SELECT id FROM settlement_job_lock WHERE id = 1 FOR UPDATE");
+            for (int i = 0; i < 2; i++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> await(release));
+                }));
+            }
+            awaitLockWaits("settlement_job_lock", 2);
+        });
+
+        // 진 쪽이 먼저 끝난다. 이긴 쪽은 본문에서 붙잡혀 있다
+        awaitAnyDone(futures);
+        assertThat(statusCount("RUNNING")).isEqualTo(1);
+        assertThat(runCount()).isEqualTo(1);
+        release.countDown();
+
+        int succeeded = 0;
+        int rejected = 0;
+        for (Future<JobRunSummary> future : futures) {
+            try {
+                future.get(5, TimeUnit.SECONDS);
+                succeeded++;
+            } catch (ExecutionException e) {
+                assertThat(e.getCause()).isInstanceOf(SettlementJobRunningException.class);
+                rejected++;
+            }
+        }
+        assertThat(succeeded).isEqualTo(1);
+        assertThat(rejected).isEqualTo(1);
+    }
+
+    private static JobRequest request(JobType type, String scope) {
+        return new JobRequest(type, DAY, scope, "ops", "테스트");
+    }
+
+    /** 본문이 쓰기 트랜잭션 하나를 커밋한다. */
+    private void commitCounts(RunContext run, String key, long n) {
+        tx().executeWithoutResult(status -> {
+            guard.requireOwned(run);
+            run.counters().add(key, n);
+            guard.saveProgress(run);
+        });
+    }
+
+    private TransactionTemplate tx() {
+        return new TransactionTemplate(transactionManager);
+    }
+
+    private CountDownLatch newRelease() {
+        CountDownLatch release = new CountDownLatch(1);
+        releases.add(release);
+        return release;
+    }
+
+    private HeldRun hold(JobRequest request) throws InterruptedException {
+        return hold(request, run -> { }, run -> { }, run -> { });
+    }
+
+    /** 다른 스레드에서 실행을 시작해 본문 중간에 붙잡는다. before와 after는 붙잡기 전후에 본문이 할 일이다. */
+    private HeldRun hold(JobRequest request, Consumer<RunContext> before, Consumer<RunContext> after,
+            Consumer<RunContext> onSuccess) throws InterruptedException {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = newRelease();
+        AtomicLong runId = new AtomicLong();
+        Future<JobRunSummary> future = pool.submit(() -> runner.run(request, run -> {
+            runId.set(run.runId());
+            before.accept(run);
+            entered.countDown();
+            await(release);
+            after.accept(run);
+        }, onSuccess));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).as("본문 진입: %s", request).isTrue();
+        return new HeldRun(runId.get(), release, future);
+    }
+
+    private record HeldRun(long runId, CountDownLatch latch, Future<JobRunSummary> future) {
+
+        void release() {
+            latch.countDown();
+        }
+
+        JobRunSummary await() throws Exception {
+            return future.get(5, TimeUnit.SECONDS);
+        }
+
+        void finish() throws Exception {
+            release();
+            assertThat(await().status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("재개 신호 대기 시간 초과");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private <T> T inOtherThread(java.util.concurrent.Callable<T> callable) {
+        try {
+            return pool.submit(callable).get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void awaitAnyDone(List<Future<JobRunSummary>> futures) {
+        poll(() -> futures.stream().anyMatch(Future::isDone), "먼저 끝나는 요청");
+    }
+
+    private static void awaitLockWaits(String table, int expected) {
+        // performance_schema 조회에는 권한이 필요하므로 root 계정으로 별도 연결한다
+        JdbcTemplate root = new JdbcTemplate(
+                new DriverManagerDataSource(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
+        poll(() -> root.queryForObject("""
+                SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+                WHERE l.OBJECT_SCHEMA = ? AND l.OBJECT_NAME = ?""", Long.class,
+                MYSQL.getDatabaseName(), table) >= expected, table + " 잠금 대기 " + expected + "건");
+    }
+
+    private static void poll(java.util.function.BooleanSupplier condition, String description) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("5초 안에 관측되지 않았다: " + description);
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("폴링 중 인터럽트되었다", e);
+            }
+        }
+    }
+
+    private void insertImportFile(String hashSeed) {
+        jdbcTemplate.update("""
+                INSERT INTO import_file (source_type, source, business_date, content_hash, content, row_count,
+                    inserted_count, duplicate_count, conflict_count, status, imported_by, created_at)
+                VALUES ('TRANSACTION', 'A', ?, ?, 'x', 0, 0, 0, 0, 'PROCESSING', 'ops', ?)""",
+                DAY, hashSeed, utc(testTime.now()));
+    }
+
+    private int importFileCount() {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM import_file", Integer.class);
+    }
+
+    private int runCount() {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM settlement_job_run", Integer.class);
+    }
+
+    private int statusCount(String status) {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM settlement_job_run WHERE status = ?",
+                Integer.class, status);
+    }
+
+    private String column(long runId, String column) {
+        return jdbcTemplate.queryForObject("SELECT " + column + " FROM settlement_job_run WHERE id = ?",
+                String.class, runId);
+    }
+
+    private LocalDateTime time(long runId, String column) {
+        return jdbcTemplate.queryForObject("SELECT " + column + " FROM settlement_job_run WHERE id = ?",
+                LocalDateTime.class, runId);
+    }
+
+    private static LocalDateTime utc(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneOffset.UTC);
+    }
+}

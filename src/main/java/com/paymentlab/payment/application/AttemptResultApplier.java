@@ -47,11 +47,6 @@ public class AttemptResultApplier {
 
     private static final Logger log = LoggerFactory.getLogger(AttemptResultApplier.class);
 
-    /** 승인 반영의 결과. COMPENSATING은 포인트를 확정할 수 없어 카드 승인을 되돌리는 경우다. */
-    public enum ApproveOutcome {
-        PAID, COMPENSATING
-    }
-
     private final PaymentEntryRepository entries;
     private final PointLegSettlement pointLegs;
     private final PaymentAttemptRepository attempts;
@@ -79,7 +74,8 @@ public class AttemptResultApplier {
         }
     }
 
-    public ApproveOutcome approve(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String extTxId, Instant now) {
+    /** 카드 승인 반영. 포인트를 확정할 수 없으면 PAID 대신 RECOVERING으로 두고 보상 취소를 시작한다. */
+    public void approve(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String extTxId, Instant now) {
         requireConsistent(payment, leg, attempt);
         attempt.markSucceeded(extTxId, now);
         // 유일 제약(source_ref) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
@@ -93,13 +89,12 @@ public class AttemptResultApplier {
             PaymentLeg point = pointLeg.get();
             if (pointLegs.confirm(payment, point, now) instanceof ConfirmResult.Blocked blocked) {
                 compensate(payment, leg, point, blocked, now);
-                return ApproveOutcome.COMPENSATING;
+                return;
             }
             PaymentEntry use = entries.findByLegIdAndAction(point.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
             ledgers.add(new LegLedger(point, use, null));
         }
         payment.markPaid(ledgers, now);
-        return ApproveOutcome.PAID;
     }
 
     /** 카드 승인 기록은 둔 채 POINT Leg만 실패시키고 보상 취소를 시작한다. 예약·계정·Lot·포인트 원장은 건드리지 않는다. */

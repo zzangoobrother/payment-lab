@@ -15,6 +15,7 @@ import com.paymentlab.point.infrastructure.PointLotRepository;
 import com.paymentlab.point.infrastructure.PointReservationLotRepository;
 import com.paymentlab.point.infrastructure.PointReservationRepository;
 import com.paymentlab.shared.money.Money;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +29,8 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 포인트 예약·확정·해제·복원. 트랜잭션은 호출자가 연다.
  * 잠금 순서는 예약 → 계정 → Lot(ID 오름차순)이며, Lot은 잠금 조회로만 읽는다.
+ * Lot 만료를 판정하는 예약·복원은 잠금을 모두 얻은 뒤에 시각을 읽는다. 잠금을 기다리는 사이 만료된 Lot을
+ * 유효하다고 보지 않기 위해서다.
  */
 @Service
 @Transactional(propagation = Propagation.MANDATORY)
@@ -38,15 +41,17 @@ public class PointReservationService {
     private final PointLedgerRepository ledger;
     private final PointReservationRepository reservations;
     private final PointReservationLotRepository reservationLots;
+    private final Clock clock;
 
     public PointReservationService(PointAccountRepository accounts, PointLotRepository lots,
             PointLedgerRepository ledger, PointReservationRepository reservations,
-            PointReservationLotRepository reservationLots) {
+            PointReservationLotRepository reservationLots, Clock clock) {
         this.accounts = accounts;
         this.lots = lots;
         this.ledger = ledger;
         this.reservations = reservations;
         this.reservationLots = reservationLots;
+        this.clock = clock;
     }
 
     /**
@@ -54,11 +59,12 @@ public class PointReservationService {
      *
      * @throws InsufficientPointsException 계정이 없거나 사용 가능 잔액·유효 Lot 가용액이 부족할 때. 아무것도 만들지 않는다
      */
-    public PointReservation reserve(long legId, long memberId, Money amount, Instant now) {
+    public PointReservation reserve(long legId, long memberId, Money amount) {
         PointAccount account = accounts.findForUpdate(memberId)
                 .filter(found -> !amount.isGreaterThan(found.available()))
                 .orElseThrow(InsufficientPointsException::new);
         Map<Long, PointLot> locked = byId(lots.findAllOfMemberForUpdate(memberId));
+        Instant now = clock.instant();
         List<LotAllocation> allocations = LotAllocator.allocate(List.copyOf(locked.values()), amount, now)
                 .orElseThrow(InsufficientPointsException::new);
 
@@ -88,29 +94,21 @@ public class PointReservationService {
         if (reservation.status() != PointReservationStatus.HELD) {
             return blocked(ConfirmBlock.NOT_HELD);
         }
-        if (reservation.memberId() != memberId) {
-            return blocked(ConfirmBlock.MEMBER_MISMATCH);
-        }
-        if (!reservation.amount().equals(amount)) {
-            return blocked(ConfirmBlock.AMOUNT_MISMATCH);
-        }
-
-        PointAccount account = accounts.findForUpdate(memberId).orElse(null);
-        List<PointReservationLot> allocations = allocationsOf(reservation);
-        if (!sumsTo(allocations, amount)) {
-            return blocked(ConfirmBlock.ALLOCATION_MISMATCH);
-        }
-        Map<Long, PointLot> locked = lockLots(memberId, allocations);
-        if (!coversAll(locked, allocations)) {
-            return blocked(ConfirmBlock.LOT_MISMATCH);
-        }
-        if (!isReservedEnough(account, amount, allocations, locked)) {
-            return blocked(ConfirmBlock.RESERVED_UNDERFLOW);
+        HeldCheck check = checkHeld(reservation, memberId, amount);
+        if (check.mismatch() != null) {
+            return blocked(switch (check.mismatch()) {
+                case MEMBER -> ConfirmBlock.MEMBER_MISMATCH;
+                case AMOUNT -> ConfirmBlock.AMOUNT_MISMATCH;
+                case ALLOCATION -> ConfirmBlock.ALLOCATION_MISMATCH;
+                case LOT -> ConfirmBlock.LOT_MISMATCH;
+                case RESERVED -> ConfirmBlock.RESERVED_UNDERFLOW;
+            });
         }
 
         reservation.confirm(now);
-        allocations.forEach(allocation -> locked.get(allocation.lotId()).confirm(allocation.amount()));
-        account.confirm(amount, now);
+        check.allocations().forEach(
+                allocation -> check.locked().get(allocation.lotId()).confirm(allocation.amount()));
+        check.account().confirm(amount, now);
         ledger.save(PointLedgerEntry.use(memberId, amount, legId, now));
         return new ConfirmResult.Confirmed(reservation);
     }
@@ -132,63 +130,54 @@ public class PointReservationService {
         if (reservation.status() != PointReservationStatus.HELD) {
             return skipped(ReleaseBlock.NOT_HELD);
         }
-        if (reservation.memberId() != memberId) {
-            return skipped(ReleaseBlock.MEMBER_MISMATCH);
-        }
-        if (!reservation.amount().equals(amount)) {
-            return skipped(ReleaseBlock.AMOUNT_MISMATCH);
-        }
-
-        PointAccount account = accounts.findForUpdate(memberId).orElse(null);
-        List<PointReservationLot> allocations = allocationsOf(reservation);
-        if (!sumsTo(allocations, amount)) {
-            return skipped(ReleaseBlock.ALLOCATION_MISMATCH);
-        }
-        Map<Long, PointLot> locked = lockLots(memberId, allocations);
-        if (!coversAll(locked, allocations)) {
-            return skipped(ReleaseBlock.LOT_MISMATCH);
-        }
-        if (!isReservedEnough(account, amount, allocations, locked)) {
-            return skipped(ReleaseBlock.RESERVED_UNDERFLOW);
+        HeldCheck check = checkHeld(reservation, memberId, amount);
+        if (check.mismatch() != null) {
+            return skipped(switch (check.mismatch()) {
+                case MEMBER -> ReleaseBlock.MEMBER_MISMATCH;
+                case AMOUNT -> ReleaseBlock.AMOUNT_MISMATCH;
+                case ALLOCATION -> ReleaseBlock.ALLOCATION_MISMATCH;
+                case LOT -> ReleaseBlock.LOT_MISMATCH;
+                case RESERVED -> ReleaseBlock.RESERVED_UNDERFLOW;
+            });
         }
 
         reservation.release(now);
-        allocations.forEach(allocation -> locked.get(allocation.lotId()).release(allocation.amount()));
-        account.release(amount, now);
+        check.allocations().forEach(
+                allocation -> check.locked().get(allocation.lotId()).release(allocation.amount()));
+        check.account().release(amount, now);
         return new ReleaseResult.Released();
     }
 
     /**
      * 확정한 포인트를 원래 Lot으로 복원한다(설계 5.6). 이미 만료된 Lot의 몫은 같은 트랜잭션에서 만료한다.
-     * 이미 RESTORED면 아무것도 하지 않는다. 결제 원장(payment_entry)은 호출자가 쓴다.
+     * 이미 RESTORED면 회원·금액·RESTORE 원장이 기대값과 맞는지 확인한 뒤 아무것도 바꾸지 않고 ALREADY_RESTORED다.
+     * 상태만 RESTORED이고 근거가 없으면 예외다. 결제 원장(payment_entry)은 호출자가 쓴다.
      * memberId와 amount는 호출자가 결제 원본(Payment 회원, POINT Leg 금액)에서 넘긴다.
      * 검사를 모두 마친 뒤에 상태를 바꾼다.
      *
      * @throws IllegalStateException 예약·계정이 없거나, CONFIRMED·RESTORED가 아니거나, 예약의 회원·금액이 결제 기대값과
      *         다르거나, USE 원장이 없거나 어긋나거나, 배분 합계가 예약 금액과 다르거나, 배분 Lot이 회원 소유가 아니거나,
-     *         Lot의 적립액을 넘겨 복원하게 될 때
+     *         Lot의 적립액을 넘겨 복원하게 될 때. 이미 RESTORED인데 회원·금액·RESTORE 원장이 어긋날 때
      */
-    public void restore(long legId, long memberId, Money amount, Instant now) {
+    public RestoreOutcome restore(long legId, long memberId, Money amount) {
         PointReservation reservation = reservations.findByLegIdForUpdate(legId)
                 .orElseThrow(() -> new IllegalStateException("포인트 예약이 없습니다: legId=" + legId));
-        if (reservation.status() == PointReservationStatus.RESTORED) {
-            return;
-        }
-        if (reservation.status() != PointReservationStatus.CONFIRMED) {
+        boolean alreadyRestored = reservation.status() == PointReservationStatus.RESTORED;
+        if (!alreadyRestored && reservation.status() != PointReservationStatus.CONFIRMED) {
             throw new IllegalStateException("확정되지 않은 예약은 복원할 수 없습니다: reservationId=" + reservation.id());
         }
         if (reservation.memberId() != memberId || !reservation.amount().equals(amount)) {
             throw new IllegalStateException("예약이 결제 기대값과 다릅니다: reservationId=" + reservation.id());
         }
+        if (alreadyRestored) {
+            if (!hasLegLedger(legId, PointLedgerAction.RESTORE, memberId, amount.value())) {
+                throw new IllegalStateException("RESTORE 원장이 없거나 예약과 다릅니다: reservationId=" + reservation.id());
+            }
+            return RestoreOutcome.ALREADY_RESTORED;
+        }
         PointAccount account = accounts.findForUpdate(memberId)
                 .orElseThrow(() -> new IllegalStateException("포인트 계정이 없습니다: reservationId=" + reservation.id()));
-        // ref_type 열은 대소문자를 구분하지 않는 정렬이라 조회된 값을 Java에서 다시 비교한다
-        boolean used = ledger
-                .findByRefTypeAndRefIdAndAction(PointLedgerEntry.PAYMENT_LEG_REF_TYPE, Long.toString(legId),
-                        PointLedgerAction.USE)
-                .filter(entry -> PointLedgerEntry.PAYMENT_LEG_REF_TYPE.equals(entry.refType())
-                        && entry.memberId() == memberId && entry.signedDelta() == -amount.value())
-                .isPresent();
+        boolean used = hasLegLedger(legId, PointLedgerAction.USE, memberId, -amount.value());
         if (!used) {
             throw new IllegalStateException("USE 원장이 없거나 예약과 다릅니다: reservationId=" + reservation.id());
         }
@@ -207,6 +196,7 @@ public class PointReservationService {
             throw new IllegalStateException("Lot의 적립액을 넘겨 복원할 수 없습니다: reservationId=" + reservation.id());
         }
 
+        Instant now = clock.instant();
         reservation.restore(now);
         allocations.forEach(allocation -> locked.get(allocation.lotId()).restore(allocation.amount()));
         account.credit(amount, now);
@@ -220,6 +210,54 @@ public class PointReservationService {
                 ledger.save(PointLedgerEntry.expireRestored(memberId, allocation.amount(), allocation.id(), now));
             }
         }
+        return RestoreOutcome.RESTORED;
+    }
+
+    /** POINT Leg를 참조하는 원장 행이 회원·부호 있는 금액까지 맞게 있는지 본다. */
+    private boolean hasLegLedger(long legId, PointLedgerAction action, long memberId, long signedDelta) {
+        // ref_type 열은 대소문자를 구분하지 않는 정렬이라 조회된 값을 Java에서 다시 비교한다
+        return ledger
+                .findByRefTypeAndRefIdAndAction(PointLedgerEntry.PAYMENT_LEG_REF_TYPE, Long.toString(legId), action)
+                .filter(entry -> PointLedgerEntry.PAYMENT_LEG_REF_TYPE.equals(entry.refType())
+                        && entry.memberId() == memberId && entry.signedDelta() == signedDelta)
+                .isPresent();
+    }
+
+    /** 확정·해제가 함께 쓰는 검사의 어긋난 지점. 선언 순서가 검사 순서다. */
+    private enum HeldMismatch {
+        MEMBER, AMOUNT, ALLOCATION, LOT, RESERVED
+    }
+
+    /** 검사 결과. mismatch가 null이면 나머지 값으로 확정·해제할 수 있고, 아니면 나머지는 null이다. */
+    private record HeldCheck(HeldMismatch mismatch, PointAccount account, List<PointReservationLot> allocations,
+            Map<Long, PointLot> locked) {
+
+        static HeldCheck failed(HeldMismatch mismatch) {
+            return new HeldCheck(mismatch, null, null, null);
+        }
+    }
+
+    /** HELD 예약을 안전하게 확정·해제할 수 있는지 검사하며 계정·Lot을 잠근다(설계 5.7). 아무것도 바꾸지 않는다. */
+    private HeldCheck checkHeld(PointReservation reservation, long memberId, Money amount) {
+        if (reservation.memberId() != memberId) {
+            return HeldCheck.failed(HeldMismatch.MEMBER);
+        }
+        if (!reservation.amount().equals(amount)) {
+            return HeldCheck.failed(HeldMismatch.AMOUNT);
+        }
+        PointAccount account = accounts.findForUpdate(memberId).orElse(null);
+        List<PointReservationLot> allocations = allocationsOf(reservation);
+        if (!sumsTo(allocations, amount)) {
+            return HeldCheck.failed(HeldMismatch.ALLOCATION);
+        }
+        Map<Long, PointLot> locked = lockLots(memberId, allocations);
+        if (!coversAll(locked, allocations)) {
+            return HeldCheck.failed(HeldMismatch.LOT);
+        }
+        if (!isReservedEnough(account, amount, allocations, locked)) {
+            return HeldCheck.failed(HeldMismatch.RESERVED);
+        }
+        return new HeldCheck(null, account, allocations, locked);
     }
 
     private List<PointReservationLot> allocationsOf(PointReservation reservation) {

@@ -120,7 +120,7 @@ public class PaymentPreparation {
         PaymentLeg leg = legs.save(PaymentLeg.start(payment.id(), card.method(), card.amount()));
         if (point != null) {
             PaymentLeg pointLeg = legs.save(PaymentLeg.start(payment.id(), point.method(), point.amount()));
-            reservePoints(pointLeg, order, now);
+            reservePoints(pointLeg, order);
         }
         // 예약은 계정·Lot 잠금을 기다릴 수 있다. SENDING lease와 첫 조회 시각은 대기가 끝난 지금부터 센다
         Instant sendingAt = clock.instant();
@@ -146,15 +146,17 @@ public class PaymentPreparation {
         Instant now = clock.instant();
         Payment payment = startPayment(command, order, now);
         PaymentLeg leg = legs.save(PaymentLeg.start(payment.id(), point.method(), point.amount()));
-        reservePoints(leg, order, now);
-        ConfirmResult confirmed = pointLegs.confirm(payment, leg, now);
+        reservePoints(leg, order);
+        // 예약이 계정·Lot 잠금을 기다렸을 수 있다. 확정 시각이 예약 시각보다 앞서지 않게 다시 읽는다
+        Instant confirmedAt = clock.instant();
+        ConfirmResult confirmed = pointLegs.confirm(payment, leg, confirmedAt);
         if (confirmed instanceof ConfirmResult.Blocked blocked) {
             // 같은 트랜잭션에서 만든 예약이므로 확정할 수 없는 상황은 있을 수 없다
             throw new IllegalStateException("방금 만든 포인트 예약을 확정할 수 없습니다: paymentId=" + payment.id()
                     + ", reason=" + blocked.reason());
         }
         PaymentEntry entry = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
-        payment.markPaid(List.of(new LegLedger(leg, entry, null)), now);
+        payment.markPaid(List.of(new LegLedger(leg, entry, null)), confirmedAt);
         linkOrderAndSaveIdempotencyRow(command, order, payment, payloadHash, now);
         return PreparedPayment.completedLocally(payment.id());
     }
@@ -165,9 +167,9 @@ public class PaymentPreparation {
     }
 
     /** 부족하면 예외로 TX1 전체가 롤백되어 결제·멱등 행이 남지 않고, 같은 키로 다시 요청할 수 있다. */
-    private void reservePoints(PaymentLeg pointLeg, OrderStub order, Instant now) {
+    private void reservePoints(PaymentLeg pointLeg, OrderStub order) {
         try {
-            points.reserve(pointLeg.id(), order.memberId(), pointLeg.amount(), now);
+            points.reserve(pointLeg.id(), order.memberId(), pointLeg.amount());
         } catch (InsufficientPointsException e) {
             throw new PaymentException(PaymentErrorCode.INSUFFICIENT_POINTS, e.getMessage());
         }

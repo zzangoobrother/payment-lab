@@ -14,6 +14,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.payment.application.CompensationPolicy;
+import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.recovery.application.ClaimedTask;
 import com.paymentlab.recovery.application.RecoveryApplier;
 import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
@@ -58,6 +59,8 @@ class CompensationStartTest extends RecoveryScenarios {
     private RecoveryApplier recoveryApplier;
     @Autowired
     private CompensationPolicy compensationPolicy;
+    @Autowired
+    private PaymentCompletion completion;
     @MockitoSpyBean
     private RecoveryTaskRepository tasks;
 
@@ -236,6 +239,40 @@ class CompensationStartTest extends RecoveryScenarios {
 
         assertCompensationStarted();
         assertWarnedOnce(output, "AMOUNT_MISMATCH");
+    }
+
+    /** 해제하지 못한 예약의 WARN도 카드 실패 반영이 커밋될 때만 남긴다. */
+    @Test
+    void releaseSkippedWarnIsLoggedOnlyWhenFailureCommits(CapturedOutput output) throws Exception {
+        prepareOrder("P-6L");
+        // 결제사는 거절을 돌려주고, 반영 직전에 예약이 손상된다
+        doAnswer(invocation -> {
+            corrupt(this::corruptReservationAmount);
+            return new GatewayResult.Declined("test");
+        }).when(gateway).authorize(any());
+        var delegate = mockingDetails(tasks).getMockCreationSettings().getDefaultAnswer();
+        AtomicInteger locks = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (locks.incrementAndGet() == 2) {
+                throw new TransientDataAccessResourceException("작업 완료 중 일시 오류");
+            }
+            return delegate.answer(invocation);
+        }).when(tasks).findForUpdateById(anyLong());
+
+        requestPay("P-6L").andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("PROCESSING"));
+
+        assertThat(locks).hasValue(2);
+        assertThat(output.getAll()).doesNotContain("이상 예약으로 남깁니다");
+
+        // 같은 거절을 다시 반영해 커밋하면 그때 한 번만 남는다
+        long attemptId = jdbcTemplate.queryForObject("SELECT id FROM payment_attempt", Long.class);
+        completion.applyResult(attemptId, new GatewayResult.Declined("test"));
+
+        assertThat(paymentStatus(paymentId())).isEqualTo("FAILED");
+        assertThat(output.getAll().lines().filter(line -> line.contains("이상 예약으로 남깁니다")))
+                .singleElement()
+                .satisfies(line -> assertThat(line).contains("WARN", "paymentId=" + paymentId()
+                        + ", legId=" + legId("POINT") + ", reason=AMOUNT_MISMATCH"));
     }
 
     @Test

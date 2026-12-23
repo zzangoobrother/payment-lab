@@ -338,6 +338,61 @@ class PointCancelTest extends RecoveryScenarios {
         PointInvariants.check(jdbcTemplate, MEMBER_ID);
     }
 
+    /** 복원이 계정 잠금을 기다리는 사이 Lot이 만료되면 RESTORE와 즉시 EXPIRE를 함께 기록한다. */
+    @Test
+    void restoreJudgesExpiryAfterLockWait() {
+        testPoints.earn(MEMBER_ID, 30_000, testTime.now().plus(Duration.ofHours(1)));
+        long paymentId = paidPointOnly("O-9");
+        var delegate = mockingDetails(accounts).getMockCreationSettings().getDefaultAnswer();
+        doAnswer(invocation -> {
+            testTime.advance(Duration.ofHours(2));
+            return delegate.answer(invocation);
+        }).when(accounts).findForUpdate(anyLong());
+
+        assertThat(cancel(paymentId, "C-9").kind()).isEqualTo(CancelResultKind.CANCELED);
+
+        assertPointRestored(paymentId);
+        assertThat(ledgerCount("EXPIRE")).isEqualTo(1);
+        assertThat(count("SELECT delta FROM point_ledger WHERE action = 'EXPIRE'")).isEqualTo(-POINT);
+        assertAccount(10_000, 0);
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
+    /** 예약 상태만 RESTORED이고 RESTORE 원장이 없으면, 카드 취소 결과 반영 전체를 롤백한다. */
+    @Test
+    void restoredStatusWithoutLedgerKeepsCompositeCanceling() {
+        earn(30_000);
+        long paymentId = paidComposite("O-10");
+        jdbcTemplate.update("UPDATE point_reservation SET status = 'RESTORED'");
+        PointInvariants.Snapshot before = PointInvariants.snapshot(jdbcTemplate, MEMBER_ID);
+
+        assertThat(cancel(paymentId, "C-10").kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+
+        assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(legStatus(paymentId, PaymentMethod.CARD)).isEqualTo("CANCELING");
+        assertThat(legStatus(paymentId, PaymentMethod.POINT)).isEqualTo("APPROVED");
+        assertThat(cancelEntries()).isZero();
+        assertThat(PointInvariants.snapshot(jdbcTemplate, MEMBER_ID)).isEqualTo(before);
+    }
+
+    @Test
+    void restoredStatusWithoutLedgerFailsPointOnlyCancel() {
+        earn(30_000);
+        long paymentId = paidPointOnly("O-11");
+        jdbcTemplate.update("UPDATE point_reservation SET status = 'RESTORED'");
+        PointInvariants.Snapshot before = PointInvariants.snapshot(jdbcTemplate, MEMBER_ID);
+
+        assertThatThrownBy(() -> cancel(paymentId, "C-11")).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("RESTORE 원장");
+
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        assertThat(legStatus(paymentId, PaymentMethod.POINT)).isEqualTo("APPROVED");
+        assertThat(cancelEntries()).isZero();
+        assertThat(cancelKeyRows()).isEmpty();
+        assertThat(PointInvariants.snapshot(jdbcTemplate, MEMBER_ID)).isEqualTo(before);
+    }
+
     @Test
     void recoveringPaymentCannotBeCanceled() {
         earn(30_000);

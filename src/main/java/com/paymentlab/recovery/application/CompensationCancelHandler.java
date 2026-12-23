@@ -39,7 +39,7 @@ public class CompensationCancelHandler implements RecoveryHandler<CompensationSe
         return switch (guard.prepare(claimed)) {
             case SendPreparation.Rejected rejected -> new CompensationSend.Skipped(rejected.discard());
             case SendPreparation.Ready ready ->
-                    new CompensationSend.Sent(ready.request(), gateway.cancel(ready.request()));
+                    new CompensationSend.Sent(gateway.cancel(ready.request()));
         };
     }
 

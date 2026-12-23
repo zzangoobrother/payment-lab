@@ -329,6 +329,12 @@
 - 운영 작업 목록의 `type` 필터는 `SEND_COMPENSATION_CANCEL`을 포함한 세 작업 유형을 받는다.
 - Attempt 상태는 잠그지 않고 읽는다. 읽은 직후 종료되는 경합은 `RecoveryGuard`가 버리므로 무해하다.
 
+**최종 리뷰 반영** (2026-12-23, Phase 3 병합 전 최종 리뷰)
+
+- **만료 판정 시각(M-1)**: 예약과 복원은 계정·Lot 잠금을 모두 얻은 뒤에 `Clock`을 읽어 만료를 판정하고, 그 호출이 쓰는 포인트 행의 시각에도 같은 값을 쓴다. 호출자가 잠금 전에 읽은 시각을 쓰면 잠금을 기다리는 사이 만료된 Lot이 배분되거나 복원 직후 EXPIRE가 빠진다. `reserve`·`restore`는 시각 매개변수를 받지 않는다. 확정·해제는 만료를 판정하지 않으므로 그대로 받는다. 포인트 단독 결제는 예약 뒤에 시각을 다시 읽어 확정한다.
+- **RESTORED 근거 확인(M-2)**: 이미 RESTORED인 예약은 회원·금액이 결제 기대값과 같고 그 Leg의 RESTORE 원장(`PAYMENT_LEG`, legId, 회원, +금액)이 있을 때만 `ALREADY_RESTORED`로 본다. 근거가 없으면 `IllegalStateException`으로 반영 전체를 롤백한다. 복합결제는 CANCELING에 남고(복구가 다시 시도하고 계속 실패하면 PARKED) 포인트 단독 결제는 PAID를 유지한다.
+- **해제 실패 WARN(L-1)**: 보상 시작 WARN처럼 커밋 뒤에만 남긴다.
+
 **알려진 잔존 상태** (운영 절차는 README)
 
 - **이상 예약**: "POINT Leg FAILED + 예약 HELD". 자동 정정은 없고 Phase 4 대사 대상이다.

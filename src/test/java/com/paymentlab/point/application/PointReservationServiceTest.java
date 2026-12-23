@@ -108,7 +108,7 @@ class PointReservationServiceTest extends IntegrationTest {
         long legId = insertPointLeg();
 
         ConfirmResult result = inTransaction(() -> {
-            service.reserve(legId, MEMBER, Money.won(20_000), testTime.now());
+            service.reserve(legId, MEMBER, Money.won(20_000));
             return service.confirm(legId, MEMBER, Money.won(20_000), testTime.now());
         });
 
@@ -275,9 +275,9 @@ class PointReservationServiceTest extends IntegrationTest {
         reserve(legId, 20_000);
         confirm(legId, 20_000);
 
-        restore(legId);
+        assertThat(restore(legId)).isEqualTo(RestoreOutcome.RESTORED);
         PointInvariants.Snapshot restored = snapshot();
-        restore(legId);
+        assertThat(restore(legId)).isEqualTo(RestoreOutcome.ALREADY_RESTORED);
 
         assertThat(snapshot()).isEqualTo(restored);
         assertThat(ledger("RESTORE")).singleElement().satisfies(row -> assertThat(row)
@@ -288,6 +288,24 @@ class PointReservationServiceTest extends IntegrationTest {
         assertThat(remaining(second)).isEqualTo(15_000);
         assertThat(status(legId)).isEqualTo("RESTORED");
         PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void alreadyRestoredWithoutMatchingEvidenceThrows() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+        restore(legId);
+        assertRestoreThrowsUnchanged(legId, MEMBER + 1, 20_000, "결제 기대값");
+
+        jdbcTemplate.update("UPDATE point_ledger SET delta = 19999 WHERE action = 'RESTORE'");
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "RESTORE 원장");
+
+        jdbcTemplate.update("UPDATE point_ledger SET delta = 20000, member_id = ? WHERE action = 'RESTORE'", OTHER);
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "RESTORE 원장");
+
+        jdbcTemplate.update("UPDATE point_ledger SET member_id = ?, ref_type = 'payment_leg'"
+                + " WHERE action = 'RESTORE'", MEMBER);
+        assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "RESTORE 원장");
     }
 
     @Test
@@ -495,7 +513,7 @@ class PointReservationServiceTest extends IntegrationTest {
         long legId = insertPointLeg();
         long reservationId = reserve(legId, 5_000).id();
         long othersLeg = insertPointLeg();
-        inTransaction(() -> service.reserve(othersLeg, OTHER, Money.won(5_000), testTime.now()));
+        inTransaction(() -> service.reserve(othersLeg, OTHER, Money.won(5_000)));
         if (confirmed) {
             confirm(legId, 5_000);
             inTransaction(() -> service.confirm(othersLeg, OTHER, Money.won(5_000), testTime.now()));
@@ -517,7 +535,7 @@ class PointReservationServiceTest extends IntegrationTest {
     }
 
     private PointReservation reserve(long legId, long amount) {
-        return inTransaction(() -> service.reserve(legId, MEMBER, Money.won(amount), testTime.now()));
+        return inTransaction(() -> service.reserve(legId, MEMBER, Money.won(amount)));
     }
 
     private ConfirmResult confirm(long legId, long amount) {
@@ -532,13 +550,12 @@ class PointReservationServiceTest extends IntegrationTest {
         return inTransaction(() -> service.release(legId, memberId, Money.won(amount), testTime.now()));
     }
 
-    private void restore(long legId) {
-        restore(legId, MEMBER, 20_000);
+    private RestoreOutcome restore(long legId) {
+        return restore(legId, MEMBER, 20_000);
     }
 
-    private void restore(long legId, long memberId, long amount) {
-        transactions.executeWithoutResult(
-                status -> service.restore(legId, memberId, Money.won(amount), testTime.now()));
+    private RestoreOutcome restore(long legId, long memberId, long amount) {
+        return inTransaction(() -> service.restore(legId, memberId, Money.won(amount)));
     }
 
     private void assertInsufficient(long legId, long amount) {

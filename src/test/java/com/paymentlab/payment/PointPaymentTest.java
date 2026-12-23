@@ -71,6 +71,26 @@ class PointPaymentTest extends RecoveryScenarios {
         return testPoints.earn(MEMBER_ID, amount, testTime.now().plus(Duration.ofDays(30)));
     }
 
+    /** 계정 잠금을 기다리는 사이 Lot이 만료되면, 잠금을 얻은 시각 기준으로 그 Lot은 배분하지 않는다. */
+    @Test
+    void reserveJudgesExpiryAfterLockWait() {
+        testOrders.create("O-X", Channel.ONLINE, 20_000);
+        long expiring = testPoints.earn(MEMBER_ID, 20_000, testTime.now().plus(Duration.ofHours(1)));
+        long alive = testPoints.earn(MEMBER_ID, 20_000, testTime.now().plus(Duration.ofDays(30)));
+        beforeAccountLock(() -> {
+            testTime.advance(Duration.ofHours(2));
+            return null;
+        });
+
+        PayOutcome paid = paymentService.pay(pointOnly("K-X", "O-X", 20_000));
+
+        assertThat(paid.view().status()).isEqualTo(PaymentStatus.PAID);
+        assertThat(jdbcTemplate.queryForList("SELECT lot_id FROM point_reservation_lot", Long.class))
+                .containsExactly(alive);
+        assertThat(count("SELECT remaining FROM point_lot WHERE id = ?", expiring)).isEqualTo(20_000);
+        PointInvariants.check(jdbcTemplate, MEMBER_ID);
+    }
+
     private static PayCommand pointOnly(String key, String orderRef, long amount) {
         return new PayCommand(key, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.POINT, Money.won(amount))), null);

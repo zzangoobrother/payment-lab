@@ -57,6 +57,8 @@ class ReconcileJobTest extends RecoveryScenarios {
     @Autowired
     ImportSourceFileJob importJob;
     @Autowired
+    SubmitAcquisitionJob submitJob;
+    @Autowired
     ReconciliationIssueRepository issues;
     @MockitoSpyBean
     SettlementHooks hooks;
@@ -216,6 +218,41 @@ class ReconcileJobTest extends RecoveryScenarios {
             assertThat(issue.status()).isEqualTo(IssueStatus.RESOLVED);
             assertThat(issue.resolutionRef()).isEqualTo(SourceRef.of("RESERVATION", reservationId));
         });
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void requestsChangedSinceLastSuccessfulReconcileAreEvaluated() {
+        paidPayment("O-1");
+        long changed = paidPayment("O-2");
+        long changedEntryId = count("""
+                SELECT e.id FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id WHERE l.payment_id = ?""",
+                changed);
+        // 응답을 잃어 UNKNOWN으로 남는다. 매입 결과는 파일에 있다
+        mockGateway.armAcquisitionFault("ACQ-" + changedEntryId, "DELAY_RESPONSE", 3_000);
+        submitJob.run(DAY, "A", "ops", "테스트");
+        testTime.advance(Duration.ofDays(1));
+        importFiles("A", "B");
+        reconcile();
+        assertThat(issues.findAll()).isEmpty();
+
+        testTime.advance(Duration.ofHours(1));
+        // 재전송으로 청구 하나만 바뀐다. 평가됐는지 보려고 금액을 어긋나게 한다
+        submitJob.run(DAY.plusDays(1), "A", "ops", "테스트");
+        jdbcTemplate.update("UPDATE acquisition_request SET amount = 90000 WHERE payment_entry_id = ?",
+                changedEntryId);
+        // 다른 작업이 더 늦게 성공해도 기준은 마지막 대사의 시작 시각이다
+        testTime.advance(Duration.ofHours(1));
+        submitJob.run(DAY.plusDays(1), "A", "ops", "테스트");
+        importFiles("A");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        JobRunSummary summary = job.run(DAY.plusDays(1), "ops", "테스트");
+
+        // 바뀌지 않은 O-1의 원장까지 보면 2가 되고, 바뀐 청구를 놓치면 0이 된다
+        assertThat(summary.counts()).containsEntry("entries", 1L);
+        assertThat(issuesOf(IssueType.ACQUISITION_AMOUNT_MISMATCH)).singleElement()
+                .extracting(ReconciliationIssue::paymentId).isEqualTo(changed);
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }
 

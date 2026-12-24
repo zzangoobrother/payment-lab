@@ -129,7 +129,8 @@ class ReconcileTargetsTest extends RecoveryScenarios {
         submitJob.run(DAY, "A", "ops", "테스트");
         // 원장이 D인 것만으로 잡히게 청구 영업일을 옮긴다
         setRequest(createdToday, "business_date", DAY.minusDays(2));
-        setRequest(changed, "updated_at", utc(LAST_START.plusSeconds(1)));
+        // 마지막 대사의 시작과 같은 시각에 바뀐 청구도 포함한다(경계 포함)
+        setRequest(changed, "updated_at", utc(LAST_START));
 
         testTime.set(TWO_DAYS_AGO);
         long paymentWithoutRequest = paidPayment("O-3");

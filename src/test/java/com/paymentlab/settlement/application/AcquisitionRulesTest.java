@@ -92,6 +92,51 @@ class AcquisitionRulesTest {
     }
 
     @Test
+    void otherRejectCodeWithoutResultIsRejectedIssueEvenWithCancelEntry() {
+        for (Long cancelEntryId : Arrays.asList(null, CANCEL_ENTRY_ID)) {
+            Map<IssueType, Verdict> verdicts =
+                    AcquisitionRules.judge(facts(rejected("TEST_REJECT"), cancelEntryId, DAY));
+
+            assertThat(verdicts.get(IssueType.ACQUISITION_REJECTED))
+                    .isEqualTo(new Verdict.Raise(IssueStatus.OPEN, null, null, "TEST_REJECT", "A", 3L));
+        }
+    }
+
+    @Test
+    void rejectedRefundIsRejectedIssueEvenWithCancelEntry() {
+        RequestView refund = new RequestView(AcquisitionKind.REFUND, AcquisitionRequestStatus.REJECTED,
+                "ALREADY_CANCELED", Money.won(AMOUNT), false, false);
+
+        Map<IssueType, Verdict> verdicts = AcquisitionRules.judge(facts(refund, CANCEL_ENTRY_ID, DAY));
+
+        assertThat(raised(verdicts)).containsExactly(Map.entry(IssueType.ACQUISITION_REJECTED, IssueStatus.OPEN));
+    }
+
+    @Test
+    void rejectedResultThatPrecededSubmissionIsIgnoredExceptAsUnexpected() {
+        Map<IssueType, Verdict> verdicts = judge(request(AcquisitionRequestStatus.ACCEPTED),
+                result(1, "PURCHASE", AMOUNT, "REJECTED", DAY, true), acquired(2));
+
+        assertThat(raised(verdicts))
+                .containsExactly(Map.entry(IssueType.UNEXPECTED_ACQUISITION, IssueStatus.OPEN));
+        assertThat(verdicts).containsKeys(IssueType.ACQUISITION_REJECTED, IssueType.DUPLICATE_ACQUISITION);
+    }
+
+    @Test
+    void amountIsComparedWithFirstLoadedAcquiredResult() {
+        ResultView same = acquired(1);
+        ResultView different = result(2, "PURCHASE", 90_000, "ACQUIRED", DAY, false);
+
+        assertThat(raised(judge(request(AcquisitionRequestStatus.ACCEPTED), same, different)))
+                .containsOnlyKeys(IssueType.DUPLICATE_ACQUISITION);
+        Map<IssueType, Verdict> reversed = judge(request(AcquisitionRequestStatus.ACCEPTED), different, same);
+        assertThat(raised(reversed))
+                .containsOnlyKeys(IssueType.DUPLICATE_ACQUISITION, IssueType.ACQUISITION_AMOUNT_MISMATCH);
+        assertThat(reversed.get(IssueType.ACQUISITION_AMOUNT_MISMATCH)).isEqualTo(new Verdict.Raise(
+                IssueStatus.OPEN, Money.won(AMOUNT), Money.won(90_000), null, "A", 3L));
+    }
+
+    @Test
     void amountOnlyDifferenceRaisesAmountMismatchWithoutLate() {
         Map<IssueType, Verdict> verdicts = judge(request(AcquisitionRequestStatus.ACCEPTED),
                 result(1, "PURCHASE", 90_000, "ACQUIRED", DAY, false));

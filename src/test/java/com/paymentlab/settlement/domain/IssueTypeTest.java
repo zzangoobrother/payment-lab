@@ -19,7 +19,7 @@ class IssueTypeTest {
                 IssueType.ACQUISITION_REJECTED, IssueType.UNEXPECTED_ACQUISITION,
                 IssueType.ACQUISITION_KIND_MISMATCH, IssueType.ACQUISITION_AMOUNT_MISMATCH,
                 IssueType.ACQUISITION_LATE, IssueType.DUPLICATE_ACQUISITION, IssueType.ORPHAN_POINT_RESERVATION,
-                IssueType.SOURCE_CONFLICT);
+                IssueType.SOURCE_CONFLICT, IssueType.ACQUISITION_ORIGINAL_MISMATCH);
     }
 
     private static List<IssueType> typesOf(IssueHandling handling) {

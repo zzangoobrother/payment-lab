@@ -256,7 +256,7 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     @Test
-    void lostConflictResponseIsAcceptedUntilNextSubmitThenUnexpected() {
+    void lostConflictResponseIsOriginalMismatchThenAlsoUnexpected() {
         long paymentA = paidPayment("O-A");
         long paymentB = paidPayment("O-B");
         long entryId = entryId(paymentA);
@@ -285,15 +285,15 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
 
         reconcile(DAY);
 
-        // 알려진 한계: 매입 결과 파일에는 원승인 ID가 없어 B의 접수 결과를 A의 청구 내용과 묶어 가려낼 수 없다.
-        // 요청 ID·종류·금액·영업일이 같으므로 UNKNOWN인 A의 결과로 인정된다
-        assertThat(issuesOf(entryId)).isEmpty();
+        // 요청 ID·종류·금액·영업일이 같아도 B의 접수 결과는 원승인 ID가 A의 청구와 다르다(P-7)
+        assertIssues(entryId, open(IssueType.ACQUISITION_ORIGINAL_MISMATCH));
 
         submit(NEXT_DAY);
         assertThat(requestStatus(entryId)).isEqualTo("REJECTED");
         reconcile(DAY);
 
-        assertIssues(entryId, open(IssueType.UNEXPECTED_ACQUISITION));
+        // 확정된 청구에 결과가 있으면 존재 여부 유형만 평가하므로 원승인 불일치는 열린 채 남는다
+        assertIssues(entryId, open(IssueType.ACQUISITION_ORIGINAL_MISMATCH), open(IssueType.UNEXPECTED_ACQUISITION));
         assertLedgerUnchanged(before);
     }
 

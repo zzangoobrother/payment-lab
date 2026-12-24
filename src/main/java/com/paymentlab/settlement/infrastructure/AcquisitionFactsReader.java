@@ -8,6 +8,7 @@ import com.paymentlab.settlement.application.SettlementProperties;
 import com.paymentlab.settlement.domain.AcquisitionRequest;
 import com.paymentlab.settlement.domain.BusinessCalendar;
 import com.paymentlab.settlement.domain.CardEntry;
+import java.time.LocalDate;
 import java.util.List;
 import org.springframework.stereotype.Repository;
 
@@ -31,12 +32,17 @@ public class AcquisitionFactsReader {
     }
 
     public AcquisitionFacts read(long entryId, ReconcileScope scope) {
+        return read(entryId, scope.today());
+    }
+
+    /** 대사 실행 밖의 조회가 쓴다. */
+    public AcquisitionFacts read(long entryId, LocalDate today) {
         CardEntry entry = ledger.findEntry(entryId).orElseThrow(
                 () -> new IllegalStateException("카드 원장이 없습니다: entryId=" + entryId));
         AcquisitionRequest request = requests.findByPaymentEntryId(entryId).orElse(null);
         return new AcquisitionFacts(entryId, entry.paymentId(), entry.provider(), entry.action(),
-                calendar.dateOf(entry.createdAt()), view(request),
-                ledger.findCancelEntryId(entry.legId()).orElse(null), results(request), scope.today(),
+                calendar.dateOf(entry.createdAt()), entry.authorizationExtTxId(), view(request),
+                ledger.findCancelEntryId(entry.legId()).orElse(null), results(request), today,
                 properties.acquisitionDueDays());
     }
 
@@ -53,7 +59,8 @@ public class AcquisitionFactsReader {
         }
         return records.findLoadedByProviderAndRequestId(request.provider(), request.requestId()).stream()
                 .map(record -> new ResultView(record.id(), record.externalAcquisitionId(), record.kind().name(),
-                        record.amount(), record.status(), record.businessDate(), record.precededSubmission()))
+                        record.amount(), record.status(), record.businessDate(), record.precededSubmission(),
+                        record.originalExtTxId(), record.payoutGroupId()))
                 .toList();
     }
 }

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.paymentlab.settlement.application.AcquisitionFacts.RequestView;
 import com.paymentlab.settlement.application.AcquisitionFacts.ResultView;
+import com.paymentlab.settlement.application.AcquisitionRules.Exclusion;
 import com.paymentlab.settlement.domain.AcquisitionKind;
 import com.paymentlab.settlement.domain.AcquisitionRequestStatus;
 import com.paymentlab.settlement.domain.IssueStatus;
@@ -14,6 +15,7 @@ import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /** 매입 대사 판정표(설계 5.7). 테스트 하나가 표의 한 행이다. */
@@ -23,6 +25,8 @@ class AcquisitionRulesTest {
     private static final long ENTRY_ID = 7L;
     private static final long CANCEL_ENTRY_ID = 9L;
     private static final long AMOUNT = 80_000;
+    private static final String ORIGINAL = "AUTH-1";
+    private static final String OTHER_ORIGINAL = "AUTH-2";
 
     private static RequestView request(AcquisitionRequestStatus status) {
         boolean sent = status == AcquisitionRequestStatus.ACCEPTED || status == AcquisitionRequestStatus.UNKNOWN;
@@ -37,7 +41,15 @@ class AcquisitionRulesTest {
 
     private static ResultView result(long recordId, String kind, long amount, String status, LocalDate date,
             boolean preceded) {
-        return new ResultView(recordId, "X-" + recordId, kind, Money.won(amount), status, date, preceded);
+        return new ResultView(recordId, "X-" + recordId, kind, Money.won(amount), status, date, preceded, ORIGINAL,
+                "G-1");
+    }
+
+    /** 원승인 ID만 바꾼 결과. */
+    private static ResultView withOriginal(ResultView result, String originalExtTxId) {
+        return new ResultView(result.recordId(), result.externalAcquisitionId(), result.kind(), result.amount(),
+                result.status(), result.acquisitionDate(), result.precededSubmission(), originalExtTxId,
+                result.payoutGroupId());
     }
 
     private static ResultView acquired(long recordId) {
@@ -46,7 +58,7 @@ class AcquisitionRulesTest {
 
     private static AcquisitionFacts facts(RequestView request, Long cancelEntryId, LocalDate today,
             ResultView... results) {
-        return new AcquisitionFacts(ENTRY_ID, 3L, "A", "AUTHORIZE", DAY, request, cancelEntryId,
+        return new AcquisitionFacts(ENTRY_ID, 3L, "A", "AUTHORIZE", DAY, ORIGINAL, request, cancelEntryId,
                 Arrays.asList(results), today, 1);
     }
 
@@ -255,5 +267,131 @@ class AcquisitionRulesTest {
 
             assertThat(raised(verdicts)).containsEntry(IssueType.DUPLICATE_ACQUISITION, IssueStatus.OPEN);
         }
+    }
+
+    @Test
+    void differentOriginalRaisesOriginalMismatchAndSkipsAmountAndLate() {
+        Map<IssueType, Verdict> verdicts = judge(request(AcquisitionRequestStatus.ACCEPTED),
+                withOriginal(result(1, "PURCHASE", 90_000, "ACQUIRED", DAY.plusDays(1), false), OTHER_ORIGINAL));
+
+        assertThat(raised(verdicts))
+                .containsExactly(Map.entry(IssueType.ACQUISITION_ORIGINAL_MISMATCH, IssueStatus.OPEN));
+        assertThat(verdicts.get(IssueType.ACQUISITION_ORIGINAL_MISMATCH))
+                .isEqualTo(new Verdict.Raise(IssueStatus.OPEN, null, null, null, "A", 3L));
+        assertThat(verdicts.get(IssueType.ACQUISITION_KIND_MISMATCH)).isEqualTo(new Verdict.Clear(null));
+        assertThat(verdicts).doesNotContainKeys(IssueType.ACQUISITION_AMOUNT_MISMATCH, IssueType.ACQUISITION_LATE);
+    }
+
+    @Test
+    void kindMismatchDoesNotEvaluateOriginal() {
+        Map<IssueType, Verdict> verdicts = judge(request(AcquisitionRequestStatus.ACCEPTED),
+                withOriginal(result(1, "REFUND", AMOUNT, "ACQUIRED", DAY, false), OTHER_ORIGINAL));
+
+        assertThat(raised(verdicts))
+                .containsExactly(Map.entry(IssueType.ACQUISITION_KIND_MISMATCH, IssueStatus.OPEN));
+        assertThat(verdicts).doesNotContainKey(IssueType.ACQUISITION_ORIGINAL_MISMATCH);
+    }
+
+    @Test
+    void sameOriginalClearsOriginalMismatch() {
+        Map<IssueType, Verdict> verdicts = judge(request(AcquisitionRequestStatus.ACCEPTED), acquired(1));
+
+        assertThat(verdicts.get(IssueType.ACQUISITION_ORIGINAL_MISMATCH)).isEqualTo(new Verdict.Clear(null));
+        assertThat(verdicts).containsKeys(IssueType.ACQUISITION_AMOUNT_MISMATCH, IssueType.ACQUISITION_LATE);
+    }
+
+    @Test
+    void resultWithoutOriginalIsNotCompared() {
+        // V10 이전에 적재한 행
+        Map<IssueType, Verdict> verdicts = judge(request(AcquisitionRequestStatus.ACCEPTED),
+                withOriginal(result(1, "PURCHASE", 90_000, "ACQUIRED", DAY.plusDays(1), false), null));
+
+        assertThat(verdicts).doesNotContainKey(IssueType.ACQUISITION_ORIGINAL_MISMATCH);
+        assertThat(raised(verdicts)).containsOnly(
+                Map.entry(IssueType.ACQUISITION_AMOUNT_MISMATCH, IssueStatus.OPEN),
+                Map.entry(IssueType.ACQUISITION_LATE, IssueStatus.OPEN));
+    }
+
+    @Test
+    void existingVerdictsAreUnchangedForMatchingOriginal() {
+        RequestView request = request(AcquisitionRequestStatus.ACCEPTED);
+
+        assertThat(raised(judge(request, acquired(1)))).isEmpty();
+        assertThat(raised(judge(request, result(1, "PURCHASE", 90_000, "ACQUIRED", DAY.plusDays(1), false))))
+                .containsOnly(Map.entry(IssueType.ACQUISITION_AMOUNT_MISMATCH, IssueStatus.OPEN),
+                        Map.entry(IssueType.ACQUISITION_LATE, IssueStatus.OPEN));
+        assertThat(raised(judge(request, acquired(1), acquired(2))))
+                .containsExactly(Map.entry(IssueType.DUPLICATE_ACQUISITION, IssueStatus.OPEN));
+        assertThat(raised(judge(request, result(1, "PURCHASE", AMOUNT, "REJECTED", DAY, false))))
+                .containsExactly(Map.entry(IssueType.ACQUISITION_REJECTED, IssueStatus.OPEN));
+    }
+
+    @Test
+    void recognizedIsFirstUsableAcquiredWithSameKindAndOriginal() {
+        ResultView preceded = result(1, "PURCHASE", AMOUNT, "ACQUIRED", DAY, true);
+        ResultView refused = result(2, "PURCHASE", AMOUNT, "REJECTED", DAY, false);
+
+        for (AcquisitionRequestStatus status : List.of(AcquisitionRequestStatus.ACCEPTED,
+                AcquisitionRequestStatus.UNKNOWN)) {
+            assertThat(recognized(request(status), preceded, refused, acquired(3), acquired(4)))
+                    .contains(acquired(3));
+        }
+    }
+
+    @Test
+    void amountMismatchIsStillRecognized() {
+        ResultView different = result(1, "PURCHASE", 90_000, "ACQUIRED", DAY.plusDays(1), false);
+
+        assertThat(recognized(request(AcquisitionRequestStatus.ACCEPTED), different)).contains(different);
+    }
+
+    @Test
+    void firstResultFailingKindOrOriginalMeansNoneRecognized() {
+        // 둘째 결과가 조건을 만족해도 넘어가지 않는다
+        for (ResultView first : List.of(result(1, "REFUND", AMOUNT, "ACQUIRED", DAY, false),
+                withOriginal(acquired(1), OTHER_ORIGINAL), withOriginal(acquired(1), null))) {
+            assertThat(recognized(request(AcquisitionRequestStatus.ACCEPTED), first, acquired(2))).isEmpty();
+        }
+    }
+
+    @Test
+    void unsentSettledOrPrecededHaveNoRecognizedResult() {
+        for (RequestView request : List.of(request(AcquisitionRequestStatus.CREATED),
+                request(AcquisitionRequestStatus.NETTED), rejected("TEST_REJECT"))) {
+            assertThat(recognized(request, acquired(1))).isEmpty();
+        }
+        assertThat(recognized(request(AcquisitionRequestStatus.ACCEPTED),
+                result(1, "PURCHASE", AMOUNT, "ACQUIRED", DAY, true))).isEmpty();
+        assertThat(recognized(null)).isEmpty();
+    }
+
+    @Test
+    void exclusionReasonsInOrder() {
+        RequestView accepted = request(AcquisitionRequestStatus.ACCEPTED);
+        ResultView preceded = result(1, "REFUND", AMOUNT, "ACQUIRED", DAY, true);
+        ResultView otherBoth = withOriginal(result(2, "REFUND", AMOUNT, "ACQUIRED", DAY, false), OTHER_ORIGINAL);
+
+        // 앞의 사유와 뒤의 사유가 겹치면 앞의 것이다
+        assertThat(exclusion(request(AcquisitionRequestStatus.CREATED), 1, preceded))
+                .contains(Exclusion.REQUEST_NOT_SENT);
+        for (RequestView settled : List.of(request(AcquisitionRequestStatus.NETTED), rejected("TEST_REJECT"))) {
+            assertThat(exclusion(settled, 1, preceded)).contains(Exclusion.REQUEST_SETTLED);
+        }
+        assertThat(exclusion(accepted, 1, preceded, acquired(2))).contains(Exclusion.PRECEDED_SUBMISSION);
+        assertThat(exclusion(accepted, 2, acquired(1), otherBoth)).contains(Exclusion.NOT_FIRST);
+        assertThat(exclusion(accepted, 2, otherBoth)).contains(Exclusion.KIND_MISMATCH);
+        for (String original : Arrays.asList(OTHER_ORIGINAL, null)) {
+            assertThat(exclusion(accepted, 1, withOriginal(acquired(1), original)))
+                    .contains(Exclusion.ORIGINAL_MISMATCH);
+        }
+        assertThat(exclusion(accepted, 1, acquired(1))).isEmpty();
+    }
+
+    private static Optional<ResultView> recognized(RequestView request, ResultView... results) {
+        return AcquisitionRules.recognized(facts(request, null, DAY, results));
+    }
+
+    private static Optional<Exclusion> exclusion(RequestView request, long recordId, ResultView... results) {
+        return AcquisitionRules.exclusionOf(facts(request, null, DAY, results), recordId);
     }
 }

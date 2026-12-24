@@ -134,4 +134,40 @@ public class SettlementJobRun {
     public Long id() {
         return id;
     }
+
+    public JobType jobType() {
+        return jobType;
+    }
+
+    public LocalDate businessDate() {
+        return businessDate;
+    }
+
+    public String scope() {
+        return scope;
+    }
+
+    public JobRunStatus status() {
+        return status;
+    }
+
+    public String triggeredBy() {
+        return triggeredBy;
+    }
+
+    public String reason() {
+        return reason;
+    }
+
+    public String summary() {
+        return summary;
+    }
+
+    public Instant startedAt() {
+        return startedAt;
+    }
+
+    public Instant finishedAt() {
+        return finishedAt;
+    }
 }

@@ -5,8 +5,11 @@ import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.SettlementJobRun;
 import jakarta.persistence.LockModeType;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
@@ -32,6 +35,15 @@ public interface SettlementJobRunRepository extends JpaRepository<SettlementJobR
     List<Long> findExpiredRunningIds(@Param("now") Instant now);
 
     List<SettlementJobRun> findByStatus(JobRunStatus status);
+
+    /** 조회용. null인 조건은 적용하지 않으며 최근에 시작한 순이다. */
+    @Query("select r from SettlementJobRun r"
+            + " where (:jobType is null or r.jobType = :jobType)"
+            + " and (:businessDate is null or r.businessDate = :businessDate)"
+            + " and (:status is null or r.status = :status)"
+            + " order by r.startedAt desc, r.id desc")
+    Page<SettlementJobRun> search(@Param("jobType") JobType jobType, @Param("businessDate") LocalDate businessDate,
+            @Param("status") JobRunStatus status, Pageable pageable);
 
     /** 가장 최근에 성공한 실행의 시작 시각. */
     @Query("select max(r.startedAt) from SettlementJobRun r"

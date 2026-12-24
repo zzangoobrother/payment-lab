@@ -53,6 +53,8 @@ settlement:
   # 영업일 시간대. 영업일 D는 [D 00:00, D+1 00:00)이다
   business-zone: Asia/Seoul
   merchant-id: M001
+  # 입금 파일을 받는 단일 은행 계좌 참조. 영문·숫자·-·_ 1~32자
+  bank-account-ref: BANK-001
   # 매입 기한 = 원장 영업일 + N일
   acquisition-due-days: 1
   # 내부 미확정, 원천 파일 미도착의 대기 기한

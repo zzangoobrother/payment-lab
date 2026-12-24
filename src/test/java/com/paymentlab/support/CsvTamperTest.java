@@ -59,4 +59,18 @@ class CsvTamperTest {
         assertThatThrownBy(() -> tamper().replace(row -> false, row -> row))
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void recomputesNegativeNetAmountSumForPayouts() {
+        byte[] file = """
+                HEADER,PAYOUTS,A,2026-12-15,FINAL
+                payoutGroupId,merchantId,netAmount,feeAmount
+                G-1,M001,1000,15
+                TRAILER,1,1000
+                """.getBytes(StandardCharsets.UTF_8);
+
+        String result = text(CsvTamper.of(file).addRow(List.of("G-2", "M001", "-31000", "0")));
+
+        assertThat(result).endsWith("TRAILER,2,-30000\n");
+    }
 }

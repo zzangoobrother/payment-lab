@@ -11,6 +11,8 @@ import static org.mockito.Mockito.reset;
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.settlement.domain.AcquisitionRecord;
+import com.paymentlab.settlement.domain.DepositRecord;
+import com.paymentlab.settlement.domain.PayoutRecord;
 import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.ImportFileStatus;
@@ -22,11 +24,14 @@ import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.DepositRecordRepository;
+import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ImportFileRepository;
 import com.paymentlab.settlement.infrastructure.ProviderTransactionRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
 import java.nio.charset.StandardCharsets;
@@ -68,6 +73,10 @@ class SourceFileImporterTest extends RecoveryScenarios {
     @Autowired
     AcquisitionRecordRepository acquisitions;
     @Autowired
+    PayoutRecordRepository payouts;
+    @Autowired
+    DepositRecordRepository deposits;
+    @Autowired
     ReconciliationIssueRepository issues;
     @Autowired
     SettlementJobRunRepository runs;
@@ -81,10 +90,14 @@ class SourceFileImporterTest extends RecoveryScenarios {
     }
 
     private Imported load(SourceType type, LocalDate businessDate, byte[] content) {
+        return load(type, type == SourceType.DEPOSITS ? "BANK-001" : "A", businessDate, content);
+    }
+
+    private Imported load(SourceType type, String source, LocalDate businessDate, byte[] content) {
         AtomicReference<ImportSummary> summary = new AtomicReference<>();
-        JobType jobType = type == SourceType.TRANSACTIONS ? JobType.IMPORT_TRANSACTIONS : JobType.IMPORT_ACQUISITIONS;
-        JobRunSummary run = runner.run(new JobRequest(jobType, businessDate, "A", "ops", "테스트"),
-                context -> summary.set(importer.importFile(type, "A", businessDate, content, context)));
+        JobType jobType = JobType.valueOf("IMPORT_" + type.name());
+        JobRunSummary run = runner.run(new JobRequest(jobType, businessDate, source, "ops", "테스트"),
+                context -> summary.set(importer.importFile(type, source, businessDate, content, context)));
         return new Imported(summary.get(), run.counts());
     }
 
@@ -562,5 +575,153 @@ class SourceFileImporterTest extends RecoveryScenarios {
 
         assertThat(transactions.count()).isEqualTo(2);
         assertThat(statuses()).containsExactly("LOADING");
+    }
+
+    private static List<String> payout(String groupId, long netAmount) {
+        return Arrays.asList(groupId, "M001", DAY.plusDays(2).toString(), Long.toString(netAmount), "0", "KRW",
+                "SCHEDULED");
+    }
+
+    @SafeVarargs
+    private static byte[] payoutFile(List<String>... rows) {
+        CsvTamper csv = CsvTamper.of(("HEADER,PAYOUTS,A," + DAY + ",FINAL\n"
+                + "payoutGroupId,merchantId,expectedDate,netAmount,feeAmount,currency,status\nTRAILER,0,0\n")
+                .getBytes(StandardCharsets.UTF_8));
+        for (List<String> row : rows) {
+            csv.addRow(row);
+        }
+        return csv.build();
+    }
+
+    private Map<String, Object> fileRow(long id) {
+        return jdbcTemplate.queryForMap("SELECT * FROM import_file WHERE id = ?", id);
+    }
+
+    @Test
+    void loadsPayoutsAndDeposits() {
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        Imported payout = load(SourceType.PAYOUTS, DAY,
+                payoutFile(payout("G-1", 206_850), payout("G-2", -30_000), payout("G-3", 0)));
+        Imported deposit = load(SourceType.DEPOSITS, DAY, DepositFile.of("BANK-001", DAY)
+                .row("BT-1", "A:G-1", 100).row("BT-2", "A:G-1", 200).row("BT-3", "없는 참조", 300).build());
+
+        for (Imported imported : List.of(payout, deposit)) {
+            assertThat(imported.counts()).isEqualTo(counts(1, 3, 0, 0));
+            assertThat(fileRow(imported.summary().importFileId()))
+                    .containsEntry("row_count", 3).containsEntry("inserted_count", 3).containsEntry("status", "LOADED");
+        }
+        PayoutRecord record = payouts.findLoadedByKey("A", "G-2").orElseThrow();
+        assertThat(record.netAmount()).isEqualTo(-30_000);
+        assertThat(record.feeAmount().value()).isZero();
+        assertThat(record.merchantId()).isEqualTo("M001");
+        assertThat(record.businessDate()).isEqualTo(DAY);
+        assertThat(record.expectedDate()).isEqualTo(DAY.plusDays(2));
+        assertThat(record.currency()).isEqualTo("KRW");
+        assertThat(record.status()).isEqualTo("SCHEDULED");
+        assertThat(record.lineNo()).isEqualTo(4);
+        assertThat(payouts.findLoadedByProviderAndBusinessDate("A", DAY))
+                .extracting(PayoutRecord::payoutGroupId).containsExactly("G-1", "G-2", "G-3");
+        assertThat(payouts.findLoadedByImportFileIds(List.of(payout.summary().importFileId()))).hasSize(3);
+        assertThat(deposits.findLoadedByPayoutRef("A:G-1"))
+                .extracting(DepositRecord::bankTransactionId).containsExactly("BT-1", "BT-2");
+        DepositRecord bank = deposits.findLoadedByKey("BANK-001", "BT-3").orElseThrow();
+        assertThat(bank.payoutRef()).isEqualTo("없는 참조");
+        assertThat(bank.actualDate()).isEqualTo(DAY);
+        assertThat(bank.amount().value()).isEqualTo(300);
+        assertThat(deposits.findLoadedById(bank.id())).isPresent();
+        assertThat(deposits.findLoadedByImportFileIds(List.of(deposit.summary().importFileId()))).hasSize(3);
+        assertThat(issues.count()).isZero();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void duplicateDepositRowInOneFileIsOneRecord() {
+        Imported imported = load(SourceType.DEPOSITS, DAY, DepositFile.of("BANK-001", DAY)
+                .row("BT-1", "A:G-1", 100).row("BT-1", "A:G-1", 100).build());
+
+        assertThat(imported.counts()).isEqualTo(counts(1, 1, 1, 0));
+        assertThat(deposits.count()).isEqualTo(1);
+        assertThat(issues.count()).isZero();
+    }
+
+    @Test
+    void payoutConflictKeepsExistingWithSignedAmounts() {
+        load(SourceType.PAYOUTS, DAY, payoutFile(payout("G-1", -30_000)));
+
+        long fileId = load(SourceType.PAYOUTS, DAY, payoutFile(payout("G-1", 206_850))).summary().importFileId();
+
+        assertThat(payouts.findAll()).singleElement().extracting(PayoutRecord::netAmount).isEqualTo(-30_000L);
+        ReconciliationIssue issue = conflict(IssueStage.DEPOSIT,
+                SourceRef.of("SRC", "PAYOUTS", "A", "G-1", fileId, 3));
+        assertThat(issue.expectedAmount()).isEqualTo(-30_000);
+        assertThat(issue.actualAmount()).isEqualTo(206_850);
+        assertThat(issue.provider()).isEqualTo("A");
+        assertThat(issue.businessDate()).isEqualTo(DAY);
+        assertThat(issue.detail()).isNull();
+        List<String> held = payout("G-1", -30_000);
+        held.set(6, "HELD");
+        long heldFileId = load(SourceType.PAYOUTS, DAY, payoutFile(held)).summary().importFileId();
+        assertThat(conflict(IssueStage.DEPOSIT, SourceRef.of("SRC", "PAYOUTS", "A", "G-1", heldFileId, 3)).detail())
+                .isEqualTo("status");
+    }
+
+    @Test
+    void depositConflictHasNoProviderAndFileStillLoads() {
+        String account = "a".repeat(32);
+        load(SourceType.DEPOSITS, account, DAY, DepositFile.of(account, DAY).row("BT-1", "A:G-1", 100).build());
+
+        Imported second = load(SourceType.DEPOSITS, account, DAY,
+                DepositFile.of(account, DAY).row("BT-1", "A:G-1", 90).build());
+
+        assertThat(second.summary().status()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(second.counts()).isEqualTo(counts(1, 0, 0, 1));
+        assertThat(deposits.findAll()).singleElement().extracting(record -> record.amount().value()).isEqualTo(100L);
+        ReconciliationIssue issue = conflict(IssueStage.DEPOSIT,
+                SourceRef.of("SRC", "DEPOSITS", account, "BT-1", second.summary().importFileId(), 3));
+        assertThat(issue.provider()).isNull();
+        assertThat(issue.expectedAmount()).isEqualTo(100);
+        assertThat(issue.actualAmount()).isEqualTo(90);
+    }
+
+    @Test
+    void sameBankTransactionOnAnotherDateIsConflict() {
+        load(SourceType.DEPOSITS, PREVIOUS_DAY,
+                DepositFile.of("BANK-001", PREVIOUS_DAY).row("BT-1", "A:G-1", 100).build());
+
+        long fileId = load(SourceType.DEPOSITS, DAY, DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build())
+                .summary().importFileId();
+
+        assertThat(deposits.findAll()).singleElement().extracting(DepositRecord::actualDate).isEqualTo(PREVIOUS_DAY);
+        assertThat(conflict(IssueStage.DEPOSIT, SourceRef.of("SRC", "DEPOSITS", "BANK-001", "BT-1", fileId, 3))
+                .detail()).isEqualTo("actualDate");
+    }
+
+    @Test
+    void rejectedPayoutFileLeavesRejectedRowAndNoRecords() {
+        List<String> other = payout("G-3", 300);
+        other.set(1, "M002");
+
+        assertThatThrownBy(() -> load(SourceType.PAYOUTS, DAY,
+                payoutFile(payout("G-1", 100), payout("G-2", 200), other)))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.MERCHANT_MISMATCH));
+
+        assertThat(statuses()).containsExactly("REJECTED");
+        assertThat(completenesses()).containsExactly((String) null);
+        assertThat(payouts.count()).isZero();
+    }
+
+    @Test
+    void rejectedDepositFileLeavesRejectedRowAndNoRecords() {
+        byte[] content = CsvTamper.of(DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build())
+                .addRow(List.of("BT-2", "A:G-1", PREVIOUS_DAY.toString(), "100")).build();
+
+        assertThatThrownBy(() -> load(SourceType.DEPOSITS, DAY, content))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.ROW_OUT_OF_BUSINESS_DATE));
+
+        assertThat(statuses()).containsExactly("REJECTED");
+        assertThat(deposits.count()).isZero();
     }
 }

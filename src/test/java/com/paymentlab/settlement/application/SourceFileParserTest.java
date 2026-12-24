@@ -5,16 +5,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
 import com.paymentlab.settlement.application.ParsedSourceFile.AcquisitionRow;
+import com.paymentlab.settlement.application.ParsedSourceFile.DepositRow;
+import com.paymentlab.settlement.application.ParsedSourceFile.PayoutRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.TransactionRow;
 import com.paymentlab.settlement.domain.BusinessCalendar;
 import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.SourceType;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import org.junit.jupiter.api.Test;
+import org.springframework.util.unit.DataSize;
 
 class SourceFileParserTest {
 
@@ -34,7 +38,16 @@ class SourceFileParserTest {
     private static final String CANCEL = "CANCEL,tx-2,req-2,tx-1,400," + AT + "\n";
     private static final String PURCHASE = "acq-1,ACQ-1,PURCHASE,tx-1,1000,ACQUIRED,," + AT + ",2026-12-23,G-1\n";
 
-    private final SourceFileParser parser = new SourceFileParser(new BusinessCalendar(ZoneId.of("Asia/Seoul")));
+    private static final String PAY_HEADER = "HEADER,PAYOUTS,A,2026-12-23,FINAL\n";
+    private static final String PAY_COLUMNS =
+            "payoutGroupId,merchantId,expectedDate,netAmount,feeAmount,currency,status\n";
+    private static final String DEP_HEADER = "HEADER,DEPOSITS,A,2026-12-23,FINAL\n";
+    private static final String DEP_COLUMNS = "bankTransactionId,payoutRef,actualDate,amount\n";
+
+    private final SourceFileParser parser = new SourceFileParser(new BusinessCalendar(ZoneId.of("Asia/Seoul")),
+            new SettlementProperties(ZoneId.of("Asia/Seoul"), "M001", "BANK-001", 1, 1,
+                    new SettlementProperties.Import(500, DataSize.ofMegabytes(20)),
+                    new SettlementProperties.Job(Duration.ofMinutes(10))));
 
     @Test
     void parsesTransactionsAndAcquisitions() {
@@ -322,6 +335,152 @@ class SourceFileParserTest {
                     acquisitions("acq-1,ACQ-1,PURCHASE,tx-1,1000,ACQUIRED,," + time + ",2026-12-23,G-1")).acquisitions())
                     .hasSize(1);
         }
+    }
+
+    @Test
+    void parsesPayoutsAndDeposits() {
+        ParsedSourceFile payouts = parse(SourceType.PAYOUTS, PAY_HEADER + PAY_COLUMNS
+                + "G-1,M001,2026-12-25,206850,3150,KRW,SCHEDULED\n"
+                + "G-2,M001,2026-12-25,-30000,0,KRW,HELD\n"
+                + "TRAILER,2,176850\n");
+
+        assertThat(payouts.payouts()).containsExactly(
+                new PayoutRow(3, "G-1", "M001", LocalDate.parse("2026-12-25"), 206_850, 3_150, "KRW", "SCHEDULED"),
+                new PayoutRow(4, "G-2", "M001", LocalDate.parse("2026-12-25"), -30_000, 0, "KRW", "HELD"));
+        assertThat(payouts.deposits()).isEmpty();
+        assertThat(payouts.transactions()).isEmpty();
+        assertThat(payouts.acquisitions()).isEmpty();
+
+        ParsedSourceFile deposits = parse(SourceType.DEPOSITS,
+                DEP_HEADER + DEP_COLUMNS + "BT-1,A:G-1,2026-12-23,206850\nTRAILER,1,206850\n");
+
+        assertThat(deposits.deposits()).containsExactly(new DepositRow(3, "BT-1", "A:G-1", DAY, 206_850));
+        assertThat(deposits.payouts()).isEmpty();
+        assertThat(SourceType.PAYOUTS.fileType()).isEqualTo("payouts");
+        assertThat(parse(SourceType.PAYOUTS, PAY_HEADER + PAY_COLUMNS + "TRAILER,0,0\n").payouts()).isEmpty();
+    }
+
+    @Test
+    void rejectsMalformedSignedAmounts() {
+        for (String net : new String[] {"-0", "+5", "007", "-07", "1.0", "1e3", "", "-", " 5",
+                "9223372036854775808", "-9223372036854775809"}) {
+            assertRejected(SourceType.PAYOUTS, payout("G-1", "M001", "2026-12-25", net, "0", "KRW", "SCHEDULED", "0"),
+                    RejectReason.MALFORMED_ROW);
+        }
+        for (String fee : new String[] {"-1", "-0", "+1", "01", "", "9223372036854775808"}) {
+            assertRejected(SourceType.PAYOUTS, payout("G-1", "M001", "2026-12-25", "0", fee, "KRW", "SCHEDULED", "0"),
+                    RejectReason.MALFORMED_ROW);
+        }
+        for (String net : new String[] {Long.toString(Long.MAX_VALUE), Long.toString(Long.MIN_VALUE), "0"}) {
+            assertThat(parse(SourceType.PAYOUTS,
+                    payout("G-1", "M001", "2026-12-25", net, "0", "KRW", "SCHEDULED", net)).payouts())
+                    .extracting(PayoutRow::netAmount).containsExactly(Long.parseLong(net));
+        }
+        for (String trailer : new String[] {"-0", "+5", "007"}) {
+            assertRejected(SourceType.PAYOUTS, PAY_HEADER + PAY_COLUMNS + "TRAILER,0," + trailer + "\n",
+                    RejectReason.MALFORMED_ROW);
+        }
+    }
+
+    @Test
+    void acceptsNegativeAmountSum() {
+        assertThat(parse(SourceType.PAYOUTS,
+                payout("G-1", "M001", "2026-12-25", "-30000", "0", "KRW", "SCHEDULED", "-30000")).payouts())
+                .hasSize(1);
+    }
+
+    @Test
+    void payoutSumIsExactTotalNotRunningSum() {
+        String max = Long.toString(Long.MAX_VALUE);
+        // 순서대로 더하면 둘째 행에서 넘치지만 전체 합은 범위 안이다
+        String rows = payoutRow("G-1", max) + payoutRow("G-2", "1") + payoutRow("G-3", "-1");
+
+        assertThat(parse(SourceType.PAYOUTS, PAY_HEADER + PAY_COLUMNS + rows + "TRAILER,3," + max + "\n").payouts())
+                .hasSize(3);
+        String over = payoutRow("G-1", max) + payoutRow("G-2", "1");
+        for (String trailer : new String[] {max, Long.toString(Long.MIN_VALUE), "0"}) {
+            assertRejected(SourceType.PAYOUTS, PAY_HEADER + PAY_COLUMNS + over + "TRAILER,2," + trailer + "\n",
+                    RejectReason.AMOUNT_SUM_MISMATCH);
+        }
+    }
+
+    @Test
+    void payoutFileRejections() {
+        for (String merchant : new String[] {"M002", "m001", "M001 ", ""}) {
+            assertRejected(SourceType.PAYOUTS,
+                    payout("G-1", merchant, "2026-12-25", "100", "0", "KRW", "SCHEDULED", "100"),
+                    RejectReason.MERCHANT_MISMATCH);
+        }
+        for (String currency : new String[] {"USD", "krw", ""}) {
+            assertRejected(SourceType.PAYOUTS,
+                    payout("G-1", "M001", "2026-12-25", "100", "0", currency, "SCHEDULED", "100"),
+                    RejectReason.UNSUPPORTED_CURRENCY);
+        }
+        for (String row : new String[] {
+                payout("G-1", "M001", "2026-12-25", "100", "0", "KRW", "PAID", "100"),
+                payout("", "M001", "2026-12-25", "100", "0", "KRW", "SCHEDULED", "100"),
+                payout("g".repeat(65), "M001", "2026-12-25", "100", "0", "KRW", "SCHEDULED", "100"),
+                payout("G-1", "M001", "0001-01-01", "100", "0", "KRW", "SCHEDULED", "100"),
+                payout("G-1", "M001", "1582-10-14", "100", "0", "KRW", "SCHEDULED", "100"),
+                payout("G-1", "M001", "+12026-12-25", "100", "0", "KRW", "SCHEDULED", "100"),
+                payout("G-1", "M001", "2026-13-01", "100", "0", "KRW", "SCHEDULED", "100")}) {
+            assertRejected(SourceType.PAYOUTS, row, RejectReason.MALFORMED_ROW);
+        }
+        for (String date : new String[] {"1582-10-15", "9999-12-31"}) {
+            assertThat(parse(SourceType.PAYOUTS,
+                    payout("g".repeat(64), "M001", date, "100", "0", "KRW", "SCHEDULED", "100")).payouts()).hasSize(1);
+        }
+        assertRejected(SourceType.PAYOUTS,
+                "HEADER,PAYOUTS,A,2026-12-23,PARTIAL\n" + PAY_COLUMNS + "TRAILER,0,0\n",
+                RejectReason.HEADER_MISMATCH);
+        assertRejected(SourceType.PAYOUTS,
+                payout("G-1", "M001", "2026-12-25", "-100", "0", "KRW", "SCHEDULED", "100"),
+                RejectReason.AMOUNT_SUM_MISMATCH);
+    }
+
+    @Test
+    void depositFileRejections() {
+        assertRejected(SourceType.DEPOSITS, deposit("BT-1", "A:G-1", "2026-12-24", "100"),
+                RejectReason.ROW_OUT_OF_BUSINESS_DATE);
+        for (String row : new String[] {
+                deposit("BT-1", "A:G-1", "2026-12-23", "0"),
+                deposit("BT-1", "A:G-1", "2026-12-23", "-1"),
+                deposit("", "A:G-1", "2026-12-23", "100"),
+                deposit("b".repeat(65), "A:G-1", "2026-12-23", "100"),
+                deposit("BT-1", "", "2026-12-23", "100"),
+                deposit("BT-1", "p".repeat(256), "2026-12-23", "100"),
+                deposit("BT-1", "A:G-1", "20261223", "100")}) {
+            assertRejected(SourceType.DEPOSITS, row, RejectReason.MALFORMED_ROW);
+        }
+        assertThat(parse(SourceType.DEPOSITS, deposit("b".repeat(64), "p".repeat(255), "2026-12-23", "100"))
+                .deposits()).hasSize(1);
+        assertRejected(SourceType.DEPOSITS,
+                "HEADER,DEPOSITS,A,2026-12-23,PARTIAL\n" + DEP_COLUMNS + "TRAILER,0,0\n",
+                RejectReason.HEADER_MISMATCH);
+    }
+
+    @Test
+    void depositPayoutRefIsNotValidated() {
+        for (String payoutRef : new String[] {"A:", "A:B:C", "A:%ZZ"}) {
+            assertThat(parse(SourceType.DEPOSITS, deposit("BT-1", payoutRef, "2026-12-23", "100")).deposits())
+                    .extracting(DepositRow::payoutRef).containsExactly(payoutRef);
+        }
+    }
+
+    private static String payoutRow(String groupId, String net) {
+        return groupId + ",M001,2026-12-25," + net + ",0,KRW,SCHEDULED\n";
+    }
+
+    private static String payout(String groupId, String merchant, String expectedDate, String net, String fee,
+            String currency, String status, String trailerSum) {
+        return PAY_HEADER + PAY_COLUMNS
+                + String.join(",", groupId, merchant, expectedDate, net, fee, currency, status)
+                + "\nTRAILER,1," + trailerSum + "\n";
+    }
+
+    private static String deposit(String bankTransactionId, String payoutRef, String actualDate, String amount) {
+        return DEP_HEADER + DEP_COLUMNS + String.join(",", bankTransactionId, payoutRef, actualDate, amount)
+                + "\nTRAILER,1," + (amount.startsWith("-") ? "0" : amount) + "\n";
     }
 
     /** 1000원 한 행짜리 거래 내역 */

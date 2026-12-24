@@ -20,6 +20,7 @@ import com.paymentlab.ops.application.OpsSettlementService;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MutableClock;
@@ -300,7 +301,7 @@ class OpsSettlementApiTest extends IntegrationTest {
 
         byte[] content = "x".getBytes(StandardCharsets.UTF_8);
         expectInvalid(upload(null, "A", past, "사유", content));
-        expectInvalid(upload("PAYOUTS", "A", past, "사유", content));
+        expectInvalid(upload("UNKNOWN", "A", past, "사유", content));
         expectInvalid(upload("TRANSACTIONS", null, past, "사유", content));
         expectInvalid(upload("TRANSACTIONS", "A", null, "사유", content));
         expectInvalid(upload("TRANSACTIONS", "A", "어제", "사유", content));
@@ -488,6 +489,60 @@ class OpsSettlementApiTest extends IntegrationTest {
         assertThat(texts(json(query("/job-runs?jobType=IMPORT_TRANSACTIONS&status=SUCCEEDED&businessDate=" + DAY)),
                 "reason")).containsExactly("첫 적재");
         assertThat(texts(json(query("/job-runs?page=1&size=2")), "reason")).containsExactly("첫 적재");
+    }
+
+    @Test
+    void importPayoutsJobRunsAndImportDepositsJobIs400() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+
+        runJob("IMPORT_PAYOUTS", DAY, "A")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jobType").value("IMPORT_PAYOUTS"))
+                .andExpect(jsonPath("$.counts.files").value(2));
+        for (String provider : new String[] {null, "A", "BANK-001"}) {
+            expectInvalid(runJob("IMPORT_DEPOSITS", DAY, provider));
+        }
+
+        assertThat(runCount()).isEqualTo(1);
+    }
+
+    @Test
+    void depositUploadAcceptsTodayAndRejectsFuture() throws Exception {
+        expectInvalid(upload("DEPOSITS", "BANK-001", NEXT_DAY, "입금",
+                DepositFile.of("BANK-001", NEXT_DAY).row("BT-1", "A:G-1", 100).build()));
+        assertNoRows();
+
+        upload("DEPOSITS", "BANK-001", DAY, "입금", DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build())
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jobType").value("IMPORT_DEPOSITS"))
+                .andExpect(jsonPath("$.scope").value("BANK-001"))
+                .andExpect(jsonPath("$.counts.inserted").value(1));
+    }
+
+    @Test
+    void depositSourceMustMatchAccountRefExactly() throws Exception {
+        for (String source : new String[] {"bank-001", " BANK-001", "BANK-001 ", "BANK-002", "A", "", null}) {
+            expectInvalid(upload("DEPOSITS", source, DAY, "입금",
+                    DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build()));
+        }
+
+        assertNoRows();
+    }
+
+    @Test
+    void payoutUploadFollowsProviderRules() throws Exception {
+        LocalDate past = DAY.minusDays(1);
+        byte[] content = mockGateway.settlementFile("payouts", past);
+        for (String source : List.of("C", "a", "BANK-001")) {
+            expectInvalid(upload("PAYOUTS", source, past, "사유", content));
+        }
+        expectInvalid(upload("PAYOUTS", "A", DAY, "사유", content));
+        expectInvalid(upload("PAYOUTS", "A", NEXT_DAY, "사유", content));
+        assertNoRows();
+
+        upload("PAYOUTS", "A", past, "사유", content)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jobType").value("IMPORT_PAYOUTS"));
     }
 
     @Test

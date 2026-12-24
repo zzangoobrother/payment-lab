@@ -28,6 +28,7 @@ import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
 import java.time.Duration;
@@ -72,6 +73,7 @@ class ReconcileJobTest extends RecoveryScenarios {
     private void importFiles(String... providers) {
         for (String provider : providers) {
             importJob.run(JobType.IMPORT_TRANSACTIONS, DAY, provider, "ops", "테스트");
+            importJob.run(JobType.IMPORT_PAYOUTS, DAY, provider, "ops", "테스트");
             importJob.run(JobType.IMPORT_ACQUISITIONS, DAY, provider, "ops", "테스트");
         }
     }
@@ -132,7 +134,9 @@ class ReconcileJobTest extends RecoveryScenarios {
                         missing(SourceType.TRANSACTIONS, "A", IssueStage.AUTHORIZATION),
                         missing(SourceType.TRANSACTIONS, "B", IssueStage.AUTHORIZATION),
                         missing(SourceType.ACQUISITIONS, "A", IssueStage.ACQUISITION),
-                        missing(SourceType.ACQUISITIONS, "B", IssueStage.ACQUISITION));
+                        missing(SourceType.ACQUISITIONS, "B", IssueStage.ACQUISITION),
+                        missing(SourceType.PAYOUTS, "A", IssueStage.DEPOSIT),
+                        missing(SourceType.PAYOUTS, "B", IssueStage.DEPOSIT));
 
         // 기한은 D+1까지다
         testTime.advance(Duration.ofDays(1));
@@ -145,7 +149,7 @@ class ReconcileJobTest extends RecoveryScenarios {
         importFiles("A", "B");
         reconcile();
 
-        assertThat(issues.findAll()).hasSize(4).allSatisfy(issue -> {
+        assertThat(issues.findAll()).hasSize(6).allSatisfy(issue -> {
             assertThat(issue.status()).isEqualTo(IssueStatus.RESOLVED);
             assertThat(issue.resolutionRef()).startsWith("IMPORT_FILE:");
         });
@@ -165,10 +169,11 @@ class ReconcileJobTest extends RecoveryScenarios {
 
         JobRunSummary summary = reconcile();
 
-        // D−1과 D의 거래 내역·매입 결과 파일
-        assertThat(summary.counts()).containsEntry("files", 4L);
+        // D−1과 D의 거래 내역·지급 예정·매입 결과 파일
+        assertThat(summary.counts()).containsEntry("files", 6L);
         assertThat(issues.findAll()).extracting(ReconciliationIssue::sourceRef).containsExactlyInAnyOrder(
-                fileRef(SourceType.TRANSACTIONS, "B"), fileRef(SourceType.ACQUISITIONS, "B"));
+                fileRef(SourceType.TRANSACTIONS, "B"), fileRef(SourceType.ACQUISITIONS, "B"),
+                fileRef(SourceType.PAYOUTS, "B"));
         assertThat(unreconciledFiles()).isZero();
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }
@@ -267,7 +272,7 @@ class ReconcileJobTest extends RecoveryScenarios {
 
         reconcile();
 
-        assertThat(issues.findAll()).hasSize(5).allSatisfy(issue -> {
+        assertThat(issues.findAll()).hasSize(7).allSatisfy(issue -> {
             assertThat(issue.firstSeenAt()).isEqualTo(first);
             assertThat(issue.lastSeenAt()).isEqualTo(first.plus(Duration.ofHours(1)));
         }).extracting(ReconciliationIssue::id).containsExactlyElementsOf(ids);
@@ -285,10 +290,10 @@ class ReconcileJobTest extends RecoveryScenarios {
 
         assertThatThrownBy(this::reconcile).hasMessage("재조정 실패");
 
-        assertThat(unreconciledFiles()).isEqualTo(4);
+        assertThat(unreconciledFiles()).isEqualTo(6);
         assertThat(count("SELECT COUNT(*) FROM settlement_job_run WHERE job_type = 'RECONCILE'"
                 + " AND status = 'FAILED'")).isEqualTo(1);
-        assertThat(reconcile().counts()).containsEntry("files", 4L);
+        assertThat(reconcile().counts()).containsEntry("files", 6L);
         assertThat(unreconciledFiles()).isZero();
 
         List<String> afterRetry = issueContents();
@@ -296,7 +301,7 @@ class ReconcileJobTest extends RecoveryScenarios {
         jdbcTemplate.update("UPDATE import_file SET reconciled_at = NULL");
         reconcile();
 
-        assertThat(afterRetry).hasSize(3).isEqualTo(issueContents());
+        assertThat(afterRetry).hasSize(4).isEqualTo(issueContents());
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }
 
@@ -314,11 +319,11 @@ class ReconcileJobTest extends RecoveryScenarios {
             jdbcTemplate.execute("ALTER TABLE settlement_job_run DROP CHECK chk_test_no_reconcile_success");
         }
 
-        assertThat(unreconciledFiles()).isEqualTo(4);
+        assertThat(unreconciledFiles()).isEqualTo(6);
         assertThat(jdbcTemplate.queryForList(
                 "SELECT status FROM settlement_job_run WHERE job_type = 'RECONCILE'", String.class))
                 .containsExactly("FAILED");
-        assertThat(reconcile().counts()).containsEntry("files", 4L);
+        assertThat(reconcile().counts()).containsEntry("files", 6L);
         assertThat(unreconciledFiles()).isZero();
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }
@@ -392,5 +397,38 @@ class ReconcileJobTest extends RecoveryScenarios {
             release.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void missingPayoutFileIsReportedInDepositStage() {
+        reconcile();
+        assertThat(payoutFileIssue().status()).isEqualTo(IssueStatus.WAITING);
+        testTime.advance(Duration.ofDays(2));
+        reconcile();
+        assertThat(payoutFileIssue().status()).isEqualTo(IssueStatus.OPEN);
+
+        importJob.run(JobType.IMPORT_PAYOUTS, DAY, "A", "ops", "테스트");
+        reconcile();
+
+        assertThat(payoutFileIssue().status()).isEqualTo(IssueStatus.RESOLVED);
+    }
+
+    private ReconciliationIssue payoutFileIssue() {
+        return issues.findByStageAndSourceRefAndIssueType(IssueStage.DEPOSIT, fileRef(SourceType.PAYOUTS, "A"),
+                IssueType.SOURCE_FILE_MISSING).orElseThrow();
+    }
+
+    @Test
+    void depositFilesAreNeverExpected() {
+        importJob.upload(SourceType.DEPOSITS, "BANK-001", DAY,
+                DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build(), "ops", "테스트");
+
+        JobRunSummary summary = reconcile();
+
+        assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(summary.counts()).containsEntry("files", 1L);
+        assertThat(unreconciledFiles()).isZero();
+        assertThat(issues.findAll()).extracting(ReconciliationIssue::sourceRef)
+                .noneMatch(ref -> ref.startsWith("FILE:DEPOSITS:"));
     }
 }

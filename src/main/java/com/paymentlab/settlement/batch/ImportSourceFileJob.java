@@ -18,7 +18,7 @@ import java.util.List;
 import org.springframework.stereotype.Component;
 
 /**
- * 원천 파일 적재 작업(IMPORT_TRANSACTIONS, IMPORT_ACQUISITIONS). 내려받기와 업로드는 같은 검증·적재를 탄다.
+ * 원천 파일 적재 작업(IMPORT_*). 내려받기와 업로드는 같은 검증·적재를 탄다. 입금은 업로드로만 들어온다.
  */
 @Component
 public class ImportSourceFileJob {
@@ -102,11 +102,17 @@ public class ImportSourceFileJob {
         return switch (type) {
             case IMPORT_TRANSACTIONS -> SourceType.TRANSACTIONS;
             case IMPORT_ACQUISITIONS -> SourceType.ACQUISITIONS;
-            default -> throw new IllegalArgumentException("적재 작업 종류가 아닙니다: " + type);
+            case IMPORT_PAYOUTS -> SourceType.PAYOUTS;
+            default -> throw new IllegalArgumentException("내려받아 적재하는 작업 종류가 아닙니다: " + type);
         };
     }
 
     private static JobType jobTypeOf(SourceType type) {
-        return type == SourceType.TRANSACTIONS ? JobType.IMPORT_TRANSACTIONS : JobType.IMPORT_ACQUISITIONS;
+        return switch (type) {
+            case TRANSACTIONS -> JobType.IMPORT_TRANSACTIONS;
+            case ACQUISITIONS -> JobType.IMPORT_ACQUISITIONS;
+            case PAYOUTS -> JobType.IMPORT_PAYOUTS;
+            case DEPOSITS -> JobType.IMPORT_DEPOSITS;
+        };
     }
 }

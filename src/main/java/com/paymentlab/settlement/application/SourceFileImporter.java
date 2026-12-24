@@ -1,19 +1,25 @@
 package com.paymentlab.settlement.application;
 
 import com.paymentlab.settlement.application.ParsedSourceFile.AcquisitionRow;
+import com.paymentlab.settlement.application.ParsedSourceFile.DepositRow;
+import com.paymentlab.settlement.application.ParsedSourceFile.PayoutRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.TransactionRow;
 import com.paymentlab.settlement.domain.AcquisitionKind;
 import com.paymentlab.settlement.domain.AcquisitionRecord;
 import com.paymentlab.settlement.domain.Completeness;
+import com.paymentlab.settlement.domain.DepositRecord;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.IssueStage;
+import com.paymentlab.settlement.domain.PayoutRecord;
 import com.paymentlab.settlement.domain.ProviderTransactionRecord;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
 import com.paymentlab.settlement.infrastructure.AcquisitionRequestRepository;
+import com.paymentlab.settlement.infrastructure.DepositRecordRepository;
 import com.paymentlab.settlement.infrastructure.ImportFileRepository;
+import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ProviderTransactionRecordRepository;
 import com.paymentlab.shared.money.Money;
 import java.security.MessageDigest;
@@ -47,6 +53,8 @@ public class SourceFileImporter {
     private final ProviderTransactionRecordRepository transactions;
     private final AcquisitionRecordRepository acquisitions;
     private final AcquisitionRequestRepository requests;
+    private final PayoutRecordRepository payouts;
+    private final DepositRecordRepository deposits;
     private final SourceFileParser parser;
     private final IssueRecorder issueRecorder;
     private final RunGuard guard;
@@ -56,13 +64,16 @@ public class SourceFileImporter {
     private final TransactionTemplate writeTx;
 
     public SourceFileImporter(ImportFileRepository files, ProviderTransactionRecordRepository transactions,
-            AcquisitionRecordRepository acquisitions, AcquisitionRequestRepository requests, SourceFileParser parser,
+            AcquisitionRecordRepository acquisitions, AcquisitionRequestRepository requests,
+            PayoutRecordRepository payouts, DepositRecordRepository deposits, SourceFileParser parser,
             IssueRecorder issueRecorder, RunGuard guard, SettlementHooks hooks, SettlementProperties properties,
             Clock clock, PlatformTransactionManager transactionManager) {
         this.files = files;
         this.transactions = transactions;
         this.acquisitions = acquisitions;
         this.requests = requests;
+        this.payouts = payouts;
+        this.deposits = deposits;
         this.parser = parser;
         this.issueRecorder = issueRecorder;
         this.guard = guard;
@@ -173,6 +184,8 @@ public class SourceFileImporter {
                 Outcome outcome = switch (row) {
                     case TransactionRow transaction -> store(transaction, parsed, importFileId, run);
                     case AcquisitionRow acquisition -> store(acquisition, parsed, importFileId, run);
+                    case PayoutRow payout -> store(payout, parsed, importFileId, run);
+                    case DepositRow deposit -> store(deposit, parsed, importFileId, run);
                     default -> throw new IllegalStateException("알 수 없는 행입니다: " + row.getClass());
                 };
                 tally[outcome.ordinal()]++;
@@ -209,7 +222,8 @@ public class SourceFileImporter {
             return Outcome.DUPLICATE;
         }
         conflict(IssueStage.AUTHORIZATION, SourceRef.of("SRC", SourceType.TRANSACTIONS.name(), provider, row.kind(),
-                row.extTxId(), importFileId, row.lineNo()), existing.amount(), amount, differing, parsed, run);
+                row.extTxId(), importFileId, row.lineNo()), existing.amount().value(), amount.value(), differing,
+                provider, parsed, run);
         return Outcome.CONFLICT;
     }
 
@@ -239,17 +253,65 @@ public class SourceFileImporter {
             return Outcome.DUPLICATE;
         }
         conflict(IssueStage.ACQUISITION, SourceRef.of("SRC", SourceType.ACQUISITIONS.name(), provider,
-                row.externalAcquisitionId(), importFileId, row.lineNo()), existing.amount(), amount, differing,
-                parsed, run);
+                row.externalAcquisitionId(), importFileId, row.lineNo()), existing.amount().value(), amount.value(),
+                differing, provider, parsed, run);
+        return Outcome.CONFLICT;
+    }
+
+    private Outcome store(PayoutRow row, ParsedSourceFile parsed, long importFileId, RunContext run) {
+        String provider = parsed.source();
+        LocalDate date = parsed.businessDate();
+        Money fee = Money.won(row.feeAmount());
+        Optional<PayoutRecord> found = payouts.findByProviderAndPayoutGroupId(provider, row.payoutGroupId());
+        if (found.isEmpty()) {
+            payouts.save(new PayoutRecord(provider, row.payoutGroupId(), row.merchantId(), date, row.expectedDate(),
+                    row.netAmount(), fee, row.currency(), row.status(), importFileId, row.lineNo()));
+            return Outcome.INSERTED;
+        }
+        PayoutRecord existing = found.get();
+        if (existing.isFrom(importFileId, row.lineNo())) {
+            return Outcome.INSERTED;
+        }
+        List<String> differing = existing.differingFields(row.merchantId(), date, row.expectedDate(), fee,
+                row.currency(), row.status());
+        if (differing.isEmpty() && existing.netAmount() == row.netAmount()) {
+            return Outcome.DUPLICATE;
+        }
+        conflict(IssueStage.DEPOSIT, SourceRef.of("SRC", SourceType.PAYOUTS.name(), provider, row.payoutGroupId(),
+                importFileId, row.lineNo()), existing.netAmount(), row.netAmount(), differing, provider, parsed, run);
+        return Outcome.CONFLICT;
+    }
+
+    private Outcome store(DepositRow row, ParsedSourceFile parsed, long importFileId, RunContext run) {
+        String bankAccountRef = parsed.source();
+        Money amount = Money.won(row.amount());
+        Optional<DepositRecord> found =
+                deposits.findByBankAccountRefAndBankTransactionId(bankAccountRef, row.bankTransactionId());
+        if (found.isEmpty()) {
+            deposits.save(new DepositRecord(bankAccountRef, row.bankTransactionId(), row.payoutRef(),
+                    row.actualDate(), amount, importFileId, row.lineNo()));
+            return Outcome.INSERTED;
+        }
+        DepositRecord existing = found.get();
+        if (existing.isFrom(importFileId, row.lineNo())) {
+            return Outcome.INSERTED;
+        }
+        List<String> differing = existing.differingFields(row.payoutRef(), row.actualDate());
+        if (differing.isEmpty() && existing.amount().equals(amount)) {
+            return Outcome.DUPLICATE;
+        }
+        // 입금 파일의 출처는 계좌 참조이지 결제사가 아니므로 provider를 비운다
+        conflict(IssueStage.DEPOSIT, SourceRef.of("SRC", SourceType.DEPOSITS.name(), bankAccountRef,
+                row.bankTransactionId(), importFileId, row.lineNo()), existing.amount().value(), amount.value(),
+                differing, null, parsed, run);
         return Outcome.CONFLICT;
     }
 
     /** detail에는 달랐던 필드 이름만 남긴다. 값은 넣지 않는다. */
-    private void conflict(IssueStage stage, String sourceRef, Money expected, Money actual, List<String> differing,
-            ParsedSourceFile parsed, RunContext run) {
-        issueRecorder.recordConflict(stage, sourceRef, expected.value(), actual.value(),
-                differing.isEmpty() ? null : String.join(", ", differing), parsed.source(), parsed.businessDate(),
-                run);
+    private void conflict(IssueStage stage, String sourceRef, long expected, long actual, List<String> differing,
+            String provider, ParsedSourceFile parsed, RunContext run) {
+        issueRecorder.recordConflict(stage, sourceRef, expected, actual,
+                differing.isEmpty() ? null : String.join(", ", differing), provider, parsed.businessDate(), run);
     }
 
     private static void count(RunContext run, int inserted, int duplicates, int conflicts) {
@@ -259,7 +321,12 @@ public class SourceFileImporter {
     }
 
     private static List<?> rows(ParsedSourceFile parsed) {
-        return parsed.type() == SourceType.TRANSACTIONS ? parsed.transactions() : parsed.acquisitions();
+        return switch (parsed.type()) {
+            case TRANSACTIONS -> parsed.transactions();
+            case ACQUISITIONS -> parsed.acquisitions();
+            case PAYOUTS -> parsed.payouts();
+            case DEPOSITS -> parsed.deposits();
+        };
     }
 
     private static ImportSummary summary(ImportFile file, boolean alreadyKnown) {

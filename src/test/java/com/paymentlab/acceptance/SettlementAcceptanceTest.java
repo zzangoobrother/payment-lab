@@ -133,20 +133,21 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         }
     }
 
-    /** ② 거래 내역과 ③ 매입 결과. */
+    /** ② 거래 내역, ③ 지급 예정, ④ 매입 결과. */
     private void importFiles(LocalDate businessDate) throws Exception {
         for (String provider : PROVIDERS) {
             runJob("IMPORT_TRANSACTIONS", businessDate, provider);
+            runJob("IMPORT_PAYOUTS", businessDate, provider);
             runJob("IMPORT_ACQUISITIONS", businessDate, provider);
         }
     }
 
-    /** ④ 대사. */
+    /** ⑤ 대사. */
     private void reconcile(LocalDate businessDate) throws Exception {
         runJob("RECONCILE", businessDate, null);
     }
 
-    /** 영업일이 끝난 뒤의 하루 흐름 ①~④. */
+    /** 영업일이 끝난 뒤의 하루 흐름 ①~⑤. */
     private void daily(LocalDate businessDate) throws Exception {
         submit(businessDate);
         importFiles(businessDate);
@@ -288,6 +289,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 .removeRow(row -> row.get(2).equals(omitted)).build());
         runJob("IMPORT_TRANSACTIONS", DAY, "B");
         for (String provider : PROVIDERS) {
+            runJob("IMPORT_PAYOUTS", DAY, provider);
             runJob("IMPORT_ACQUISITIONS", DAY, provider);
         }
 
@@ -366,9 +368,9 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         submit(DAY);
         importFiles(DAY);
         reset(settlementGateway);
-        // D의 파일을 받은 뒤에야 요청이 Mock에 도착한다. 매입 영업일은 D다
+        // D의 파일을 받은 뒤에야 요청이 Mock에 도착한다. D는 닫혔으므로 D+1의 매입이 된다
         assertThat(settlementGateway.submit(inFlight.get()))
-                .isEqualTo(new AcquisitionSubmitResult.Accepted(DAY));
+                .isEqualTo(new AcquisitionSubmitResult.Accepted(NEXT_DAY));
         reconcile(DAY);
         assertUnresolved(tuple("NOT_ACQUIRED", "WAITING"));
         assertThat(count("SELECT COUNT(*) FROM acquisition_record")).isZero();
@@ -378,11 +380,9 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
 
         assertThat(requestStatus(paymentId, "AUTHORIZE")).isEqualTo("ACCEPTED");
         assertThat(jdbcTemplate.queryForObject("SELECT business_date FROM acquisition_record", String.class))
-                .isEqualTo(DAY.toString());
+                .isEqualTo(NEXT_DAY.toString());
         assertThat(issueRow("NOT_ACQUIRED").get("status")).isEqualTo("RESOLVED");
-        assertThat(count("SELECT COUNT(*) FROM reconciliation_issue WHERE issue_type = 'ACQUISITION_LATE'"))
-                .isZero();
-        assertNoUnresolvedIssues();
+        assertUnresolved(tuple("ACQUISITION_LATE", "OPEN"));
         assertLedgersIntact(before);
     }
 
@@ -401,6 +401,8 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         postJob("IMPORT_TRANSACTIONS", DAY, "A")
                 .andExpect(status().isBadGateway())
                 .andExpect(jsonPath("$.code").value("SETTLEMENT_SOURCE_UNAVAILABLE"));
+        runJob("IMPORT_PAYOUTS", DAY, "A");
+        runJob("IMPORT_PAYOUTS", DAY, "B");
         runJob("IMPORT_ACQUISITIONS", DAY, "A");
         runJob("IMPORT_TRANSACTIONS", DAY, "B");
         runJob("IMPORT_ACQUISITIONS", DAY, "B");

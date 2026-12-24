@@ -80,6 +80,10 @@ public class OpsSettlementService {
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
         requireNotFuture(date);
+        // 입금은 업로드뿐이다
+        if (type == JobType.IMPORT_DEPOSITS) {
+            throw invalid();
+        }
         if (type == JobType.RECONCILE) {
             // 대사는 전체가 대상이라 결제사를 받지 않는다. 영업일이 끝나지 않아도 돌 수 있다
             if (provider != null) {
@@ -104,8 +108,13 @@ public class OpsSettlementService {
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
         requireNotFuture(date);
-        requireFinished(date);
-        requireProvider(source);
+        if (sourceType == SourceType.DEPOSITS) {
+            // 은행 입금은 당일에도 확인되므로 영업일이 끝나기를 기다리지 않는다
+            requireBankAccount(source);
+        } else {
+            requireFinished(date);
+            requireProvider(source);
+        }
         byte[] content = readLimited(body);
         // 빈 본문이 적재까지 가면 REJECTED 파일이 남는다
         if (content.length == 0) {
@@ -200,6 +209,12 @@ public class OpsSettlementService {
     /** 설정에 없는 이름이 적재까지 가면 그 출처의 LOADING 파일이 남아 이후 적재가 계속 실패한다. */
     private void requireProvider(String provider) {
         if (provider == null || !settlementProviders.contains(provider)) {
+            throw invalid();
+        }
+    }
+
+    private void requireBankAccount(String source) {
+        if (!properties.bankAccountRef().equals(source)) {
             throw invalid();
         }
     }

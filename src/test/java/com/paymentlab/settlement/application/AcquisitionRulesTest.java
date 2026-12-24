@@ -132,7 +132,7 @@ class AcquisitionRulesTest {
         Map<IssueType, Verdict> reversed = judge(request(AcquisitionRequestStatus.ACCEPTED), different, same);
         assertThat(raised(reversed))
                 .containsOnlyKeys(IssueType.DUPLICATE_ACQUISITION, IssueType.ACQUISITION_AMOUNT_MISMATCH);
-        assertThat(reversed.get(IssueType.ACQUISITION_AMOUNT_MISMATCH)).isEqualTo(new Verdict.Raise(
+        assertThat(reversed.get(IssueType.ACQUISITION_AMOUNT_MISMATCH)).isEqualTo(Verdict.Raise.ofMoney(
                 IssueStatus.OPEN, Money.won(AMOUNT), Money.won(90_000), null, "A", 3L));
     }
 
@@ -143,7 +143,7 @@ class AcquisitionRulesTest {
 
         assertThat(raised(verdicts))
                 .containsExactly(Map.entry(IssueType.ACQUISITION_AMOUNT_MISMATCH, IssueStatus.OPEN));
-        assertThat(verdicts.get(IssueType.ACQUISITION_AMOUNT_MISMATCH)).isEqualTo(new Verdict.Raise(
+        assertThat(verdicts.get(IssueType.ACQUISITION_AMOUNT_MISMATCH)).isEqualTo(Verdict.Raise.ofMoney(
                 IssueStatus.OPEN, Money.won(AMOUNT), Money.won(90_000), null, "A", 3L));
     }
 

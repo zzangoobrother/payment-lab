@@ -14,7 +14,6 @@ import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
-import com.paymentlab.shared.money.Money;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -220,12 +219,8 @@ public class OpsSettlementService {
     private static SettlementIssueView toView(ReconciliationIssue issue) {
         return new SettlementIssueView(issue.id(), issue.paymentId(), issue.stage().name(), issue.issueType().name(),
                 issue.sourceRef(), issue.issueType().handling().name(), issue.status().name(),
-                won(issue.expectedAmount()), won(issue.actualAmount()), issue.difference(), issue.provider(),
+                issue.expectedAmount(), issue.actualAmount(), issue.difference(), issue.provider(),
                 issue.businessDate(), issue.detail(), issue.firstSeenAt(), issue.lastSeenAt(), issue.resolvedAt(),
                 issue.resolutionRef());
-    }
-
-    private static Long won(Money amount) {
-        return amount == null ? null : amount.value();
     }
 }

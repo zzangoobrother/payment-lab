@@ -101,6 +101,6 @@ public final class AcquisitionRules {
 
     private static Verdict.Raise raise(AcquisitionFacts facts, IssueStatus status, Money expected, Money actual,
             String detail) {
-        return new Verdict.Raise(status, expected, actual, detail, facts.provider(), facts.paymentId());
+        return Verdict.Raise.ofMoney(status, expected, actual, detail, facts.provider(), facts.paymentId());
     }
 }

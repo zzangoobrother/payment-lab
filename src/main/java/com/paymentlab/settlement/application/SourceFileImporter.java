@@ -247,7 +247,7 @@ public class SourceFileImporter {
     /** detail에는 달랐던 필드 이름만 남긴다. 값은 넣지 않는다. */
     private void conflict(IssueStage stage, String sourceRef, Money expected, Money actual, List<String> differing,
             ParsedSourceFile parsed, RunContext run) {
-        issueRecorder.recordConflict(stage, sourceRef, expected, actual,
+        issueRecorder.recordConflict(stage, sourceRef, expected.value(), actual.value(),
                 differing.isEmpty() ? null : String.join(", ", differing), parsed.source(), parsed.businessDate(),
                 run);
     }

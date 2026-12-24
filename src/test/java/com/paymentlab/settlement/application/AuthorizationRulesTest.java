@@ -53,8 +53,7 @@ class AuthorizationRulesTest {
     }
 
     private static Verdict.Raise open(Long expected, Long actual, String detail, Long paymentId) {
-        return new Verdict.Raise(IssueStatus.OPEN, expected == null ? null : Money.won(expected),
-                actual == null ? null : Money.won(actual), detail, "A", paymentId);
+        return new Verdict.Raise(IssueStatus.OPEN, expected, actual, detail, "A", paymentId);
     }
 
     @Test

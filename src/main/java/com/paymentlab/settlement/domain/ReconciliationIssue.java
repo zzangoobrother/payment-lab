@@ -1,6 +1,5 @@
 package com.paymentlab.settlement.domain;
 
-import com.paymentlab.shared.money.Money;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -47,12 +46,12 @@ public class ReconciliationIssue {
     private IssueStatus status;
 
     @Column(name = "expected_amount")
-    private Money expectedAmount;
+    private Long expectedAmount;
 
     @Column(name = "actual_amount")
-    private Money actualAmount;
+    private Long actualAmount;
 
-    /** actual − expected. 둘 중 하나라도 없으면 null. */
+    /** actual − expected. 둘 중 하나라도 없거나 차이가 long 범위를 넘으면 null. */
     @Column
     private Long difference;
 
@@ -107,9 +106,7 @@ public class ReconciliationIssue {
         status = verdict.status();
         expectedAmount = verdict.expectedAmount();
         actualAmount = verdict.actualAmount();
-        difference = expectedAmount == null || actualAmount == null
-                ? null
-                : actualAmount.value() - expectedAmount.value();
+        difference = differenceOf(expectedAmount, actualAmount);
         detail = verdict.detail();
         provider = verdict.provider();
         paymentId = verdict.paymentId();
@@ -126,6 +123,18 @@ public class ReconciliationIssue {
         this.status = IssueStatus.RESOLVED;
         this.resolvedAt = truncate(now);
         this.resolutionRef = resolutionRef;
+    }
+
+    /** 넘친 값을 틀린 값으로 저장하지 않도록 차이를 비운다(설계 5.7 "넘침"). */
+    private static Long differenceOf(Long expected, Long actual) {
+        if (expected == null || actual == null) {
+            return null;
+        }
+        try {
+            return Math.subtractExact(actual, expected);
+        } catch (ArithmeticException overflow) {
+            return null;
+        }
     }
 
     private static Instant truncate(Instant instant) {
@@ -152,11 +161,11 @@ public class ReconciliationIssue {
         return status;
     }
 
-    public Money expectedAmount() {
+    public Long expectedAmount() {
         return expectedAmount;
     }
 
-    public Money actualAmount() {
+    public Long actualAmount() {
         return actualAmount;
     }
 

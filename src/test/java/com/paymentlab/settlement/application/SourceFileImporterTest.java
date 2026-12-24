@@ -287,14 +287,14 @@ class SourceFileImporterTest extends RecoveryScenarios {
         assertThat(issues.count()).isEqualTo(2);
         ReconciliationIssue fromB = conflict(IssueStage.AUTHORIZATION,
                 SourceRef.of("SRC", "TRANSACTIONS", "A", "AUTH", "T1", bId, 3));
-        assertThat(fromB.expectedAmount().value()).isEqualTo(100_000);
-        assertThat(fromB.actualAmount().value()).isEqualTo(110_000);
+        assertThat(fromB.expectedAmount()).isEqualTo(100_000);
+        assertThat(fromB.actualAmount()).isEqualTo(110_000);
         assertThat(fromB.detail()).isNull();
         assertThat(fromB.provider()).isEqualTo("A");
         assertThat(fromB.businessDate()).isEqualTo(DAY);
         ReconciliationIssue fromC = conflict(IssueStage.AUTHORIZATION,
                 SourceRef.of("SRC", "TRANSACTIONS", "A", "AUTH", "T1", cId, 4));
-        assertThat(fromC.actualAmount().value()).isEqualTo(120_000);
+        assertThat(fromC.actualAmount()).isEqualTo(120_000);
         assertThat(fromC.detail()).isEqualTo("merchantRequestId, occurredAt");
     }
 

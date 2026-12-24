@@ -28,7 +28,6 @@ import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
-import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
@@ -478,8 +477,8 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
 
         assertIssues(entryId, open(IssueType.ACQUISITION_AMOUNT_MISMATCH));
         ReconciliationIssue mismatch = issue(entryRef(entryId), IssueType.ACQUISITION_AMOUNT_MISMATCH);
-        assertThat(mismatch.expectedAmount()).isEqualTo(Money.won(AMOUNT));
-        assertThat(mismatch.actualAmount()).isEqualTo(Money.won(90_000));
+        assertThat(mismatch.expectedAmount()).isEqualTo(AMOUNT);
+        assertThat(mismatch.actualAmount()).isEqualTo(90_000L);
         assertThat(mismatch.difference()).isEqualTo(10_000L);
         assertLedgerUnchanged(before);
     }

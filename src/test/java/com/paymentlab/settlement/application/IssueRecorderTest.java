@@ -13,7 +13,6 @@ import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
-import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
 import java.time.Duration;
 import java.time.Instant;
@@ -63,7 +62,7 @@ class IssueRecorderTest extends IntegrationTest {
     }
 
     private static Verdict.Raise raise(IssueStatus status, String detail) {
-        return new Verdict.Raise(status, Money.won(10_000), Money.won(9_000), detail, "A", 1L);
+        return new Verdict.Raise(status, 10_000L, 9_000L, detail, "A", 1L);
     }
 
     private ReconciliationIssue issueOf(IssueType type) {
@@ -78,15 +77,15 @@ class IssueRecorderTest extends IntegrationTest {
 
             ReconciliationIssue inserted = issueOf(IssueType.AMOUNT_MISMATCH);
             assertThat(inserted.status()).isEqualTo(IssueStatus.OPEN);
-            assertThat(inserted.expectedAmount()).isEqualTo(Money.won(10_000));
-            assertThat(inserted.actualAmount()).isEqualTo(Money.won(9_000));
+            assertThat(inserted.expectedAmount()).isEqualTo(10_000L);
+            assertThat(inserted.actualAmount()).isEqualTo(9_000L);
             assertThat(inserted.difference()).isEqualTo(-1_000L);
             assertThat(inserted.firstSeenAt()).isEqualTo(first);
             assertThat(inserted.lastSeenAt()).isEqualTo(first);
 
             testTime.advance(Duration.ofHours(1));
             recorder.apply(IssueStage.AUTHORIZATION, REF, Map.of(IssueType.AMOUNT_MISMATCH,
-                    new Verdict.Raise(IssueStatus.OPEN, null, Money.won(8_000), "다시", "B", 2L)), NEXT_DAY, run);
+                    new Verdict.Raise(IssueStatus.OPEN, null, 8_000L, "다시", "B", 2L)), NEXT_DAY, run);
         });
 
         assertThat(issues.count()).isEqualTo(1);
@@ -96,7 +95,7 @@ class IssueRecorderTest extends IntegrationTest {
         assertThat(updated.businessDate()).isEqualTo(DAY);
         assertThat(updated.detail()).isEqualTo("다시");
         assertThat(updated.expectedAmount()).isNull();
-        assertThat(updated.actualAmount()).isEqualTo(Money.won(8_000));
+        assertThat(updated.actualAmount()).isEqualTo(8_000L);
         assertThat(updated.difference()).isNull();
         assertThat(updated.provider()).isEqualTo("B");
         assertThat(updated.paymentId()).isEqualTo(2L);
@@ -185,13 +184,13 @@ class IssueRecorderTest extends IntegrationTest {
         runner.run(new JobRequest(JobType.IMPORT_TRANSACTIONS, DAY, "A", "ops", "테스트"), run -> {
             chunkTx.executeWithoutResult(status -> {
                 guard.requireOwned(run);
-                recorder.recordConflict(IssueStage.AUTHORIZATION, REF, Money.won(10_000), Money.won(12_000),
+                recorder.recordConflict(IssueStage.AUTHORIZATION, REF, 10_000L, 12_000L,
                         "금액", "A", DAY, run);
             });
             testTime.advance(Duration.ofHours(1));
             chunkTx.executeWithoutResult(status -> {
                 guard.requireOwned(run);
-                recorder.recordConflict(IssueStage.AUTHORIZATION, REF, Money.won(1), Money.won(2),
+                recorder.recordConflict(IssueStage.AUTHORIZATION, REF, 1L, 2L,
                         "다른 값", "B", NEXT_DAY, run);
             });
         });
@@ -199,14 +198,30 @@ class IssueRecorderTest extends IntegrationTest {
         assertThat(issues.count()).isEqualTo(1);
         ReconciliationIssue conflict = issueOf(IssueType.SOURCE_CONFLICT);
         assertThat(conflict.status()).isEqualTo(IssueStatus.OPEN);
-        assertThat(conflict.expectedAmount()).isEqualTo(Money.won(10_000));
-        assertThat(conflict.actualAmount()).isEqualTo(Money.won(12_000));
+        assertThat(conflict.expectedAmount()).isEqualTo(10_000L);
+        assertThat(conflict.actualAmount()).isEqualTo(12_000L);
         assertThat(conflict.difference()).isEqualTo(2_000L);
         assertThat(conflict.detail()).isEqualTo("금액");
         assertThat(conflict.provider()).isEqualTo("A");
         assertThat(conflict.paymentId()).isNull();
         assertThat(conflict.businessDate()).isEqualTo(DAY);
         assertThat(conflict.lastSeenAt()).isEqualTo(first);
+    }
+
+    @Test
+    void conflictWithoutProviderIsStored() {
+        TransactionTemplate chunkTx = new TransactionTemplate(transactionManager);
+        runner.run(new JobRequest(JobType.IMPORT_TRANSACTIONS, DAY, "A", "ops", "테스트"),
+                run -> chunkTx.executeWithoutResult(status -> {
+                    guard.requireOwned(run);
+                    recorder.recordConflict(IssueStage.AUTHORIZATION, REF, -30_000L, 0L, "금액", null, DAY, run);
+                }));
+
+        ReconciliationIssue conflict = issueOf(IssueType.SOURCE_CONFLICT);
+        assertThat(conflict.provider()).isNull();
+        assertThat(conflict.expectedAmount()).isEqualTo(-30_000L);
+        assertThat(conflict.actualAmount()).isZero();
+        assertThat(conflict.difference()).isEqualTo(30_000L);
     }
 
     @Test

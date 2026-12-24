@@ -6,7 +6,6 @@ import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
-import com.paymentlab.shared.money.Money;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.util.Map;
@@ -60,9 +59,11 @@ public class IssueRecorder {
     /**
      * 적재 중 상충한 행의 SOURCE_CONFLICT를 없을 때만 만든다. 호출자의 청크 트랜잭션에 참여하며,
      * 실행 소유 확인은 호출자가 그 트랜잭션의 맨 앞에서 이미 했다.
+     *
+     * @param provider 결제사가 없는 상충(입금 파일)은 null
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void recordConflict(IssueStage stage, String sourceRef, Money expectedAmount, Money actualAmount,
+    public void recordConflict(IssueStage stage, String sourceRef, Long expectedAmount, Long actualAmount,
             String detail, String provider, LocalDate date, RunContext run) {
         if (repository.findByStageAndSourceRefAndIssueType(stage, sourceRef, IssueType.SOURCE_CONFLICT).isPresent()) {
             return;

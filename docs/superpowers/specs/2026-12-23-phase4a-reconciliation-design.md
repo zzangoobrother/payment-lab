@@ -191,7 +191,7 @@ TRAILER,{rowCount},{amountSum}
 
 **들어오는 길 두 가지**: `IMPORT_*` 작업이 Mock에서 내려받는다. 작업 한 번이 영업일 D와 D−1의 두 파일을 받고(5.1), 하나라도 내려받지 못하면 작업은 `FAILED`다(받은 파일의 적재는 유효하다). 운영 API로 올릴 수도 있다(5.9). 두 길은 같은 검증·적재를 탄다.
 
-**검증(적재 전)**: 머리행의 종류·출처·영업일이 요청과 같은지, 꼬리행의 행 수와 합계가 본문과 같은지, 모든 행이 형식에 맞는지, 모든 행이 그 파일의 영업일에 속하는지 본다. 매입 결과 행의 `acquisitionDate`는 머리행 영업일과 같아야 하고, 거래 내역 행의 `occurredAt`은 머리행 영업일의 구간(5.2) 안이어야 한다. 그래서 정상 파일에서는 같은 레코드가 영업일이 다른 두 파일에 들어갈 수 없다. 하나라도 어긋나면 파일 전체를 거부한다. `import_file`은 `REJECTED`와 사유로 남고 레코드는 0건이다. 잘린 다운로드가 일부만 적재되는 것을 막는다.
+**검증(적재 전)**: 머리행의 종류·출처·영업일이 요청과 같은지, 꼬리행의 행 수와 합계가 본문과 같은지, 모든 행이 형식에 맞는지, 모든 행이 그 파일의 영업일에 속하는지 본다. 매입 결과 행의 `acquisitionDate`는 머리행 영업일과 같아야 하고, 거래 내역 행의 `occurredAt`은 머리행 영업일의 구간(5.2) 안이어야 한다. 매입 결과 행의 `acquiredAt`이 1582-10-15 이전이면 저장할 때 값이 바뀌므로 형식 오류로 본다. 그래서 정상 파일에서는 같은 레코드가 영업일이 다른 두 파일에 들어갈 수 없다. 하나라도 어긋나면 파일 전체를 거부한다. `import_file`은 `REJECTED`와 사유로 남고 레코드는 0건이다. 잘린 다운로드가 일부만 적재되는 것을 막는다.
 
 **적재**
 0. 같은 (`source_type`, `source`)에 `LOADING`으로 남은 파일이 있으면, 영업일과 무관하게 오래된 것부터 저장해 둔 원본으로 먼저 끝낸다. 중단된 파일이 가진 레코드가 계속 가려지는 것을 막는다(아래 가시성 규칙). 먼저 끝내지 못하면 새 파일도 적재하지 않고 실패로 끝낸다.
@@ -221,7 +221,7 @@ TRAILER,{rowCount},{amountSum}
 | 상태 | 의미 | 다음 |
 |---|---|---|
 | `CREATED` | 만들었고 응답을 확정한 적 없음. `submit_count = 0`이면 한 번도 보내지 않았다. 0보다 크면 보냈을 수 있다(전송 뒤 결과 반영 전에 중단) | 전송 대상 |
-| `UNKNOWN` | 보냈는데 응답을 확정하지 못함(timeout, 5xx, 409, 형식이 다른 응답) | 같은 `request_id`로 재전송 대상 |
+| `UNKNOWN` | 보냈는데 응답을 확정하지 못함(timeout, 5xx, `REQUEST_ID_CONFLICT`가 아닌 409, 형식이 다른 응답) | 같은 `request_id`로 재전송 대상 |
 | `ACCEPTED` | Mock이 접수 | 최종 |
 | `REJECTED` | Mock이 거절(`reject_code`) | 최종 |
 | `NETTED` | 매입 전에 취소되어 보내지 않음 | 최종 |
@@ -246,7 +246,7 @@ TRAILER,{rowCount},{amountSum}
 
 1. TX-A: 청구 행을 잠그고 `CREATED`·`UNKNOWN`인지 확인한다. `PURCHASE`이고 `CREATED`이고 **`submit_count = 0`**이고 같은 Leg에 `CANCEL` 원장이 생겼으면 `NETTED`로 바꾸고 끝낸다. 아니면 `submit_count`와 `submitted_at`을 올리고 커밋한다.
 2. 트랜잭션 밖에서 Mock에 보낸다.
-3. TX-B: 청구 행을 잠그고, 상태가 아직 `CREATED`·`UNKNOWN`일 때만 반영한다. 200이고 본문이 `ACCEPTED`/`REJECTED` 계약에 맞으면 그 상태로, 아니면 `UNKNOWN`으로 바꾼다. 이미 최종 상태면 아무것도 바꾸지 않는다.
+3. TX-B: 청구 행을 잠그고, 상태가 아직 `CREATED`·`UNKNOWN`일 때만 반영한다. 200이고 본문이 `ACCEPTED`/`REJECTED` 계약에 맞으면 그 상태로 바꾼다. 409이고 JSON 본문의 `code`가 `REQUEST_ID_CONFLICT`면 `REJECTED`(reject_code `REQUEST_ID_CONFLICT`)로 확정한다. 앱은 한 청구의 내용을 바꾸지 않으므로 이 응답은 그 요청 ID를 다른 내용이 차지했다는 뜻이고, 다시 보내도 접수될 수 없다. `UNKNOWN`으로 두면 그 요청 ID의 매입 결과(다른 내용의 접수)가 정상 매입으로 인정될 수 있다. 그 밖의 응답은 `UNKNOWN`으로 바꾼다. 이미 최종 상태면 아무것도 바꾸지 않는다.
 
 - `submit_count`가 0보다 큰 청구는 Mock이 접수했을 수 있으므로 `NETTED`로 바꾸지 않는다. 같은 `request_id`로 다시 보내 결과를 확인한 뒤 위 표대로 `REFUND`를 정한다. Mock이 `request_id`로 멱등이므로 매입은 한 번만 기록되고, 그래서 별도 조회 API가 없다.
 - 전송 직전 취소와 겹치면 Mock이 `ALREADY_CANCELED`로 거절한다. 이 경우 `REFUND`는 `NETTED`가 되고 매입 대사는 이 쌍을 불일치로 보지 않는다(5.7).
@@ -318,7 +318,7 @@ TRAILER,{rowCount},{amountSum}
 
 **매입 대사** (`stage = ACQUISITION`) — `source_ref`는 `ENTRY:{paymentEntryId}`, 대응 청구가 없는 매입 결과는 `ACQREC:{provider}:{externalAcquisitionId}`.
 
-매입 결과는 `provider`와 `request_id`가 둘 다 청구와 같은 `acquisition_record`다. 매입 기한은 청구 영업일(청구가 없으면 원장의 영업일) + `settlement.acquisition-due-days`(기본 1)다. 금액·종류·지연 비교는 `ACQUIRED` 결과 중 먼저 적재된 한 건으로 한다.
+매입 결과는 `provider`와 `request_id`가 둘 다 청구와 같은 `acquisition_record`다. 매입 기한은 원장의 영업일 + `settlement.acquisition-due-days`(기본 1)다. 지연도 원장의 영업일을 기준으로 본다. 청구 영업일은 청구 전송 작업을 거른 날만큼 함께 밀려서, 그것을 기준으로 삼으면 늦은 매입이 숨는다. 금액·종류·지연 비교는 `ACQUIRED` 결과 중 먼저 적재된 한 건으로 한다.
 
 **전송된 청구**는 `ACCEPTED`, `UNKNOWN`, 그리고 `submit_count > 0`인 `CREATED`다. **전송되지 않은 청구**는 `submit_count = 0`인 `CREATED`다(만들기만 하고 한 번도 보내지 않았다).
 
@@ -337,7 +337,7 @@ TRAILER,{rowCount},{amountSum}
 | 전송된 청구 | 결과가 둘 이상(외부 매입 ID가 다름. 상태가 같든 다르든) | `DUPLICATE_ACQUISITION` | OPEN | MANUAL |
 | 전송된 청구 | `ACQUIRED`, `kind`가 청구와 다름 | `ACQUISITION_KIND_MISMATCH`. 금액·지연은 비교하지 않는다 | OPEN | MANUAL |
 | 전송된 청구 | `ACQUIRED`, 금액이 청구와 다름 | `ACQUISITION_AMOUNT_MISMATCH` | OPEN | MANUAL |
-| 전송된 청구 | `ACQUIRED`, 매입 영업일이 청구 영업일보다 늦음 | `ACQUISITION_LATE` | OPEN | MANUAL |
+| 전송된 청구 | `ACQUIRED`, 매입 영업일이 원장 영업일보다 늦음 | `ACQUISITION_LATE` | OPEN | MANUAL |
 | (대응 청구 없음: `provider`+`request_id`가 같은 청구가 없다) | 어떤 결과든 | `UNEXPECTED_ACQUISITION` | OPEN | MANUAL |
 
 - 전송된 청구에 매입 결과가 있으면 결제사가 그 청구를 접수했다는 증거다. 청구가 아직 `UNKNOWN`이거나 `submit_count > 0`인 `CREATED`여도(응답 유실 뒤 재전송 전) `ACCEPTED`와 똑같이 비교한다. 청구 상태는 다음 `SUBMIT_ACQUISITION`이 확정한다.
@@ -405,7 +405,7 @@ TRAILER,{rowCount},{amountSum}
 |---|---|---|
 | `settlement.business-zone` | `Asia/Seoul` | 영업일 시간대 |
 | `settlement.merchant-id` | `M001` | 단일 가맹점 ID |
-| `settlement.acquisition-due-days` | `1` | 매입 기한(청구 영업일 + N일) |
+| `settlement.acquisition-due-days` | `1` | 매입 기한(원장 영업일 + N일) |
 | `settlement.pending-due-days` | `1` | 내부 미확정, 원천 파일 미도착의 대기 기한 |
 | `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |

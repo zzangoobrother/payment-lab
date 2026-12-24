@@ -20,7 +20,7 @@
 - 실행 중의 모든 쓰기 트랜잭션은 맨 앞에서 `RunGuard.requireOwned(run)`을 부르고(소유 확인, lease 연장), `run.counters()`를 올렸다면 커밋 직전에 `RunGuard.saveProgress(run)`을 부른다(Task 4). 예외 없음. 처리한 행과 그 건수가 같은 트랜잭션으로 커밋된다.
 - 금액: 엔티티, 판정 입력(`*Facts`), `Verdict`의 금액은 `Money`다. CSV·HTTP·SQL 경계에서만 `long`으로 주고받는다. 부호가 있는 차이(`difference`)만 `long`이다.
 - 영업일: `settlement.business-zone`(기본 `Asia/Seoul`). 영업일 D = `[D 00:00, D+1 00:00)`. "오늘" = `Clock`의 현재 시각이 속한 영업일. Mock은 `mockpg.business-zone`(기본 `Asia/Seoul`).
-- 기한: 매입 기한 = 청구 영업일(청구가 없으면 원장 영업일) + `settlement.acquisition-due-days`(기본 1). 그 밖의 대기 = 기준 영업일 + `settlement.pending-due-days`(기본 1). 오늘 > 기한이면 경과.
+- 기한: 매입 기한 = 원장 영업일 + `settlement.acquisition-due-days`(기본 1). 그 밖의 대기 = 기준 영업일 + `settlement.pending-due-days`(기본 1). 오늘 > 기한이면 경과.
 - 청구 `request_id` = `ACQ-` + `payment_entry.id`. 가맹점 ID = `settlement.merchant-id`(기본 `M001`).
 - CSV: UTF-8(BOM 없음), 줄바꿈 `\n`, 쉼표, RFC 4180 인용. 머리행 `HEADER,{type},{source},{businessDate}`(항목 4개), 꼬리행 `TRAILER,{rowCount},{amountSum}`. 금액은 양의 정수, 시각은 UTC ISO-8601, 날짜는 `YYYY-MM-DD`.
 - 이슈 유일 키 (`stage`, `source_ref`, `issue_type`). `source_ref`는 구성 요소를 `:`로 잇고 요소 안의 `%`→`%25`, `:`→`%3A`. 이슈 행은 지우지 않는다.

@@ -376,7 +376,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 이 판정은 앱과 결제사가 **직접 연결**일 때만 맞다. 중간에 L7 프록시나 로드밸런서가 있으면 앱의 연결 성공·실패가 결제사 도달 여부를 말해 주지 않는다. 그런 배포에서는 `payment.gateway.connect-failure-as-not-sent=false`로 둔다(기본 true). false이면 연결 실패를 Unknown으로 분류해 우회하지 않고 202 UNKNOWN → 복구 조회로 정리한다. 회로·Bulkhead 거절 우회는 호출을 시작하지 않은 것이 앱 안에서 확실하므로 이 설정과 무관하게 항상 켜져 있다.
 
-**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다(빈 값 `-D...`도 켜진 것으로 본다). 이 가드는 JVM 시스템 속성만 확인하므로 `$JAVA_HOME/conf/net.properties`로도 켜면 안 된다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다.
+**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다(빈 값 `-D...`도 켜진 것으로 본다). 이 가드는 JVM 시스템 속성만 확인하므로 `$JAVA_HOME/conf/net.properties`로도 켜면 안 된다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다. 정산 전송은 `connect-failure-as-not-sent` 값과 무관하게 전역 자동 재전송을 허용하지 않는다. 속성이 켜져 있으면 그 값이 `false`여도 앱이 기동하지 않는다.
 
 ### 503과 201 FAILED의 차이
 
@@ -407,8 +407,9 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 - 설정된 결제사(`payment.gateway.providers`) **전부**에 ②③을 실행한다. 거래가 없는 결제사도 빈 파일이 적재돼야 `SOURCE_FILE_MISSING`이 남지 않는다.
 - **영업일마다 ④를 실행한다.** 파일 미도착(`SOURCE_FILE_MISSING`)은 대사를 실행한 영업일에 대해서만 생긴다.
-- 다시 실행해도 청구·원천 레코드·이슈는 중복되지 않는다. 순서를 어기면 대기 이슈가 생길 수 있고 빠진 작업을 실행한 뒤의 대사에서 풀린다. 청구 전송이 하루 넘게 늦으면 `ACQUISITION_LATE`가 남는다.
+- 다시 실행해도 청구·원천 레코드·이슈는 중복되지 않는다. 순서를 어기면 대기 이슈가 생길 수 있고 빠진 작업을 실행한 뒤의 대사에서 풀린다. 매입 영업일이 원장 영업일보다 늦으면 `ACQUISITION_LATE`가 남는다(①을 거른 날의 건도 지연으로 남는다).
 - 결과를 확정하지 못한 청구(`UNKNOWN`)는 다음 ① 실행이 같은 `requestId`로 다시 보낸다.
+- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다. D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
 
 ### 정산 운영 API
 
@@ -478,19 +479,21 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 |---|---|---|---|---|
 | `INTERNAL_MISSING` | 승인 | `AUTO` | 결제사 기록은 있는데 내부에 확정 원장이 없다 | `detail`의 시도 상태를 본다. `SENDING`·`UNKNOWN`이면 복구 작업이 확정하기를 기다린다(격리됐는지 확인). `NOT_SENT`·`REJECTED`·`NO_ATTEMPT`면 결제사 원장과 대조한다. 앱에는 정정 기능이 없다 |
 | `EXTERNAL_MISSING` | 승인 | `AUTO` | 내부 원장은 있는데 거래 내역에 없다 | 시도 생성일부터 원장 영업일까지의 거래 내역 파일이 적재됐는지 확인해 적재하고 대사한다. 파일이 다 있는데 없으면 결제사에 확인한다 |
-| `NOT_ACQUIRED` | 매입 | `AUTO` | 매입 결과가 없다 | 청구 상태를 확인하고 ①③④를 다시 실행한다. 기한 뒤에도 없으면 결제사에 확인한다 |
+| `NOT_ACQUIRED` | 매입 | `AUTO` | 매입 결과가 없다. 원장 영업일 + `acquisition-due-days`까지는 `WAITING`, 지나면 `OPEN`이다 | 청구 상태를 볼 API는 없으므로 ① 실행 기록의 `summary.unknown`(응답의 `counts.unknown`)과 `acquisition_request` 테이블의 `status`·`business_date`·`submitted_at`을 본다. ①③④를 다시 실행하되 ③의 날짜에 주의한다(아래 "`NOT_ACQUIRED` 재실행"). 그래도 없으면 결제사에 확인한다 |
 | `SOURCE_FILE_MISSING` | 승인·매입 | `AUTO` | 그 결제사·영업일의 파일이 적재되지 않았다 | ②③을 실행하거나 파일을 업로드하고 대사한다 |
 | `DUPLICATE_EXTERNAL` | 승인 | `MANUAL` | 요청 ID 하나에 외부 거래 ID가 다른 기록이 둘 이상이다 | 결제사에 이중 승인·취소 여부를 확인한다 |
 | `AMOUNT_MISMATCH` | 승인 | `MANUAL` | 승인·취소 금액이 다르다 | `expectedAmount`(내부)와 `actualAmount`(결제사)를 결제사 원장과 대조한다 |
 | `EXTERNAL_ID_MISMATCH` | 승인 | `MANUAL` | 외부 거래 ID(취소는 원승인 ID 포함)가 다르다 | 결제사 원장에서 어느 거래인지 확인한다 |
-| `ACQUISITION_REJECTED` | 매입 | `MANUAL` | 청구가 거절됐거나 매입 결과가 거절이다 | `detail`의 거절 코드(또는 `RESULT_REJECTED`)를 보고 결제사에 확인한다. `ALREADY_CANCELED`는 내부 취소가 확정되면 다음 대사에서 풀린다 |
+| `ACQUISITION_REJECTED` | 매입 | `MANUAL` | 청구가 거절됐거나 매입 결과가 거절이다 | `detail`의 거절 코드(또는 `RESULT_REJECTED`)를 보고 결제사에 확인한다. `ALREADY_CANCELED`는 내부 취소가 확정되면 다음 대사에서 풀린다(단 그 청구에 매입 결과가 있으면 풀리지 않는다). `REQUEST_ID_CONFLICT`는 요청 ID 충돌이다. 같은 요청 ID로 다른 내용이 접수돼 있으므로 결제사에 그 요청 ID의 접수 내역을 확인한다 |
 | `UNEXPECTED_ACQUISITION` | 매입 | `MANUAL` | 청구하지 않은(또는 보내기 전이거나 거절·상쇄된) 건의 매입 결과가 왔다 | 매입 결과 파일과 결제사 원장을 대조한다 |
 | `ACQUISITION_KIND_MISMATCH` | 매입 | `MANUAL` | 매입·환불 종류가 청구와 다르다 | 결제사에 확인한다 |
 | `ACQUISITION_AMOUNT_MISMATCH` | 매입 | `MANUAL` | 매입 금액이 청구와 다르다 | 금액 차이(`difference`)를 결제사 원장과 대조한다 |
-| `ACQUISITION_LATE` | 매입 | `MANUAL` | 매입 영업일이 청구 영업일보다 늦다 | 지연 원인(청구 전송 실패·결제사 지연)을 확인한다 |
+| `ACQUISITION_LATE` | 매입 | `MANUAL` | 매입 영업일이 원장 영업일보다 늦다 | 지연 원인(청구 전송을 거름·전송 실패·결제사 지연)을 확인한다 |
 | `DUPLICATE_ACQUISITION` | 매입 | `MANUAL` | 청구 하나에 매입 결과가 둘 이상이다 | 결제사에 이중 매입 여부를 확인한다 |
 | `ORPHAN_POINT_RESERVATION` | 내부 | `MANUAL` | POINT Leg는 `FAILED`인데 예약이 `HELD`다 | 위 "포인트 이상 예약 대조"를 따른다 |
 | `SOURCE_CONFLICT` | 승인·매입 | `MANUAL` | 같은 식별자의 원천 행이 다른 내용으로 다시 왔다. 처음 값은 그대로다 | `sourceRef`의 파일·줄 번호의 행을 처음 적재한 기록과 대조한다. 대사가 다시 평가하지 않아 4c의 수동 종결 전까지 `OPEN`이다 |
+
+**`NOT_ACQUIRED` 재실행**: 매입 결과는 매입 영업일의 파일에 있다. 제때 보낸 청구의 매입 영업일은 원장 영업일이지만, 늦게 접수됐으면 청구의 `business_date`와 "처음 접수한 날 − 1일" 중 늦은 날이다. 일별 날짜의 ③은 D와 D−1만 받으므로, 지난 건은 청구의 `business_date`부터 마지막으로 보낸 날(`submitted_at`, UTC이므로 한국 시간으로 환산)의 전날까지를 `businessDate`로 지정해 ③을 다시 실행한 뒤 ④를 실행한다. 결제사가 매입 자체를 늦추면 매입 영업일이 이 범위보다 뒤일 수 있으므로, 그때는 그 뒤 날짜의 ③도 확인한다.
 
 ### 원천 파일 형식
 
@@ -513,7 +516,7 @@ TRAILER,1,80000
 
 - 꼬리행은 `TRAILER,{데이터 행 수},{amount 합계}`다.
 - `originalExtTxId`는 `CANCEL` 행에만, `rejectCode`는 `REJECTED` 행에만 있다.
-- 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다.
+- 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다. 매입 결과의 `acquiredAt`은 1582-10-15 이후여야 한다.
 - 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다.
 
 ### 영업일과 시계 전제
@@ -526,7 +529,7 @@ TRAILER,1,80000
 |---|---|---|
 | `settlement.business-zone` | `Asia/Seoul` | 영업일 시간대 |
 | `settlement.merchant-id` | `M001` | 청구에 넣는 가맹점 ID |
-| `settlement.acquisition-due-days` | `1` | 매입 기한(청구 영업일 + N일) |
+| `settlement.acquisition-due-days` | `1` | 매입 기한(원장 영업일 + N일) |
 | `settlement.pending-due-days` | `1` | 내부 미확정, 거래 내역·매입 결과 파일 미도착의 대기 기한 |
 | `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |

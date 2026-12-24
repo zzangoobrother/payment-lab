@@ -342,6 +342,23 @@ class SourceFileImporterTest extends RecoveryScenarios {
     }
 
     @Test
+    void hourTwentyFourIsRejectedAndDoesNotBlockLaterFiles() {
+        // 9999-12-31T24:00:00Z는 10000년 1월 1일로 해석돼 DB에 저장할 수 없다
+        List<String> row = acquisition("X-24", "ACQ-1", 100);
+        row.set(6, "9999-12-31T24:00:00Z");
+
+        assertThatThrownBy(() -> load(SourceType.ACQUISITIONS, DAY, acquisitionFile(row)))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.MALFORMED_ROW));
+        assertThat(statuses()).containsExactly("REJECTED");
+        assertThat(count("SELECT COUNT(*) FROM acquisition_record")).isZero();
+
+        assertThat(load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("X-NEXT", "ACQ-1", 100)))
+                .summary().status()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(statuses()).containsExactly("REJECTED", "LOADED");
+    }
+
+    @Test
     void rejectedFileLeavesRejectedRowAndNoRecords() {
         byte[] truncated = new String(transactionFile(auth("T1", 100)), StandardCharsets.UTF_8)
                 .replace("TRAILER,1,100\n", "").getBytes(StandardCharsets.UTF_8);

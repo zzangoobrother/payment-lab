@@ -235,6 +235,38 @@ class SourceFileParserTest {
         }
     }
 
+    @Test
+    void rejectsOutOfRangeTimeOfDay() {
+        for (String time : new String[] {"2026-12-23T24:00:00Z", "9999-12-31T24:00:00Z", "2026-12-22T23:60:00Z",
+                "2026-12-22T23:59:60Z"}) {
+            assertRejected(SourceType.TRANSACTIONS, transactions("AUTH,tx-1,req-1,,1000," + time),
+                    RejectReason.MALFORMED_ROW);
+            assertRejected(SourceType.ACQUISITIONS,
+                    acquisitions("acq-1,ACQ-1,PURCHASE,1000,ACQUIRED,," + time + ",2026-12-23"),
+                    RejectReason.MALFORMED_ROW);
+        }
+    }
+
+    @Test
+    void rejectsTimesThatCannotBeStoredAsTheyAre() {
+        // 그 시각이 속한 영업일의 거래 내역이라도 1582-10-15T00:00:00Z보다 이르면 거부한다
+        LocalDate old = LocalDate.parse("1582-10-14");
+        assertThatThrownBy(() -> parse(SourceType.TRANSACTIONS, old,
+                "HEADER,TRANSACTIONS,A,1582-10-14\n" + TX_COLUMNS
+                        + "AUTH,tx-1,req-1,,1000,1582-10-14T03:00:00Z\nTRAILER,1,1000\n"))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.MALFORMED_ROW));
+        assertThat(parse(SourceType.TRANSACTIONS, LocalDate.parse("1582-10-15"),
+                "HEADER,TRANSACTIONS,A,1582-10-15\n" + TX_COLUMNS
+                        + "AUTH,tx-1,req-1,,1000,1582-10-15T00:00:00Z\nTRAILER,1,1000\n").transactions()).hasSize(1);
+
+        for (String time : new String[] {"1582-10-15T00:00:00Z", "9999-12-31T23:59:59.999999Z"}) {
+            assertThat(parse(SourceType.ACQUISITIONS,
+                    acquisitions("acq-1,ACQ-1,PURCHASE,1000,ACQUIRED,," + time + ",2026-12-23")).acquisitions())
+                    .hasSize(1);
+        }
+    }
+
     /** 1000원 한 행짜리 거래 내역 */
     private static String transactions(String row) {
         return TX_HEADER + TX_COLUMNS + row + "\nTRAILER,1,1000\n";
@@ -245,7 +277,11 @@ class SourceFileParserTest {
     }
 
     private ParsedSourceFile parse(SourceType type, String content) {
-        return parser.parse(type, SOURCE, DAY, content.getBytes(StandardCharsets.UTF_8));
+        return parse(type, DAY, content);
+    }
+
+    private ParsedSourceFile parse(SourceType type, LocalDate businessDate, String content) {
+        return parser.parse(type, SOURCE, businessDate, content.getBytes(StandardCharsets.UTF_8));
     }
 
     private void assertRejected(SourceType type, String content, RejectReason reason) {

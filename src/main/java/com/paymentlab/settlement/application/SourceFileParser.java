@@ -31,12 +31,15 @@ public class SourceFileParser {
     private static final int MAX_ID_LENGTH = 64;
     private static final Pattern AMOUNT = Pattern.compile("[1-9][0-9]*");
     private static final Pattern TRAILER_NUMBER = Pattern.compile("0|[1-9][0-9]*");
-    private static final Pattern UTC_TIME =
-            Pattern.compile("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z");
+    /** 시는 00~23, 분·초는 00~59만 받는다. 24:00:00과 윤초 표기는 다른 시각으로 바뀌어 해석되므로 거부한다. */
+    private static final Pattern UTC_TIME = Pattern.compile(
+            "\\d{4}-\\d{2}-\\d{2}T([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d{1,9})?Z");
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
 
     /** 이보다 이른 시각은 저장할 때 달력 변환(율리우스력)으로 값이 바뀐다. */
     private static final Instant EARLIEST_STORABLE_TIME = Instant.parse("1582-10-15T00:00:00Z");
+    /** DATETIME에 저장할 수 있는 시각의 끝(포함하지 않음). */
+    private static final Instant STORABLE_TIME_END = Instant.parse("+10000-01-01T00:00:00Z");
 
     private final BusinessCalendar calendar;
 
@@ -118,10 +121,6 @@ public class SourceFileParser {
         String status = oneOf(fields.get(4), "ACQUIRED", "REJECTED");
         String rejectCode = presentOnlyIf(status.equals("REJECTED"), fields.get(5));
         Instant acquiredAt = time(fields.get(6));
-        // occurredAt과 달리 영업일 구간으로 묶이지 않으므로 값 그대로 저장할 수 있는지 따로 본다
-        if (acquiredAt.isBefore(EARLIEST_STORABLE_TIME)) {
-            throw rejected(RejectReason.MALFORMED_ROW);
-        }
         LocalDate acquisitionDate = date(fields.get(7));
         if (!acquisitionDate.equals(businessDate)) {
             throw rejected(RejectReason.ROW_OUT_OF_BUSINESS_DATE);
@@ -204,15 +203,21 @@ public class SourceFileParser {
         }
     }
 
+    /** 두 시각 필드가 함께 쓴다. 값 그대로 저장할 수 없는 시각은 받지 않는다. */
     private static Instant time(String value) {
         if (!UTC_TIME.matcher(value).matches()) {
             throw rejected(RejectReason.MALFORMED_ROW);
         }
+        Instant time;
         try {
-            return Instant.parse(value);
+            time = Instant.parse(value);
         } catch (DateTimeException e) {
             throw rejected(RejectReason.MALFORMED_ROW);
         }
+        if (time.isBefore(EARLIEST_STORABLE_TIME) || !time.isBefore(STORABLE_TIME_END)) {
+            throw rejected(RejectReason.MALFORMED_ROW);
+        }
+        return time;
     }
 
     private static LocalDate date(String value) {

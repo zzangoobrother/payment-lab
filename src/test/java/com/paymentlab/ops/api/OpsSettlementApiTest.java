@@ -14,6 +14,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.ops.application.OpsSettlementService;
 import com.paymentlab.settlement.application.SettlementHooks;
@@ -262,6 +263,13 @@ class OpsSettlementApiTest extends IntegrationTest {
     }
 
     @Test
+    void earliestBusinessDateKeepsPreviousDayStorable() {
+        // 내려받기 작업은 전일 파일도 받으므로 하한의 전일이 시각 하한(1582-10-15)이다
+        assertThat(OpsSettlementService.parseDate("1582-10-16")).isEqualTo(LocalDate.of(1582, 10, 16));
+        assertThatThrownBy(() -> OpsSettlementService.parseDate("1582-10-15")).isInstanceOf(OpsException.class);
+    }
+
+    @Test
     void invalidRequestsAre400WithoutRows() throws Exception {
         LocalDate past = DAY.minusDays(1);
         List<Map<String, Object>> bodies = List.of(
@@ -274,7 +282,7 @@ class OpsSettlementApiTest extends IntegrationTest {
                 jobBody("RECONCILE", "2026-13-01", null, "사유"),
                 jobBody("RECONCILE", "20261215", null, "사유"),
                 jobBody("RECONCILE", "+12026-12-15", null, "사유"),
-                jobBody("RECONCILE", "0999-12-31", null, "사유"),
+                jobBody("RECONCILE", "1582-10-15", null, "사유"),
                 jobBody("RECONCILE", NEXT_DAY, null, "사유"),
                 jobBody("RECONCILE", past, "A", "사유"),
                 jobBody("RECONCILE", past, "", "사유"),

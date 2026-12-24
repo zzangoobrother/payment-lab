@@ -10,6 +10,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
@@ -32,6 +33,7 @@ public class HttpSettlementGateway implements SettlementGateway {
     /** 같은 요청 ID가 다른 내용으로 이미 접수돼 있다. 앱은 청구 내용을 바꾸지 않으므로 다시 보내도 접수될 수 없다. */
     private static final String REQUEST_ID_CONFLICT = "REQUEST_ID_CONFLICT";
     private static final int MAX_REJECT_CODE_LENGTH = 64;
+    private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
     private static final MediaType TEXT_CSV = new MediaType("text", "csv");
     private static final List<String> STRING_FIELDS =
             List.of("requestId", "status", "rejectCode", "acquisitionDate");
@@ -142,7 +144,8 @@ public class HttpSettlementGateway implements SettlementGateway {
 
     /** YYYY-MM-DD가 아니면 null이다. */
     private static LocalDate date(String value) {
-        if (value == null) {
+        // 형식을 먼저 본다. LocalDate.parse는 +10000-01-01 같은 확장 연도와 음수 연도도 받는다
+        if (value == null || !DATE.matcher(value).matches()) {
             return null;
         }
         try {

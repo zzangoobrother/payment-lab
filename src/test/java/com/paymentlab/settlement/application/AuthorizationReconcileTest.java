@@ -20,6 +20,8 @@ import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.settlement.infrastructure.AuthorizationFactsReader;
+import com.paymentlab.settlement.infrastructure.CardLedgerReader;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
@@ -64,6 +66,10 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
     RecoveryWorker worker;
     @Autowired
     ReconciliationIssueRepository issues;
+    @Autowired
+    CardLedgerReader ledger;
+    @Autowired
+    AuthorizationFactsReader factsReader;
     @MockitoSpyBean
     SettlementHooks hooks;
 
@@ -138,6 +144,20 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
 
     private void assertLedgerUnchanged(LedgerSnapshot before) {
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void providerNameIsMatchedByExactBytes() {
+        // 결제 테이블의 provider는 대소문자를 구분하지 않는 정렬이다
+        long paymentId = paidPayment("O-1");
+        String requestId = requestId(paymentId, "AUTHORIZE");
+        ReconcileScope scope = new ReconcileScope(DAY, DAY, testTime.now(), null);
+        Instant before = testTime.now().plus(Duration.ofDays(1));
+
+        assertThat(ledger.findWithoutRequest("A", before)).hasSize(1);
+        assertThat(ledger.findWithoutRequest("a", before)).isEmpty();
+        assertThat(factsReader.read(new AuthKey("A", "AUTH", requestId), scope).attempt()).isNotNull();
+        assertThat(factsReader.read(new AuthKey("a", "AUTH", requestId), scope).attempt()).isNull();
     }
 
     @Test

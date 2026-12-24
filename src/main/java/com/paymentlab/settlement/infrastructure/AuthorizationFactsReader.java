@@ -51,6 +51,7 @@ public class AuthorizationFactsReader {
 
     /**
      * 요청 ID가 같아도 종류(operation)가 다른 시도는 이 키의 시도가 아니다.
+     * 결제사 이름은 바이트까지 같아야 한다(payment_attempt.provider는 대소문자를 무시한다).
      * 비교할 내부 금액은 확정 원장의 금액이고, 원장이 없을 때만 시도의 금액이다.
      */
     private InternalAttempt findAttempt(AuthKey key) {
@@ -63,8 +64,9 @@ public class AuthorizationFactsReader {
                 LEFT JOIN payment_entry e ON e.attempt_id = a.id
                 LEFT JOIN payment_entry auth ON auth.leg_id = a.leg_id AND auth.action = 'AUTHORIZE'
                 LEFT JOIN payment_attempt auth_attempt ON auth_attempt.id = auth.attempt_id
-                WHERE a.provider = ? AND a.operation = ? AND a.merchant_request_id = ?""",
-                this::mapAttempt, key.provider(), operationOf(key.kind()), key.requestId())
+                WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ?
+                  AND a.operation = ? AND a.merchant_request_id = ?""",
+                this::mapAttempt, key.provider(), key.provider(), operationOf(key.kind()), key.requestId())
                 .stream().findFirst().orElse(null);
     }
 

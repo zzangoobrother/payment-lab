@@ -42,8 +42,11 @@ public class OpsSettlementService {
 
     private static final int MAX_REASON_LENGTH = 200;
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
-    /** MySQL DATE가 지원하는 하한. */
-    private static final LocalDate MIN_DATE = LocalDate.of(1000, 1, 1);
+    /**
+     * 영업일 하한. 내려받기 작업은 전일 파일도 받고, 원천 파일의 시각은 1582-10-15T00:00:00Z보다 이르면
+     * 저장할 수 없어 거부한다. 그래서 전일이 1582-10-15가 되는 날부터 받는다.
+     */
+    private static final LocalDate MIN_DATE = LocalDate.of(1582, 10, 16);
 
     private final SubmitAcquisitionJob submitAcquisitionJob;
     private final ImportSourceFileJob importSourceFileJob;

@@ -66,6 +66,18 @@ class SettlementPropertiesTest {
     }
 
     @Test
+    void providerNamesDifferingOnlyInCaseFailStartup() {
+        runner.withPropertyValues("payment.gateway.providers.ab.base-url=http://localhost:1",
+                "payment.gateway.providers.AB.base-url=http://localhost:2")
+                .run(context -> assertThat(context.getStartupFailure())
+                        .rootCause()
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("payment.gateway.providers")
+                        .hasMessageContaining("AB")
+                        .hasMessageContaining("ab"));
+    }
+
+    @Test
     void lowerBoundsAreAllowed() {
         runner.withPropertyValues("settlement.merchant-id=" + "M".repeat(32), "settlement.acquisition-due-days=0",
                 "settlement.pending-due-days=0", "settlement.import.chunk-size=1",

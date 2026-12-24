@@ -36,13 +36,16 @@ public class CardLedgerReader {
         this.jdbcTemplate = jdbcTemplate;
     }
 
-    /** 청구 행이 없는 카드 원장. 승인 원장을 먼저, 그 안에서는 ID 순이다. */
+    /**
+     * 청구 행이 없는 카드 원장. 승인 원장을 먼저, 그 안에서는 ID 순이다.
+     * payment_attempt.provider는 대소문자를 무시하므로 바이트 일치 조건을 더한다(앞의 조건은 인덱스용이다).
+     */
     public List<CardEntry> findWithoutRequest(String provider, Instant createdBefore) {
         return jdbcTemplate.query(SELECT + """
-                WHERE a.provider = ? AND e.created_at < ?
+                WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ? AND e.created_at < ?
                   AND NOT EXISTS (SELECT 1 FROM acquisition_request r WHERE r.payment_entry_id = e.id)
                 ORDER BY CASE e.action WHEN 'AUTHORIZE' THEN 0 ELSE 1 END, e.id""",
-                CardLedgerReader::map, provider, LocalDateTime.ofInstant(createdBefore, ZoneOffset.UTC));
+                CardLedgerReader::map, provider, provider, LocalDateTime.ofInstant(createdBefore, ZoneOffset.UTC));
     }
 
     public boolean cancelEntryExists(long legId) {

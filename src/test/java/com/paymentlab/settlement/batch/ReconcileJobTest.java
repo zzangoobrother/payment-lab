@@ -205,6 +205,7 @@ class ReconcileJobTest extends RecoveryScenarios {
     @Test
     void orphanIssueResolvesWhenReservationIsNoLongerHeld() {
         orphanReservation();
+        long reservationId = count("SELECT id FROM point_reservation");
         reconcile();
         jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'");
         LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
@@ -213,7 +214,7 @@ class ReconcileJobTest extends RecoveryScenarios {
 
         assertThat(issuesOf(IssueType.ORPHAN_POINT_RESERVATION)).singleElement().satisfies(issue -> {
             assertThat(issue.status()).isEqualTo(IssueStatus.RESOLVED);
-            assertThat(issue.resolutionRef()).isNull();
+            assertThat(issue.resolutionRef()).isEqualTo(SourceRef.of("RESERVATION", reservationId));
         });
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }

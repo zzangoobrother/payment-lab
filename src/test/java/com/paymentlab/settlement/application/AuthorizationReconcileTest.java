@@ -141,6 +141,27 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
     }
 
     @Test
+    void ledgerAmountIsComparedWithExternalAmount() {
+        long paymentId = paidPayment("O-1");
+        nextDay();
+        upload(DAY, mockFile(DAY));
+        // 시도 금액은 그대로 두고 원장 금액만 손상시킨다
+        assertThat(jdbcTemplate.update("UPDATE payment_entry SET amount = ? WHERE id = ?", 90_000,
+                entryId(paymentId))).isEqualTo(1);
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile(DAY);
+
+        assertThat(authIssues()).singleElement().satisfies(issue -> {
+            assertThat(issue.issueType()).isEqualTo(IssueType.AMOUNT_MISMATCH);
+            assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+            assertThat(issue.expectedAmount()).isEqualTo(Money.won(90_000));
+            assertThat(issue.actualAmount()).isEqualTo(Money.won(AMOUNT));
+        });
+        assertLedgerUnchanged(before);
+    }
+
+    @Test
     void lostProviderRecordThenFailedInternallyIsInternalMissing() throws Exception {
         long paymentId = payWithLostResponse("O-1");
         testTime.advance(Duration.ofMinutes(6));

@@ -46,6 +46,9 @@ class AcquisitionControllerTest extends MockDatabaseTest {
     @Autowired
     MockBusinessDays businessDays;
 
+    @Autowired
+    MockClock clock;
+
     @MockitoSpyBean
     StoreHooks hooks;
 
@@ -332,6 +335,20 @@ class AcquisitionControllerTest extends MockDatabaseTest {
         setClock(businessDays.startOf(D.plusDays(2)));
         assertThat(json(purchase("ACQ-16", other, 1000))).contains("\"acquisitionDate\":\"2026-12-19\"");
         assertThat(column("acquisition_date", "ACQ-16")).isEqualTo("2026-12-19");
+    }
+
+    @Test
+    void acquisitionDateUsesTimeReadAfterOriginalLock() throws Exception {
+        String ext = approve("o20", 1000);
+        // 원승인 잠금을 기다리는 사이에 Mock의 날짜가 D+2로 넘어간다
+        setClock(businessDays.startOf(D.plusDays(2)).minusNanos(1_000));
+        doAnswer(invocation -> {
+            clock.fix(businessDays.startOf(D.plusDays(2)));
+            return null;
+        }).when(hooks).beforeOriginalLock(eq("ACQ-20"));
+
+        assertThat(json(purchase("ACQ-20", ext, 1000))).contains("\"acquisitionDate\":\"2026-12-19\"");
+        assertThat(column("accepted_at", "ACQ-20")).isEqualTo("2026-12-19 15:00:00.000000");
     }
 
     @Test

@@ -35,6 +35,9 @@ public class SourceFileParser {
             Pattern.compile("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z");
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
 
+    /** 이보다 이른 시각은 저장할 때 달력 변환(율리우스력)으로 값이 바뀐다. */
+    private static final Instant EARLIEST_STORABLE_TIME = Instant.parse("1582-10-15T00:00:00Z");
+
     private final BusinessCalendar calendar;
 
     public SourceFileParser(BusinessCalendar calendar) {
@@ -115,6 +118,10 @@ public class SourceFileParser {
         String status = oneOf(fields.get(4), "ACQUIRED", "REJECTED");
         String rejectCode = presentOnlyIf(status.equals("REJECTED"), fields.get(5));
         Instant acquiredAt = time(fields.get(6));
+        // occurredAt과 달리 영업일 구간으로 묶이지 않으므로 값 그대로 저장할 수 있는지 따로 본다
+        if (acquiredAt.isBefore(EARLIEST_STORABLE_TIME)) {
+            throw rejected(RejectReason.MALFORMED_ROW);
+        }
         LocalDate acquisitionDate = date(fields.get(7));
         if (!acquisitionDate.equals(businessDate)) {
             throw rejected(RejectReason.ROW_OUT_OF_BUSINESS_DATE);

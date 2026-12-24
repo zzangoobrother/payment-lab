@@ -94,12 +94,10 @@ public class AcquisitionStore {
 
     public Accepted accept(Claim claim) {
         acquisitionCalls.incrementAndGet();
-        // 시각은 한 번만 읽어 매입 영업일과 접수 시각에 같은 값을 쓴다
-        Instant now = clock.now().truncatedTo(ChronoUnit.MICROS);
-        return tx.execute(status -> decide(claim, now));
+        return tx.execute(status -> decide(claim));
     }
 
-    private Accepted decide(Claim claim, Instant now) {
+    private Accepted decide(Claim claim) {
         Row existing = findRow(claim.requestId());
         if (existing != null) {
             return new Accepted(replay(existing, claim), 0);
@@ -112,6 +110,8 @@ public class AcquisitionStore {
         if (existing != null) {
             return new Accepted(replay(existing, claim), 0);
         }
+        // 잠금을 기다린 시간이 매입 영업일에 반영되도록 잠금 뒤에 읽고, 영업일과 접수 시각에 같은 값을 쓴다
+        Instant now = clock.now().truncatedTo(ChronoUnit.MICROS);
         String rejectCode = PURCHASE.equals(claim.kind()) ? judgePurchase(claim, original) : judgeRefund(claim);
         Row row = rejectCode == null
                 ? new Row(claim, ACCEPTED, null, acquisitionDate(claim.businessDate(), now))

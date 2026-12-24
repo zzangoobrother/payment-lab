@@ -3,6 +3,7 @@ package com.paymentlab.settlement.application;
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.shared.logging.SqlFailureSummary;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -69,7 +70,7 @@ public class SettlementJobRunner {
         } catch (RunLostException e) {
             throw e;
         } catch (RuntimeException | Error e) {
-            markFailed(runId, e);
+            markFailed(context, e);
             throw e;
         }
     }
@@ -101,7 +102,13 @@ public class SettlementJobRunner {
     }
 
     /** 요약은 건드리지 않는다. 메모리의 건수에는 롤백된 몫이 섞여 있을 수 있다. */
-    private void markFailed(long runId, Throwable cause) {
+    private void markFailed(RunContext context, Throwable cause) {
+        long runId = context.runId();
+        JobRequest request = context.request();
+        // 예외 메시지와 스택에는 외부 ID나 금액이 섞일 수 있어 남기지 않는다
+        log.warn("정산 실행이 실패했습니다: runId={} jobType={} businessDate={} scope={} exception={}{}",
+                runId, request.type(), request.businessDate(), request.scope(), cause.getClass().getSimpleName(),
+                SqlFailureSummary.of(cause));
         try {
             finishTx.executeWithoutResult(status -> repository.findForUpdateById(runId)
                     .filter(SettlementJobRun::isRunning)

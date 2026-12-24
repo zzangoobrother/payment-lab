@@ -49,10 +49,14 @@ public class AuthorizationFactsReader {
                 scope.today(), properties.pendingDueDays());
     }
 
-    /** 요청 ID가 같아도 종류(operation)가 다른 시도는 이 키의 시도가 아니다. */
+    /**
+     * 요청 ID가 같아도 종류(operation)가 다른 시도는 이 키의 시도가 아니다.
+     * 비교할 내부 금액은 확정 원장의 금액이고, 원장이 없을 때만 시도의 금액이다.
+     */
     private InternalAttempt findAttempt(AuthKey key) {
         return jdbcTemplate.query("""
-                SELECT l.payment_id, a.status, a.amount, a.ext_tx_id, a.created_at, e.id AS entry_id,
+                SELECT l.payment_id, a.status, COALESCE(e.amount, a.amount) AS amount, a.ext_tx_id,
+                       a.created_at, e.id AS entry_id,
                        e.created_at AS entry_created_at, auth_attempt.ext_tx_id AS authorization_ext_tx_id
                 FROM payment_attempt a
                 JOIN payment_leg l ON l.id = a.leg_id

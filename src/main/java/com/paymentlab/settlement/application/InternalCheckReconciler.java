@@ -42,7 +42,8 @@ public class InternalCheckReconciler implements StageReconciler {
                 .filter(issue -> issue.issueType() == IssueType.ORPHAN_POINT_RESERVATION)
                 .map(ReconciliationIssue::sourceRef)
                 .filter(ref -> !orphanRefs.contains(ref))
-                .forEach(ref -> apply(ref, new Verdict.Clear(null), scope));
+                // 더는 이상 예약이 아니게 된 그 예약이 해소 근거다. ref가 RESERVATION:{id} 형식이다
+                .forEach(ref -> apply(ref, new Verdict.Clear(ref), scope));
     }
 
     private void apply(String sourceRef, Verdict verdict, ReconcileScope scope) {

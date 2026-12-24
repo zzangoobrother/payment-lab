@@ -316,6 +316,32 @@ class SourceFileImporterTest extends RecoveryScenarios {
     }
 
     @Test
+    void acquiredAtThatWouldBeStoredAsAnotherValueIsRejected() {
+        // DB의 1582-10-15 이전 시각은 달력 변환으로 며칠 어긋나 저장된다
+        for (String time : new String[] {"0001-01-01T00:00:00Z", "1000-01-01T00:00:00Z",
+                "1582-10-14T23:59:59.999999Z"}) {
+            List<String> row = acquisition("X-OLD", "ACQ-1", 100);
+            row.set(6, time);
+
+            assertThatThrownBy(() -> load(SourceType.ACQUISITIONS, DAY, acquisitionFile(row))).as(time)
+                    .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                            e -> assertThat(e.reason()).isEqualTo(RejectReason.MALFORMED_ROW));
+        }
+        assertThat(statuses()).containsOnly("REJECTED");
+
+        List<String> first = acquisition("X-FIRST", "ACQ-2", 100);
+        first.set(6, "1582-10-15T00:00:00Z");
+        List<String> last = acquisition("X-LAST", "ACQ-3", 100);
+        last.set(6, "9999-12-31T23:59:59.999999999Z");
+        assertThat(load(SourceType.ACQUISITIONS, DAY, acquisitionFile(first, last)).summary().status())
+                .isEqualTo(ImportFileStatus.LOADED);
+
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT CAST(acquired_at AS CHAR) FROM acquisition_record ORDER BY id", String.class))
+                .containsExactly("1582-10-15 00:00:00.000000", "9999-12-31 23:59:59.999999");
+    }
+
+    @Test
     void rejectedFileLeavesRejectedRowAndNoRecords() {
         byte[] truncated = new String(transactionFile(auth("T1", 100)), StandardCharsets.UTF_8)
                 .replace("TRAILER,1,100\n", "").getBytes(StandardCharsets.UTF_8);

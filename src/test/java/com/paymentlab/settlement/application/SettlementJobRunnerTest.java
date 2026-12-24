@@ -7,6 +7,7 @@ import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import com.paymentlab.support.IntegrationTest;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -26,13 +27,17 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** 정산 작업의 배타, lease, 실행 소유 확인을 실제 MySQL에서 검증한다. 모든 대기는 5초로 제한한다. */
+@ExtendWith(OutputCaptureExtension.class)
 class SettlementJobRunnerTest extends IntegrationTest {
 
     private static final LocalDate DAY = LocalDate.of(2026, 12, 15);
@@ -147,6 +152,24 @@ class SettlementJobRunnerTest extends IntegrationTest {
         assertThat(column(runId.get(), "status")).isEqualTo("FAILED");
         assertThat(column(runId.get(), "summary")).isEqualTo("{\"processed\":2}");
         assertThat(time(runId.get(), "finished_at")).isEqualTo(utc(testTime.now()));
+    }
+
+    @Test
+    void failedRunLogsCauseWithoutMessageOrStack(CapturedOutput output) {
+        AtomicLong runId = new AtomicLong();
+        IllegalStateException failure = new IllegalStateException("secret-value-1",
+                new SQLException("secret-value-2", "23000", 1062));
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            runId.set(run.runId());
+            throw failure;
+        })).isSameAs(failure);
+
+        assertThat(output.getAll().lines().filter(line -> line.contains("정산 실행이 실패했습니다")))
+                .singleElement().asString()
+                .contains("WARN", "runId=" + runId.get(), "jobType=IMPORT_TRANSACTIONS", "businessDate=" + DAY,
+                        "scope=A", "exception=IllegalStateException", "sqlState=23000", "errorCode=1062");
+        assertThat(output.getAll()).doesNotContain("secret-value");
     }
 
     @Test

@@ -141,7 +141,7 @@ class GatewayConfigTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("jdk.httpclient.enableAllMethodRetry")
                     .hasMessageContaining("payment.gateway.connect-failure-as-not-sent");
-            // 분류를 끈 배포(false)는 막지 않는다
+            // 분류를 끈 배포(false)는 승인 쪽 검사는 막지 않는다
             GatewayConfig.requireNoAllMethodRetry(false);
             System.clearProperty(key);
             GatewayConfig.requireNoAllMethodRetry(true);

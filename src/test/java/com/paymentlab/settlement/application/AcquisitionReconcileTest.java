@@ -10,7 +10,10 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 
+import com.paymentlab.gateway.port.AcquisitionSubmission;
+import com.paymentlab.gateway.port.AcquisitionSubmitResult;
 import com.paymentlab.gateway.port.CancelResult;
+import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.recovery.application.RecoveryWorker;
@@ -33,6 +36,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
@@ -72,6 +76,8 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     ReconciliationIssueRepository issues;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SettlementGateway settlementGateway;
 
     private void reconcile(LocalDate businessDate) {
         job.run(businessDate, "ops", "테스트");
@@ -236,6 +242,48 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
         reconcile(DAY);
 
         assertIssues(entryId, open(IssueType.ACQUISITION_REJECTED), open(IssueType.UNEXPECTED_ACQUISITION));
+        assertLedgerUnchanged(before);
+    }
+
+    @Test
+    void lostConflictResponseIsAcceptedUntilNextSubmitThenUnexpected() {
+        long paymentA = paidPayment("O-A");
+        long paymentB = paidPayment("O-B");
+        long entryId = entryId(paymentA);
+        assertThat(mockGateway.submitAcquisition("ACQ-" + entryId, "PURCHASE", authorizationExtTxId(paymentB), null,
+                AMOUNT, "M001", DAY)).isEqualTo(200);
+        // 요청은 Mock에 닿아 409를 받지만 앱은 그 응답을 잃는다
+        AtomicReference<AcquisitionSubmitResult> lost = new AtomicReference<>();
+        doAnswer(invocation -> {
+            AcquisitionSubmission submission = invocation.getArgument(0);
+            Object result = invocation.callRealMethod();
+            if (!submission.requestId().equals("ACQ-" + entryId)) {
+                return result;
+            }
+            lost.set((AcquisitionSubmitResult) result);
+            return new AcquisitionSubmitResult.Unknown("COMMUNICATION_ERROR");
+        }).when(settlementGateway).submit(any());
+        submit(DAY);
+        reset(settlementGateway);
+        assertThat(lost.get()).isEqualTo(new AcquisitionSubmitResult.Rejected("REQUEST_ID_CONFLICT"));
+        assertThat(requestStatus(entryId)).isEqualTo("UNKNOWN");
+        assertThat(count("SELECT submit_count FROM acquisition_request WHERE payment_entry_id = ?", entryId))
+                .isEqualTo(1);
+        nextDay();
+        upload(DAY, mockFile(DAY));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile(DAY);
+
+        // 알려진 한계: 매입 결과 파일에는 원승인 ID가 없어 B의 접수 결과를 A의 청구 내용과 묶어 가려낼 수 없다.
+        // 요청 ID·종류·금액·영업일이 같으므로 UNKNOWN인 A의 결과로 인정된다
+        assertThat(issuesOf(entryId)).isEmpty();
+
+        submit(NEXT_DAY);
+        assertThat(requestStatus(entryId)).isEqualTo("REJECTED");
+        reconcile(DAY);
+
+        assertIssues(entryId, open(IssueType.UNEXPECTED_ACQUISITION));
         assertLedgerUnchanged(before);
     }
 

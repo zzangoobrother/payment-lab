@@ -115,7 +115,8 @@ public class SettlementJobRunner {
                     .ifPresent(run -> run.fail(now())));
         } catch (RuntimeException e) {
             // 원래 예외를 가리지 않는다. 실행은 RUNNING으로 남고 lease가 지나면 ABANDONED가 된다
-            log.warn("정산 실행의 실패 기록에 실패했습니다: runId={}", runId, e);
+            log.warn("정산 실행의 실패 기록에 실패했습니다: runId={} exception={}{}",
+                    runId, e.getClass().getSimpleName(), SqlFailureSummary.of(e));
             cause.addSuppressed(e);
         }
     }

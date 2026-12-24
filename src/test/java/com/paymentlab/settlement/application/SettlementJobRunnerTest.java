@@ -173,6 +173,26 @@ class SettlementJobRunnerTest extends IntegrationTest {
     }
 
     @Test
+    void failureToRecordFailureIsLoggedWithoutMessageOrStack(CapturedOutput output) {
+        // FAILED로 바꾸는 갱신만 실패시킨다
+        jdbcTemplate.execute("ALTER TABLE settlement_job_run ADD CONSTRAINT chk_test_no_failed"
+                + " CHECK (status <> 'FAILED')");
+        try {
+            assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+                throw new IllegalStateException("본문 실패");
+            })).hasMessage("본문 실패");
+        } finally {
+            jdbcTemplate.execute("ALTER TABLE settlement_job_run DROP CHECK chk_test_no_failed");
+        }
+
+        assertThat(output.getAll().lines().filter(line -> line.contains("정산 실행의 실패 기록에 실패했습니다")))
+                .singleElement().asString()
+                .contains("WARN", "runId=", "exception=", "errorCode=3819");
+        // 예외를 통째로 넘기면 다음 줄에 예외 메시지와 스택이 붙는다
+        assertThat(output.getAll()).doesNotContain("\tat com.paymentlab.settlement.application.SettlementJobRunner");
+    }
+
+    @Test
     void abandonedRunKeepsLastCommittedCountsAndGetsFinishedAt() throws Exception {
         List<String> callbacks = new ArrayList<>();
         HeldRun first = hold(request(JobType.IMPORT_TRANSACTIONS, "A"),

@@ -15,7 +15,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.paymentlab.gateway.port.AcquisitionSubmission;
 import com.paymentlab.gateway.port.AcquisitionSubmitResult;
-import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.payment.application.CancelCommand;
@@ -23,7 +22,6 @@ import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
-import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
@@ -31,9 +29,6 @@ import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
 import java.nio.charset.StandardCharsets;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -61,7 +56,6 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     private static final String BASE = "/v1/ops/settlement";
     private static final String OPERATOR = "op-acceptance";
     private static final String REASON = "인수 테스트";
-    private static final String OWNER = "settlement-acceptance-worker";
     private static final long MEMBER_ID = 1L;
     /** 설정된 결제사 전부. B는 거래가 없어도 빈 파일을 적재해야 파일 미도착이 남지 않는다. */
     private static final List<String> PROVIDERS = List.of("A", "B");
@@ -75,8 +69,6 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     JsonMapper jsonMapper;
     @Autowired
     CancelService cancelService;
-    @Autowired
-    RecoveryWorker worker;
     @MockitoSpyBean
     SettlementGateway settlementGateway;
 
@@ -199,12 +191,6 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 String.class, entryId(paymentId, action));
     }
 
-    private String merchantRequestId(long paymentId) {
-        return jdbcTemplate.queryForObject("""
-                SELECT a.merchant_request_id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
-                WHERE l.payment_id = ? AND a.operation = 'AUTHORIZE'""", String.class, paymentId);
-    }
-
     private long acquiredSum(String kind) {
         return count("SELECT COALESCE(SUM(amount), 0) FROM acquisition_record WHERE status = 'ACQUIRED'"
                 + " AND kind = ?", kind);
@@ -293,7 +279,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     @Test
     void t09e_omittedTransactionRowIsExternalMissing() throws Exception {
         PdfExample example = pdfExample();
-        String omitted = merchantRequestId(example.first());
+        String omitted = requestId(example.first(), "AUTHORIZE");
         LedgerSnapshot before = snapshot();
         nextDay();
         submit(DAY);
@@ -402,7 +388,11 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
 
     @Test
     void f1_missingFileAndLostApprovalNeverShowsZeroIssues() throws Exception {
-        long paymentId = payAndLoseProviderRecord("O-1");
+        // 설계 6장 A-1의 상태: 결제사에는 승인이 있는데 내부는 NOT_SENT로 확정했다
+        long paymentId = payWithLostResponse("O-1");
+        // 승인 유효 기한(5분)이 지나야 기록 없음이 확정 미처리가 된다
+        testTime.advance(Duration.ofMinutes(6));
+        failByLosingProviderRecord(paymentId);
         LedgerSnapshot before = snapshot();
         nextDay();
         doReturn(new SettlementFileResult.Unavailable("HTTP_500")).when(settlementGateway)
@@ -475,62 +465,5 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000)),
                         new LegSpec(PaymentMethod.POINT, Money.won(20_000))),
                 "mock-approve");
-    }
-
-    /** 카드 승인 직후 포인트 예약을 SQL로 일관되게 해제해 보상 취소를 일으키고 작업자로 끝낸다. */
-    private long compensatedPayment(String orderRef) {
-        testOrders.create(orderRef, Channel.ONLINE, 100_000);
-        doAnswer(invocation -> {
-            Object result = invocation.callRealMethod();
-            jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'"
-                    + " WHERE member_id = ? AND status = 'HELD'", MEMBER_ID);
-            jdbcTemplate.update("UPDATE point_account SET reserved = reserved - 20000 WHERE member_id = ?",
-                    MEMBER_ID);
-            jdbcTemplate.update("UPDATE point_lot SET reserved = 0 WHERE member_id = ?", MEMBER_ID);
-            return result;
-        }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(composite(orderRef)).view().paymentId();
-        reset(gateway);
-        assertThat(worker.runOnce(OWNER)).isEqualTo(1);
-        assertThat(paymentStatus(paymentId)).isEqualTo("FAILED");
-        return paymentId;
-    }
-
-    /**
-     * 설계 6장 A-1의 상태. 결제사는 승인했지만 응답이 유실되고, 조회 시점에만 Mock의 승인 기록이 없어
-     * 내부는 NOT_SENT로 확정한다.
-     */
-    private long payAndLoseProviderRecord(String orderRef) throws SQLException {
-        testOrders.create(orderRef, Channel.ONLINE, AMOUNT);
-        doAnswer(invocation -> {
-            invocation.callRealMethod();
-            return new GatewayResult.Unknown("응답 유실");
-        }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(command("PAY-" + orderRef, orderRef, AMOUNT, "mock-approve"))
-                .view().paymentId();
-        reset(gateway);
-        String requestId = merchantRequestId(paymentId);
-        // 승인 유효 기한(5분)이 지나야 기록 없음이 확정 미처리가 된다
-        testTime.advance(Duration.ofMinutes(6));
-        try (Connection connection = mockDbConnection("mockpg")) {
-            execute(connection, "CREATE TEMPORARY TABLE lost_record AS"
-                    + " SELECT * FROM mock_authorization WHERE request_id = ?", requestId);
-            execute(connection, "DELETE FROM mock_authorization WHERE request_id = ?", requestId);
-            worker.runOnce(OWNER);
-            // 조회에 답하며 남긴 확정 미처리 기록을 지우고 원래 승인 기록을 되돌린다
-            execute(connection, "DELETE FROM mock_authorization WHERE request_id = ?", requestId);
-            execute(connection, "INSERT INTO mock_authorization SELECT * FROM lost_record");
-        }
-        assertThat(paymentStatus(paymentId)).isEqualTo("FAILED");
-        return paymentId;
-    }
-
-    private static void execute(Connection connection, String sql, Object... args) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            for (int i = 0; i < args.length; i++) {
-                statement.setObject(i + 1, args[i]);
-            }
-            statement.execute();
-        }
     }
 }

@@ -3,14 +3,11 @@ package com.paymentlab.settlement.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 
-import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.recovery.application.RecoveryWorker;
@@ -28,9 +25,6 @@ import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -100,12 +94,6 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
         return issues.findByStageAndSourceRefAndIssueType(IssueStage.AUTHORIZATION, ref, type).orElseThrow();
     }
 
-    private String requestId(long paymentId, String operation) {
-        return jdbcTemplate.queryForObject("""
-                SELECT a.merchant_request_id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
-                WHERE l.payment_id = ? AND a.operation = ?""", String.class, paymentId, operation);
-    }
-
     private String authRef(long paymentId) {
         return SourceRef.of("AUTH", "A", requestId(paymentId, "AUTHORIZE"));
     }
@@ -125,46 +113,6 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
 
     private void cancel(long paymentId) {
         cancelService.cancel(new CancelCommand("C-" + paymentId, paymentId));
-    }
-
-    /** 결제사는 승인했지만 응답이 유실돼 시도가 UNKNOWN으로 남은 결제. */
-    private long payWithLostResponse(String orderRef) {
-        testOrders.create(orderRef, com.paymentlab.shared.Channel.ONLINE, AMOUNT);
-        doAnswer(invocation -> {
-            invocation.callRealMethod();
-            return new GatewayResult.Unknown("응답 유실");
-        }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(command("PAY-" + orderRef, orderRef, AMOUNT, "mock-approve"))
-                .view().paymentId();
-        reset(gateway);
-        assertThat(jdbcTemplate.queryForObject("""
-                SELECT a.status FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
-                WHERE l.payment_id = ?""", String.class, paymentId)).isEqualTo("UNKNOWN");
-        return paymentId;
-    }
-
-    /** 조회 시점에만 Mock의 승인 기록이 없게 해 시도를 NOT_SENT로 확정시키고 기록을 되돌린다(2a의 기록 유실). */
-    private void failByLosingProviderRecord(long paymentId) throws SQLException {
-        String requestId = requestId(paymentId, "AUTHORIZE");
-        try (Connection connection = mockDbConnection("mockpg")) {
-            execute(connection, "CREATE TEMPORARY TABLE lost_record AS"
-                    + " SELECT * FROM mock_authorization WHERE request_id = ?", requestId);
-            execute(connection, "DELETE FROM mock_authorization WHERE request_id = ?", requestId);
-            worker.runOnce(OWNER);
-            // 조회에 답하며 남긴 확정 미처리 기록을 지우고 원래 승인 기록을 되돌린다
-            execute(connection, "DELETE FROM mock_authorization WHERE request_id = ?", requestId);
-            execute(connection, "INSERT INTO mock_authorization SELECT * FROM lost_record");
-        }
-        assertThat(paymentStatus(paymentId)).isEqualTo("FAILED");
-    }
-
-    private static void execute(Connection connection, String sql, Object... args) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            for (int i = 0; i < args.length; i++) {
-                statement.setObject(i + 1, args[i]);
-            }
-            statement.execute();
-        }
     }
 
     private static Predicate<List<String>> rowOf(String requestId) {

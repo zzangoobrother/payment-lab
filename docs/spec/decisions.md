@@ -439,7 +439,7 @@
 - `IMPORT_*` 작업은 D−1, D 두 파일을 모두 시도한다. 한 파일이 내려받기 실패·크기 초과·파싱 거부여도 다른 파일은 적재하고, 끝난 뒤 처음 만난 실패로 실행을 `FAILED`로 끝낸다. 거부된 D−1 파일이 D의 적재를 영구히 막지 않게 한다.
 - 이미 `LOADED`인 파일을 다시 받아도 실행 요약에 그 파일의 저장된 세 건수와 `files` +1을 반영한다(운영 API 응답이 이전 결과를 돌려주게).
 - 승인·매입 대사가 새로 만드는 이슈의 `business_date`는 그 대사의 영업일 D다. 원천 도착 이슈만 그 파일의 영업일이다.
-- 거절(`REJECTED`)·상쇄(`NETTED`)된 청구에 매입 결과가 있으면 `UNEXPECTED_ACQUISITION`으로 판정하고 `ACQUISITION_REJECTED`·`DUPLICATE_ACQUISITION` 판정과 종류·금액·지연 비교는 하지 않는다(평가하지 않으므로 이미 열린 이슈는 그대로 남는다). 결제사 계약 밖의 상태라 운영자가 `UNEXPECTED_ACQUISITION`과 함께 조사한다.
+- 거절(`REJECTED`)·상쇄(`NETTED`)된 청구에 매입 결과가 있으면 존재 여부 판정인 `NOT_ACQUIRED`와 `UNEXPECTED_ACQUISITION`만 평가한다. `ACQUISITION_REJECTED`·`DUPLICATE_ACQUISITION` 판정과 종류·금액·지연 비교는 하지 않는다(평가하지 않으므로 이미 열린 이슈는 그대로 남는다). 결제사 계약 밖의 상태라 운영자가 `UNEXPECTED_ACQUISITION`과 함께 조사한다.
 - 거절된 청구의 `ACQUISITION_REJECTED` `detail`에는 청구의 거절 코드(결제사 응답 문자열, 1~64자)를 그대로 넣는다. "`detail`에 금액·외부 거래 ID를 넣지 않는다"의 예외다. 같은 값이 `acquisition_request.reject_code`에 있다. 접수된 청구의 매입 결과가 거절이면 `RESULT_REJECTED`다.
 - 실행 요약(`summary`)의 건수는 쓰기 트랜잭션 안에서 올리고 같은 트랜잭션에서 저장한다. 건수를 올린 트랜잭션이 롤백되면 본문은 예외를 그대로 던져 실행을 끝낸다. 그래서 `FAILED`·`ABANDONED` 실행의 요약은 마지막으로 커밋된 건수다. 대사(`RECONCILE`)의 요약은 수집한 대상 수이고 성공할 때만 저장된다.
 - `ImportFileRepository.markReconciled`는 `MANDATORY` 전파다. 실행을 `SUCCEEDED`로 바꾸는 종료 트랜잭션 안에서만 불린다.

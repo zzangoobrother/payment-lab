@@ -2,15 +2,12 @@ package com.paymentlab.settlement.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doAnswer;
 
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
-import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.settlement.domain.AcquisitionRequest;
 import com.paymentlab.settlement.domain.AcquisitionRequestStatus;
 import com.paymentlab.settlement.domain.CardEntry;
@@ -51,8 +48,6 @@ class AcquisitionRequestCreatorTest extends RecoveryScenarios {
     CardLedgerReader ledger;
     @Autowired
     CancelService cancelService;
-    @Autowired
-    RecoveryWorker recoveryWorker;
     @Autowired
     PlatformTransactionManager transactionManager;
 
@@ -263,6 +258,7 @@ class AcquisitionRequestCreatorTest extends RecoveryScenarios {
         long composite = pay("O-C", null, 60_000, 20_000);
         cancel(composite);
         long onB = pay("O-B", "PREMIUM", 50_000, 0);
+        testPoints.earn(MEMBER_ID, 30_000, testTime.now().plus(Duration.ofDays(30)));
         long compensated = compensatedPayment("O-X");
         LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
 
@@ -280,29 +276,6 @@ class AcquisitionRequestCreatorTest extends RecoveryScenarios {
         assertThat(b.amount()).isEqualTo(Money.won(50_000));
         assertThat(requestCount()).isEqualTo(5);
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
-    }
-
-    /** 카드 승인 직후 포인트 예약을 SQL로 일관되게 해제해 보상 취소를 일으키고 작업자로 끝낸다. */
-    private long compensatedPayment(String orderRef) {
-        testOrders.create(orderRef, Channel.ONLINE, 100_000);
-        testPoints.earn(MEMBER_ID, 30_000, testTime.now().plus(Duration.ofDays(30)));
-        doAnswer(invocation -> {
-            Object result = invocation.callRealMethod();
-            jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'"
-                    + " WHERE member_id = ? AND status = 'HELD'", MEMBER_ID);
-            jdbcTemplate.update("UPDATE point_account SET reserved = reserved - 20000 WHERE member_id = ?",
-                    MEMBER_ID);
-            jdbcTemplate.update("UPDATE point_lot SET reserved = 0 WHERE member_id = ?", MEMBER_ID);
-            return result;
-        }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE,
-                List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000)),
-                        new LegSpec(PaymentMethod.POINT, Money.won(20_000))),
-                "mock-approve")).view().paymentId();
-        assertThat(paymentStatus(paymentId)).isEqualTo("RECOVERING");
-        assertThat(recoveryWorker.runOnce("worker-a")).isEqualTo(1);
-        assertThat(paymentStatus(paymentId)).isEqualTo("FAILED");
-        return paymentId;
     }
 
     @Test

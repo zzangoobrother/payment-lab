@@ -292,7 +292,7 @@ TRAILER,{rowCount},{amountSum}
 - `WAITING` → `OPEN`은 같은 행의 상태 변경이다. `RESOLVED`된 이슈의 조건이 다시 생기면 같은 행을 `OPEN`(또는 `WAITING`)으로 되돌리고 `resolved_at`·`resolution_ref`를 비운다.
 - 4a에서 이슈를 해소하거나 되돌리는 것은 대사뿐이다. 이슈를 만드는 것은 대사와 적재(`SOURCE_CONFLICT`)다.
 - 유형마다 **처리 구분**이 하나 있다(같은 유형이 표의 여러 행에 나와도 구분은 같다). `AUTO`는 원천이 더 오거나 내부 상태가 확정되면 풀리는 것이 보통인 유형이고, `MANUAL`은 원천 레코드가 불변이라 기다려도 풀리지 않는 것이 보통인 유형이다. 운영자가 무엇을 기다리고 무엇을 조사할지 가르는 정보일 뿐이다(PDF p.15 "자동 복구 대상과 수동 조사 대상을 구분"). 상태 전이에는 영향을 주지 않는다. `MANUAL` 유형도 재평가에서 조건이 성립하지 않으면 RESOLVED다.
-- **평가하지 않은 것은 해소가 아니다.** 표에서 "비교하지 않는다"로 건너뛴 유형의 열린 이슈는 그대로 둔다. 건너뛰는 것은 일대일 대응이 있어야 할 수 있는 금액·ID 비교뿐이다. 매입 대사에서 확정된 청구(`NETTED`·`REJECTED`)에 결과가 있을 때의 `ACQUISITION_REJECTED`·`DUPLICATE_ACQUISITION`도 건너뛴다(그 행은 `UNEXPECTED_ACQUISITION`만 판정한다). 존재 여부와 기한을 보는 유형(`WAITING`이 될 수 있는 유형)은 건너뛰지 않고 항상 평가한다. 그래서 건너뛰기 때문에 대기가 기한 없이 남는 일은 없다.
+- **평가하지 않은 것은 해소가 아니다.** 표에서 "비교하지 않는다"로 건너뛴 유형의 열린 이슈는 그대로 둔다. 건너뛰는 것은 일대일 대응이 있어야 할 수 있는 금액·ID 비교뿐이다. 매입 대사에서 확정된 청구(`NETTED`·`REJECTED`)에 결과가 있을 때의 `ACQUISITION_REJECTED`·`DUPLICATE_ACQUISITION`도 건너뛴다(그 행은 존재 여부 판정인 `NOT_ACQUIRED`와 `UNEXPECTED_ACQUISITION`만 평가한다). 존재 여부와 기한을 보는 유형(`WAITING`이 될 수 있는 유형)은 건너뛰지 않고 항상 평가한다. 그래서 건너뛰기 때문에 대기가 기한 없이 남는 일은 없다.
 - 한 단위에 여러 행의 조건이 동시에 성립할 수 있다(예: 금액 차이와 지연). 성립하는 유형마다 이슈가 하나씩 생긴다.
 - 대기 기한의 공통 설정은 `settlement.pending-due-days`(기본 1)다. "기준 영업일 + N일"을 오늘이 넘으면 기한 경과다.
 
@@ -406,7 +406,7 @@ TRAILER,{rowCount},{amountSum}
 | `settlement.business-zone` | `Asia/Seoul` | 영업일 시간대 |
 | `settlement.merchant-id` | `M001` | 단일 가맹점 ID |
 | `settlement.acquisition-due-days` | `1` | 매입 기한(청구 영업일 + N일) |
-| `settlement.pending-due-days` | `1` | 내부 미확정, 거래 내역 파일 미도착의 대기 기한 |
+| `settlement.pending-due-days` | `1` | 내부 미확정, 원천 파일 미도착의 대기 기한 |
 | `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |
 | `settlement.job.lease` | `10m` | 실행 lease |

@@ -20,14 +20,17 @@ import org.springframework.web.client.RestClientException;
 
 /**
  * Mock 결제사의 매입 청구 접수(POST /v1/acquisitions)와 파일 내보내기(GET /v1/settlement-files/{type}) 어댑터.
- * 본문 검증·크기 상한·로그 규칙은 {@link HttpPaymentGateway}와 같다. HTTP 200과 검증된 ACCEPTED/REJECTED 본문만
- * 확정 결과이고 나머지는 모두 Unknown이다. 로그에는 요청 ID, 사유, 예외 타입만 남긴다.
+ * 본문 검증·크기 상한·로그 규칙은 {@link HttpPaymentGateway}와 같다. HTTP 200과 검증된 ACCEPTED/REJECTED 본문,
+ * 그리고 요청 ID 충돌(409, code=REQUEST_ID_CONFLICT)만 확정 결과이고 나머지는 모두 Unknown이다.
+ * 로그에는 요청 ID, 사유, 예외 타입만 남긴다.
  */
 public class HttpSettlementGateway implements SettlementGateway {
 
     static final String REASON_REJECT_CODE = "INVALID_REJECT_CODE";
     static final String REASON_ACQUISITION_DATE = "INVALID_ACQUISITION_DATE";
 
+    /** 같은 요청 ID가 다른 내용으로 이미 접수돼 있다. 앱은 청구 내용을 바꾸지 않으므로 다시 보내도 접수될 수 없다. */
+    private static final String REQUEST_ID_CONFLICT = "REQUEST_ID_CONFLICT";
     private static final int MAX_REJECT_CODE_LENGTH = 64;
     private static final MediaType TEXT_CSV = new MediaType("text", "csv");
     private static final List<String> STRING_FIELDS =
@@ -107,6 +110,9 @@ public class HttpSettlementGateway implements SettlementGateway {
     }
 
     private static AcquisitionSubmitResult classify(String requestId, HttpPaymentGateway.RawResponse raw) {
+        if (raw.statusCode() == 409 && REQUEST_ID_CONFLICT.equals(HttpPaymentGateway.errorCode(raw))) {
+            return new AcquisitionSubmitResult.Rejected(REQUEST_ID_CONFLICT);
+        }
         HttpPaymentGateway.Envelope e =
                 HttpPaymentGateway.parseEnvelope("requestId", STRING_FIELDS, requestId, raw);
         if (e.reason() != null) {

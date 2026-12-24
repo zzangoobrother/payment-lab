@@ -536,6 +536,27 @@ public class HttpPaymentGateway implements PaymentGateway {
         }
     }
 
+    /**
+     * 오류 응답 본문의 문자열 code. 크기 상한 안의 JSON 객체가 아니거나 code가 문자열이 아니면 null이다.
+     * HTTP 상태는 보지 않으므로 호출자가 확인한다.
+     */
+    static String errorCode(RawResponse raw) {
+        if (raw.tooLarge() || !isJson(raw.contentType())) {
+            return null;
+        }
+        String body = decodeUtf8(raw.bodyBytes());
+        if (body == null) {
+            return null;
+        }
+        try {
+            JsonNode root = STRICT_JSON.readTree(body);
+            JsonNode code = root == null || !root.isObject() ? null : root.get("code");
+            return code != null && code.isString() ? code.asString() : null;
+        } catch (JacksonException e) {
+            return null;
+        }
+    }
+
     static String text(JsonNode root, String field) {
         JsonNode node = root.get(field);
         return node == null || node.isNull() ? null : node.asString();

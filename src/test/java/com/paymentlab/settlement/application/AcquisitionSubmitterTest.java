@@ -290,17 +290,20 @@ class AcquisitionSubmitterTest extends RecoveryScenarios {
 
     @Test
     void submissionDoesNotTouchProviderCircuits() {
-        long paymentId = paidPayment("O-1");
-        // 같은 requestId를 다른 금액으로 먼저 보내 두면 이후의 전송은 409가 된다
-        mockGateway.submitAcquisition("ACQ-" + entryId(paymentId, "AUTHORIZE"), "PURCHASE",
-                authorizationExtTxId(paymentId), null, AMOUNT + 1, "M001", DAY);
+        // 같은 requestId를 다른 금액으로 먼저 보내 두면 이후의 전송은 409(요청 ID 충돌)가 된다
+        for (int i = 0; i < 12; i++) {
+            long paymentId = paidPayment("O-" + i);
+            mockGateway.submitAcquisition("ACQ-" + entryId(paymentId, "AUTHORIZE"), "PURCHASE",
+                    authorizationExtTxId(paymentId), null, AMOUNT + 1, "M001", DAY);
+        }
         providerCircuits.resetAll();
         LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
 
-        for (int i = 0; i < 12; i++) {
-            assertThat(submit("A")).containsEntry("unknown", 1L);
-        }
+        assertThat(submit("A")).isEqualTo(counts(12, 0, 0, 0, 12, 0));
 
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT DISTINCT CONCAT(status, ':', reject_code) FROM acquisition_request", String.class))
+                .containsExactly("REJECTED:REQUEST_ID_CONFLICT");
         var circuit = providerCircuits.circuitBreaker("A");
         assertThat(circuit.getState().name()).isEqualTo("CLOSED");
         assertThat(circuit.getMetrics().getNumberOfBufferedCalls()).isZero();

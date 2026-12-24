@@ -159,6 +159,34 @@ class HttpSettlementGatewayTest {
     }
 
     @Test
+    void onlyExactRequestIdConflictBodyOf409IsRejected() {
+        String conflict = "{\"code\":\"REQUEST_ID_CONFLICT\"}";
+        assertThat(submit(json(HttpStatus.CONFLICT, conflict))).isEqualTo(new Rejected("REQUEST_ID_CONFLICT"));
+
+        String[] bodies = {
+                "",
+                "not-json",
+                "[]",
+                "{}",
+                "{\"code\":\"OTHER\"}",
+                "{\"code\":\"request_id_conflict\"}",
+                "{\"code\":1}",
+                conflict + " x",
+                conflict + " ".repeat(16 * 1024),
+        };
+        for (String body : bodies) {
+            assertThat(submit(json(HttpStatus.CONFLICT, body))).as("body=%s", body).isInstanceOf(Unknown.class);
+        }
+        assertThat(submit(withStatus(HttpStatus.CONFLICT).contentType(MediaType.TEXT_PLAIN).body(conflict)))
+                .isInstanceOf(Unknown.class);
+        // 409가 아니면 같은 본문이어도 확정하지 않는다
+        for (HttpStatus status : new HttpStatus[] {HttpStatus.OK, HttpStatus.BAD_REQUEST,
+                HttpStatus.INTERNAL_SERVER_ERROR}) {
+            assertThat(submit(json(status, conflict))).as("status=%s", status).isInstanceOf(Unknown.class);
+        }
+    }
+
+    @Test
     void downloadReturnsBytesOnlyFor200Csv() {
         byte[] atLimit = "12345678".getBytes(StandardCharsets.UTF_8);
         SettlementFileResult result = download(withStatus(HttpStatus.OK).contentType(CSV).body(atLimit));

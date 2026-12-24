@@ -214,6 +214,32 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     @Test
+    void requestIdConflictIsRejectedAndItsResultIsUnexpected() {
+        long paymentA = paidPayment("O-A");
+        long paymentB = paidPayment("O-B");
+        long entryId = entryId(paymentA);
+        // 같은 금액의 다른 원승인 B가 A의 요청 ID로 먼저 접수돼 있다
+        assertThat(mockGateway.submitAcquisition("ACQ-" + entryId, "PURCHASE", authorizationExtTxId(paymentB), null,
+                AMOUNT, "M001", DAY)).isEqualTo(200);
+        submit(DAY);
+        assertThat(requestStatus(entryId)).isEqualTo("REJECTED");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile(DAY);
+
+        assertIssues(entryId, open(IssueType.ACQUISITION_REJECTED));
+        assertThat(issue(entryRef(entryId), IssueType.ACQUISITION_REJECTED).detail())
+                .isEqualTo("REQUEST_ID_CONFLICT");
+
+        nextDay();
+        upload(DAY, mockFile(DAY));
+        reconcile(DAY);
+
+        assertIssues(entryId, open(IssueType.ACQUISITION_REJECTED), open(IssueType.UNEXPECTED_ACQUISITION));
+        assertLedgerUnchanged(before);
+    }
+
+    @Test
     void delayFaultWaitsThenLate() {
         long entryId = entryId(paidPayment("O-1"));
         mockGateway.armAcquisitionFault("ACQ-" + entryId, "DELAY", 1);

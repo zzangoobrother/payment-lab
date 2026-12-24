@@ -238,7 +238,7 @@ TRAILER,{rowCount},{amountSum}
 | `CANCEL` | `ACCEPTED` | `REFUND` `CREATED` |
 | `CANCEL` | `CREATED`, `UNKNOWN`, 또는 아직 없음 | 이번에는 만들지 않는다(승인 청구가 확정된 뒤 실행에서 정한다) |
 
-같은 실행 안에서는 `AUTHORIZE` 원장을 먼저 처리한다. 승인 청구가 `ALREADY_CANCELED`가 아닌 사유로 `REJECTED`면 승인 쪽의 `ACQUISITION_REJECTED` 이슈가 드러내므로 `REFUND`는 보내지 않는다.
+같은 실행 안에서는 `AUTHORIZE` 원장을 먼저 처리한다. 승인 청구가 `ALREADY_CANCELED`가 아닌 사유로 `REJECTED`면 승인 쪽의 `ACQUISITION_REJECTED` 이슈가 드러내므로 `REFUND`는 보내지 않는다. `CANCEL` 원장인데 같은 Leg에 `AUTHORIZE` 원장이 없는 경우는 불변식 위반이다. 청구 생성이 예외로 실패한다.
 
 **2단계: 전송** (청구 한 건씩)
 
@@ -292,7 +292,7 @@ TRAILER,{rowCount},{amountSum}
 - `WAITING` → `OPEN`은 같은 행의 상태 변경이다. `RESOLVED`된 이슈의 조건이 다시 생기면 같은 행을 `OPEN`(또는 `WAITING`)으로 되돌리고 `resolved_at`·`resolution_ref`를 비운다.
 - 4a에서 이슈를 해소하거나 되돌리는 것은 대사뿐이다. 이슈를 만드는 것은 대사와 적재(`SOURCE_CONFLICT`)다.
 - 유형마다 **처리 구분**이 하나 있다(같은 유형이 표의 여러 행에 나와도 구분은 같다). `AUTO`는 원천이 더 오거나 내부 상태가 확정되면 풀리는 것이 보통인 유형이고, `MANUAL`은 원천 레코드가 불변이라 기다려도 풀리지 않는 것이 보통인 유형이다. 운영자가 무엇을 기다리고 무엇을 조사할지 가르는 정보일 뿐이다(PDF p.15 "자동 복구 대상과 수동 조사 대상을 구분"). 상태 전이에는 영향을 주지 않는다. `MANUAL` 유형도 재평가에서 조건이 성립하지 않으면 RESOLVED다.
-- **평가하지 않은 것은 해소가 아니다.** 표에서 "비교하지 않는다"로 건너뛴 유형의 열린 이슈는 그대로 둔다. 건너뛰는 것은 일대일 대응이 있어야 할 수 있는 금액·ID 비교뿐이다. 존재 여부와 기한을 보는 유형(`WAITING`이 될 수 있는 유형)은 건너뛰지 않고 항상 평가한다. 그래서 건너뛰기 때문에 대기가 기한 없이 남는 일은 없다.
+- **평가하지 않은 것은 해소가 아니다.** 표에서 "비교하지 않는다"로 건너뛴 유형의 열린 이슈는 그대로 둔다. 건너뛰는 것은 일대일 대응이 있어야 할 수 있는 금액·ID 비교뿐이다. 매입 대사에서 확정된 청구(`NETTED`·`REJECTED`)에 결과가 있을 때의 `ACQUISITION_REJECTED`·`DUPLICATE_ACQUISITION`도 건너뛴다(그 행은 `UNEXPECTED_ACQUISITION`만 판정한다). 존재 여부와 기한을 보는 유형(`WAITING`이 될 수 있는 유형)은 건너뛰지 않고 항상 평가한다. 그래서 건너뛰기 때문에 대기가 기한 없이 남는 일은 없다.
 - 한 단위에 여러 행의 조건이 동시에 성립할 수 있다(예: 금액 차이와 지연). 성립하는 유형마다 이슈가 하나씩 생긴다.
 - 대기 기한의 공통 설정은 `settlement.pending-due-days`(기본 1)다. "기준 영업일 + N일"을 오늘이 넘으면 기한 경과다.
 

@@ -20,4 +20,8 @@ public class StoreHooks {
     /** 취소·매입 판정에서 원거래 행을 잠근 직후에 호출된다. */
     public void afterOriginalLocked(String requestId) {
     }
+
+    /** 매입 접수에서 닫힌 영업일을 공유 잠금으로 읽은 직후에 호출된다. */
+    public void afterClosedThroughRead(String requestId) {
+    }
 }

@@ -223,7 +223,7 @@ class SettlementFileControllerTest extends MockDatabaseTest {
     void unknownTypeIs404AndInvalidDateIs400() throws Exception {
         setClock(businessDays.endOf(D));
 
-        assertThat(export("payouts", D.toString()).getResponse().getStatus()).isEqualTo(404);
+        assertThat(export("unknown", D.toString()).getResponse().getStatus()).isEqualTo(404);
         for (String date : new String[] {"20261218", "2026-13-01", "+10000-01-01", "", "yesterday"}) {
             assertThat(export("transactions", date).getResponse().getStatus()).as(date).isEqualTo(400);
         }

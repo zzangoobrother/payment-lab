@@ -19,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * 매입 청구 접수를 DB(mock_acquisition)에 기록한다. 판정은 requestId 행 하나로 고정되고,
  * 같은 원거래에 대한 판정은 원거래 행(mock_authorization)의 FOR UPDATE 잠금으로 직렬화한다.
+ * 잠금 순서는 원거래 행 → 닫힘 행(공유)이며, 닫기(PayoutStore.close)는 닫힘 행만 잠근다.
  */
 @Component
 public class AcquisitionStore {
@@ -75,13 +76,14 @@ public class AcquisitionStore {
     private final MockBusinessDays businessDays;
     private final StoreHooks hooks;
     private final AcquisitionFaults faults;
+    private final PayoutStore payouts;
     private final String providerId;
     // 호출 카운터는 메모리에만 있어 재시작하면 초기화된다(acceptedCount는 DB에서 읽는다)
     private final AtomicLong acquisitionCalls = new AtomicLong();
 
     public AcquisitionStore(JdbcTemplate jdbc, PlatformTransactionManager txManager, MockClock clock,
             MockBusinessDays businessDays, StoreHooks hooks, AcquisitionFaults faults,
-            @Value("${mockpg.provider-id:A}") String providerId) {
+            PayoutStore payouts, @Value("${mockpg.provider-id:A}") String providerId) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(txManager);
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -89,6 +91,7 @@ public class AcquisitionStore {
         this.businessDays = businessDays;
         this.hooks = hooks;
         this.faults = faults;
+        this.payouts = payouts;
         this.providerId = providerId;
     }
 
@@ -110,11 +113,14 @@ public class AcquisitionStore {
         if (existing != null) {
             return new Accepted(replay(existing, claim), 0);
         }
+        // 접수를 커밋할 때까지 영업일이 닫히지 않게, 닫힌 영업일을 판정 전에 공유 잠금으로 읽는다
+        LocalDate closedThrough = payouts.lockClosedThroughShared();
+        hooks.afterClosedThroughRead(claim.requestId());
         // 잠금을 기다린 시간이 매입 영업일에 반영되도록 잠금 뒤에 읽고, 영업일과 접수 시각에 같은 값을 쓴다
         Instant now = clock.now().truncatedTo(ChronoUnit.MICROS);
         String rejectCode = PURCHASE.equals(claim.kind()) ? judgePurchase(claim, original) : judgeRefund(claim);
         Row row = rejectCode == null
-                ? new Row(claim, ACCEPTED, null, acquisitionDate(claim.businessDate(), now))
+                ? new Row(claim, ACCEPTED, null, acquisitionDate(claim.businessDate(), now, closedThrough))
                 : new Row(claim, REJECTED, rejectCode, null);
         String resultStatus = null;
         long delayMillis = 0;
@@ -131,8 +137,12 @@ public class AcquisitionStore {
                 }
             }
         }
+        // 매입되는 접수만 지급 그룹에 들어간다. DELAY로 밀렸으면 밀린 날짜의 그룹이다
+        String payoutGroupId = ACQUIRED.equals(resultStatus)
+                ? payouts.groupId(claim.merchantId(), row.acquisitionDate())
+                : null;
         try {
-            insert(row, resultStatus, now);
+            insert(row, resultStatus, payoutGroupId, now);
         } catch (DuplicateKeyException e) {
             // 원거래 행이 없으면 잠금이 없어, 같은 requestId가 먼저 들어갈 수 있다
             Row loaded = findRow(claim.requestId());
@@ -187,10 +197,14 @@ public class AcquisitionStore {
         return count != null && count > 0;
     }
 
-    /** 요청의 영업일과 "접수한 Mock 영업일 − 1일" 중 늦은 날이다. */
-    private LocalDate acquisitionDate(LocalDate requested, Instant now) {
-        LocalDate earliest = businessDays.dateOf(now).minusDays(1);
-        return requested.isAfter(earliest) ? requested : earliest;
+    /** 요청의 영업일, "접수한 Mock 영업일 − 1일", "마지막으로 닫힌 영업일 + 1일" 중 가장 늦은 날이다. */
+    private LocalDate acquisitionDate(LocalDate requested, Instant now, LocalDate closedThrough) {
+        LocalDate date = latest(requested, businessDays.dateOf(now).minusDays(1));
+        return closedThrough == null ? date : latest(date, closedThrough.plusDays(1));
+    }
+
+    private static LocalDate latest(LocalDate a, LocalDate b) {
+        return a.isAfter(b) ? a : b;
     }
 
     private Original lockOriginal(String originalExtTxId) {
@@ -215,20 +229,20 @@ public class AcquisitionStore {
                 requestId).stream().findFirst().orElse(null);
     }
 
-    private void insert(Row row, String resultStatus, Instant now) {
+    private void insert(Row row, String resultStatus, String payoutGroupId, Instant now) {
         Claim claim = row.claim();
         boolean accepted = ACCEPTED.equals(row.status());
         jdbc.update("""
                 INSERT INTO mock_acquisition
                     (request_id, kind, original_ext_tx_id, cancel_ext_tx_id, amount, merchant_id,
                      requested_business_date, status, reject_code, acquisition_date, result_status,
-                     external_acquisition_id, accepted_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     external_acquisition_id, accepted_at, payout_group_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, claim.requestId(), claim.kind(), claim.originalExtTxId(), claim.cancelExtTxId(), claim.amount(),
                 claim.merchantId(), claim.businessDate(), row.status(), row.rejectCode(), row.acquisitionDate(),
                 resultStatus, accepted ? providerId + "-ACQ-" + UUID.randomUUID() : null,
                 // JVM 기본 시간대를 거치지 않도록 UTC LocalDateTime을 그대로 바인딩한다
-                LocalDateTime.ofInstant(now, ZoneOffset.UTC));
+                LocalDateTime.ofInstant(now, ZoneOffset.UTC), payoutGroupId);
     }
 
     private static AcquisitionView replay(Row row, Claim claim) {

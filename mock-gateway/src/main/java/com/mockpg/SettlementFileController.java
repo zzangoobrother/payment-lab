@@ -1,5 +1,6 @@
 package com.mockpg;
 
+import jakarta.servlet.http.HttpServletResponse;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.DateTimeException;
@@ -12,24 +13,31 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * 영업일 단위의 거래 내역·매입 결과 파일 내보내기. 기록을 읽기만 하며, 같은 기록이면 항상 같은 바이트를 준다.
+ * 영업일 단위의 거래 내역·매입 결과·지급 예정 파일 내보내기. 같은 기록이면 항상 같은 바이트를 준다.
+ * 지급 예정 파일을 내보내면 그 영업일 이하가 닫힌다(상태를 바꾸는 GET). 그래서 HEAD는 405로 막고 응답은 캐시하지 않는다.
  */
 @RestController
 @RequestMapping("/v1/settlement-files")
 public class SettlementFileController {
 
+    private static final Set<String> TYPES = Set.of("transactions", "acquisitions", "payouts");
     private static final String CONTENT_TYPE = "text/csv;charset=UTF-8";
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
     /** 매입 결과의 거절 코드. 결과 거절은 REJECT 장애로만 생긴다. */
@@ -40,6 +48,8 @@ public class SettlementFileController {
     private static final List<String> ACQUISITION_COLUMNS = List.of(
             "externalAcquisitionId", "requestId", "kind", "amount", "status", "rejectCode", "acquiredAt",
             "acquisitionDate");
+    private static final List<String> PAYOUT_COLUMNS = List.of(
+            "payoutGroupId", "merchantId", "expectedDate", "netAmount", "feeAmount", "currency", "status");
 
     private record Transaction(String kind, String extTxId, String merchantRequestId, String originalExtTxId,
             long amount, Instant occurredAt) {
@@ -48,21 +58,24 @@ public class SettlementFileController {
     private final JdbcTemplate jdbc;
     private final MockClock clock;
     private final MockBusinessDays businessDays;
+    private final PayoutStore payouts;
     private final String providerId;
 
     public SettlementFileController(JdbcTemplate jdbc, MockClock clock, MockBusinessDays businessDays,
-            @Value("${mockpg.provider-id:A}") String providerId) {
+            PayoutStore payouts, @Value("${mockpg.provider-id:A}") String providerId) {
         this.jdbc = jdbc;
         this.clock = clock;
         this.businessDays = businessDays;
+        this.payouts = payouts;
         this.providerId = providerId;
     }
 
     @GetMapping("/{type}")
     public ResponseEntity<?> export(@PathVariable String type,
-            @RequestParam(required = false) String businessDate) {
-        boolean transactions = "transactions".equals(type);
-        if (!transactions && !"acquisitions".equals(type)) {
+            @RequestParam(required = false) String businessDate, HttpServletResponse response) {
+        // 오류 응답까지 모두 캐시하지 않는다
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        if (!TYPES.contains(type)) {
             return ResponseEntity.notFound().build();
         }
         LocalDate date = date(businessDate);
@@ -73,10 +86,38 @@ public class SettlementFileController {
         if (!date.isBefore(businessDays.dateOf(clock.now()))) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("code", "BUSINESS_DATE_NOT_ENDED"));
         }
-        byte[] file = transactions
-                ? SettlementCsv.write("TRANSACTIONS", providerId, date, TRANSACTION_COLUMNS, transactionLines(date))
-                : SettlementCsv.write("ACQUISITIONS", providerId, date, ACQUISITION_COLUMNS, acquisitionLines(date));
+        byte[] file = switch (type) {
+            case "transactions" -> SettlementCsv.write("TRANSACTIONS", providerId, date, TRANSACTION_COLUMNS,
+                    transactionLines(date));
+            case "acquisitions" -> SettlementCsv.write("ACQUISITIONS", providerId, date, ACQUISITION_COLUMNS,
+                    acquisitionLines(date));
+            default -> {
+                // 닫은 뒤에 만들므로 항상 최종본이다
+                payouts.close(date);
+                yield SettlementCsv.write("PAYOUTS", providerId, date, "FINAL", PAYOUT_COLUMNS, payoutLines(date));
+            }
+        };
         return ResponseEntity.ok().header("Content-Type", CONTENT_TYPE).body(file);
+    }
+
+    /** HEAD가 GET 경로로 들어가 영업일을 닫지 못하게 막는다. */
+    @RequestMapping(value = "/{type}", method = RequestMethod.HEAD)
+    public ResponseEntity<Void> rejectHead() {
+        return ResponseEntity.status(405).header(HttpHeaders.ALLOW, HttpMethod.GET.name()).build();
+    }
+
+    /** 합계가 long을 넘는 파일은 만들 수 없다. */
+    @ExceptionHandler(ArithmeticException.class)
+    public ResponseEntity<Void> handleOverflow() {
+        return ResponseEntity.internalServerError().build();
+    }
+
+    private List<SettlementCsv.Line> payoutLines(LocalDate date) {
+        return payouts.closedGroups(date).stream()
+                .map(group -> new SettlementCsv.Line(group.netAmount(), List.of(group.payoutGroupId(),
+                        group.merchantId(), group.expectedDate().toString(), Long.toString(group.netAmount()),
+                        Long.toString(group.feeAmount()), "KRW", "SCHEDULED")))
+                .toList();
     }
 
     /** 승인은 판정 시각, 취소는 확정 시각이 영업일에 속하는 성공 기록이다. */

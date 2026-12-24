@@ -26,7 +26,7 @@ public record AcquisitionFacts(long entryId, long paymentId, String provider, St
      * @param unsent 만들기만 하고 한 번도 보내지 않은 청구
      */
     public record RequestView(AcquisitionKind kind, AcquisitionRequestStatus status, String rejectCode,
-            Money amount, LocalDate businessDate, boolean sent, boolean unsent) {
+            Money amount, boolean sent, boolean unsent) {
     }
 
     /**

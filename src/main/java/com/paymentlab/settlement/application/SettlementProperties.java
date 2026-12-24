@@ -12,8 +12,8 @@ import org.springframework.util.unit.DataSize;
  *
  * @param businessZone       영업일 시간대
  * @param merchantId         단일 가맹점 ID
- * @param acquisitionDueDays 매입 기한(청구 영업일 + N일)
- * @param pendingDueDays     내부 미확정, 거래 내역 파일 미도착의 대기 기한
+ * @param acquisitionDueDays 매입 기한(원장 영업일 + N일)
+ * @param pendingDueDays     내부 미확정, 원천 파일 미도착의 대기 기한
  * @param importFile         파일 적재 설정(settlement.import.*)
  * @param job                작업 실행 설정(settlement.job.*)
  */

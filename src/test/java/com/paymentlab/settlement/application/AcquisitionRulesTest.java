@@ -26,13 +26,13 @@ class AcquisitionRulesTest {
 
     private static RequestView request(AcquisitionRequestStatus status) {
         boolean sent = status == AcquisitionRequestStatus.ACCEPTED || status == AcquisitionRequestStatus.UNKNOWN;
-        return new RequestView(AcquisitionKind.PURCHASE, status, null, Money.won(AMOUNT), DAY, sent,
+        return new RequestView(AcquisitionKind.PURCHASE, status, null, Money.won(AMOUNT), sent,
                 status == AcquisitionRequestStatus.CREATED);
     }
 
     private static RequestView rejected(String rejectCode) {
         return new RequestView(AcquisitionKind.PURCHASE, AcquisitionRequestStatus.REJECTED, rejectCode,
-                Money.won(AMOUNT), DAY, false, false);
+                Money.won(AMOUNT), false, false);
     }
 
     private static ResultView result(long recordId, String kind, long amount, String status, LocalDate date,
@@ -123,6 +123,18 @@ class AcquisitionRulesTest {
             assertThat(raised(AcquisitionRules.judge(facts(request, null, DAY.plusDays(2)))))
                     .containsExactly(Map.entry(IssueType.NOT_ACQUIRED, IssueStatus.OPEN));
         }
+    }
+
+    @Test
+    void dueDateAndLateAreMeasuredFromEntryDate() {
+        // 청구를 늦게 만들어 매입 영업일이 D+1이 된 경우다. 기준은 원장 영업일 D다
+        RequestView request = request(AcquisitionRequestStatus.ACCEPTED);
+        ResultView nextDay = result(1, "PURCHASE", AMOUNT, "ACQUIRED", DAY.plusDays(1), false);
+
+        assertThat(raised(AcquisitionRules.judge(facts(request, null, DAY.plusDays(2)))))
+                .containsExactly(Map.entry(IssueType.NOT_ACQUIRED, IssueStatus.OPEN));
+        assertThat(raised(AcquisitionRules.judge(facts(request, null, DAY.plusDays(2), nextDay))))
+                .containsExactly(Map.entry(IssueType.ACQUISITION_LATE, IssueStatus.OPEN));
     }
 
     @Test

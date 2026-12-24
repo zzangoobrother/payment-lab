@@ -262,6 +262,30 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     @Test
+    void skippedSubmitDoesNotHideDelay() {
+        // D에 결제하고 D의 청구 전송을 거른다
+        long entryId = entryId(paidPayment("O-1"));
+        nextDay();
+        reconcile(DAY);
+        assertIssues(entryId, tuple(IssueType.NOT_ACQUIRED, IssueStatus.WAITING));
+        nextDay();
+        reconcile(NEXT_DAY);
+        assertIssues(entryId, open(IssueType.NOT_ACQUIRED));
+
+        submit(NEXT_DAY);
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        reconcile(NEXT_DAY);
+        // 늦게 만든 청구가 기한을 뒤로 밀지 않는다
+        assertIssues(entryId, open(IssueType.NOT_ACQUIRED));
+
+        upload(NEXT_DAY, mockFile(NEXT_DAY));
+        reconcile(NEXT_DAY);
+
+        assertIssues(entryId, tuple(IssueType.NOT_ACQUIRED, IssueStatus.RESOLVED), open(IssueType.ACQUISITION_LATE));
+        assertLedgerUnchanged(before);
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void orphanResultsAreUnexpected() {
         long accepted = entryId(paidPayment("O-1"));

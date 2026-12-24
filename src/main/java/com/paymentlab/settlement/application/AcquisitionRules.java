@@ -60,8 +60,8 @@ public final class AcquisitionRules {
         if (settled) {
             return new Verdict.Clear(SourceRef.of("ACQREQ", "ACQ-" + facts.entryId()));
         }
-        LocalDate baseDate = facts.request() == null ? facts.entryDate() : facts.request().businessDate();
-        boolean overdue = facts.today().isAfter(baseDate.plusDays(facts.acquisitionDueDays()));
+        // 청구 영업일은 전송 작업을 거른 날만큼 밀리므로 기한은 원장 영업일부터 잰다
+        boolean overdue = facts.today().isAfter(facts.entryDate().plusDays(facts.acquisitionDueDays()));
         return raise(facts, overdue ? IssueStatus.OPEN : IssueStatus.WAITING, null, null, null);
     }
 
@@ -92,7 +92,7 @@ public final class AcquisitionRules {
                 ? new Verdict.Clear(null)
                 : raise(facts, IssueStatus.OPEN, request.amount(), result.amount(), null));
         verdicts.put(IssueType.ACQUISITION_LATE,
-                openIf(facts, result.acquisitionDate().isAfter(request.businessDate())));
+                openIf(facts, result.acquisitionDate().isAfter(facts.entryDate())));
     }
 
     private static Verdict openIf(AcquisitionFacts facts, boolean condition) {

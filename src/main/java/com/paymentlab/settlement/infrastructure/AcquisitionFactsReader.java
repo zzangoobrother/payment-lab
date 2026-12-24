@@ -43,7 +43,7 @@ public class AcquisitionFactsReader {
     private static RequestView view(AcquisitionRequest request) {
         return request == null ? null
                 : new RequestView(request.kind(), request.status(), request.rejectCode(), request.amount(),
-                        request.businessDate(), request.isSent(), request.isUnsent());
+                        request.isSent(), request.isUnsent());
     }
 
     /** 청구가 없는 원장에는 결과가 없다. 대응 청구가 없는 결과는 ACQREC 단위가 본다. */

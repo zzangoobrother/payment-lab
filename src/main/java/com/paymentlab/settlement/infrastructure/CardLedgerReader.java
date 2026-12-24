@@ -1,0 +1,85 @@
+package com.paymentlab.settlement.infrastructure;
+
+import com.paymentlab.settlement.domain.CardEntry;
+import com.paymentlab.shared.money.Money;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+/**
+ * 카드 원장(attempt_id가 있는 payment_entry)을 결제 테이블에서 잠금 없이 읽기만 한다.
+ * 포인트 원장은 시도가 없어 조인에서 빠진다.
+ */
+@Repository
+public class CardLedgerReader {
+
+    private static final String SELECT = """
+            SELECT e.id, e.leg_id, l.payment_id, e.action, e.amount, a.provider, a.ext_tx_id,
+                   auth_attempt.ext_tx_id AS authorization_ext_tx_id, e.created_at,
+                   a.created_at AS attempt_created_at
+            FROM payment_entry e
+            JOIN payment_attempt a ON a.id = e.attempt_id
+            JOIN payment_leg l ON l.id = e.leg_id
+            LEFT JOIN payment_entry auth ON auth.leg_id = e.leg_id AND auth.action = 'AUTHORIZE'
+            LEFT JOIN payment_attempt auth_attempt ON auth_attempt.id = auth.attempt_id
+            """;
+
+    private final JdbcTemplate jdbcTemplate;
+
+    public CardLedgerReader(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    /**
+     * 청구 행이 없는 카드 원장. 승인 원장을 먼저, 그 안에서는 ID 순이다.
+     * payment_attempt.provider는 대소문자를 무시하므로 바이트 일치 조건을 더한다(앞의 조건은 인덱스용이다).
+     */
+    public List<CardEntry> findWithoutRequest(String provider, Instant createdBefore) {
+        return jdbcTemplate.query(SELECT + """
+                WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ? AND e.created_at < ?
+                  AND NOT EXISTS (SELECT 1 FROM acquisition_request r WHERE r.payment_entry_id = e.id)
+                ORDER BY CASE e.action WHEN 'AUTHORIZE' THEN 0 ELSE 1 END, e.id""",
+                CardLedgerReader::map, provider, provider, LocalDateTime.ofInstant(createdBefore, ZoneOffset.UTC));
+    }
+
+    public boolean cancelEntryExists(long legId) {
+        return findEntryId(legId, "CANCEL").isPresent();
+    }
+
+    /** Leg의 카드 승인 원장 ID. */
+    public Optional<Long> findAuthorizationEntryId(long legId) {
+        return findEntryId(legId, "AUTHORIZE");
+    }
+
+    /** Leg의 카드 취소 원장 ID. */
+    public Optional<Long> findCancelEntryId(long legId) {
+        return findEntryId(legId, "CANCEL");
+    }
+
+    public Optional<CardEntry> findEntry(long entryId) {
+        return jdbcTemplate.query(SELECT + "WHERE e.id = ?", CardLedgerReader::map, entryId).stream().findFirst();
+    }
+
+    private Optional<Long> findEntryId(long legId, String action) {
+        return jdbcTemplate.queryForList(
+                "SELECT id FROM payment_entry WHERE leg_id = ? AND action = ? AND attempt_id IS NOT NULL",
+                Long.class, legId, action).stream().findFirst();
+    }
+
+    private static CardEntry map(ResultSet rs, int rowNum) throws SQLException {
+        return new CardEntry(rs.getLong("id"), rs.getLong("leg_id"), rs.getLong("payment_id"),
+                rs.getString("action"), Money.won(rs.getLong("amount")), rs.getString("provider"),
+                rs.getString("ext_tx_id"), rs.getString("authorization_ext_tx_id"), instant(rs, "created_at"),
+                instant(rs, "attempt_created_at"));
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        return rs.getObject(column, LocalDateTime.class).toInstant(ZoneOffset.UTC);
+    }
+}

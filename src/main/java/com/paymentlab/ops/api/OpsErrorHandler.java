@@ -2,6 +2,9 @@ package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.settlement.application.SettlementJobRunningException;
+import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
+import com.paymentlab.settlement.application.SourceFileRejectedException;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.ProblemDetail;
@@ -18,12 +21,31 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
  * 요청 값과 예외 원문은 응답에 넣지 않는다.
  */
 @Order(Ordered.HIGHEST_PRECEDENCE)
-@RestControllerAdvice(assignableTypes = {OpsRecoveryTaskController.class, OpsPointController.class})
+@RestControllerAdvice(assignableTypes = {OpsRecoveryTaskController.class, OpsPointController.class,
+        OpsSettlementController.class})
 public class OpsErrorHandler {
 
     @ExceptionHandler(OpsException.class)
     ResponseEntity<ProblemDetail> handleOps(OpsException e) {
         return problem(e.code());
+    }
+
+    @ExceptionHandler(SettlementJobRunningException.class)
+    ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
+        return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    @ExceptionHandler(SettlementSourceUnavailableException.class)
+    ResponseEntity<ProblemDetail> handleSourceUnavailable(SettlementSourceUnavailableException e) {
+        return problem(OpsErrorCode.SETTLEMENT_SOURCE_UNAVAILABLE);
+    }
+
+    /** 거부 사유는 정해진 이름이라 요청 값이 섞이지 않는다. */
+    @ExceptionHandler(SourceFileRejectedException.class)
+    ResponseEntity<ProblemDetail> handleSourceFileRejected(SourceFileRejectedException e) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SOURCE_FILE_REJECTED);
+        body.setProperty("reason", e.reason().name());
+        return ResponseEntity.status(body.getStatus()).body(body);
     }
 
     @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class,

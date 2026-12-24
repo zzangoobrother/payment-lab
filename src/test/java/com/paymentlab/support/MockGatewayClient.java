@@ -1,6 +1,8 @@
 package com.paymentlab.support;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.Map;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
@@ -9,7 +11,7 @@ import org.springframework.web.client.RestClient;
 public class MockGatewayClient {
 
     public record Stats(long authorizeCalls, long approvedCount, long inquireCalls, long cancelCalls,
-            long canceledCount, long cancelInquireCalls) {
+            long canceledCount, long cancelInquireCalls, long acquisitionCalls, long acquisitionAcceptedCount) {
     }
 
     private final RestClient client;
@@ -55,6 +57,38 @@ public class MockGatewayClient {
                 .body(Map.of("cancelRequestId", cancelRequestId, "originalExtTxId", originalExtTxId,
                         "amount", amount, "requestedAt", requestedAt.toString()))
                 .exchange((req, res) -> res.getStatusCode().value());
+    }
+
+    /** 매입 청구를 직접 보내 HTTP 상태 코드만 돌려준다(4xx·5xx도 예외 없이). cancelExtTxId는 REFUND에만 있다. */
+    public int submitAcquisition(String requestId, String kind, String originalExtTxId, String cancelExtTxId,
+            long amount, String merchantId, LocalDate businessDate) {
+        // Map.of는 null을 받지 않는다. Mock은 명시적 null을 없는 값으로 본다
+        Map<String, Object> body = new HashMap<>();
+        body.put("requestId", requestId);
+        body.put("kind", kind);
+        body.put("originalExtTxId", originalExtTxId);
+        body.put("cancelExtTxId", cancelExtTxId);
+        body.put("amount", amount);
+        body.put("merchantId", merchantId);
+        body.put("businessDate", businessDate.toString());
+        return client.post().uri("/v1/acquisitions")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body)
+                .exchange((req, res) -> res.getStatusCode().value());
+    }
+
+    /** 청구에 한 번만 소비되는 장애를 예약한다(DELAY_RESPONSE, DELAY, DROP, REJECT). */
+    public void armAcquisitionFault(String requestId, String action, long value) {
+        client.post().uri("/admin/acquisition-faults")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("requestId", requestId, "action", action, "value", value))
+                .retrieve().toBodilessEntity();
+    }
+
+    /** 끝난 영업일의 원천 파일(transactions, acquisitions)을 받는다. */
+    public byte[] settlementFile(String type, LocalDate businessDate) {
+        return client.get().uri("/v1/settlement-files/{type}?businessDate={date}", type, businessDate)
+                .retrieve().body(byte[].class);
     }
 
     public void reset() {

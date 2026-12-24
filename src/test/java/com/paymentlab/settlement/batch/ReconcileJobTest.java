@@ -1,0 +1,396 @@
+package com.paymentlab.settlement.batch;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+
+import com.paymentlab.gateway.port.GatewayResult;
+import com.paymentlab.payment.application.PayCommand;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.settlement.application.InternalCheckReconciler;
+import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.RunLostException;
+import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.domain.IssueStage;
+import com.paymentlab.settlement.domain.IssueStatus;
+import com.paymentlab.settlement.domain.IssueType;
+import com.paymentlab.settlement.domain.JobRunStatus;
+import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.ReconciliationIssue;
+import com.paymentlab.settlement.domain.SourceRef;
+import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.settlement.domain.Verdict;
+import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.LedgerSnapshot;
+import com.paymentlab.support.RecoveryScenarios;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+
+/** 대사 작업(RECONCILE): 원천 도착, 내부 점검, reconciled_at 표시, 중단·경합을 검증한다. */
+class ReconcileJobTest extends RecoveryScenarios {
+
+    /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
+    private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
+
+    @Autowired
+    ReconcileJob job;
+    @Autowired
+    ImportSourceFileJob importJob;
+    @Autowired
+    SubmitAcquisitionJob submitJob;
+    @Autowired
+    ReconciliationIssueRepository issues;
+    @MockitoSpyBean
+    SettlementHooks hooks;
+    @MockitoSpyBean
+    InternalCheckReconciler internalCheck;
+
+    private JobRunSummary reconcile() {
+        return job.run(DAY, "ops", "테스트");
+    }
+
+    private void importFiles(String... providers) {
+        for (String provider : providers) {
+            importJob.run(JobType.IMPORT_TRANSACTIONS, DAY, provider, "ops", "테스트");
+            importJob.run(JobType.IMPORT_ACQUISITIONS, DAY, provider, "ops", "테스트");
+        }
+    }
+
+    private List<ReconciliationIssue> issuesOf(IssueType type) {
+        return issues.findAll().stream().filter(issue -> issue.issueType() == type).toList();
+    }
+
+    private static String fileRef(SourceType type, String provider) {
+        return SourceRef.of("FILE", type.name(), provider, DAY);
+    }
+
+    /** id와 시각을 뺀 이슈의 내용. */
+    private List<String> issueContents() {
+        return issues.findAll().stream()
+                .map(issue -> String.join("|", issue.stage().name(), issue.sourceRef(), issue.issueType().name(),
+                        issue.status().name(), String.valueOf(issue.provider()), String.valueOf(issue.paymentId()),
+                        issue.businessDate().toString(), String.valueOf(issue.detail())))
+                .sorted()
+                .toList();
+    }
+
+    private long unreconciledFiles() {
+        return count("SELECT COUNT(*) FROM import_file WHERE reconciled_at IS NULL");
+    }
+
+    /** POINT Leg는 FAILED인데 예약이 HELD인 이상 예약을 만든다(Phase 3 P-6a). */
+    private long orphanReservation() {
+        testOrders.create("O-X", Channel.ONLINE, 100_000);
+        testPoints.earn(1L, 30_000, testTime.now().plus(Duration.ofDays(30)));
+        doAnswer(invocation -> {
+            jdbcTemplate.update("DELETE FROM point_reservation_lot");
+            return new GatewayResult.Declined("test");
+        }).when(gateway).authorize(any());
+        long paymentId = paymentService.pay(new PayCommand("K-X", "O-X", Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(AMOUNT)),
+                        new LegSpec(PaymentMethod.POINT, Money.won(20_000))), "mock-approve")).view().paymentId();
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM point_reservation", String.class))
+                .isEqualTo("HELD");
+        return paymentId;
+    }
+
+    @Test
+    void missingFilesAreWaitingThenOpenThenResolved() {
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        JobRunSummary summary = reconcile();
+
+        assertThat(summary.jobType()).isEqualTo(JobType.RECONCILE);
+        assertThat(summary.scope()).isEqualTo("*");
+        assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(summary.counts()).isEqualTo(Map.of("authKeys", 0L, "entries", 0L, "orphans", 0L, "files", 0L));
+        assertThat(issues.findAll())
+                .extracting(ReconciliationIssue::sourceRef, ReconciliationIssue::stage,
+                        ReconciliationIssue::issueType, ReconciliationIssue::status,
+                        ReconciliationIssue::provider, ReconciliationIssue::businessDate)
+                .containsExactlyInAnyOrder(
+                        missing(SourceType.TRANSACTIONS, "A", IssueStage.AUTHORIZATION),
+                        missing(SourceType.TRANSACTIONS, "B", IssueStage.AUTHORIZATION),
+                        missing(SourceType.ACQUISITIONS, "A", IssueStage.ACQUISITION),
+                        missing(SourceType.ACQUISITIONS, "B", IssueStage.ACQUISITION));
+
+        // 기한은 D+1까지다
+        testTime.advance(Duration.ofDays(1));
+        reconcile();
+        assertThat(issues.findAll()).extracting(ReconciliationIssue::status).containsOnly(IssueStatus.WAITING);
+        testTime.advance(Duration.ofDays(1));
+        reconcile();
+        assertThat(issues.findAll()).extracting(ReconciliationIssue::status).containsOnly(IssueStatus.OPEN);
+
+        importFiles("A", "B");
+        reconcile();
+
+        assertThat(issues.findAll()).hasSize(4).allSatisfy(issue -> {
+            assertThat(issue.status()).isEqualTo(IssueStatus.RESOLVED);
+            assertThat(issue.resolutionRef()).startsWith("IMPORT_FILE:");
+        });
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    private static org.assertj.core.groups.Tuple missing(SourceType type, String provider, IssueStage stage) {
+        return org.assertj.core.api.Assertions.tuple(fileRef(type, provider), stage, IssueType.SOURCE_FILE_MISSING,
+                IssueStatus.WAITING, provider, DAY);
+    }
+
+    @Test
+    void emptyFilesCountAsArrivedAndOnlyMissingProviderIsReported() {
+        testTime.advance(Duration.ofDays(1));
+        importFiles("A");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        JobRunSummary summary = reconcile();
+
+        // D−1과 D의 거래 내역·매입 결과 파일
+        assertThat(summary.counts()).containsEntry("files", 4L);
+        assertThat(issues.findAll()).extracting(ReconciliationIssue::sourceRef).containsExactlyInAnyOrder(
+                fileRef(SourceType.TRANSACTIONS, "B"), fileRef(SourceType.ACQUISITIONS, "B"));
+        assertThat(unreconciledFiles()).isZero();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void openFileIssueOfRemovedProviderIsStillEvaluated() {
+        String ref = fileRef(SourceType.TRANSACTIONS, "Z");
+        issues.save(ReconciliationIssue.raise(IssueStage.AUTHORIZATION, ref, IssueType.SOURCE_FILE_MISSING,
+                new Verdict.Raise(IssueStatus.WAITING, null, null, null, "Z", null), DAY, testTime.now()));
+        testTime.advance(Duration.ofDays(2));
+
+        job.run(DAY.plusDays(2), "ops", "테스트");
+
+        assertThat(issues.findByStageAndSourceRefAndIssueType(IssueStage.AUTHORIZATION, ref,
+                IssueType.SOURCE_FILE_MISSING).orElseThrow().status()).isEqualTo(IssueStatus.OPEN);
+    }
+
+    @Test
+    void orphanPointReservationIsReported() {
+        long paymentId = orphanReservation();
+        long reservationId = count("SELECT id FROM point_reservation");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile();
+
+        assertThat(issuesOf(IssueType.ORPHAN_POINT_RESERVATION)).singleElement().satisfies(issue -> {
+            assertThat(issue.stage()).isEqualTo(IssueStage.INTERNAL);
+            assertThat(issue.sourceRef()).isEqualTo(SourceRef.of("RESERVATION", reservationId));
+            assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+            assertThat(issue.paymentId()).isEqualTo(paymentId);
+            assertThat(issue.businessDate()).isEqualTo(DAY);
+        });
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void orphanIssueResolvesWhenReservationIsNoLongerHeld() {
+        orphanReservation();
+        long reservationId = count("SELECT id FROM point_reservation");
+        reconcile();
+        jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile();
+
+        assertThat(issuesOf(IssueType.ORPHAN_POINT_RESERVATION)).singleElement().satisfies(issue -> {
+            assertThat(issue.status()).isEqualTo(IssueStatus.RESOLVED);
+            assertThat(issue.resolutionRef()).isEqualTo(SourceRef.of("RESERVATION", reservationId));
+        });
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void requestsChangedSinceLastSuccessfulReconcileAreEvaluated() {
+        paidPayment("O-1");
+        long changed = paidPayment("O-2");
+        long changedEntryId = count("""
+                SELECT e.id FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id WHERE l.payment_id = ?""",
+                changed);
+        // 응답을 잃어 UNKNOWN으로 남는다. 매입 결과는 파일에 있다
+        mockGateway.armAcquisitionFault("ACQ-" + changedEntryId, "DELAY_RESPONSE", 3_000);
+        submitJob.run(DAY, "A", "ops", "테스트");
+        testTime.advance(Duration.ofDays(1));
+        importFiles("A", "B");
+        reconcile();
+        assertThat(issues.findAll()).isEmpty();
+
+        testTime.advance(Duration.ofHours(1));
+        // 재전송으로 청구 하나만 바뀐다. 평가됐는지 보려고 금액을 어긋나게 한다
+        submitJob.run(DAY.plusDays(1), "A", "ops", "테스트");
+        jdbcTemplate.update("UPDATE acquisition_request SET amount = 90000 WHERE payment_entry_id = ?",
+                changedEntryId);
+        // 다른 작업이 더 늦게 성공해도 기준은 마지막 대사의 시작 시각이다
+        testTime.advance(Duration.ofHours(1));
+        submitJob.run(DAY.plusDays(1), "A", "ops", "테스트");
+        importFiles("A");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        JobRunSummary summary = job.run(DAY.plusDays(1), "ops", "테스트");
+
+        // 바뀌지 않은 O-1의 원장까지 보면 2가 되고, 바뀐 청구를 놓치면 0이 된다
+        assertThat(summary.counts()).containsEntry("entries", 1L);
+        assertThat(issuesOf(IssueType.ACQUISITION_AMOUNT_MISMATCH)).singleElement()
+                .extracting(ReconciliationIssue::paymentId).isEqualTo(changed);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void rerunKeepsRowsAndFirstSeen() {
+        orphanReservation();
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        Instant first = testTime.now();
+        reconcile();
+        List<Long> ids = issues.findAll().stream().map(ReconciliationIssue::id).toList();
+        testTime.advance(Duration.ofHours(1));
+
+        reconcile();
+
+        assertThat(issues.findAll()).hasSize(5).allSatisfy(issue -> {
+            assertThat(issue.firstSeenAt()).isEqualTo(first);
+            assertThat(issue.lastSeenAt()).isEqualTo(first.plus(Duration.ofHours(1)));
+        }).extracting(ReconciliationIssue::id).containsExactlyElementsOf(ids);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void filesAreMarkedReconciledOnlyOnSuccess() {
+        orphanReservation();
+        testTime.advance(Duration.ofDays(1));
+        importFiles("A");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        doThrow(new IllegalStateException("재조정 실패")).doCallRealMethod()
+                .when(internalCheck).reconcile(any(), any());
+
+        assertThatThrownBy(this::reconcile).hasMessage("재조정 실패");
+
+        assertThat(unreconciledFiles()).isEqualTo(4);
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run WHERE job_type = 'RECONCILE'"
+                + " AND status = 'FAILED'")).isEqualTo(1);
+        assertThat(reconcile().counts()).containsEntry("files", 4L);
+        assertThat(unreconciledFiles()).isZero();
+
+        List<String> afterRetry = issueContents();
+        jdbcTemplate.update("DELETE FROM reconciliation_issue");
+        jdbcTemplate.update("UPDATE import_file SET reconciled_at = NULL");
+        reconcile();
+
+        assertThat(afterRetry).hasSize(3).isEqualTo(issueContents());
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void reconciledMarkAndSuccessAreAtomic() {
+        testTime.advance(Duration.ofDays(1));
+        importFiles("A");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        // 종료 트랜잭션의 실행 행 갱신만 실패시킨다. FAILED 기록은 제약을 통과한다
+        jdbcTemplate.execute("ALTER TABLE settlement_job_run ADD CONSTRAINT chk_test_no_reconcile_success"
+                + " CHECK (job_type <> 'RECONCILE' OR status <> 'SUCCEEDED')");
+        try {
+            assertThatThrownBy(this::reconcile).hasStackTraceContaining("chk_test_no_reconcile_success");
+        } finally {
+            jdbcTemplate.execute("ALTER TABLE settlement_job_run DROP CHECK chk_test_no_reconcile_success");
+        }
+
+        assertThat(unreconciledFiles()).isEqualTo(4);
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT status FROM settlement_job_run WHERE job_type = 'RECONCILE'", String.class))
+                .containsExactly("FAILED");
+        assertThat(reconcile().counts()).containsEntry("files", 4L);
+        assertThat(unreconciledFiles()).isZero();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void sourceConflictStaysOpenAfterReconcile() {
+        assertThat(mockGateway.authorizeStatus("R-1", 10_000, "mock-approve", testTime.now())).isEqualTo(200);
+        testTime.advance(Duration.ofDays(1));
+        byte[] file = mockGateway.settlementFile("transactions", DAY);
+        byte[] changed = CsvTamper.of(file).replace(row -> true, row -> {
+            List<String> copy = new ArrayList<>(row);
+            copy.set(copy.indexOf("10000"), "12000");
+            return copy;
+        }).build();
+        importJob.upload(SourceType.TRANSACTIONS, "A", DAY, file, "ops", "테스트");
+        importJob.upload(SourceType.TRANSACTIONS, "A", DAY, changed, "ops", "테스트");
+        ReconciliationIssue conflict = issuesOf(IssueType.SOURCE_CONFLICT).getFirst();
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        testTime.advance(Duration.ofHours(1));
+
+        reconcile();
+
+        assertThat(issuesOf(IssueType.SOURCE_CONFLICT)).singleElement().satisfies(issue -> {
+            assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+            assertThat(issue.lastSeenAt()).isEqualTo(conflict.lastSeenAt());
+        });
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void lateReturningReconcileWritesNothing() throws Exception {
+        // 앞선 대사도 반영 대상 파일을 하나 갖게 한다
+        importJob.upload(SourceType.TRANSACTIONS, "A", DAY.minusDays(1),
+                mockGateway.settlementFile("transactions", DAY.minusDays(1)), "ops", "테스트");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (first.compareAndSet(true, false)) {
+                held.countDown();
+                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+            }
+            return null;
+        }).when(hooks).beforeIssueWrite(anyLong());
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<JobRunSummary> late = executor.submit(this::reconcile);
+            assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+            // lease가 지나고 영업일 D가 끝난다
+            testTime.advance(Duration.ofDays(1));
+            importFiles("A", "B");
+            reconcile();
+            Instant reconciledByNew = testTime.now();
+            testTime.advance(Duration.ofMinutes(1));
+            release.countDown();
+
+            assertThatThrownBy(() -> late.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(RunLostException.class);
+
+            assertThat(issues.count()).isZero();
+            assertThat(unreconciledFiles()).isZero();
+            assertThat(jdbcTemplate.queryForList("SELECT DISTINCT reconciled_at FROM import_file",
+                    java.time.LocalDateTime.class))
+                    .containsExactly(java.time.LocalDateTime.ofInstant(reconciledByNew, java.time.ZoneOffset.UTC));
+            assertThat(jdbcTemplate.queryForList(
+                    "SELECT status FROM settlement_job_run WHERE job_type = 'RECONCILE' ORDER BY id", String.class))
+                    .containsExactly("ABANDONED", "SUCCEEDED");
+            LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+}

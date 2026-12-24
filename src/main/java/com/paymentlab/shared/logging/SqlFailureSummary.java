@@ -62,7 +62,20 @@ public final class SqlFailureSummary {
             Map.entry("uk_point_reservation_lot", "point_reservation_lot"),
             Map.entry("fk_point_reservation_lot_reservation", "point_reservation_lot"),
             Map.entry("fk_point_reservation_lot_lot", "point_reservation_lot"),
-            Map.entry("chk_point_reservation_lot_amount", "point_reservation_lot"));
+            Map.entry("chk_point_reservation_lot_amount", "point_reservation_lot"),
+            Map.entry("chk_settlement_job_lock_id", "settlement_job_lock"),
+            Map.entry("uk_acquisition_request_request_id", "acquisition_request"),
+            Map.entry("uk_acquisition_request_entry", "acquisition_request"),
+            Map.entry("fk_acquisition_request_entry", "acquisition_request"),
+            Map.entry("chk_acquisition_request_amount", "acquisition_request"),
+            Map.entry("uk_import_file_hash", "import_file"),
+            Map.entry("chk_provider_transaction_amount", "provider_transaction_record"),
+            Map.entry("fk_provider_transaction_file", "provider_transaction_record"),
+            Map.entry("uk_provider_transaction", "provider_transaction_record"),
+            Map.entry("chk_acquisition_record_amount", "acquisition_record"),
+            Map.entry("fk_acquisition_record_file", "acquisition_record"),
+            Map.entry("uk_acquisition_record", "acquisition_record"),
+            Map.entry("uk_reconciliation_issue", "reconciliation_issue"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

@@ -1,6 +1,7 @@
 package com.paymentlab.gateway.adapter;
 
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.gateway.routing.ResilienceProperties;
 import java.net.http.HttpClient;
@@ -13,7 +14,8 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 @Configuration
-@EnableConfigurationProperties({GatewayProperties.class, ResilienceProperties.class})
+@EnableConfigurationProperties({GatewayProperties.class, ResilienceProperties.class,
+        SettlementGatewayProperties.class})
 public class GatewayConfig {
 
     /** 결제사별 회로·Bulkhead. 설정된 결제사마다 하나씩 만든다. */
@@ -31,6 +33,17 @@ public class GatewayConfig {
         return new ResilientPaymentGateway(new HttpPaymentGateway(clients, properties.connectFailureAsNotSent()), circuits);
     }
 
+    /** 청구 전송·파일 내려받기 포트. 승인용 회로·Bulkhead를 거치지 않고 timeout만 따로 둔다. */
+    @Bean
+    SettlementGateway settlementGateway(GatewayProperties properties, SettlementGatewayProperties settlement) {
+        requireNoAllMethodRetryForSettlement();
+        Map<String, RestClient> clients = new HashMap<>();
+        properties.providers().forEach((name, provider) -> clients.put(name, restClient(
+                new GatewayProperties.Provider(provider.baseUrl(), settlement.connectTimeout(),
+                        settlement.readTimeout()))));
+        return new HttpSettlementGateway(clients);
+    }
+
     /**
      * POST 자동 재전송이 켜져 있으면 연결 실패의 "보내지 않음" 판정이 틀릴 수 있어(이중 승인 위험) 기동을 거부한다.
      * 메시지에는 속성 이름만 담는다.
@@ -39,6 +52,16 @@ public class GatewayConfig {
         if (connectFailureAsNotSent && allMethodRetryEnabled()) {
             throw new IllegalStateException("jdk.httpclient.enableAllMethodRetry와 "
                     + "payment.gateway.connect-failure-as-not-sent=true는 함께 쓸 수 없습니다");
+        }
+    }
+
+    /**
+     * 정산 전송은 실행 한 번에 청구를 한 번만 보낸다. POST 자동 재전송이 켜지면 이 계약과 전송 횟수 기록이 깨지므로,
+     * 승인 쪽의 connect-failure-as-not-sent 값과 무관하게 기동을 거부한다.
+     */
+    static void requireNoAllMethodRetryForSettlement() {
+        if (allMethodRetryEnabled()) {
+            throw new IllegalStateException("정산 전송에는 jdk.httpclient.enableAllMethodRetry를 켤 수 없습니다");
         }
     }
 

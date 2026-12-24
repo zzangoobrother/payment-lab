@@ -1,0 +1,240 @@
+package com.paymentlab.settlement.batch;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+
+import com.paymentlab.gateway.port.SettlementFileResult;
+import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.RejectReason;
+import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.application.SettlementJobRunningException;
+import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
+import com.paymentlab.settlement.application.SourceFileRejectedException;
+import com.paymentlab.settlement.domain.JobRunStatus;
+import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.LedgerSnapshot;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+
+/** 원천 파일 적재 작업(IMPORT_*): 두 영업일 내려받기, 실패 처리, 배타를 검증한다. */
+// 거래 몇 건이면 상한을 넘도록 작게 둔다. 1건짜리 파일은 통과한다
+@TestPropertySource(properties = "settlement.import.max-file-bytes=600B")
+class ImportSourceFileJobTest extends IntegrationTest {
+
+    /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
+    private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
+    private static final LocalDate NEXT_DAY = DAY.plusDays(1);
+
+    @Autowired
+    ImportSourceFileJob job;
+    @MockitoSpyBean
+    SettlementGateway settlementGateway;
+    @MockitoSpyBean
+    SettlementHooks hooks;
+
+    private JobRunSummary run(JobType type, LocalDate businessDate, String provider) {
+        return job.run(type, businessDate, provider, "ops", "테스트");
+    }
+
+    private JobRunSummary runTransactions(LocalDate businessDate) {
+        return run(JobType.IMPORT_TRANSACTIONS, businessDate, "A");
+    }
+
+    private void authorize(String requestId) {
+        assertThat(mockGateway.authorizeStatus(requestId, 10_000, "mock-approve", testTime.now())).isEqualTo(200);
+    }
+
+    /** DAY와 NEXT_DAY에 승인을 한 건씩 남기고 두 영업일이 끝난 시각으로 옮긴다. */
+    private void authorizeOnTwoDays() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        authorize("R-2");
+        testTime.advance(Duration.ofDays(1));
+    }
+
+    private static Map<String, Long> counts(long files, long inserted) {
+        return Map.of("files", files, "inserted", inserted, "duplicates", 0L, "conflicts", 0L);
+    }
+
+    private long count(String sql) {
+        return jdbcTemplate.queryForObject(sql, Long.class);
+    }
+
+    private List<LocalDate> loadedDates() {
+        return jdbcTemplate.queryForList(
+                "SELECT business_date FROM import_file WHERE status = 'LOADED' ORDER BY id", LocalDate.class);
+    }
+
+    private String lastRun(String column) {
+        return jdbcTemplate.queryForObject(
+                "SELECT " + column + " FROM settlement_job_run ORDER BY id DESC LIMIT 1", String.class);
+    }
+
+    @Test
+    void jobDownloadsPreviousDayAndRequestedDay() {
+        authorizeOnTwoDays();
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        JobRunSummary first = runTransactions(NEXT_DAY);
+
+        assertThat(first.status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(first.jobType()).isEqualTo(JobType.IMPORT_TRANSACTIONS);
+        assertThat(first.scope()).isEqualTo("A");
+        assertThat(first.counts()).isEqualTo(counts(2, 2));
+        assertThat(loadedDates()).containsExactly(DAY, NEXT_DAY);
+
+        testTime.advance(Duration.ofDays(1));
+        JobRunSummary second = runTransactions(NEXT_DAY.plusDays(1));
+
+        // D−1 파일은 이미 적재했으므로 늘지 않고 저장된 건수를 다시 보고한다
+        assertThat(second.counts()).isEqualTo(counts(2, 1));
+        assertThat(loadedDates()).containsExactly(DAY, NEXT_DAY, NEXT_DAY.plusDays(1));
+        assertThat(count("SELECT COUNT(*) FROM provider_transaction_record")).isEqualTo(2);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void jobImportsAcquisitionResultsFromMock() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        runTransactions(DAY);
+        String extTxId = jdbcTemplate.queryForObject("SELECT ext_tx_id FROM provider_transaction_record", String.class);
+        assertThat(mockGateway.submitAcquisition("ACQ-1", "PURCHASE", extTxId, null, 10_000, "M001", DAY))
+                .isEqualTo(200);
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        JobRunSummary summary = run(JobType.IMPORT_ACQUISITIONS, NEXT_DAY, "A");
+
+        assertThat(summary.counts()).isEqualTo(counts(2, 1));
+        assertThat(jdbcTemplate.queryForObject("SELECT request_id FROM acquisition_record", String.class))
+                .isEqualTo("ACQ-1");
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void downloadFailureFailsJobButKeepsLoadedFileAndCounts() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        // Mock만 NEXT_DAY에 머물러 NEXT_DAY 파일은 409다
+        testTime.advance(Duration.ofDays(1));
+        mockGateway.setClock(testTime.now().minus(Duration.ofDays(1)));
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY))
+                .isInstanceOf(SettlementSourceUnavailableException.class);
+
+        assertThat(loadedDates()).containsExactly(DAY);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(1);
+        assertThat(lastRun("status")).isEqualTo("FAILED");
+        assertThat(lastRun("summary")).contains("\"files\":1", "\"inserted\":1", "\"duplicates\":0",
+                "\"conflicts\":0");
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void failureOfPreviousDayStillLoadsRequestedDay() {
+        authorizeOnTwoDays();
+        doReturn(new SettlementFileResult.Unavailable("HTTP_STATUS")).when(settlementGateway)
+                .download(anyString(), anyString(), eq(DAY), anyLong());
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY))
+                .isInstanceOf(SettlementSourceUnavailableException.class);
+
+        assertThat(loadedDates()).containsExactly(NEXT_DAY);
+        assertThat(lastRun("status")).isEqualTo("FAILED");
+    }
+
+    @Test
+    void rejectedPreviousDayStillLoadsRequestedDayAndReportsFirstFailure() {
+        authorizeOnTwoDays();
+        doReturn(new SettlementFileResult.Downloaded(new byte[] {'x'})).when(settlementGateway)
+                .download(anyString(), anyString(), eq(DAY), anyLong());
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.HEADER_MISMATCH));
+
+        assertThat(loadedDates()).containsExactly(NEXT_DAY);
+        assertThat(lastRun("summary")).contains("\"files\":1");
+    }
+
+    @Test
+    void oversizedDownloadIsRejectedWithoutImportFile() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        for (int i = 0; i < 10; i++) {
+            authorize("BIG-" + i);
+        }
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.TOO_LARGE));
+
+        assertThat(loadedDates()).containsExactly(DAY);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(1);
+        assertThat(lastRun("status")).isEqualTo("FAILED");
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void uploadRecordsSameJobTypeAndRejectsOversizedBeforeRun() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        byte[] file = mockGateway.settlementFile("transactions", DAY);
+
+        JobRunSummary summary = job.upload(SourceType.TRANSACTIONS, "A", DAY, file, "ops", "테스트");
+
+        assertThat(summary.jobType()).isEqualTo(JobType.IMPORT_TRANSACTIONS);
+        assertThat(summary.scope()).isEqualTo("A");
+        assertThat(summary.counts()).isEqualTo(counts(1, 1));
+        assertThatThrownBy(() -> job.upload(SourceType.TRANSACTIONS, "A", DAY, new byte[601], "ops", "테스트"))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.TOO_LARGE));
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(1);
+    }
+
+    @Test
+    void sameSourceImportsAreExclusiveAcrossDates() {
+        authorizeOnTwoDays();
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        AtomicBoolean checked = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (checked.compareAndSet(false, true)) {
+                assertThatThrownBy(() -> runTransactions(DAY)).isInstanceOf(SettlementJobRunningException.class);
+                assertThatThrownBy(() -> runTransactions(NEXT_DAY.plusDays(1)))
+                        .isInstanceOf(SettlementJobRunningException.class);
+                // 다른 결제사와 다른 파일 종류는 함께 돌 수 있다
+                assertThat(run(JobType.IMPORT_TRANSACTIONS, NEXT_DAY, "B").status())
+                        .isEqualTo(JobRunStatus.SUCCEEDED);
+                assertThat(run(JobType.IMPORT_ACQUISITIONS, NEXT_DAY, "A").status())
+                        .isEqualTo(JobRunStatus.SUCCEEDED);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        runTransactions(NEXT_DAY);
+
+        assertThat(checked).isTrue();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+}

@@ -6,10 +6,13 @@ Phase 2c까지 카드 전액 취소, 응답 유실 복구(승인·취소 조회)
 
 Phase 3에서 포인트 원장(적립·예약·사용·복원), 카드+포인트 복합결제와 포인트 단독 결제, 전액 취소 시 포인트 복원, 카드 승인 뒤 포인트를 확정할 수 없을 때의 보상 취소를 구현했다.
 
+Phase 4a에서 Mock 결제사의 매입 접수와 원천 파일, 매입 청구 전송, 거래 내역·매입 결과 적재, 승인·매입 대사와 정산 운영 API를 구현했다(아래 "정산 대사"). 지급·입금 대사(4b)와 영업일 마감(4c)은 아직 없다.
+
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
 - Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
 - Phase 3 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-22-phase3-point-design.md), [계획](docs/superpowers/plans/2026-12-23-phase3-point.md)
+- Phase 4a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md), [계획](docs/superpowers/plans/2026-12-24-phase4a-reconciliation.md)
 
 ## 사전 요구사항
 
@@ -293,6 +296,8 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 2. 결제사 측 승인·취소 원장과 앱의 `payment`·`payment_entry`·`point_ledger`를 대조하고, `point_account.reserved`, 배분 Lot의 `point_lot.reserved`, `point_reservation.amount`, `point_reservation_lot.amount`가 서로 맞는지 확인한다. `status`가 `RECOVERING`이면 보상 취소가 아직 끝나지 않은 것이다(아래 "보상 취소").
 3. 결과를 Phase 4 정정 대상으로 기록한다. **예약·계정·Lot·원장을 손으로 고치지 않는다.**
 
+같은 조건은 정산 대사(`RECONCILE`)에서도 `ORPHAN_POINT_RESERVATION` 이슈(`sourceRef`는 `RESERVATION:{예약 ID}`)로 잡힌다. 예약이 HELD가 아니게 되면 다음 대사에서 `RESOLVED`가 된다(아래 "정산 대사").
+
 위 SQL은 HELD로 남은 예약만 찾는다. 예약이 없거나 이미 다른 상태라 보상 취소로 간 건은 1의 WARN으로 확인한다.
 
 ## 보상 취소
@@ -371,7 +376,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 이 판정은 앱과 결제사가 **직접 연결**일 때만 맞다. 중간에 L7 프록시나 로드밸런서가 있으면 앱의 연결 성공·실패가 결제사 도달 여부를 말해 주지 않는다. 그런 배포에서는 `payment.gateway.connect-failure-as-not-sent=false`로 둔다(기본 true). false이면 연결 실패를 Unknown으로 분류해 우회하지 않고 202 UNKNOWN → 복구 조회로 정리한다. 회로·Bulkhead 거절 우회는 호출을 시작하지 않은 것이 앱 안에서 확실하므로 이 설정과 무관하게 항상 켜져 있다.
 
-**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다(빈 값 `-D...`도 켜진 것으로 본다). 이 가드는 JVM 시스템 속성만 확인하므로 `$JAVA_HOME/conf/net.properties`로도 켜면 안 된다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다.
+**운영 주의**: JVM 속성 `jdk.httpclient.enableAllMethodRetry`는 꺼 둔 채로 둔다(기본값). `connect-failure-as-not-sent=true`와 함께 켜면 앱이 기동을 거부한다(빈 값 `-D...`도 켜진 것으로 본다). 이 가드는 JVM 시스템 속성만 확인하므로 `$JAVA_HOME/conf/net.properties`로도 켜면 안 된다. 켜면 이미 요청이 나갔을 수 있는 POST가 자동 재전송되고, 재전송 중 연결 실패가 나면 실제로는 도달했던 요청을 "보내지 않음"으로 잘못 분류해 이중 승인으로 이어질 수 있다. 정산 전송은 `connect-failure-as-not-sent` 값과 무관하게 전역 자동 재전송을 허용하지 않는다. 속성이 켜져 있으면 그 값이 `false`여도 앱이 기동하지 않는다.
 
 ### 503과 201 FAILED의 차이
 
@@ -383,13 +388,166 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 503은 "새 결제나 새 취소를 만들려 했으나 보낼 곳이 없다"는 경우에만 나간다. 멱등 재생, 입력 검증, 활성 결제 검사, 취소 상태 판정이 503보다 먼저라서 장애 중에도 같은 키 재요청은 저장된 결과로, 없는 주문은 404로 응답한다. 취소 결제사는 활성 시도가 아니라 승인 원장에 연결된 시도로 정한다.
 
+## 정산 대사 (Phase 4a)
+
+설계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`. 결정 요약은 `docs/spec/decisions.md`의 "Phase 4a 정산 대사 결정"이다.
+
+정산 작업은 결제·포인트 데이터를 읽기만 한다. 불일치는 `reconciliation_issue`에 거래 단위로 남기고 고치지 않는다.
+
+### 일별 실행 순서
+
+영업일 D가 끝난 뒤(D+1에) 아래 순서로 실행한다. 스케줄 실행은 없고 운영 API로만 실행한다.
+
+| 순서 | `jobType` | `provider` | 하는 일 |
+|---|---|---|---|
+| ① | `SUBMIT_ACQUISITION` | 결제사마다 | D의 끝까지 생긴 카드 원장의 매입 청구를 만들고, 아직 확정하지 못한 청구를 Mock에 보낸다 |
+| ② | `IMPORT_TRANSACTIONS` | 결제사마다 | D와 D−1의 거래 내역 파일을 받아 적재한다 |
+| ③ | `IMPORT_ACQUISITIONS` | 결제사마다 | D와 D−1의 매입 결과 파일을 받아 적재한다 |
+| ④ | `RECONCILE` | 생략 | 승인 → 매입 → 파일 도착 → 내부 점검 |
+
+- 설정된 결제사(`payment.gateway.providers`) **전부**에 ②③을 실행한다. 거래가 없는 결제사도 빈 파일이 적재돼야 `SOURCE_FILE_MISSING`이 남지 않는다.
+- **영업일마다 ④를 실행한다.** 파일 미도착(`SOURCE_FILE_MISSING`)은 대사를 실행한 영업일에 대해서만 생긴다.
+- 다시 실행해도 청구·원천 레코드·이슈는 중복되지 않는다. 순서를 어기면 대기 이슈가 생길 수 있고 빠진 작업을 실행한 뒤의 대사에서 풀린다. 매입 영업일이 원장 영업일보다 늦으면 `ACQUISITION_LATE`가 남는다(①을 거른 날의 건도 지연으로 남는다).
+- 결과를 확정하지 못한 청구(`UNKNOWN`)는 다음 ① 실행이 같은 `requestId`로 다시 보낸다.
+- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다. D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
+
+### 정산 운영 API
+
+인증 헤더는 위 "운영 API"와 같다. 아래 예시의 `2026-12-23`은 이미 끝난 영업일이어야 한다.
+
+```bash
+# ① 매입 청구 (결제사 A. B도 같은 방식). 요청 본문의 네 값 중 reason은 1~200자 필수다
+curl -s -X POST http://localhost:8080/v1/ops/settlement/jobs \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"jobType":"SUBMIT_ACQUISITION","businessDate":"2026-12-23","provider":"A","reason":"일별 정산"}'
+
+# ②③ 원천 파일 내려받기·적재: jobType만 IMPORT_TRANSACTIONS, IMPORT_ACQUISITIONS로 바꾼다
+
+# ④ 대사. provider를 보내면 400이다
+curl -s -X POST http://localhost:8080/v1/ops/settlement/jobs \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"jobType":"RECONCILE","businessDate":"2026-12-23","reason":"일별 정산"}'
+
+# 파일 직접 업로드. type은 TRANSACTIONS | ACQUISITIONS, 본문은 CSV 바이트 그대로다
+curl -s -X POST 'http://localhost:8080/v1/ops/settlement/source-files?type=TRANSACTIONS&source=A&businessDate=2026-12-23&reason=manual-upload' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: text/csv' --data-binary @transactions-A-2026-12-23.csv
+
+# 실행 기록. jobType, businessDate, status(RUNNING·SUCCEEDED·FAILED·ABANDONED), page, size 지원
+curl -s 'http://localhost:8080/v1/ops/settlement/job-runs?businessDate=2026-12-23' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 이슈 목록. stage, issueType, status, handling, provider, from, to(영업일), page, size 지원
+curl -s 'http://localhost:8080/v1/ops/settlement/issues?status=OPEN&handling=MANUAL' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 이슈 한 건
+curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+작업·업로드의 200 응답은 `runId`, `jobType`, `businessDate`, `scope`(결제사 ID, 대사는 `*`), `status`, `counts`(처리 건수)다. 실패한 실행의 마지막 커밋 건수는 실행 기록의 `summary`에 남는다. 페이지는 `page`(0부터)와 `size`(1~100, 기본 20)다.
+
+| 응답 | 의미 |
+|---|---|
+| 200 | 작업 성공. 결과를 확정하지 못한 청구가 남아도 성공이다(`counts.unknown`) |
+| 400 `INVALID_REQUEST` | 형식 오류. 오늘 이후의 영업일, 끝나지 않은 영업일의 청구·적재, 설정에 없는 결제사, 빈 업로드 본문 등. 대사는 오늘 영업일도 받는다 |
+| 400 `SOURCE_FILE_REJECTED` | 파일 검증 실패. 본문 `reason`에 사유. 파일 전체를 거부하며 레코드는 0건이다 |
+| 401 | 운영 API 인증 실패 |
+| 404 `ISSUE_NOT_FOUND` | 없는 이슈 |
+| 409 `SETTLEMENT_JOB_RUNNING` | 배타 관계인 작업이 실행 중이다. 대사는 다른 모든 정산 작업과, 그 밖의 작업은 같은 (작업 종류, 결제사)끼리 배타다 |
+| 415 | 업로드의 `Content-Type`이 `text/csv`가 아니다 |
+| 502 `SETTLEMENT_SOURCE_UNAVAILABLE` | 결제사에서 파일을 받지 못했다. 실행은 `FAILED`이고, D와 D−1 중 받은 파일의 적재는 유효하다. 다시 실행한다 |
+
+프로세스가 죽어 `RUNNING`으로 남은 실행은 lease(`settlement.job.lease`, 기본 10분)가 지난 뒤의 새 실행이 `ABANDONED`로 바꾸고 시작한다.
+
+**한계**
+
+- 작업은 요청 스레드에서 동기로 실행된다. 입력이 크면 응답이 늦다. 비동기·스케줄 실행은 4c다.
+- 상한(`settlement.import.max-file-bytes`, 기본 20MB)을 크게 넘는 업로드는 서버가 본문을 다 읽지 않고 400을 쓰므로, Tomcat `max-swallow-size`(기본 2MB) 때문에 클라이언트가 400 대신 연결 끊김을 볼 수 있다(실제 서버로 확인하지는 않았다).
+- 이슈를 손으로 종결할 수 없다. 이슈 상태는 대사로만 바뀐다. 수동 종결은 4c다.
+
+### 이슈 유형과 대응
+
+상태는 `WAITING`(기한 전이라 아직 불일치가 아니다), `OPEN`(불일치), `RESOLVED`(다시 평가하니 조건이 사라졌다)다. 처리 구분 `AUTO`는 원천이 더 오거나 내부 상태가 확정되면 풀리는 것이 보통이고, `MANUAL`은 기다려도 풀리지 않는 것이 보통이라 조사해야 한다. 구분은 상태 전이에 영향을 주지 않는다.
+
+`sourceRef`는 `AUTH:{결제사}:{승인 요청 ID}`, `CANCEL:{결제사}:{취소 요청 ID}`, `ENTRY:{원장 ID}`, `ACQREC:{결제사}:{외부 매입 ID}`, `FILE:{파일 종류}:{결제사}:{영업일}`, `RESERVATION:{예약 ID}`, `SRC:{파일 종류}:...:{import_file ID}:{줄 번호}` 형식이다(값 안의 `%`·`:`는 `%25`·`%3A`).
+
+| 유형 | 단계 | 처리 | 뜻 | 대응 |
+|---|---|---|---|---|
+| `INTERNAL_MISSING` | 승인 | `AUTO` | 결제사 기록은 있는데 내부에 확정 원장이 없다 | `detail`의 시도 상태를 본다. `SENDING`·`UNKNOWN`이면 복구 작업이 확정하기를 기다린다(격리됐는지 확인). `NOT_SENT`·`REJECTED`·`NO_ATTEMPT`면 결제사 원장과 대조한다. 앱에는 정정 기능이 없다 |
+| `EXTERNAL_MISSING` | 승인 | `AUTO` | 내부 원장은 있는데 거래 내역에 없다 | 시도 생성일부터 원장 영업일까지의 거래 내역 파일이 적재됐는지 확인해 적재하고 대사한다. 파일이 다 있는데 없으면 결제사에 확인한다 |
+| `NOT_ACQUIRED` | 매입 | `AUTO` | 매입 결과가 없다. 원장 영업일 + `acquisition-due-days`까지는 `WAITING`, 지나면 `OPEN`이다 | 청구 상태를 볼 API는 없으므로 ① 실행 기록의 `summary.unknown`(응답의 `counts.unknown`)과 `acquisition_request` 테이블의 `status`·`business_date`·`submitted_at`을 본다. ①③④를 다시 실행하되 ③의 날짜에 주의한다(아래 "`NOT_ACQUIRED` 재실행"). 그래도 없으면 결제사에 확인한다 |
+| `SOURCE_FILE_MISSING` | 승인·매입 | `AUTO` | 그 결제사·영업일의 파일이 적재되지 않았다 | ②③을 실행하거나 파일을 업로드하고 대사한다 |
+| `DUPLICATE_EXTERNAL` | 승인 | `MANUAL` | 요청 ID 하나에 외부 거래 ID가 다른 기록이 둘 이상이다 | 결제사에 이중 승인·취소 여부를 확인한다 |
+| `AMOUNT_MISMATCH` | 승인 | `MANUAL` | 승인·취소 금액이 다르다 | `expectedAmount`(내부)와 `actualAmount`(결제사)를 결제사 원장과 대조한다 |
+| `EXTERNAL_ID_MISMATCH` | 승인 | `MANUAL` | 외부 거래 ID(취소는 원승인 ID 포함)가 다르다 | 결제사 원장에서 어느 거래인지 확인한다 |
+| `ACQUISITION_REJECTED` | 매입 | `MANUAL` | 청구가 거절됐거나 매입 결과가 거절이다 | `detail`의 거절 코드(또는 `RESULT_REJECTED`)를 보고 결제사에 확인한다. `ALREADY_CANCELED`는 내부 취소가 확정되면 다음 대사에서 풀린다(단 그 청구에 매입 결과가 있으면 풀리지 않는다). `REQUEST_ID_CONFLICT`는 요청 ID 충돌이다. 같은 요청 ID로 다른 내용이 접수돼 있으므로 결제사에 그 요청 ID의 접수 내역을 확인한다 |
+| `UNEXPECTED_ACQUISITION` | 매입 | `MANUAL` | 청구하지 않은(또는 보내기 전이거나 거절·상쇄된) 건의 매입 결과가 왔다 | 매입 결과 파일과 결제사 원장을 대조한다 |
+| `ACQUISITION_KIND_MISMATCH` | 매입 | `MANUAL` | 매입·환불 종류가 청구와 다르다 | 결제사에 확인한다 |
+| `ACQUISITION_AMOUNT_MISMATCH` | 매입 | `MANUAL` | 매입 금액이 청구와 다르다 | 금액 차이(`difference`)를 결제사 원장과 대조한다 |
+| `ACQUISITION_LATE` | 매입 | `MANUAL` | 매입 영업일이 원장 영업일보다 늦다 | 지연 원인(청구 전송을 거름·전송 실패·결제사 지연)을 확인한다 |
+| `DUPLICATE_ACQUISITION` | 매입 | `MANUAL` | 청구 하나에 매입 결과가 둘 이상이다 | 결제사에 이중 매입 여부를 확인한다 |
+| `ORPHAN_POINT_RESERVATION` | 내부 | `MANUAL` | POINT Leg는 `FAILED`인데 예약이 `HELD`다 | 위 "포인트 이상 예약 대조"를 따른다 |
+| `SOURCE_CONFLICT` | 승인·매입 | `MANUAL` | 같은 식별자의 원천 행이 다른 내용으로 다시 왔다. 처음 값은 그대로다 | `sourceRef`의 파일·줄 번호의 행을 처음 적재한 기록과 대조한다. 대사가 다시 평가하지 않아 4c의 수동 종결 전까지 `OPEN`이다 |
+
+**`NOT_ACQUIRED` 재실행**: 매입 결과는 매입 영업일의 파일에 있다. 제때 보낸 청구의 매입 영업일은 원장 영업일이지만, 늦게 접수됐으면 청구의 `business_date`와 "처음 접수한 날 − 1일" 중 늦은 날이다. 일별 날짜의 ③은 D와 D−1만 받으므로, 지난 건은 청구의 `business_date`부터 마지막으로 보낸 날(`submitted_at`, UTC이므로 한국 시간으로 환산)의 전날까지를 `businessDate`로 지정해 ③을 다시 실행한 뒤 ④를 실행한다. 결제사가 매입 자체를 늦추면 매입 영업일이 이 범위보다 뒤일 수 있으므로, 그때는 그 뒤 날짜의 ③도 확인한다.
+
+### 원천 파일 형식
+
+UTF-8(BOM 없음) CSV, 줄바꿈 `\n`, 구분자 쉼표, RFC 4180 인용. 머리행, 컬럼 이름 행, 데이터 행, 꼬리행 순이다. 금액은 양의 정수, 시각은 UTC ISO-8601, 날짜는 `YYYY-MM-DD`다. 데이터 행이 없는 파일도 유효하다.
+
+```
+HEADER,TRANSACTIONS,A,2026-12-23
+kind,extTxId,merchantRequestId,originalExtTxId,amount,occurredAt
+AUTH,A-tx-1,req-1,,80000,2026-12-23T01:00:00Z
+CANCEL,A-tx-2,req-2,A-tx-1,80000,2026-12-23T02:00:00Z
+TRAILER,2,160000
+```
+
+```
+HEADER,ACQUISITIONS,A,2026-12-23
+externalAcquisitionId,requestId,kind,amount,status,rejectCode,acquiredAt,acquisitionDate
+A-ACQ-1,ACQ-1,PURCHASE,80000,ACQUIRED,,2026-12-24T01:00:00Z,2026-12-23
+TRAILER,1,80000
+```
+
+- 꼬리행은 `TRAILER,{데이터 행 수},{amount 합계}`다.
+- `originalExtTxId`는 `CANCEL` 행에만, `rejectCode`는 `REJECTED` 행에만 있다.
+- 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다. 두 시각 필드(`occurredAt`, `acquiredAt`) 모두 시는 00~23, 분·초는 00~59이고(24:00:00과 `:60`은 거부한다), `1582-10-15T00:00:00Z`보다 이르면 거부한다.
+- 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다.
+
+### 영업일과 시계 전제
+
+영업일 D는 한국 시간 `[D 00:00, D+1 00:00)`이다. **앱의 `settlement.business-zone`과 Mock의 `mockpg.business-zone`(환경 변수 `MOCKPG_BUSINESS_ZONE`)을 같게 두고, 앱과 Mock의 시계를 맞춘다.** 어긋나면 파일이 영업일 검증에서 거부되거나 승인 대사에 거짓 누락이 생긴다. Mock은 자기 시계로 끝나지 않은 영업일의 파일 요청을 409로 거절한다(앱에서는 502).
+
+### 정산 설정
+
+| 설정 | 기본값 | 의미 |
+|---|---|---|
+| `settlement.business-zone` | `Asia/Seoul` | 영업일 시간대 |
+| `settlement.merchant-id` | `M001` | 청구에 넣는 가맹점 ID |
+| `settlement.acquisition-due-days` | `1` | 매입 기한(원장 영업일 + N일) |
+| `settlement.pending-due-days` | `1` | 내부 미확정, 거래 내역·매입 결과 파일 미도착의 대기 기한 |
+| `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
+| `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |
+| `settlement.job.lease` | `10m` | 실행 lease |
+| `settlement.gateway.connect-timeout` | `300ms` | 청구 전송·파일 내려받기 연결 timeout(기본은 승인용 기본값과 같다) |
+| `settlement.gateway.read-timeout` | `2s` | 응답 timeout. 파일 본문 읽기에도 걸리므로 큰 파일에서는 늘려야 할 수 있다 |
+
+청구 전송과 파일 내려받기는 승인용 Circuit Breaker·Bulkhead를 거치지 않고 POST를 자동으로 다시 보내지 않는다.
+
 ## 테스트 전용 기능
 
 Mock의 장애 주입(`/admin/cancellation-faults`: `DELAY_AFTER_SAVE`, `REJECT`, `HOLD`, `DROP_BEFORE_SAVE`)과 `HOLD`로 멈춘 요청을 확정하는 release는 **테스트 전용이며 기본은 꺼져 있다**(404). `MOCKPG_ADMIN_FAULT_INJECTION_ENABLED=true`로만 켜고 docker-compose나 운영 환경에서는 켜지 않는다. 앱의 운영 API와 무관한 Mock 쪽 기능이다.
 
+매입 장애 주입 `/admin/acquisition-faults`(`DELAY_RESPONSE`, `DROP`, `REJECT`, `DELAY`)도 같은 설정으로만 열린다. 파일 내용을 바꾸는 장애는 Mock에 없다(테스트가 파일을 고쳐 업로드한다).
+
 ## Mock 관리 API 설정
 
-`POST /admin/reset`(승인·미처리 기록과 취소 기록, 취소 장애 예약 전체 삭제)과 `PUT/DELETE /admin/clock`(시계 조정)은 기본적으로 꺼져 있어 404를 반환한다. 테스트 환경에서만 `MOCKPG_ADMIN_RESET_ENABLED=true`, `MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED=true`로 켠다. docker-compose에서는 켜지 않는다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
+`POST /admin/reset`(승인·미처리 기록, 취소 기록, 매입 기록, 취소·매입 장애 예약 전체 삭제)과 `PUT/DELETE /admin/clock`(시계 조정)은 기본적으로 꺼져 있어 404를 반환한다. 테스트 환경에서만 `MOCKPG_ADMIN_RESET_ENABLED=true`, `MOCKPG_ADMIN_CLOCK_CONTROL_ENABLED=true`로 켠다. docker-compose에서는 켜지 않는다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
 
 종료:
 

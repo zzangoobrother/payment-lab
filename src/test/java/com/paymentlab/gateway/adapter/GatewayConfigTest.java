@@ -141,10 +141,33 @@ class GatewayConfigTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("jdk.httpclient.enableAllMethodRetry")
                     .hasMessageContaining("payment.gateway.connect-failure-as-not-sent");
-            // 분류를 끈 배포(false)는 막지 않는다
+            // 분류를 끈 배포(false)는 승인 쪽 검사는 막지 않는다
             GatewayConfig.requireNoAllMethodRetry(false);
             System.clearProperty(key);
             GatewayConfig.requireNoAllMethodRetry(true);
+        } finally {
+            if (old == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, old);
+            }
+        }
+    }
+
+    @Test
+    void allMethodRetryRefusesSettlementClientRegardlessOfConnectFailureSetting() {
+        String key = "jdk.httpclient.enableAllMethodRetry";
+        String old = System.getProperty(key);
+        try {
+            System.setProperty(key, "true");
+            assertThatThrownBy(GatewayConfig::requireNoAllMethodRetryForSettlement)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("jdk.httpclient.enableAllMethodRetry");
+            // 승인 쪽 검사를 통과하는 설정이어도 정산 클라이언트 때문에 기동하지 않는다
+            assertFailsWith(runner.withPropertyValues(URL_A,
+                    "payment.gateway.connect-failure-as-not-sent=false"), "settlementGateway", key);
+            System.clearProperty(key);
+            GatewayConfig.requireNoAllMethodRetryForSettlement();
         } finally {
             if (old == null) {
                 System.clearProperty(key);

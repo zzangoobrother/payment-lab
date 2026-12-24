@@ -312,7 +312,7 @@ reconciliation_issue (id, stage VARCHAR(16), source_ref VARCHAR(400), issue_type
 - Produces:
   - `interface SettlementGateway { AcquisitionSubmitResult submit(AcquisitionSubmission submission); SettlementFileResult download(String provider, String fileType, LocalDate businessDate, long maxBytes); }` — `fileType`은 `transactions`|`acquisitions`. `maxBytes`는 호출자가 `settlement.import.max-file-bytes`를 넘긴다(상한 설정은 하나만 둔다).
   - `record AcquisitionSubmission(String provider, String requestId, String kind, String originalExtTxId, String cancelExtTxId, long amount, String merchantId, LocalDate businessDate)`.
-  - `sealed interface AcquisitionSubmitResult { record Accepted(LocalDate acquisitionDate) …; record Rejected(String rejectCode) …; record Unknown(String reason) …; }`. 200이고 `application/json`이며 본문의 `requestId`가 요청과 같고 `status`가 `ACCEPTED`(그리고 `rejectCode` 없음, `acquisitionDate`가 날짜 형식) 또는 `REJECTED`(그리고 `rejectCode`가 1~64자, `acquisitionDate` 없음)일 때만 확정. 앱은 `acquisitionDate`를 저장하지 않는다(매입 영업일의 근거는 매입 결과 파일이다). 그 밖(timeout, 연결 실패, 4xx·5xx·409, 본문 계약 위반, 16KB 초과)은 모두 `Unknown`.
+  - `sealed interface AcquisitionSubmitResult { record Accepted(LocalDate acquisitionDate) …; record Rejected(String rejectCode) …; record Unknown(String reason) …; }`. 200이고 `application/json`이며 본문의 `requestId`가 요청과 같고 `status`가 `ACCEPTED`(그리고 `rejectCode` 없음, `acquisitionDate`가 날짜 형식) 또는 `REJECTED`(그리고 `rejectCode`가 1~64자, `acquisitionDate` 없음)일 때만 확정. 앱은 `acquisitionDate`를 저장하지 않는다(매입 영업일의 근거는 매입 결과 파일이다). 409이고 JSON 본문의 `code`가 `REQUEST_ID_CONFLICT`면 `Rejected("REQUEST_ID_CONFLICT")`. 그 밖(timeout, 연결 실패, 4xx·5xx와 그 밖의 409, 본문 계약 위반, 16KB 초과)은 모두 `Unknown`.
   - `sealed interface SettlementFileResult { record Downloaded(byte[] content) …; record TooLarge() …; record Unavailable(String reason) …; }`. 200이고 `text/csv`일 때만 `Downloaded`. 본문은 `maxBytes + 1`바이트까지만 읽고 넘으면 `TooLarge`(원천 장애가 아니라 파일 거부다).
   - `record SettlementGatewayProperties(Duration connectTimeout, Duration readTimeout)` (`@ConfigurationProperties("settlement.gateway")`. 기본값은 `GatewayProperties.Provider`의 기본 timeout, 0 이하면 기동 실패). `gateway`는 `settlement`를 import하지 않는다.
   - `AcquisitionSubmitter.submitOne(long requestRowId, RunContext run) -> AcquisitionRequestStatus` (`Propagation.NEVER`).
@@ -328,7 +328,7 @@ reconciliation_issue (id, stage VARCHAR(16), source_ref VARCHAR(400), issue_type
 // HttpSettlementGatewayTest (MockRestServiceServer)
 @Test void acceptedAndRejectedBodiesAreConfirmed() {}
 @Test void contractViolatingBodyIsUnknown() { /* 다른 requestId / 알 수 없는 status / ACCEPTED+rejectCode / ACCEPTED인데 acquisitionDate 없음·형식 오류 / REJECTED인데 rejectCode 없음 (Review Focus 3) */ }
-@Test void non200AndTimeoutAndOversizedBodyAreUnknown() { /* 409, 500, 응답 timeout */ }
+@Test void non200AndTimeoutAndOversizedBodyAreUnknown() { /* 요청 ID 충돌이 아닌 409, 500, 응답 timeout. 충돌 409는 Rejected */ }
 @Test void downloadReturnsBytesOnlyFor200Csv() { /* 409·500·다른 Content-Type은 Unavailable, 상한 초과는 TooLarge */ }
 // AcquisitionSubmitterTest
 @Test void responseLossBecomesUnknownThenAcceptedOnResend() { /* Q-2: DELAY_RESPONSE, Mock 접수 1건, submit_count 2 */ }
@@ -607,16 +607,16 @@ reconciliation_issue (id, stage VARCHAR(16), source_ref VARCHAR(400), issue_type
 - Consumes: Task 5·8·9·10.
 - Produces:
   - `record AcquisitionFacts(long entryId, long paymentId, String provider, String entryAction, LocalDate entryDate, RequestView request /*nullable*/, Long cancelEntryIdOnLeg /*같은 Leg의 취소 원장 ID, 없으면 null*/, List<ResultView> results, LocalDate today, int acquisitionDueDays)`.
-    - `record RequestView(AcquisitionKind kind, AcquisitionRequestStatus status, String rejectCode, Money amount, LocalDate businessDate, boolean sent, boolean unsent)`.
+    - `record RequestView(AcquisitionKind kind, AcquisitionRequestStatus status, String rejectCode, Money amount, boolean sent, boolean unsent)`.
     - `record ResultView(long recordId, String externalAcquisitionId, String kind, Money amount, String status, LocalDate acquisitionDate, boolean precededSubmission)` — 적재 순서(`id` 순).
   - `AcquisitionRules.judge(AcquisitionFacts f) -> Map<IssueType, Verdict>` (순수 함수). `usable` = `precededSubmission`이 거짓인 결과.
     - `UNEXPECTED_ACQUISITION`: (청구가 `NETTED`·`REJECTED`이고 결과가 하나라도 있음) 또는 (`precededSubmission`이 참인 결과가 있음)이면 `Raise(OPEN)`, 아니면 `Clear`.
-    - `NOT_ACQUIRED`: 청구가 없거나 `unsent`이거나 `sent`이고 `usable`이 비었으면 `Raise`(오늘 ≤ (청구 영업일, 없으면 `entryDate`) + `acquisitionDueDays`면 `WAITING`, 아니면 `OPEN`). 그 밖은 `Clear`. 근거는 `usable`이 있으면 `SourceRef.of("ACQREC_ID", 첫 usable의 recordId)`, 결과 없이 청구가 `NETTED`·`REJECTED`로 확정돼 풀리는 경우는 `SourceRef.of("ACQREQ", "ACQ-" + entryId)`다.
+    - `NOT_ACQUIRED`: 청구가 없거나 `unsent`이거나 `sent`이고 `usable`이 비었으면 `Raise`(오늘 ≤ `entryDate`(원장 영업일) + `acquisitionDueDays`면 `WAITING`, 아니면 `OPEN`). 그 밖은 `Clear`. 근거는 `usable`이 있으면 `SourceRef.of("ACQREC_ID", 첫 usable의 recordId)`, 결과 없이 청구가 `NETTED`·`REJECTED`로 확정돼 풀리는 경우는 `SourceRef.of("ACQREQ", "ACQ-" + entryId)`다.
     - 그 밖의 `Clear`는 근거 null이다.
     - 청구가 `NETTED`·`REJECTED`이고 결과가 있으면 여기서 끝낸다(아래 유형은 맵에 넣지 않는다).
     - `ACQUISITION_REJECTED`: (청구 `REJECTED`이고 결과가 없고, "`PURCHASE`이고 `ALREADY_CANCELED`이고 `cancelEntryIdOnLeg`가 있음"이 아님) 또는 (`sent`이고 `usable`에 `REJECTED`가 있음)이면 `Raise(OPEN)`, 아니면 `Clear`. 매입 전 취소로 풀리는 경우(`PURCHASE`·`ALREADY_CANCELED`·취소 원장 있음)의 근거는 `SourceRef.of("ENTRY", cancelEntryIdOnLeg)`다.
     - `DUPLICATE_ACQUISITION`: `sent`이고 `usable`이 2건 이상이면 `Raise(OPEN)`, 아니면 `Clear`.
-    - `sent`이고 `usable`에 `ACQUIRED`가 있을 때만: 그중 첫 건으로 `ACQUISITION_KIND_MISMATCH`(다르면 `Raise`하고 금액·지연은 맵에 넣지 않는다. 같으면 `Clear`), `ACQUISITION_AMOUNT_MISMATCH`(`Raise(OPEN, expected = 청구, actual = 결과)` 또는 `Clear`), `ACQUISITION_LATE`(`acquisitionDate > 청구 영업일`이면 `Raise`, 아니면 `Clear`).
+    - `sent`이고 `usable`에 `ACQUIRED`가 있을 때만: 그중 첫 건으로 `ACQUISITION_KIND_MISMATCH`(다르면 `Raise`하고 금액·지연은 맵에 넣지 않는다. 같으면 `Clear`), `ACQUISITION_AMOUNT_MISMATCH`(`Raise(OPEN, expected = 청구, actual = 결과)` 또는 `Clear`), `ACQUISITION_LATE`(`acquisitionDate > entryDate`(원장 영업일)이면 `Raise`, 아니면 `Clear`).
   - `AcquisitionReconciler`(`@Order(2)`): `targets.entryIds()`마다 `judge` → `apply(ACQUISITION, SourceRef.of("ENTRY", entryId), …)`. `targets.orphanAcquisitionRecordIds()`마다: 대응 청구(`provider`+`request_id`)가 여전히 없으면 `Raise(OPEN)`, 생겼으면 `Clear(SourceRef.of("ACQREQ", requestId))` — `source_ref = SourceRef.of("ACQREC", provider, externalAcquisitionId)`, 유형 `UNEXPECTED_ACQUISITION`.
 
 - [ ] **Step 1: 실패 테스트**

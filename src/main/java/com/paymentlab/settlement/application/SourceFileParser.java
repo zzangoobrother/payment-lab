@@ -3,6 +3,7 @@ package com.paymentlab.settlement.application;
 import com.paymentlab.settlement.application.ParsedSourceFile.AcquisitionRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.TransactionRow;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.SourceType;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -25,8 +26,8 @@ public class SourceFileParser {
     private static final List<String> TRANSACTION_COLUMNS = List.of(
             "kind", "extTxId", "merchantRequestId", "originalExtTxId", "amount", "occurredAt");
     private static final List<String> ACQUISITION_COLUMNS = List.of(
-            "externalAcquisitionId", "requestId", "kind", "amount", "status", "rejectCode", "acquiredAt",
-            "acquisitionDate");
+            "externalAcquisitionId", "requestId", "kind", "originalExtTxId", "amount", "status", "rejectCode",
+            "acquiredAt", "acquisitionDate", "payoutGroupId");
 
     private static final int MAX_ID_LENGTH = 64;
     private static final Pattern AMOUNT = Pattern.compile("[1-9][0-9]*");
@@ -49,10 +50,7 @@ public class SourceFileParser {
 
     public ParsedSourceFile parse(SourceType type, String source, LocalDate businessDate, byte[] content) {
         CsvReader reader = new CsvReader(decode(content));
-        List<String> header = required(reader.next()).fields();
-        if (!header.equals(List.of("HEADER", type.name(), source, businessDate.toString()))) {
-            throw rejected(RejectReason.HEADER_MISMATCH);
-        }
+        Completeness completeness = completeness(required(reader.next()).fields(), type, source, businessDate);
         List<String> columns = type == SourceType.TRANSACTIONS ? TRANSACTION_COLUMNS : ACQUISITION_COLUMNS;
         if (!required(reader.next()).fields().equals(columns)) {
             throw rejected(RejectReason.COLUMN_MISMATCH);
@@ -92,8 +90,27 @@ public class SourceFileParser {
         if (reader.hasNext()) {
             throw rejected(RejectReason.MALFORMED_ROW);
         }
-        return new ParsedSourceFile(type, source, businessDate, List.copyOf(transactions),
+        return new ParsedSourceFile(type, source, businessDate, completeness, List.copyOf(transactions),
                 List.copyOf(acquisitions));
+    }
+
+    /** 머리행은 항목 다섯 개다. PARTIAL은 매입 결과만 될 수 있다(설계 5.4). */
+    private static Completeness completeness(List<String> header, SourceType type, String source,
+            LocalDate businessDate) {
+        List<String> expected = List.of("HEADER", type.name(), source, businessDate.toString());
+        if (header.size() != expected.size() + 1 || !header.subList(0, expected.size()).equals(expected)) {
+            throw rejected(RejectReason.HEADER_MISMATCH);
+        }
+        return switch (header.getLast()) {
+            case "FINAL" -> Completeness.FINAL;
+            case "PARTIAL" -> {
+                if (type != SourceType.ACQUISITIONS) {
+                    throw rejected(RejectReason.HEADER_MISMATCH);
+                }
+                yield Completeness.PARTIAL;
+            }
+            default -> throw rejected(RejectReason.HEADER_MISMATCH);
+        };
     }
 
     private TransactionRow transaction(CsvRow row, LocalDate businessDate) {
@@ -117,16 +134,18 @@ public class SourceFileParser {
         String externalAcquisitionId = id(fields.get(0));
         String requestId = id(fields.get(1));
         String kind = oneOf(fields.get(2), "PURCHASE", "REFUND");
-        long amount = number(fields.get(3), AMOUNT);
-        String status = oneOf(fields.get(4), "ACQUIRED", "REJECTED");
-        String rejectCode = presentOnlyIf(status.equals("REJECTED"), fields.get(5));
-        Instant acquiredAt = time(fields.get(6));
-        LocalDate acquisitionDate = date(fields.get(7));
+        String originalExtTxId = id(fields.get(3));
+        long amount = number(fields.get(4), AMOUNT);
+        String status = oneOf(fields.get(5), "ACQUIRED", "REJECTED");
+        String rejectCode = presentOnlyIf(status.equals("REJECTED"), fields.get(6));
+        Instant acquiredAt = time(fields.get(7));
+        LocalDate acquisitionDate = date(fields.get(8));
         if (!acquisitionDate.equals(businessDate)) {
             throw rejected(RejectReason.ROW_OUT_OF_BUSINESS_DATE);
         }
-        return new AcquisitionRow(row.lineNo(), externalAcquisitionId, requestId, kind, amount, status, rejectCode,
-                acquiredAt, acquisitionDate);
+        String payoutGroupId = presentOnlyIf(status.equals("ACQUIRED"), fields.get(9));
+        return new AcquisitionRow(row.lineNo(), externalAcquisitionId, requestId, kind, originalExtTxId, amount,
+                status, rejectCode, acquiredAt, acquisitionDate, payoutGroupId);
     }
 
     private static void checkTrailer(List<String> fields, int rowCount, long amountSum) {

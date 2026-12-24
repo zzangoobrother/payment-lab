@@ -10,6 +10,8 @@ import static org.mockito.Mockito.reset;
 
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.settlement.domain.AcquisitionRecord;
+import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -101,7 +103,7 @@ class SourceFileImporterTest extends RecoveryScenarios {
 
     @SafeVarargs
     private static byte[] transactionFile(LocalDate day, List<String>... rows) {
-        CsvTamper csv = CsvTamper.of(("HEADER,TRANSACTIONS,A," + day + "\n"
+        CsvTamper csv = CsvTamper.of(("HEADER,TRANSACTIONS,A," + day + ",FINAL\n"
                 + "kind,extTxId,merchantRequestId,originalExtTxId,amount,occurredAt\nTRAILER,0,0\n")
                 .getBytes(StandardCharsets.UTF_8));
         for (List<String> row : rows) {
@@ -116,15 +118,20 @@ class SourceFileImporterTest extends RecoveryScenarios {
     }
 
     private static List<String> acquisition(String externalId, String requestId, long amount) {
-        return Arrays.asList(externalId, requestId, "PURCHASE", Long.toString(amount), "ACQUIRED", "",
-                DAY + "T02:00:00Z", DAY.toString());
+        return Arrays.asList(externalId, requestId, "PURCHASE", "ORIGINAL-1", Long.toString(amount), "ACQUIRED", "",
+                DAY + "T02:00:00Z", DAY.toString(), "G-" + DAY);
     }
 
     @SafeVarargs
     private static byte[] acquisitionFile(List<String>... rows) {
-        CsvTamper csv = CsvTamper.of(("HEADER,ACQUISITIONS,A," + DAY + "\n"
-                + "externalAcquisitionId,requestId,kind,amount,status,rejectCode,acquiredAt,acquisitionDate\n"
-                + "TRAILER,0,0\n").getBytes(StandardCharsets.UTF_8));
+        return acquisitionFile(Completeness.FINAL, rows);
+    }
+
+    @SafeVarargs
+    private static byte[] acquisitionFile(Completeness completeness, List<String>... rows) {
+        CsvTamper csv = CsvTamper.of(("HEADER,ACQUISITIONS,A," + DAY + "," + completeness + "\n"
+                + "externalAcquisitionId,requestId,kind,originalExtTxId,amount,status,rejectCode,acquiredAt,"
+                + "acquisitionDate,payoutGroupId\nTRAILER,0,0\n").getBytes(StandardCharsets.UTF_8));
         for (List<String> row : rows) {
             csv.addRow(row);
         }
@@ -301,8 +308,8 @@ class SourceFileImporterTest extends RecoveryScenarios {
         load(transactionFile(auth(id, 100)));
         long transactionFileId = load(transactionFile(auth(id, 200))).summary().importFileId();
         load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition(id, id, 100)));
-        List<String> changed = Arrays.asList(id, "R2", "REFUND", "100", "REJECTED", "CODE", DAY + "T03:00:00Z",
-                DAY.toString());
+        List<String> changed = Arrays.asList(id, "R2", "REFUND", "ORIGINAL-1", "100", "REJECTED", "CODE",
+                DAY + "T03:00:00Z", DAY.toString(), "");
         long acquisitionFileId = load(SourceType.ACQUISITIONS, DAY, acquisitionFile(changed)).summary()
                 .importFileId();
 
@@ -311,7 +318,7 @@ class SourceFileImporterTest extends RecoveryScenarios {
                 SourceRef.of("SRC", "TRANSACTIONS", "A", "AUTH", id, transactionFileId, 3));
         assertThat(conflict(IssueStage.ACQUISITION,
                 SourceRef.of("SRC", "ACQUISITIONS", "A", id, acquisitionFileId, 3)).detail())
-                .isEqualTo("requestId, kind, status, rejectCode, acquiredAt");
+                .isEqualTo("requestId, kind, status, rejectCode, acquiredAt, payoutGroupId");
         assertThat(acquisitions.findAllLoaded()).hasSize(1);
     }
 
@@ -321,7 +328,7 @@ class SourceFileImporterTest extends RecoveryScenarios {
         for (String time : new String[] {"0001-01-01T00:00:00Z", "1000-01-01T00:00:00Z",
                 "1582-10-14T23:59:59.999999Z"}) {
             List<String> row = acquisition("X-OLD", "ACQ-1", 100);
-            row.set(6, time);
+            row.set(7, time);
 
             assertThatThrownBy(() -> load(SourceType.ACQUISITIONS, DAY, acquisitionFile(row))).as(time)
                     .isInstanceOfSatisfying(SourceFileRejectedException.class,
@@ -330,9 +337,9 @@ class SourceFileImporterTest extends RecoveryScenarios {
         assertThat(statuses()).containsOnly("REJECTED");
 
         List<String> first = acquisition("X-FIRST", "ACQ-2", 100);
-        first.set(6, "1582-10-15T00:00:00Z");
+        first.set(7, "1582-10-15T00:00:00Z");
         List<String> last = acquisition("X-LAST", "ACQ-3", 100);
-        last.set(6, "9999-12-31T23:59:59.999999999Z");
+        last.set(7, "9999-12-31T23:59:59.999999999Z");
         assertThat(load(SourceType.ACQUISITIONS, DAY, acquisitionFile(first, last)).summary().status())
                 .isEqualTo(ImportFileStatus.LOADED);
 
@@ -345,7 +352,7 @@ class SourceFileImporterTest extends RecoveryScenarios {
     void hourTwentyFourIsRejectedAndDoesNotBlockLaterFiles() {
         // 9999-12-31T24:00:00Z는 10000년 1월 1일로 해석돼 DB에 저장할 수 없다
         List<String> row = acquisition("X-24", "ACQ-1", 100);
-        row.set(6, "9999-12-31T24:00:00Z");
+        row.set(7, "9999-12-31T24:00:00Z");
 
         assertThatThrownBy(() -> load(SourceType.ACQUISITIONS, DAY, acquisitionFile(row)))
                 .isInstanceOfSatisfying(SourceFileRejectedException.class,
@@ -386,6 +393,104 @@ class SourceFileImporterTest extends RecoveryScenarios {
         assertThat(changed.counts()).isEqualTo(counts(1, 1, 2, 0));
         assertThat(transactions.count()).isEqualTo(3);
         assertThat(issues.count()).isZero();
+    }
+
+    private List<String> completenesses() {
+        return jdbcTemplate.queryForList("SELECT completeness FROM import_file ORDER BY id", String.class);
+    }
+
+    @Test
+    void completenessIsStoredAndRejectedFileHasNone() {
+        load(SourceType.ACQUISITIONS, DAY,
+                acquisitionFile(Completeness.PARTIAL, acquisition("E1", "ACQ-1", 100)));
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("E2", "ACQ-2", 100)));
+        // 4a 형식(머리행 네 항목)
+        byte[] old = new String(acquisitionFile(), StandardCharsets.UTF_8).replace(",FINAL\n", "\n")
+                .getBytes(StandardCharsets.UTF_8);
+
+        assertThatThrownBy(() -> load(SourceType.ACQUISITIONS, DAY, old))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class,
+                        e -> assertThat(e.reason()).isEqualTo(RejectReason.HEADER_MISMATCH));
+
+        assertThat(statuses()).containsExactly("LOADED", "LOADED", "REJECTED");
+        assertThat(completenesses()).containsExactly("PARTIAL", "FINAL", null);
+        assertThat(files.findAll()).extracting(ImportFile::completeness)
+                .containsExactlyInAnyOrder(Completeness.PARTIAL, Completeness.FINAL, null);
+    }
+
+    @Test
+    void partialThenFinalOfSameRowsAreTwoFilesAndNoNewRecords() {
+        load(SourceType.ACQUISITIONS, DAY,
+                acquisitionFile(Completeness.PARTIAL, acquisition("E1", "ACQ-1", 100)));
+
+        Imported last = load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("E1", "ACQ-1", 100)));
+
+        assertThat(completenesses()).containsExactly("PARTIAL", "FINAL");
+        assertThat(last.counts()).isEqualTo(counts(1, 0, 1, 0));
+        assertThat(acquisitions.count()).isEqualTo(1);
+        assertThat(issues.count()).isZero();
+    }
+
+    @Test
+    void laterFinalWithExtraRowInsertsOnlyThatRow() {
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("E1", "ACQ-1", 100)));
+
+        Imported later = load(SourceType.ACQUISITIONS, DAY,
+                acquisitionFile(acquisition("E1", "ACQ-1", 100), acquisition("E2", "ACQ-2", 200)));
+
+        assertThat(completenesses()).containsExactly("FINAL", "FINAL");
+        assertThat(later.counts()).isEqualTo(counts(1, 1, 1, 0));
+        assertThat(acquisitions.count()).isEqualTo(2);
+    }
+
+    @Test
+    void finalAfterPartialWithNewAcceptanceInsertsOnlyNewAcquisitionRows() {
+        load(SourceType.ACQUISITIONS, DAY,
+                acquisitionFile(Completeness.PARTIAL, acquisition("E1", "ACQ-1", 100)));
+
+        Imported later = load(SourceType.ACQUISITIONS, DAY,
+                acquisitionFile(acquisition("E1", "ACQ-1", 100), acquisition("E2", "ACQ-2", 200)));
+
+        assertThat(later.summary().inserted()).isEqualTo(1);
+        assertThat(later.summary().duplicates()).isEqualTo(1);
+        assertThat(later.summary().conflicts()).isZero();
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(2);
+    }
+
+    @Test
+    void finalOmittingEarlierRowKeepsTheRecord() {
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(Completeness.PARTIAL, acquisition("E1", "ACQ-1", 100),
+                acquisition("E2", "ACQ-2", 200)));
+
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("E1", "ACQ-1", 100)));
+
+        assertThat(acquisitions.findAllLoaded()).extracting(AcquisitionRecord::externalAcquisitionId)
+                .containsExactlyInAnyOrder("E1", "E2");
+        assertThat(issues.count()).isZero();
+    }
+
+    @Test
+    void differingOriginalOrGroupIsConflict() {
+        load(SourceType.ACQUISITIONS, DAY, acquisitionFile(acquisition("E1", "ACQ-1", 100)));
+        assertThat(acquisitions.findAll()).singleElement()
+                .extracting(AcquisitionRecord::originalExtTxId, AcquisitionRecord::payoutGroupId)
+                .containsExactly("ORIGINAL-1", "G-" + DAY);
+        List<String> original = acquisition("E1", "ACQ-1", 100);
+        original.set(3, "ORIGINAL-2");
+        List<String> group = acquisition("E1", "ACQ-1", 100);
+        group.set(9, "G-OTHER");
+
+        long originalFileId = load(SourceType.ACQUISITIONS, DAY, acquisitionFile(original)).summary()
+                .importFileId();
+        long groupFileId = load(SourceType.ACQUISITIONS, DAY, acquisitionFile(group)).summary().importFileId();
+
+        assertThat(conflict(IssueStage.ACQUISITION,
+                SourceRef.of("SRC", "ACQUISITIONS", "A", "E1", originalFileId, 3)).detail())
+                .isEqualTo("originalExtTxId");
+        assertThat(conflict(IssueStage.ACQUISITION,
+                SourceRef.of("SRC", "ACQUISITIONS", "A", "E1", groupFileId, 3)).detail())
+                .isEqualTo("payoutGroupId");
+        assertThat(acquisitions.count()).isEqualTo(1);
     }
 
     @Test

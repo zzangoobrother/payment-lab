@@ -46,8 +46,8 @@ public class SettlementFileController {
     private static final List<String> TRANSACTION_COLUMNS = List.of(
             "kind", "extTxId", "merchantRequestId", "originalExtTxId", "amount", "occurredAt");
     private static final List<String> ACQUISITION_COLUMNS = List.of(
-            "externalAcquisitionId", "requestId", "kind", "amount", "status", "rejectCode", "acquiredAt",
-            "acquisitionDate");
+            "externalAcquisitionId", "requestId", "kind", "originalExtTxId", "amount", "status", "rejectCode",
+            "acquiredAt", "acquisitionDate", "payoutGroupId");
     private static final List<String> PAYOUT_COLUMNS = List.of(
             "payoutGroupId", "merchantId", "expectedDate", "netAmount", "feeAmount", "currency", "status");
 
@@ -87,10 +87,15 @@ public class SettlementFileController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("code", "BUSINESS_DATE_NOT_ENDED"));
         }
         byte[] file = switch (type) {
-            case "transactions" -> SettlementCsv.write("TRANSACTIONS", providerId, date, TRANSACTION_COLUMNS,
-                    transactionLines(date));
-            case "acquisitions" -> SettlementCsv.write("ACQUISITIONS", providerId, date, ACQUISITION_COLUMNS,
-                    acquisitionLines(date));
+            case "transactions" -> SettlementCsv.write("TRANSACTIONS", providerId, date, "FINAL",
+                    TRANSACTION_COLUMNS, transactionLines(date));
+            case "acquisitions" -> {
+                // 닫힘을 행보다 먼저 읽는다. 순서가 반대면 닫히기 직전의 행 집합에 FINAL이 붙을 수 있다
+                LocalDate closedThrough = payouts.closedThrough();
+                String completeness = closedThrough != null && !closedThrough.isBefore(date) ? "FINAL" : "PARTIAL";
+                yield SettlementCsv.write("ACQUISITIONS", providerId, date, completeness, ACQUISITION_COLUMNS,
+                        acquisitionLines(date));
+            }
             default -> {
                 // 닫은 뒤에 만들므로 항상 최종본이다
                 payouts.close(date);
@@ -146,7 +151,8 @@ public class SettlementFileController {
 
     private List<SettlementCsv.Line> acquisitionLines(LocalDate date) {
         return jdbc.query("""
-                SELECT external_acquisition_id, request_id, kind, amount, result_status, accepted_at, acquisition_date
+                SELECT external_acquisition_id, request_id, kind, original_ext_tx_id, amount, result_status,
+                    accepted_at, acquisition_date, payout_group_id
                 FROM mock_acquisition
                 WHERE acquisition_date = ? AND result_status IN ('ACQUIRED', 'REJECTED')
                 ORDER BY external_acquisition_id
@@ -154,10 +160,13 @@ public class SettlementFileController {
             long amount = rs.getLong("amount");
             String status = rs.getString("result_status");
             return new SettlementCsv.Line(amount, Arrays.asList(rs.getString("external_acquisition_id"),
-                    rs.getString("request_id"), rs.getString("kind"), Long.toString(amount), status,
+                    rs.getString("request_id"), rs.getString("kind"), rs.getString("original_ext_tx_id"),
+                    Long.toString(amount), status,
                     AcquisitionStore.REJECTED.equals(status) ? TEST_REJECT : null,
                     instant(rs, "accepted_at").toString(),
-                    rs.getObject("acquisition_date", LocalDate.class).toString()));
+                    rs.getObject("acquisition_date", LocalDate.class).toString(),
+                    // 그룹 ID는 ACQUIRED 접수에만 저장돼 있어 REJECTED 행은 빈 칸이다
+                    rs.getString("payout_group_id")));
         }, date);
     }
 

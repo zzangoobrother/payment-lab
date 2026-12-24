@@ -101,6 +101,11 @@ class AcquisitionFaultTest extends MockDatabaseTest {
         return result.getResponse().getContentAsString();
     }
 
+    private String payoutGroupId(String requestId) {
+        return jdbcTemplate.queryForObject("SELECT payout_group_id FROM mock_acquisition WHERE request_id = ?",
+                String.class, requestId);
+    }
+
     private String resultStatus(String requestId) {
         return jdbcTemplate.query("SELECT result_status FROM mock_acquisition WHERE request_id = ?",
                 (rs, i) -> rs.getString(1), requestId).stream().findFirst().orElse(null);
@@ -127,7 +132,7 @@ class AcquisitionFaultTest extends MockDatabaseTest {
 
         setClock(businessDays.endOf(D));
         assertThat(file(D))
-                .contains(",ACQ-2,PURCHASE,1000,REJECTED,TEST_REJECT,2026-12-18T00:00:00Z,2026-12-18\n",
+                .contains(",ACQ-2,PURCHASE,%s,1000,REJECTED,TEST_REJECT,2026-12-18T00:00:00Z,2026-12-18,\n".formatted(ext),
                         "TRAILER,1,1000\n");
     }
 
@@ -143,7 +148,8 @@ class AcquisitionFaultTest extends MockDatabaseTest {
         setClock(businessDays.endOf(D.plusDays(2)));
         assertThat(file(D)).endsWith("TRAILER,0,0\n");
         assertThat(file(D.plusDays(2)))
-                .contains(",ACQ-3,PURCHASE,1000,ACQUIRED,,2026-12-18T00:00:00Z,2026-12-20\n");
+                .contains(",ACQ-3,PURCHASE,%s,1000,ACQUIRED,,2026-12-18T00:00:00Z,2026-12-20,%s\n"
+                        .formatted(ext, payoutGroupId("ACQ-3")));
         // 재전송은 처음 정한 매입 영업일 그대로다
         assertThat(purchase("ACQ-3", ext).getResponse().getContentAsString())
                 .isEqualTo(result.getResponse().getContentAsString());

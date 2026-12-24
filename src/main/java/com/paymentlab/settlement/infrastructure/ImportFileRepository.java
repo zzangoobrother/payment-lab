@@ -20,14 +20,15 @@ public interface ImportFileRepository extends JpaRepository<ImportFile, Long> {
     @Modifying
     @Query(value = """
             INSERT INTO import_file (source_type, source, business_date, content_hash, content, row_count,
-                inserted_count, duplicate_count, conflict_count, status, reject_reason, imported_by, created_at)
+                inserted_count, duplicate_count, conflict_count, status, reject_reason, completeness, imported_by,
+                created_at)
             VALUES (:sourceType, :source, :businessDate, :contentHash, :content, :rowCount,
-                0, 0, 0, :status, :rejectReason, :importedBy, :createdAt)""", nativeQuery = true)
+                0, 0, 0, :status, :rejectReason, :completeness, :importedBy, :createdAt)""", nativeQuery = true)
     void insert(@Param("sourceType") String sourceType, @Param("source") String source,
             @Param("businessDate") LocalDate businessDate, @Param("contentHash") String contentHash,
             @Param("content") byte[] content, @Param("rowCount") int rowCount, @Param("status") String status,
-            @Param("rejectReason") String rejectReason, @Param("importedBy") String importedBy,
-            @Param("createdAt") Instant createdAt);
+            @Param("rejectReason") String rejectReason, @Param("completeness") String completeness,
+            @Param("importedBy") String importedBy, @Param("createdAt") Instant createdAt);
 
     @Query(value = "SELECT content FROM import_file WHERE id = :id", nativeQuery = true)
     byte[] findContentById(@Param("id") long id);

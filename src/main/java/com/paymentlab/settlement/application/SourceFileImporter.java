@@ -4,6 +4,7 @@ import com.paymentlab.settlement.application.ParsedSourceFile.AcquisitionRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.TransactionRow;
 import com.paymentlab.settlement.domain.AcquisitionKind;
 import com.paymentlab.settlement.domain.AcquisitionRecord;
+import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -94,11 +95,11 @@ public class SourceFileImporter {
         try {
             parsed = parser.parse(type, source, businessDate, content);
         } catch (SourceFileRejectedException e) {
-            create(type, source, businessDate, hash, content, 0, ImportFileStatus.REJECTED, e.reason(), run);
+            create(type, source, businessDate, hash, content, 0, ImportFileStatus.REJECTED, null, e.reason(), run);
             throw e;
         }
         long importFileId = create(type, source, businessDate, hash, content, rows(parsed).size(),
-                ImportFileStatus.LOADING, null, run);
+                ImportFileStatus.LOADING, parsed.completeness(), null, run);
         return load(importFileId, parsed, run);
     }
 
@@ -119,11 +120,12 @@ public class SourceFileImporter {
     }
 
     private long create(SourceType type, String source, LocalDate businessDate, String hash, byte[] content,
-            int rowCount, ImportFileStatus status, RejectReason reason, RunContext run) {
+            int rowCount, ImportFileStatus status, Completeness completeness, RejectReason reason, RunContext run) {
         return writeTx.execute(tx -> {
             guard.requireOwned(run);
             files.insert(type.name(), source, businessDate, hash, content, rowCount, status.name(),
-                    reason == null ? null : reason.name(), run.request().triggeredBy(),
+                    reason == null ? null : reason.name(), completeness == null ? null : completeness.name(),
+                    run.request().triggeredBy(),
                     clock.instant().truncatedTo(ChronoUnit.MICROS));
             return files.findBySourceTypeAndSourceAndBusinessDateAndContentHash(type, source, businessDate, hash)
                     .orElseThrow().id();
@@ -224,7 +226,7 @@ public class SourceFileImporter {
                     .orElse(true);
             acquisitions.save(new AcquisitionRecord(provider, row.externalAcquisitionId(), row.requestId(), kind,
                     amount, row.status(), row.rejectCode(), row.acquiredAt(), row.acquisitionDate(), preceded,
-                    importFileId, row.lineNo()));
+                    row.originalExtTxId(), row.payoutGroupId(), importFileId, row.lineNo()));
             return Outcome.INSERTED;
         }
         AcquisitionRecord existing = found.get();
@@ -232,7 +234,7 @@ public class SourceFileImporter {
             return Outcome.INSERTED;
         }
         List<String> differing = existing.differingFields(row.requestId(), kind, row.status(), row.rejectCode(),
-                row.acquiredAt(), row.acquisitionDate());
+                row.acquiredAt(), row.acquisitionDate(), row.originalExtTxId(), row.payoutGroupId());
         if (differing.isEmpty() && existing.amount().equals(amount)) {
             return Outcome.DUPLICATE;
         }

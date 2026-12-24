@@ -56,7 +56,7 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     private static final int EXTERNAL_ID = 0;
     private static final int REQUEST_ID = 1;
     private static final int KIND = 2;
-    private static final int AMOUNT_COLUMN = 3;
+    private static final int AMOUNT_COLUMN = 4;
 
     @Autowired
     ReconcileJob job;
@@ -119,8 +119,19 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     private List<String> row(String externalId, long entryId, String status, LocalDate date) {
-        return List.of(externalId, "ACQ-" + entryId, "PURCHASE", Long.toString(AMOUNT), status,
-                status.equals("REJECTED") ? "TEST_REJECT" : "", testTime.now().toString(), date.toString());
+        boolean rejected = status.equals("REJECTED");
+        return List.of(externalId, "ACQ-" + entryId, "PURCHASE", originalExtTxId(entryId), Long.toString(AMOUNT),
+                status, rejected ? "TEST_REJECT" : "", testTime.now().toString(), date.toString(),
+                rejected ? "" : "G-" + date);
+    }
+
+    /** 원장이 속한 Leg의 승인 시도의 외부 거래 ID. 청구 전송이 원승인 ID로 보내는 값이다. */
+    private String originalExtTxId(long entryId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.ext_tx_id FROM payment_entry e
+                JOIN payment_entry auth ON auth.leg_id = e.leg_id AND auth.action = 'AUTHORIZE'
+                JOIN payment_attempt a ON a.id = auth.attempt_id
+                WHERE e.id = ?""", String.class, entryId);
     }
 
     private static Predicate<List<String>> rowOf(long entryId) {

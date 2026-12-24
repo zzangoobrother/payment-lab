@@ -81,8 +81,9 @@ class ReconcileTargetsTest extends RecoveryScenarios {
         String hash = String.format("%064d", ++fileSequence);
         jdbcTemplate.update("""
                 INSERT INTO import_file (source_type, source, business_date, content_hash, content, row_count,
-                    inserted_count, duplicate_count, conflict_count, status, imported_by, created_at, reconciled_at)
-                VALUES ('TRANSACTIONS', 'A', ?, ?, '', 0, 0, 0, 0, ?, 'test', ?, ?)""",
+                    inserted_count, duplicate_count, conflict_count, status, completeness, imported_by, created_at,
+                    reconciled_at)
+                VALUES ('TRANSACTIONS', 'A', ?, ?, '', 0, 0, 0, 0, ?, 'FINAL', 'test', ?, ?)""",
                 DAY, hash, status, utc(TestTime.BASE_TIME), reconciledAt == null ? null : utc(reconciledAt));
         return count("SELECT id FROM import_file WHERE content_hash = ?", hash);
     }
@@ -95,7 +96,8 @@ class ReconcileTargetsTest extends RecoveryScenarios {
 
     private long acquisition(long fileId, String provider, String externalId, String requestId) {
         return acquisitions.save(new AcquisitionRecord(provider, externalId, requestId, AcquisitionKind.PURCHASE,
-                Money.won(AMOUNT), "ACQUIRED", null, TestTime.BASE_TIME, DAY, false, fileId, 1)).id();
+                Money.won(AMOUNT), "ACQUIRED", null, TestTime.BASE_TIME, DAY, false,
+                "EXT-ORIGINAL", "G-" + DAY, fileId, 1)).id();
     }
 
     private void issue(IssueType type, String sourceRef, IssueStatus status) {

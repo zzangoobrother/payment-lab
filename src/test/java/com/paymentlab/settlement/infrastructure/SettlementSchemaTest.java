@@ -33,8 +33,8 @@ class SettlementSchemaTest extends IntegrationTest {
     @Test
     void identifiersAreCaseSensitive() {
         jdbcTemplate.update("INSERT INTO import_file (source_type, source, business_date, content_hash, content,"
-                + " row_count, inserted_count, duplicate_count, conflict_count, status, imported_by, created_at)"
-                + " VALUES ('TRANSACTIONS', 'A', ?, ?, ?, 2, 0, 0, 0, 'IMPORTING', 'op', ?)",
+                + " row_count, inserted_count, duplicate_count, conflict_count, status, completeness, imported_by,"
+                + " created_at) VALUES ('TRANSACTIONS', 'A', ?, ?, ?, 2, 0, 0, 0, 'IMPORTING', 'FINAL', 'op', ?)",
                 DATE, "h".repeat(64), new byte[] {1}, AT);
         long fileId = jdbcTemplate.queryForObject("SELECT MAX(id) FROM import_file", Long.class);
 
@@ -62,6 +62,74 @@ class SettlementSchemaTest extends IntegrationTest {
 
         assertViolation(catchThrowable(() -> insertIssue("A:TX-1", "NOT_ACQUIRED")),
                 MYSQL_DUPLICATE_ENTRY, "uk_reconciliation_issue");
+    }
+
+    @Test
+    void completenessIsRequiredUnlessRejected() {
+        for (String status : new String[] {"LOADING", "LOADED"}) {
+            assertViolation(catchThrowable(() -> insertFile(status, null)),
+                    MYSQL_CHECK_VIOLATED, "chk_import_file_completeness");
+        }
+        assertViolation(catchThrowable(() -> insertFile("REJECTED", "FINAL")),
+                MYSQL_CHECK_VIOLATED, "chk_import_file_completeness");
+        assertViolation(catchThrowable(() -> insertFile("LOADED", "UNKNOWN")),
+                MYSQL_CHECK_VIOLATED, "chk_import_file_completeness");
+
+        insertFile("REJECTED", null);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM import_file", Long.class)).isEqualTo(1);
+    }
+
+    @Test
+    void onlyOnePolicyVersionCanBeActive() {
+        // 정책 테이블은 테스트 사이에 비우지 않으므로 넣은 행은 직접 지운다
+        try {
+            insertPolicy("test-inactive", false);
+            assertViolation(catchThrowable(() -> insertPolicy("test-active", true)),
+                    MYSQL_DUPLICATE_ENTRY, "uk_settlement_policy_version_active");
+        } finally {
+            jdbcTemplate.update("DELETE FROM settlement_policy_version WHERE version LIKE 'test-%'");
+        }
+    }
+
+    @Test
+    void payoutAndDepositKeysAreUniqueAndCaseSensitive() {
+        insertFile("LOADED", "FINAL");
+        long fileId = jdbcTemplate.queryForObject("SELECT MAX(id) FROM import_file", Long.class);
+
+        insertPayout("pg-1", fileId);
+        insertPayout("PG-1", fileId);
+        assertViolation(catchThrowable(() -> insertPayout("pg-1", fileId)),
+                MYSQL_DUPLICATE_ENTRY, "uk_payout_record_group");
+
+        insertDeposit("bt-1", fileId);
+        insertDeposit("BT-1", fileId);
+        assertViolation(catchThrowable(() -> insertDeposit("bt-1", fileId)),
+                MYSQL_DUPLICATE_ENTRY, "uk_deposit_record_bank_transaction");
+    }
+
+    private void insertFile(String status, String completeness) {
+        jdbcTemplate.update("INSERT INTO import_file (source_type, source, business_date, content_hash, content,"
+                + " row_count, inserted_count, duplicate_count, conflict_count, status, completeness, imported_by,"
+                + " created_at) VALUES ('TRANSACTIONS', 'A', ?, ?, '', 0, 0, 0, 0, ?, ?, 'op', ?)",
+                DATE, "c".repeat(64), status, completeness, AT);
+    }
+
+    private void insertPolicy(String version, boolean active) {
+        jdbcTemplate.update("INSERT INTO settlement_policy_version (version, active, created_at) VALUES (?, ?, ?)",
+                version, active, AT);
+    }
+
+    private void insertPayout(String payoutGroupId, long fileId) {
+        jdbcTemplate.update("INSERT INTO payout_record (provider, payout_group_id, merchant_id, business_date,"
+                + " expected_date, net_amount, fee_amount, currency, status, import_file_id, line_no)"
+                + " VALUES ('A', ?, 'M001', ?, ?, -100, 0, 'KRW', 'SCHEDULED', ?, 3)",
+                payoutGroupId, DATE, DATE, fileId);
+    }
+
+    private void insertDeposit(String bankTransactionId, long fileId) {
+        jdbcTemplate.update("INSERT INTO deposit_record (bank_account_ref, bank_transaction_id, payout_ref,"
+                + " actual_date, amount, import_file_id, line_no) VALUES ('ACC-1', ?, 'A:pg-1', ?, 100, ?, 3)",
+                bankTransactionId, DATE, fileId);
     }
 
     /** 결제, leg, 원장 행을 직접 넣고 원장 id를 돌려준다. */

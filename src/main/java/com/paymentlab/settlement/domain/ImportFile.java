@@ -58,6 +58,12 @@ public class ImportFile {
     @Column(nullable = false, length = 16)
     private ImportFileStatus status;
 
+    /** REJECTED 파일은 머리행을 읽지 못했을 수 있어 비어 있다. */
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(length = 8)
+    private Completeness completeness;
+
     @Column(name = "reject_reason", length = 64)
     private String rejectReason;
 
@@ -135,6 +141,10 @@ public class ImportFile {
 
     public ImportFileStatus status() {
         return status;
+    }
+
+    public Completeness completeness() {
+        return completeness;
     }
 
     public String rejectReason() {

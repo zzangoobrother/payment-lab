@@ -406,7 +406,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 ### 4c에서 올리기 (V12)
 
 - V12는 컬럼(`settlement_job_run.failure_code`·`failure_detail`, `import_file.downloaded_at`)과 테이블(`settlement_schedule_day`, `settlement_schedule_state`)을 더한다. 기존 행은 새 컬럼이 비어 있다.
-- 스케줄을 끈 채(기본)여도 달라지는 동작: ①은 결제사가 연속 5건 응답하지 않으면 실패로 끝나고(502), 미확정 청구의 전송 순서가 바뀌고, 실행 소유를 잃은 작업은 500 대신 409 `SETTLEMENT_RUN_LOST`다.
+- 스케줄을 끈 채(기본)여도 달라지는 동작: ①은 결제사가 연속 5건 응답하지 않으면 실패로 끝나고(502), 미확정 청구의 전송 순서가 바뀌고, 실행 소유를 잃은 것을 쓰기가 알아챈 작업은 500 대신 409 `SETTLEMENT_RUN_LOST`다.
 - V12 이전에 적재한 지급 예정 파일은 내려받은 시각이 없다. 그런 파일이 `start-date` 이후 영업일에 있으면 스케줄이 그날의 ③을 한 번 더 실행한다.
 
 ### 4b에서 올리기 (V11)
@@ -630,7 +630,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 | 404 `SOURCE_FILE_NOT_FOUND` | 재검증 대상 파일이 없다 |
 | 404 `SCHEDULE_DAY_NOT_FOUND` | 일별 체인의 행이 없는 영업일 |
 | 409 `SOURCE_FILE_ALREADY_LOADED` | 이미 `LOADED`인 파일의 재검증 |
-| 409 `SETTLEMENT_RUN_LOST` | lease가 지나 실행이 중단 처리됐다. 본문 `runId`의 기록을 확인하고 다시 실행한다. 커밋된 청크는 유효하다 |
+| 409 `SETTLEMENT_RUN_LOST` | lease가 지나 실행이 중단 처리됐다. 본문 `runId`의 기록을 확인하고 다시 실행한다. 커밋된 청크는 유효하다. 소유를 잃은 것을 **쓰기가 알아챘을 때**의 응답이다. 소유를 잃은 뒤 본문이 자기 이유로 실패하면 응답은 그 실패의 코드이고, 실행 기록은 실패 코드 없는 `ABANDONED`로 남는다(`GET /job-runs/{id}`로 확인한다) |
 | 502 `SETTLEMENT_PROVIDER_UNRESPONSIVE` | 결제사가 연속으로 응답하지 않아 ①을 멈췄다. 보낸 청구의 결과는 남고, 결제사가 회복되면 다시 실행한다 |
 | 503 `SETTLEMENT_ASYNC_BUSY` | 비동기 실행의 여유가 없다. 실행 기록이 없으므로 잠시 뒤 다시 요청한다 |
 | 409 `SETTLEMENT_JOB_RUNNING` | 배타 관계인 작업이 실행 중이다. 대사와 마감은 다른 모든 정산 작업과, 그 밖의 작업은 같은 (작업 종류, 출처)끼리 배타다. 출처는 결제사 ID이고 입금 업로드는 계좌 참조다 |
@@ -975,7 +975,7 @@ TRAILER,1,206750
 | `settlement.schedule.enabled` | `false` | 일별 체인 스케줄 사용 여부 |
 | `settlement.schedule.start-date` | 없음 | 스케줄이 여는 첫 영업일. 켜면 필수다 |
 | `settlement.schedule.poll-interval` | `1m` | 주기의 간격(앞 주기가 끝난 뒤부터). 양수 |
-| `settlement.schedule.start-delay` | `10m` | 영업일이 끝난 뒤 그 영업일의 행을 열기까지. 0 이상. 결제 트랜잭션이 커밋되는 데 걸리는 최대 시간보다 길게 둔다. 0이나 아주 짧은 값은 자정을 걸친 결제의 원장을 ①이 놓쳐 늦은 매입을 만들 수 있다 |
+| `settlement.schedule.start-delay` | `10m` | 영업일이 끝난 뒤 그 영업일의 행을 열기까지. 0 이상. 결제 트랜잭션이 커밋되는 데 걸리는 최대 시간보다 길게 둔다. 인스턴스가 여럿이면 결제 인스턴스와 스케줄 인스턴스 사이의 시계 차이도 여기에 포함해야 한다. 0이나 아주 짧은 값은 자정을 걸친 결제의 원장을 ①이 놓쳐 늦은 매입을 만들 수 있다 |
 | `settlement.schedule.submit-wait` | `24h` | ①을 기다리는 기한. `start-delay`보다 길고 `lookback-days`일 이하 |
 | `settlement.schedule.lookback-days` | `7` | 따라잡기 상한. 1 이상 |
 | `settlement.schedule.retry-min` / `retry-max` | `1m` / `1h` | 다시 보는 간격. 양수이고 `retry-min ≤ retry-max` |

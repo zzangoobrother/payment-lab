@@ -17,6 +17,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 일별 체인의 영업일 행. 엔티티를 저장하지 못하도록 저장 메서드가 없는 Repository를 잇는다. 쓰기는 모두 조건을 단
  * 한 문장이며 바뀐 행 수(0 또는 1)를 돌려준다. 0은 다른 주기가 먼저 썼다는 뜻이고 호출자는 아무것도 하지 않는다.
+ * 넘기는 시각은 마이크로초로 잘라 넘긴다(컬럼이 DATETIME(6)이다).
  */
 public interface ScheduleDayRepository extends Repository<ScheduleDay, LocalDate> {
 

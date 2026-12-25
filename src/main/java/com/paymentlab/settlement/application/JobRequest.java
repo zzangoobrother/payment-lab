@@ -11,4 +11,7 @@ import java.time.LocalDate;
  * @param reason      실행 사유
  */
 public record JobRequest(JobType type, LocalDate businessDate, String scope, String triggeredBy, String reason) {
+
+    /** 일별 체인이 실행한 작업의 실행자. 운영자 ID는 ':'을 쓸 수 없어 사람의 실행과 겹치지 않는다. */
+    public static final String SCHEDULER = "system:scheduler";
 }

@@ -367,6 +367,78 @@ class CloseSettlementJobTest extends RecoveryScenarios {
     // ---- 시나리오 ----
 
     @Test
+    void resumeContinuesOnlyTheGivenPreparedRun() {
+        settledDay();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long runId = onlyRun().id();
+
+        assertThat(job.resume(runId + 1, DAY, "closer", "이어 가기")).isEmpty();
+        assertThat(closeRunStatuses()).containsExactly("FAILED");
+
+        assertThat(job.resume(runId, DAY, "closer", "이어 가기"))
+                .get().extracting(JobRunSummary::status).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(onlyRun().status()).isEqualTo(SettlementRunStatus.CLOSED);
+        assertThat(onlyRun().snapshotHash()).isEqualTo(expectedHash());
+
+        // 확정한 회차는 더는 PREPARED가 아니다
+        assertThat(job.resume(runId, DAY, "closer", "이어 가기")).isEmpty();
+        assertThat(closeRunStatuses()).containsExactly("FAILED", "SUCCEEDED");
+        assertThat(runs.findAll()).hasSize(1);
+    }
+
+    @Test
+    void resumeOfRunReplacedBySameDayRunIsEmpty() {
+        settledDay();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long first = onlyRun().id();
+        aborter.abort(first, "다시 준비", "op");
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long jobRuns = count("SELECT COUNT(*) FROM settlement_job_run");
+
+        assertThat(job.resume(first, DAY, "closer", "이어 가기")).isEmpty();
+
+        assertThat(revision(2).status()).isEqualTo(SettlementRunStatus.PREPARED);
+        assertThat(revision(1).status()).isEqualTo(SettlementRunStatus.ABORTED);
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run")).isEqualTo(jobRuns);
+        assertThat(runs.findAll()).hasSize(2);
+    }
+
+    @Test
+    void resumeOfRunReplacedByOtherDayRunIsEmptyNotAFailure() {
+        settledDay();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long first = onlyRun().id();
+        aborter.abort(first, "다른 날", "op");
+        // 다음 영업일의 회차를 준비해 중단한다. 대기 중인 조정이 없으므로 그 날의 결제가 필요하다
+        LocalDate next = DAY.plusDays(1);
+        paidPayment("O-NEXT");
+        submitJob.run(next, "B", "ops", "테스트");
+        testTime.advance(Duration.ofDays(1));
+        ledger = LedgerSnapshot.take(jdbcTemplate);
+        for (JobType type : List.of(JobType.IMPORT_TRANSACTIONS, JobType.IMPORT_PAYOUTS,
+                JobType.IMPORT_ACQUISITIONS)) {
+            importJob.run(type, next, "B", "ops", "테스트");
+        }
+        reconcileJob.run(next, "ops", "테스트");
+        doThrow(new IllegalStateException("중단")).doCallRealMethod().when(hooks).afterClosePrepared(anyLong());
+        assertThatThrownBy(() -> job.run(next, "closer", "다음 날 마감")).hasMessage("중단");
+        long jobRuns = count("SELECT COUNT(*) FROM settlement_job_run");
+
+        assertThat(job.resume(first, DAY, "closer", "이어 가기")).isEmpty();
+
+        SettlementRun other = runs.findPrepared().orElseThrow();
+        assertThat(other.businessDate()).isEqualTo(next);
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run")).isEqualTo(jobRuns);
+        assertThat(runs.findAll()).hasSize(2);
+        // 뒤 검사(저장된 해시)를 위해 남은 회차를 확정한다
+        assertThat(job.resume(other.id(), next, "closer", "이어 가기")).isPresent();
+    }
+
+    @Test
     void closesBothProvidersAndStoresExpectedHash() {
         settledDay();
 

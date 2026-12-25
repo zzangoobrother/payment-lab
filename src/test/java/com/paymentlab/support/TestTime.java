@@ -28,6 +28,11 @@ public class TestTime {
         return clock.instant();
     }
 
+    /** 앱이 쓰는 시계. 시각을 옮기면 함께 움직인다. */
+    public java.time.Clock clock() {
+        return clock;
+    }
+
     public void set(Instant instant) {
         Objects.requireNonNull(instant, "instant");
         mockGateways.forEach(gateway -> gateway.setClock(instant));

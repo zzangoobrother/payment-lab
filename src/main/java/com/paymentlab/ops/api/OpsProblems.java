@@ -23,7 +23,7 @@ final class OpsProblems {
         return switch (code) {
             case OPS_UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
             case INVALID_REQUEST, SOURCE_FILE_REJECTED -> HttpStatus.BAD_REQUEST;
-            case TASK_NOT_FOUND, ISSUE_NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING ->
                     HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
@@ -45,6 +45,7 @@ final class OpsProblems {
             case SETTLEMENT_SOURCE_UNAVAILABLE -> "결제사에서 원천 파일을 받지 못했습니다";
             case SOURCE_FILE_REJECTED -> "원천 파일이 검증을 통과하지 못했습니다";
             case ISSUE_NOT_FOUND -> "대사 이슈를 찾을 수 없습니다";
+            case PAYOUT_GROUP_NOT_FOUND -> "지급 그룹을 찾을 수 없습니다";
         };
     }
 }

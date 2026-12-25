@@ -3,6 +3,8 @@ package com.paymentlab.ops.api;
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.ops.application.OpsSettlementService;
+import com.paymentlab.ops.application.PayoutGroupSummaryView;
+import com.paymentlab.ops.application.PayoutGroupView;
 import com.paymentlab.ops.application.SettlementIssueFilter;
 import com.paymentlab.ops.application.SettlementIssuePage;
 import com.paymentlab.ops.application.SettlementIssueView;
@@ -90,6 +92,19 @@ public class OpsSettlementController {
     @GetMapping("/issues/{id}")
     public SettlementIssueView issue(@PathVariable("id") long id) {
         return service.issue(id);
+    }
+
+    @GetMapping("/payout-groups")
+    public PayoutGroupSummaryView.Listing payoutGroups(@RequestParam("provider") String provider,
+            @RequestParam("businessDate") String businessDate) {
+        return service.payoutGroups(provider, businessDate);
+    }
+
+    /** 그룹 ID에는 '/' 같은 문자가 들어갈 수 있어 경로가 아니라 질의 파라미터로 받는다. */
+    @GetMapping("/payout-groups/detail")
+    public PayoutGroupView payoutGroup(@RequestParam("provider") String provider,
+            @RequestParam("payoutGroupId") String payoutGroupId) {
+        return service.payoutGroup(provider, payoutGroupId);
     }
 
     /** offset(page * size)은 JPA가 받는 int 범위를 넘을 수 없다. 곱셈 전에 long으로 올린다. */

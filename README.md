@@ -494,7 +494,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | 막힌 파일의 재검증 | 아래 "원천 파일 조회와 재검증" |
 | `EXPIRED` 영업일 처리 | 아래 "`EXPIRED`가 된 영업일" |
 
-수동 종결과 조정이 반영되기까지 최대 `retry-max`를 기다린다. 급하면 `POST /jobs`로 ⑥을 직접 실행한다. `DONE`이 된 영업일은 다시 보지 않으므로, 그 뒤에 생긴 그 영업일의 후보(늦게 업로드한 지급 예정 등)도 ⑥을 직접 실행한다.
+수동 종결과 조정은 그 영업일의 다음 시도에서 반영된다. `retry-max`는 다음 시도 시각을 정하는 간격의 상한이지 반영까지의 상한이 아니다. 주기 간격, 앞선 영업일의 처리, 미완료 회차, 배타로 더 늦어질 수 있고, `DONE` 뒤의 조정은 다음 영업일의 마감까지 기다린다. 급하면 `POST /jobs`로 ⑥을 직접 실행한다. `DONE`이 된 영업일은 다시 보지 않으므로, 그 뒤에 생긴 그 영업일의 후보(늦게 업로드한 지급 예정 등)도 ⑥을 직접 실행한다.
 
 **하루 넘게 밀린 청구**: 앱이 며칠 내려가 있었다면 오래된 영업일의 ①은 기한이 지나 실행하지 않고, 그 원장은 가장 최근 영업일의 ①이 청구한다. 그 건은 `ACQUISITION_LATE`로 드러나고, 든 그룹은 이슈를 수동 종결해야 확정된다.
 
@@ -537,7 +537,7 @@ curl -s http://localhost:8080/v1/ops/settlement/schedule/days/2026-12-23 \
 
 - 끝나지 않은 단계는 `결제사:단계=상태(까닭)`이고, 그 시도에서 실패했으면 `!실패코드`가 붙는다. 결제사 사이는 `;`다.
 - 실행이 중단 처리돼(소유 상실) 끝난 단계는 `!RUN_LOST`다. 실행 기록은 `ABANDONED`이고 `failureCode`가 없다.
-- 배타나 미완료 회차 때문에 시도가 멈추면, 그 시도에서 실패한 단계가 없을 때는 횟수를 올리지 않고 요약도 바꾸지 않는다. 실패한 단계가 있었으면 횟수를 올리고 요약을 적으며 재시도 간격을 늘린다.
+- 단계의 시작이 배타나 미완료 회차에 걸려 멈추면, 그 시도에서 실패한 단계가 있었거나 부른 ①~④가 끝나지 않고 `RUN`으로 남았을 때 횟수를 올리고 요약을 적으며 재시도 간격을 늘린다. 그렇지 않으면 횟수를 올리지 않고 요약도 바꾸지 않는다. 판정에서 미완료 회차가 보여 멈추는 경우도 횟수와 요약을 바꾸지 않는다.
 - 뒤에 `unmet=`(채우지 못한 마감 선행 조건), `excluded=`(제외된 후보 수), `prepared=`(남은 회차 ID), `failed=`(실패한 ⑤⑥, 예: `failed=CLOSE_SETTLEMENT!INTERNAL_ERROR`)가 `;`로 이어진다.
 - `DONE`이면 비어 있고, `EXPIRED`에는 마지막 요약이 남는다.
 
@@ -975,7 +975,7 @@ TRAILER,1,206750
 | `settlement.schedule.enabled` | `false` | 일별 체인 스케줄 사용 여부 |
 | `settlement.schedule.start-date` | 없음 | 스케줄이 여는 첫 영업일. 켜면 필수다 |
 | `settlement.schedule.poll-interval` | `1m` | 주기의 간격(앞 주기가 끝난 뒤부터). 양수 |
-| `settlement.schedule.start-delay` | `10m` | 영업일이 끝난 뒤 그 영업일의 행을 열기까지. 0 이상 |
+| `settlement.schedule.start-delay` | `10m` | 영업일이 끝난 뒤 그 영업일의 행을 열기까지. 0 이상. 결제 트랜잭션이 커밋되는 데 걸리는 최대 시간보다 길게 둔다. 0이나 아주 짧은 값은 자정을 걸친 결제의 원장을 ①이 놓쳐 늦은 매입을 만들 수 있다 |
 | `settlement.schedule.submit-wait` | `24h` | ①을 기다리는 기한. `start-delay`보다 길고 `lookback-days`일 이하 |
 | `settlement.schedule.lookback-days` | `7` | 따라잡기 상한. 1 이상 |
 | `settlement.schedule.retry-min` / `retry-max` | `1m` / `1h` | 다시 보는 간격. 양수이고 `retry-min ≤ retry-max` |

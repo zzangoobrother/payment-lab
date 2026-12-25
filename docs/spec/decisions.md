@@ -1142,7 +1142,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 소유권 확인과 주문 잠금 사이를 재현하는 훅 `PayHooks.afterOwnershipCheck`를 두었다. `(channel, orderRef)`로 잠그던 `findForUpdate`는 지우고 `findOwner`·`findForUpdateById`로 나눴다.
 - 조회는 검사하는 `viewOwnedBy`(공개)와 검사하지 않는 `view`(패키지 전용, 서비스의 응답용)로 나눴다.
 - 로그 형식은 `소유권 거부: operation=PAY|GET|CANCEL, caller=MEMBER:{id}|TERMINAL:{id}, targetId=`와 `POS 요청: operation=PAY|CANCEL, paymentId=, terminalId=, started=`다. `started`는 이 요청이 결제나 취소를 새로 시작했는지다(포인트 단독은 true, 재생과 이미 진행·완료된 취소는 false).
-- 인터셉터가 결제 API의 모든 응답(401·404 포함)에 `Cache-Control: no-store`를 넣는다. 신원을 자체 헤더로 받아 공유 캐시가 호출자를 구분하지 못하므로, 한 호출자의 응답이 다른 호출자에게 나가지 않게 한다.
+- 인터셉터가 자기를 거친 결제 API의 모든 응답(401·404 포함, 인터셉터 전에 끝나는 405는 제외)에 `Cache-Control: no-store`를 넣는다. 신원을 자체 헤더로 받아 공유 캐시가 호출자를 구분하지 못하므로, 한 호출자의 응답이 다른 호출자에게 나가지 않게 한다.
 - 컨트롤러는 `HttpHeaders` 대신 `HttpServletRequest`에서 `Idempotency-Key`만 읽는다. Spring MVC의 TRACE 로그가 핸들러 인자를 문자열로 남겨 `HttpHeaders`로 받으면 `X-Client-Token` 값이 로그에 남는다.
 
 #### 알려진 한계(5a에서 고치지 않음)
@@ -1150,7 +1150,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - ONLINE 비밀값이 새면 모든 회원을 사칭할 수 있다. 실제 서비스라면 서명된 토큰이나 상호 TLS가 필요하다. 앱은 앞단이 보낸 회원·단말 ID가 맞는지 확인하지 못하고, 앞단은 이 프로젝트에 없다.
 - 비밀값의 무중단 교체를 지원하지 않는다(채널마다 값이 하나다).
 - POS 단말은 다른 매장의 거래도 다룰 수 있고, POS에서 회원 포인트를 쓸 때 회원 동의를 확인하지 않는다.
-- 누가 POS 취소를 했는지는 로그에만 있다. TX1 커밋과 로그 사이에 프로세스가 죽으면 남지 않는다.
+- 누가 POS 취소를 했는지는 로그에만 있다. 로그에 취소 시도 ID와 결과가 없어, 거절된 뒤 다시 취소한 결제는 `started=true`가 여러 줄 남고 어느 줄이 성공한 취소인지는 시각을 `payment_attempt`와 맞춰 봐야 안다. TX1 커밋과 로그 사이에 프로세스가 죽으면 남지 않는다.
 - `member_id`가 0 이하인 주문은 회원이 다룰 수 없다.
 - 요청 횟수 제한과, 응답 시간 차이로 거래의 존재를 추측하는 것의 방어는 없다.
 - 결제 API의 계약이 바뀌었다. 신원 헤더가 없는 기존 호출은 모두 401이며 옛 방식을 함께 받는 기간은 두지 않는다.
@@ -1171,3 +1171,6 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 - 설계서 Codex 리뷰: 1회차 FAIL(중간 3·낮음 2: 주문 잠금 뒤의 소유권 검사, POS 단말 ID의 신뢰 경계, 취소 멱등성 격리의 완료 조건, 검증 순서 서술, 생성 404 본문 비교), 2회차 FAIL(중간 1·낮음 1: 검사한 주문과 잠근 주문이 같다는 보장, 회로 재조회 시나리오 분리), 3회차 PASS(2회차 수정 부분만). 기각은 없다. 이와 별도로 구현자 관점 점검에서 2건(운영자의 결제 상태 확인, POS 로그의 시점과 구분)을 반영했다.
 - 구현 계획서 Codex 리뷰: 1회차 FAIL(중간 4·낮음 2), 2회차 FAIL(중간 1·낮음 1), 3회차 PASS(2회차 수정 부분만). 기각은 없다.
+- 구현의 전체 브랜치 검토: 병합을 막는 지적 없음(낮음 2건, 테스트 단언 보강으로 반영).
+- 구현의 Codex 리뷰: 1회차 FAIL(중간 2: 응답의 `no-store` 누락, MVC TRACE 로그의 비밀값. 낮음 1). 중간 둘은 고쳤고 낮음 하나(주문을 잠근 뒤 회원·채널 재검증)는 기각했다(이유: 한 행의 회원과 채널은 바뀌지 않는다는 것이 설계의 전제이고 바꾸는 코드가 없다. 주문 원천이 회원을 바꾸는 기능이 생기면 재검증을 더해야 한다). 2회차 PASS, 기각도 수용됐다.
+- 문서의 Codex 리뷰: 1회차 FAIL(중간 1: 거부 로그로 거래의 존재를 구분하는 설명, 낮음 2: POS 취소 로그의 추적 한계, `no-store`의 적용 범위). 모두 고쳤고 2회차 PASS.

@@ -113,7 +113,7 @@ curl -i http://localhost:8080/v1/payments/$PAYMENT_ID \
 
 신원을 자체 헤더로 받기 때문에, 공유 캐시가 다른 호출자의 응답을 돌려주지 않도록 결제 API의 모든 응답(401·404 포함, 인증 전에 끝나는 405는 제외)은 `Cache-Control: no-store`다.
 
-**남의 거래는 404다.** 없는 거래와 같은 본문(생성은 `ORDER_NOT_FOUND`, 조회·취소는 `PAYMENT_NOT_FOUND`)이라 거래가 있는지 알 수 없다. 운영자는 앱 로그의 `소유권 거부: operation=..., caller=..., targetId=...` WARN으로 구분한다. 없는 거래에는 이 로그가 남지 않는다.
+**남의 거래는 404다.** 없는 거래와 같은 본문(생성은 `ORDER_NOT_FOUND`, 조회·취소는 `PAYMENT_NOT_FOUND`)이라 거래가 있는지 알 수 없다. 운영자는 앱 로그의 `소유권 거부: operation=..., caller=..., targetId=...` WARN으로 구분한다. `targetId`는 생성이면 주문 ID, 조회·취소면 결제 ID이고, 값이 있으면 대상이 실제로 있는 것이다. `targetId=null`은 생성 요청의 `channel`이 호출자의 채널이 아니어서 주문을 조회하지 않고 거부한 것이라, 주문이 있는지는 알 수 없다. 호출자의 채널로 요청했는데 대상이 없으면 이 로그가 남지 않는다.
 
 **신뢰 경계.** 비밀값은 앞단(ONLINE 게이트웨이, 매장 서버)만 가진다. 회원의 기기나 단말에 두지 않는다. 앞단은 밖에서 들어온 세 헤더를 지우고, 자기가 인증한 회원 ID나 단말 ID로 다시 채워야 한다. 이 앱은 앞단이 보낸 ID가 맞는지 확인하지 못한다. 앞단은 이 프로젝트에 없으며, 아래 `curl` 예시는 앞단의 자리에서 보내는 것이다.
 
@@ -137,7 +137,7 @@ curl -i -X POST http://localhost:8080/v1/payments \
 POS 요청: operation=PAY, paymentId=5, terminalId=T-01, started=true
 ```
 
-`operation`은 `PAY`·`CANCEL`이고, `started=true`가 그 작업을 새로 시작한 요청이다. 재생이나 이미 진행·완료된 취소를 만난 요청은 `started=false`다. 결제를 정하기 전에 실패한 요청(4xx, 503)은 남지 않으며, 저장이 끝난 직후 로그를 쓰기 전에 앱이 죽어도 남지 않는다.
+`operation`은 `PAY`·`CANCEL`이고, `started=true`가 그 작업을 새로 시작한 요청이다. 재생이나 이미 진행·완료된 취소를 만난 요청은 `started=false`다. `started=true`는 시작했다는 뜻이지 성공했다는 뜻이 아니다. 결제사가 거절해 새 키로 다시 취소하면 같은 결제에 `started=true`가 여러 줄 남는데, 로그에는 취소 시도 ID가 없어 시각과 순서를 `payment_attempt`의 취소 시도와 맞춰 봐야 한다. 결제를 정하기 전에 실패한 요청(4xx, 503)은 남지 않으며, 저장이 끝난 직후 로그를 쓰기 전에 앱이 죽어도 남지 않는다.
 
 ## 포인트
 

@@ -112,8 +112,8 @@ public class OpsSettlementService {
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
         requireNotFuture(date);
-        // 입금은 업로드뿐이다
-        if (type == JobType.IMPORT_DEPOSITS) {
+        // 입금은 업로드뿐이다. 마감은 아직 이 API로 실행하지 않는다
+        if (type == JobType.IMPORT_DEPOSITS || type == JobType.CLOSE_SETTLEMENT) {
             throw invalid();
         }
         if (type == JobType.RECONCILE) {

@@ -1,5 +1,6 @@
 package com.paymentlab.settlement.application;
 
+import java.time.LocalDate;
 import org.springframework.stereotype.Component;
 
 /**
@@ -23,5 +24,9 @@ public class SettlementHooks {
 
     /** 대사 이슈를 쓰기 직전에 호출된다. */
     public void beforeIssueWrite(long runId) {
+    }
+
+    /** 마감의 준비 트랜잭션이 커밋되기 직전에 호출된다. */
+    public void beforeClosePrepareCommit(LocalDate businessDate) {
     }
 }

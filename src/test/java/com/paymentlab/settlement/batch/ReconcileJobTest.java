@@ -15,6 +15,7 @@ import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.InternalCheckReconciler;
 import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -27,6 +28,7 @@ import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
+import com.paymentlab.settlement.infrastructure.ReconcileTargetReader;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
@@ -66,6 +68,8 @@ class ReconcileJobTest extends RecoveryScenarios {
     SubmitAcquisitionJob submitJob;
     @Autowired
     ReconciliationIssueRepository issues;
+    @Autowired
+    ReconcileTargetReader targetReader;
     @Autowired
     FeePolicyRegistrar registrar;
     @Autowired
@@ -529,9 +533,12 @@ class ReconcileJobTest extends RecoveryScenarios {
                 + " our_net, policy_version, created_at)"
                 + " SELECT id, 'GROUP', ?, 'A', ?, 80000, '1', UTC_TIMESTAMP(6) FROM settlement_run",
                 SourceRef.of("PAYOUT", "A", groupId), groupId);
-        // 확정 전 회차의 항목은 아직 고정이 아니다
-        feePolicies.register("2", DAY, Map.of("A", "0.015000"));
-        assertThat(job.run(DAY.plusDays(1), "ops", "테스트").counts()).containsEntry("payoutGroups", 1L);
+        // 확정 전 회차의 항목은 아직 고정이 아니다. PREPARED 회차가 있으면 대사를 시작할 수 없으므로 평가 대상을 직접
+        // 모은다. 마지막 대사를 지금보다 뒤로 두어 청구 변화로는 그룹이 들어오지 않게 하고 정책 묶음만 본다
+        Instant lastStart = testTime.now().plusSeconds(1);
+        PayoutGroupKey key = new PayoutGroupKey("A", groupId);
+        assertThat(targetReader.collect(DAY.plusDays(1), lastStart, null).payoutGroups()).doesNotContain(key);
+        assertThat(targetReader.collect(DAY.plusDays(1), lastStart, DAY).payoutGroups()).contains(key);
 
         jdbcTemplate.update("UPDATE settlement_run SET status = 'CLOSED', snapshot_hash = REPEAT('0', 64)");
         feePolicies.register("3", DAY, Map.of("A", "0.020000"));

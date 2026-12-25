@@ -394,6 +394,67 @@ class SettlementJobRunnerTest extends IntegrationTest {
         assertThat(rejected).isEqualTo(1);
     }
 
+    @Test
+    void closeSettlementExcludesAndIsExcludedByEverything() throws Exception {
+        HeldRun close = hold(request(JobType.CLOSE_SETTLEMENT, "*"));
+        for (JobType type : JobType.values()) {
+            assertThatThrownBy(() -> runner.run(request(type, "A"), run -> { }))
+                    .as("마감 중 %s", type)
+                    .isInstanceOf(SettlementJobRunningException.class);
+        }
+        close.finish();
+
+        for (JobType type : List.of(JobType.SUBMIT_ACQUISITION, JobType.IMPORT_TRANSACTIONS,
+                JobType.IMPORT_ACQUISITIONS, JobType.IMPORT_PAYOUTS, JobType.IMPORT_DEPOSITS, JobType.RECONCILE)) {
+            HeldRun other = hold(request(type, "A"));
+            assertThatThrownBy(() -> runner.run(request(JobType.CLOSE_SETTLEMENT, "*"), run -> { }))
+                    .as("%s 중 마감", type)
+                    .isInstanceOf(SettlementJobRunningException.class);
+            other.finish();
+        }
+    }
+
+    @Test
+    void preparedRunBlocksSubmitImportAndReconcile() {
+        long settlementRunId = insertPreparedRun(DAY);
+        // lease가 지난 실행. 거부된 시작은 중단 처리도 남기지 않는다
+        jdbcTemplate.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at) VALUES ('CLOSE_SETTLEMENT', ?, '*', 'RUNNING', ?, 'ops',"
+                + " '테스트', ?)", DAY, utc(testTime.now()), utc(testTime.now()));
+
+        for (JobType type : List.of(JobType.SUBMIT_ACQUISITION, JobType.IMPORT_TRANSACTIONS,
+                JobType.IMPORT_ACQUISITIONS, JobType.IMPORT_PAYOUTS, JobType.IMPORT_DEPOSITS, JobType.RECONCILE)) {
+            assertThatThrownBy(() -> runner.run(request(type, "A"), run -> { }))
+                    .as("%s", type)
+                    .isInstanceOfSatisfying(SettlementCloseInProgressException.class, e -> {
+                        assertThat(e.settlementRunId()).isEqualTo(settlementRunId);
+                        assertThat(e.businessDate()).isEqualTo(DAY);
+                    });
+        }
+
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(statusCount("RUNNING")).isEqualTo(1);
+    }
+
+    @Test
+    void preparedRunAllowsCloseOfItsDateOnly() {
+        insertPreparedRun(DAY);
+
+        assertThatThrownBy(() -> runner.run(
+                new JobRequest(JobType.CLOSE_SETTLEMENT, DAY.plusDays(1), "*", "ops", "테스트"), run -> { }))
+                .isInstanceOf(SettlementCloseInProgressException.class);
+        assertThat(runCount()).isZero();
+        assertThat(runner.run(request(JobType.CLOSE_SETTLEMENT, "*"), run -> { }).status())
+                .isEqualTo(JobRunStatus.SUCCEEDED);
+    }
+
+    private long insertPreparedRun(LocalDate businessDate) {
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, item_count, prepared_by,"
+                + " prepare_reason, prepared_at) VALUES (?, 1, 'PREPARED', 0, 'ops', '테스트', ?)", businessDate,
+                utc(testTime.now()));
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM settlement_run", Long.class);
+    }
+
     private static JobRequest request(JobType type, String scope) {
         return new JobRequest(type, DAY, scope, "ops", "테스트");
     }

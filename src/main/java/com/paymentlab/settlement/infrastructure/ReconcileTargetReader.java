@@ -221,7 +221,7 @@ public class ReconcileTargetReader {
                 new ArrayList<Object>(entryIds).toArray());
     }
 
-    private static String kindOf(String action) {
+    static String kindOf(String action) {
         return switch (action) {
             case "AUTHORIZE" -> "AUTH";
             case "CANCEL" -> "CANCEL";

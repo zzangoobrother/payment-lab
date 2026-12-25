@@ -36,7 +36,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
  */
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes = {OpsRecoveryTaskController.class, OpsPointController.class,
-        OpsSettlementController.class, OpsSettlementCloseController.class})
+        OpsSettlementController.class, OpsSettlementCloseController.class, OpsSettlementScheduleController.class})
 public class OpsErrorHandler {
 
     @ExceptionHandler(OpsException.class)

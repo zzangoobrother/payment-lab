@@ -147,4 +147,41 @@ class SettlementPropertiesTest {
                         .isInstanceOf(IllegalArgumentException.class)
                         .hasMessage("settlement.close.chunk-size: 1 이상이어야 합니다"));
     }
+
+    @Test
+    void scheduleSettingsAreValidated() {
+        // 기본값과 꺼진 스케줄(start-date 없음)은 통과한다
+        runner.run(context -> assertThat(context.getBean(SettlementProperties.class).schedule())
+                .isEqualTo(new SettlementProperties.Schedule(false, null, Duration.ofMinutes(1),
+                        Duration.ofMinutes(10), Duration.ofHours(24), 7, Duration.ofMinutes(1), Duration.ofHours(1),
+                        Duration.ofMinutes(10))));
+        runner.withPropertyValues("settlement.schedule.enabled=true", "settlement.schedule.start-date=2026-12-16")
+                .run(context -> assertThat(context.getBean(SettlementProperties.class).schedule().startDate())
+                        .isEqualTo(LocalDate.of(2026, 12, 16)));
+        // 경계값은 받는다
+        runner.withPropertyValues("settlement.schedule.start-delay=0s", "settlement.schedule.submit-wait=24h",
+                "settlement.schedule.lookback-days=1", "settlement.schedule.retry-min=1h",
+                "settlement.schedule.retry-max=1h")
+                .run(context -> assertThat(context).hasNotFailed());
+
+        assertScheduleFails("settlement.schedule.start-date", "settlement.schedule.enabled=true");
+        assertScheduleFails("settlement.schedule.submit-wait", "settlement.schedule.submit-wait=10m");
+        assertScheduleFails("settlement.schedule.submit-wait", "settlement.schedule.submit-wait=48h",
+                "settlement.schedule.lookback-days=1");
+        assertScheduleFails("settlement.schedule.retry-min", "settlement.schedule.retry-min=2h");
+        assertScheduleFails("settlement.schedule.lookback-days", "settlement.schedule.lookback-days=0");
+        assertScheduleFails("settlement.schedule.poll-interval", "settlement.schedule.poll-interval=0s");
+        assertScheduleFails("settlement.schedule.start-delay", "settlement.schedule.start-delay=-1s");
+        assertScheduleFails("settlement.schedule.retry-min", "settlement.schedule.retry-min=0s");
+        assertScheduleFails("settlement.schedule.retry-max", "settlement.schedule.retry-max=0s");
+        assertScheduleFails("settlement.schedule.lease", "settlement.schedule.lease=0s");
+    }
+
+    private void assertScheduleFails(String key, String... properties) {
+        runner.withPropertyValues(properties).run(context -> assertThat(context.getStartupFailure())
+                .as(String.join(", ", properties))
+                .rootCause()
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith(key + ":"));
+    }
 }

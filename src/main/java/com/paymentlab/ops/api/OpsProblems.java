@@ -25,7 +25,7 @@ final class OpsProblems {
             case INVALID_REQUEST, SOURCE_FILE_REJECTED -> HttpStatus.BAD_REQUEST;
             case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND, ADJUSTMENT_NOT_FOUND,
                     SETTLEMENT_CLOSE_NOT_FOUND, SETTLEMENT_ITEM_NOT_FOUND,
-                    SETTLEMENT_JOB_RUN_NOT_FOUND,
+                    SETTLEMENT_JOB_RUN_NOT_FOUND, SCHEDULE_DAY_NOT_FOUND,
                     SOURCE_FILE_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING,
                     FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN, SETTLEMENT_CLOSE_IN_PROGRESS,
@@ -50,6 +50,7 @@ final class OpsProblems {
             case SETTLEMENT_JOB_RUNNING -> "배타 관계인 정산 작업이 실행 중입니다";
             case SETTLEMENT_ASYNC_BUSY -> "비동기 실행의 여유가 없습니다. 잠시 뒤 다시 요청하세요";
             case SETTLEMENT_JOB_RUN_NOT_FOUND -> "정산 작업 실행 기록을 찾을 수 없습니다";
+            case SCHEDULE_DAY_NOT_FOUND -> "일별 체인의 영업일을 찾을 수 없습니다";
             case SETTLEMENT_RUN_LOST -> "실행이 중단 처리돼 작업을 끝내지 못했습니다. 실행 기록을 확인하고 다시 실행하세요";
             case SETTLEMENT_PROVIDER_UNRESPONSIVE -> "결제사가 연속으로 응답하지 않아 매입 청구를 멈췄습니다";
             case SETTLEMENT_CLOSE_IN_PROGRESS -> "끝나지 않은 마감 회차가 있습니다";

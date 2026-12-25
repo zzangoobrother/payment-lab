@@ -152,7 +152,7 @@ public class OpsSettlementController {
         }
     }
 
-    private static void rejectBlankParameters(HttpServletRequest request) {
+    static void rejectBlankParameters(HttpServletRequest request) {
         for (String name : Collections.list(request.getParameterNames())) {
             for (String value : request.getParameterValues(name)) {
                 if (value.isBlank()) {

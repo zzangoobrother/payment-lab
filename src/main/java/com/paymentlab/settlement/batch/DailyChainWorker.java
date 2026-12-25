@@ -313,7 +313,7 @@ public class DailyChainWorker {
             }
         }
         if (plan.done()) {
-            days.finish(date, now());
+            days.finish(date, seen, now());
         } else {
             retryLater(date, seen, ChainDetail.of(plan, failures, null, dayFailures));
         }

@@ -79,7 +79,7 @@ class ScheduleDayRepositoryTest extends IntegrationTest {
             days.retryLater(date, 0, NOW, LATER, "실패 요약");
         }
 
-        assertThat(days.finish(DAY, LATER)).isEqualTo(1);
+        assertThat(days.finish(DAY, 1, LATER)).isEqualTo(1);
         assertThat(days.expire(expired, LATER)).isEqualTo(1);
 
         ScheduleDay done = day(DAY);
@@ -99,7 +99,7 @@ class ScheduleDayRepositoryTest extends IntegrationTest {
         LocalDate expired = DAY.plusDays(1);
         days.openIfAbsent(DAY, NOW);
         days.openIfAbsent(expired, NOW);
-        days.finish(DAY, NOW);
+        days.finish(DAY, 0, NOW);
         days.expire(expired, NOW);
 
         for (LocalDate date : new LocalDate[] {DAY, expired}) {
@@ -108,7 +108,7 @@ class ScheduleDayRepositoryTest extends IntegrationTest {
             assertThat(days.retryLater(date, 0, LATER, LATER, "늦은 주기")).isZero();
             assertThat(days.lookAgainAt(date, 0, LATER, LATER)).isZero();
             assertThat(days.expire(date, LATER)).isZero();
-            assertThat(days.finish(date, LATER)).isZero();
+            assertThat(days.finish(date, 0, LATER)).isZero();
             assertThat(days.openIfAbsent(date, LATER)).isZero();
 
             assertThat(row(date)).isEqualTo(before);
@@ -130,12 +130,27 @@ class ScheduleDayRepositoryTest extends IntegrationTest {
     }
 
     @Test
+    void finishWithStaleAttemptCountKeepsTheFailureOfAnotherTick() {
+        days.openIfAbsent(DAY, NOW);
+        days.retryLater(DAY, 0, NOW, LATER, "다른 주기의 실패");
+        Map<String, Object> before = row(DAY);
+
+        assertThat(days.finish(DAY, 0, LATER)).isZero();
+
+        assertThat(row(DAY)).isEqualTo(before);
+        ScheduleDay day = day(DAY);
+        assertThat(day.status()).isEqualTo(ScheduleDayStatus.OPEN);
+        assertThat(day.attempts()).isEqualTo(1);
+        assertThat(day.lastDetail()).isEqualTo("다른 주기의 실패");
+    }
+
+    @Test
     void readsReturnOnlyWhatTheyAskFor() {
         days.openIfAbsent(DAY.plusDays(2), NOW);
         days.openIfAbsent(DAY, NOW);
         days.openIfAbsent(DAY.plusDays(1), LATER);
         days.openIfAbsent(DAY.minusDays(1), NOW);
-        days.finish(DAY.minusDays(1), NOW);
+        days.finish(DAY.minusDays(1), 0, NOW);
 
         // 다음 시도 시각이 지금과 같으면 대상이고, 끝난 행은 빠진다
         assertThat(days.findDue(NOW)).extracting(ScheduleDay::businessDate).containsExactly(DAY, DAY.plusDays(2));

@@ -17,6 +17,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 일별 체인의 영업일 행. 엔티티를 저장하지 못하도록 저장 메서드가 없는 Repository를 잇는다. 쓰기는 모두 조건을 단
  * 한 문장이며 바뀐 행 수(0 또는 1)를 돌려준다. 0은 다른 주기가 먼저 썼다는 뜻이고 호출자는 아무것도 하지 않는다.
+ * 시도의 결과를 쓰는 셋(retryLater, lookAgainAt, finish)은 읽은 시도 횟수와 상태를, expire는 상태만 본다.
  * 넘기는 시각은 마이크로초로 잘라 넘긴다(컬럼이 DATETIME(6)이다).
  */
 public interface ScheduleDayRepository extends Repository<ScheduleDay, LocalDate> {
@@ -72,12 +73,14 @@ public interface ScheduleDayRepository extends Repository<ScheduleDay, LocalDate
     int lookAgainAt(@Param("businessDate") LocalDate businessDate, @Param("seenAttempts") int seenAttempts,
             @Param("now") Instant now, @Param("nextAttemptAt") Instant nextAttemptAt);
 
-    /** DONE으로 끝낸다. 앞선 시도의 실패 요약은 남기지 않는다. */
+    /** DONE으로 끝낸다. 앞선 시도의 실패 요약은 남기지 않는다. 읽은 뒤에 다른 주기가 시도 횟수를 올렸으면 0이다. */
     @Transactional
     @Modifying
     @Query(value = "UPDATE settlement_schedule_day SET status = 'DONE', finished_at = :now, last_attempt_at = :now,"
-            + " last_detail = NULL WHERE business_date = :businessDate AND status = 'OPEN'", nativeQuery = true)
-    int finish(@Param("businessDate") LocalDate businessDate, @Param("now") Instant now);
+            + " last_detail = NULL WHERE business_date = :businessDate AND status = 'OPEN'"
+            + " AND attempts = :seenAttempts", nativeQuery = true)
+    int finish(@Param("businessDate") LocalDate businessDate, @Param("seenAttempts") int seenAttempts,
+            @Param("now") Instant now);
 
     /** EXPIRED로 끝낸다. 왜 끝나지 못했는지 남도록 요약은 그대로 둔다. */
     @Transactional

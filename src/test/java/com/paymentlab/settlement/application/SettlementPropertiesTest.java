@@ -99,4 +99,18 @@ class SettlementPropertiesTest {
                 "settlement.import.max-file-bytes=1B")
                 .run(context -> assertThat(context).hasNotFailed());
     }
+
+    @Test
+    void closeChunkSizeDefaultsTo20AndRejectsZero() {
+        runner.run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
+                .isEqualTo(20));
+        runner.withPropertyValues("settlement.close.chunk-size=1")
+                .run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
+                        .isEqualTo(1));
+        runner.withPropertyValues("settlement.close.chunk-size=0")
+                .run(context -> assertThat(context.getStartupFailure())
+                        .rootCause()
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("settlement.close.chunk-size: 1 이상이어야 합니다"));
+    }
 }

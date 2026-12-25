@@ -18,7 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
-/** 공용 MySQL에 별도 스키마를 만들어, 4a 데이터가 있는 상태에서 V10을 올려 본다(설계 5.3). */
+/** 공용 MySQL에 별도 스키마를 만들어, 이전 버전 데이터가 있는 상태에서 V10·V11을 올려 본다(4b 설계 5.3, 4c 설계 5.2). */
 class SettlementMigrationTest {
 
     private static final String SCHEMA = "mig_v10";
@@ -51,7 +51,7 @@ class SettlementMigrationTest {
     void v10FailsAndChangesNothingWhenLoadingFileExists() {
         insertFile("TRANSACTIONS", "a", "LOADING");
 
-        assertThatThrownBy(() -> flyway().load().migrate()).isInstanceOf(FlywayException.class)
+        assertThatThrownBy(() -> flyway().target("10").load().migrate()).isInstanceOf(FlywayException.class)
                 .hasMessageContaining("chk_import_file_v10_no_loading");
 
         assertThat(columnCount("import_file", "completeness")).isZero();
@@ -60,8 +60,8 @@ class SettlementMigrationTest {
 
         // 4a 버전에서 파일을 끝낸 상태를 만들고 다시 올린다
         jdbc.update("UPDATE import_file SET status = 'LOADED'");
-        flyway().load().repair();
-        flyway().load().migrate();
+        flyway().target("10").load().repair();
+        flyway().target("10").load().migrate();
 
         assertThat(jdbc.queryForObject("SELECT completeness FROM import_file", String.class)).isEqualTo("FINAL");
     }
@@ -73,7 +73,7 @@ class SettlementMigrationTest {
         insertFile("TRANSACTIONS", "c", "REJECTED");
         insertFile("ACQUISITIONS", "d", "REJECTED");
 
-        flyway().load().migrate();
+        flyway().target("10").load().migrate();
 
         assertThat(jdbc.queryForList("SELECT completeness FROM import_file ORDER BY id", String.class))
                 .containsExactly("FINAL", "PARTIAL", null, null);
@@ -81,7 +81,7 @@ class SettlementMigrationTest {
 
     @Test
     void v10SeedsOneActivePolicyWithBothProviders() {
-        flyway().load().migrate();
+        flyway().target("10").load().migrate();
 
         assertThat(jdbc.queryForList("SELECT version FROM settlement_policy_version WHERE active", String.class))
                 .containsExactly("1");
@@ -89,6 +89,55 @@ class SettlementMigrationTest {
                 + " ORDER BY provider"))
                 .extracting(row -> row.get("provider"), row -> row.get("fee_rate"))
                 .containsExactly(tuple("A", new BigDecimal("0.015000")), tuple("B", new BigDecimal("0.015000")));
+    }
+
+    @Test
+    void v11FailsAndChangesNothingWhenInactivePolicyVersionExists() {
+        flyway().target("10").load().migrate();
+        jdbc.update("INSERT INTO settlement_policy_version (version, active, created_at)"
+                + " VALUES ('0', FALSE, '2026-12-17 00:00:00')");
+
+        assertThatThrownBy(() -> flyway().load().migrate()).isInstanceOf(FlywayException.class)
+                .hasMessageContaining("chk_settlement_policy_version_v11_all_active");
+
+        assertThat(columnCount("settlement_policy_version", "effective_from")).isZero();
+        assertThat(tableCount("settlement_run")).isZero();
+
+        jdbc.update("DELETE FROM settlement_policy_version WHERE version = '0'");
+        flyway().load().repair();
+        flyway().load().migrate();
+
+        assertThat(columnCount("settlement_policy_version", "effective_from")).isEqualTo(1);
+        assertThat(tableCount("settlement_run")).isEqualTo(1);
+    }
+
+    @Test
+    void v11AlignsFeeRuleVersionBytesWithPolicyVersion() {
+        flyway().target("10").load().migrate();
+        // V10의 정렬은 대소문자를 구분하지 않아 요율 행의 'seed'가 버전 행 'Seed'의 외래키를 만족한다
+        jdbc.update("DELETE FROM settlement_fee_rule");
+        jdbc.update("UPDATE settlement_policy_version SET version = 'Seed' WHERE version = '1'");
+        jdbc.update("INSERT INTO settlement_fee_rule (version, provider, fee_rate)"
+                + " VALUES ('seed', 'A', 0.015000), ('Seed', 'B', 0.015000)");
+
+        flyway().load().migrate();
+
+        assertThat(jdbc.queryForList("SELECT BINARY r.version = BINARY v.version FROM settlement_fee_rule r"
+                + " JOIN settlement_policy_version v ON r.version = v.version ORDER BY r.provider", Boolean.class))
+                .containsExactly(true, true);
+        assertThat(jdbc.queryForList("SELECT version FROM settlement_fee_rule ORDER BY provider", String.class))
+                .containsExactly("Seed", "Seed");
+    }
+
+    @Test
+    void v11KeepsSeedFromEpochAndAlreadyReconciled() {
+        flyway().load().migrate();
+
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM settlement_policy_version WHERE version = '1'"
+                + " AND effective_from = '1970-01-01' AND reconciled_at = created_at"
+                + " AND registered_by = 'migration' AND reason = 'V10 시드'", Long.class)).isEqualTo(1);
+        assertThat(columnCount("settlement_policy_version", "active")).isZero();
+        assertThat(columnCount("settlement_policy_version", "active_marker")).isZero();
     }
 
     private FluentConfiguration flyway() {

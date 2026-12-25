@@ -50,7 +50,7 @@ public class SourceArrivalReconciler implements StageReconciler {
         expectedFiles(scope.businessDate()).forEach(file -> evaluate(file, scope));
     }
 
-    /** 설정된 결제사의 D 파일과, 열린 이슈가 가리키는 파일(설정에서 빠진 결제사도 포함). */
+    /** 설정된 결제사의 D 파일과, 열렸거나 수동 종결한 이슈가 가리키는 파일(설정에서 빠진 결제사도 포함). */
     private Set<ExpectedFile> expectedFiles(LocalDate businessDate) {
         Set<ExpectedFile> expected = new LinkedHashSet<>();
         for (String provider : settlementProviders) {
@@ -58,7 +58,7 @@ public class SourceArrivalReconciler implements StageReconciler {
                 expected.add(new ExpectedFile(type, provider, businessDate));
             }
         }
-        issues.findOpenExcluding(IssueType.SOURCE_CONFLICT).stream()
+        issues.findReevaluatedExcluding(IssueType.SOURCE_CONFLICT).stream()
                 .filter(issue -> issue.issueType() == IssueType.SOURCE_FILE_MISSING)
                 .forEach(issue -> {
                     List<String> parts = SourceRef.parts(issue.sourceRef());

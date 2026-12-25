@@ -1,8 +1,10 @@
 package com.paymentlab.settlement.application;
 
 import com.paymentlab.settlement.domain.JobRunStatus;
+import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
 import com.paymentlab.shared.logging.SqlFailureSummary;
 import java.time.Clock;
 import java.time.Instant;
@@ -29,15 +31,20 @@ public class SettlementJobRunner {
 
     private final SettlementJobRunRepository repository;
     private final RunGuard guard;
+    private final JobStartLock jobStartLock;
+    private final SettlementRunRepository settlementRuns;
     private final SettlementProperties properties;
     private final Clock clock;
     private final TransactionTemplate startTx;
     private final TransactionTemplate finishTx;
 
-    public SettlementJobRunner(SettlementJobRunRepository repository, RunGuard guard, SettlementProperties properties,
-            Clock clock, PlatformTransactionManager transactionManager) {
+    public SettlementJobRunner(SettlementJobRunRepository repository, RunGuard guard, JobStartLock jobStartLock,
+            SettlementRunRepository settlementRuns, SettlementProperties properties, Clock clock,
+            PlatformTransactionManager transactionManager) {
         this.repository = repository;
         this.guard = guard;
+        this.jobStartLock = jobStartLock;
+        this.settlementRuns = settlementRuns;
         this.properties = properties;
         this.clock = clock;
         this.startTx = new TransactionTemplate(transactionManager);
@@ -55,6 +62,7 @@ public class SettlementJobRunner {
      * @param body                본문. 처리 건수는 run.counters()에 쌓는다
      * @param onSuccessInFinishTx 성공 표시와 같은 트랜잭션에서 할 일
      * @throws SettlementJobRunningException 배타 관계인 작업이 실행 중일 때
+     * @throws SettlementCloseInProgressException 끝나지 않은 마감 회차가 있어 시작할 수 없을 때
      * @throws RunLostException              실행이 중단 처리돼 종료를 기록하지 못했을 때
      */
     @Transactional(propagation = Propagation.NEVER)
@@ -76,21 +84,28 @@ public class SettlementJobRunner {
     }
 
     private long start(JobRequest request) {
-        repository.lockJobStart();
-        Instant now = now();
-        for (long expiredId : repository.findExpiredRunningIds(now)) {
-            // 잠근 뒤 다시 확인한다. 그 사이 실행이 lease를 연장했거나 끝났을 수 있다
-            repository.findForUpdateById(expiredId)
-                    .filter(run -> run.isExpired(now))
-                    .ifPresent(run -> run.abandon(now));
-        }
+        Instant now = jobStartLock.acquireAndAbandonExpired();
         boolean conflict = repository.findByStatus(JobRunStatus.RUNNING).stream()
                 .anyMatch(run -> run.conflictsWith(request.type(), request.scope()));
         if (conflict) {
             throw new SettlementJobRunningException(request);
         }
+        requireNoOtherPreparedClose(request);
         return repository.save(SettlementJobRun.start(request.type(), request.businessDate(), request.scope(),
                 request.triggeredBy(), request.reason(), now.plus(properties.job().lease()), now)).id();
+    }
+
+    /**
+     * 끝나지 않은 마감 회차가 있으면 그 영업일의 마감만 시작할 수 있다(4c 설계 5.3). 던지면 시작 트랜잭션이 롤백돼
+     * 실행 행도 만료 실행의 중단 처리도 남지 않는다.
+     */
+    private void requireNoOtherPreparedClose(JobRequest request) {
+        settlementRuns.findPrepared()
+                .filter(run -> request.type() != JobType.CLOSE_SETTLEMENT
+                        || !run.businessDate().equals(request.businessDate()))
+                .ifPresent(run -> {
+                    throw new SettlementCloseInProgressException(run.id(), run.businessDate());
+                });
     }
 
     private Map<String, Long> succeed(RunContext context, Consumer<RunContext> onSuccessInFinishTx) {

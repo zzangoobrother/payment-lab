@@ -11,12 +11,14 @@ import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.Verdict;
+import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import com.paymentlab.support.IntegrationTest;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,10 @@ class IssueRecorderTest extends IntegrationTest {
     SettlementJobRunRepository runs;
     @Autowired
     PlatformTransactionManager transactionManager;
+    @Autowired
+    IssueCloseService closeService;
+    @Autowired
+    IssueClosureRepository closures;
     @MockitoSpyBean
     SettlementHooks hooks;
 
@@ -172,7 +178,7 @@ class IssueRecorderTest extends IntegrationTest {
         assertThat(mismatch.status()).isEqualTo(IssueStatus.OPEN);
         assertThat(mismatch.lastSeenAt()).isEqualTo(first);
         assertThat(mismatch.detail()).isEqualTo("차이");
-        assertThat(issues.findOpenExcluding(IssueType.DUPLICATE_EXTERNAL))
+        assertThat(issues.findReevaluatedExcluding(IssueType.DUPLICATE_EXTERNAL))
                 .extracting(ReconciliationIssue::issueType)
                 .containsExactly(IssueType.AMOUNT_MISMATCH);
     }
@@ -245,5 +251,46 @@ class IssueRecorderTest extends IntegrationTest {
     void raiseAcceptsOnlyWaitingOrOpen() {
         assertThatThrownBy(() -> raise(IssueStatus.RESOLVED, null)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> raise(null, null)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void closedIssueSurvivesClearAndSameAmountRaiseThroughRecorder() {
+        inRun(run -> apply(run, IssueType.AMOUNT_MISMATCH, open("처음")));
+        long id = issueOf(IssueType.AMOUNT_MISMATCH).id();
+        Instant closedAt = testTime.now();
+        long closureId = closeService.close(id, "확인함", null, "op").id();
+        testTime.advance(Duration.ofHours(1));
+
+        inRun(run -> {
+            apply(run, IssueType.AMOUNT_MISMATCH, new Verdict.Clear("TX:1"));
+            apply(run, IssueType.AMOUNT_MISMATCH, open("다시"));
+        });
+
+        ReconciliationIssue issue = issueOf(IssueType.AMOUNT_MISMATCH);
+        assertThat(issue.status()).isEqualTo(IssueStatus.CLOSED);
+        assertThat(issue.resolvedAt()).isEqualTo(closedAt);
+        assertThat(issue.resolutionRef()).isEqualTo("CLOSURE:" + closureId);
+        assertThat(issue.detail()).isEqualTo("처음");
+        assertThat(issue.lastSeenAt()).isEqualTo(closedAt.plus(Duration.ofHours(1)));
+    }
+
+    @Test
+    void closedIssueReopenedByRecorderKeepsItsClosureRow() {
+        inRun(run -> apply(run, IssueType.AMOUNT_MISMATCH, open("처음")));
+        long id = issueOf(IssueType.AMOUNT_MISMATCH).id();
+        long closureId = closeService.close(id, "확인함", null, "op").id();
+
+        inRun(run -> apply(run, IssueType.AMOUNT_MISMATCH,
+                new Verdict.Raise(IssueStatus.OPEN, 10_000L, 7_000L, "금액이 또 달라짐", "A", 1L)));
+
+        ReconciliationIssue issue = issueOf(IssueType.AMOUNT_MISMATCH);
+        assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+        assertThat(issue.actualAmount()).isEqualTo(7_000L);
+        assertThat(issue.resolvedAt()).isNull();
+        assertThat(issue.resolutionRef()).isNull();
+        assertThat(closures.findByIssueIdInOrderById(List.of(id))).singleElement().satisfies(closure -> {
+            assertThat(closure.id()).isEqualTo(closureId);
+            assertThat(closure.actualAmount()).isEqualTo(9_000L);
+        });
     }
 }

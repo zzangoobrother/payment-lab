@@ -63,6 +63,14 @@ public class ReconcileTargetReader {
      * @param lastSuccessfulStart 마지막으로 성공한 대사의 시작 시각. 없으면 null이고 모든 청구의 원장을 본다
      */
     public ReconcileTargets collect(LocalDate businessDate, Instant lastSuccessfulStart) {
+        return collect(businessDate, lastSuccessfulStart, null);
+    }
+
+    /**
+     * @param policyEffectiveFrom 대사에 반영되지 않은 수수료 정책의 가장 이른 적용 시작일. 없으면 null
+     */
+    public ReconcileTargets collect(LocalDate businessDate, Instant lastSuccessfulStart,
+            LocalDate policyEffectiveFrom) {
         Set<AuthKey> authKeys = new LinkedHashSet<>();
         Set<Long> entryIds = new LinkedHashSet<>(findInternalEntryIds(businessDate, lastSuccessfulStart));
         Set<Long> orphanRecordIds = new LinkedHashSet<>();
@@ -93,7 +101,7 @@ public class ReconcileTargetReader {
                     .forEach(deposit -> addDeposit(deposit, payoutGroups, depositIds));
         }
 
-        for (ReconciliationIssue issue : issues.findOpenExcluding(IssueType.SOURCE_CONFLICT)) {
+        for (ReconciliationIssue issue : issues.findReevaluatedExcluding(IssueType.SOURCE_CONFLICT)) {
             addIssueUnit(SourceRef.parts(issue.sourceRef()), authKeys, entryIds, orphanRecordIds, payoutGroups,
                     depositIds);
         }
@@ -102,6 +110,9 @@ public class ReconcileTargetReader {
         authKeys.addAll(findAuthKeys(entryIds));
         // 청구 상태가 바뀌면 순매입액이 바뀌므로 그 원장의 결과가 가리키는 지급 그룹도 함께 평가한다
         payoutGroups.addAll(findPayoutGroups(entryIds));
+        if (policyEffectiveFrom != null) {
+            payoutGroups.addAll(findUnclosedPayoutGroups(policyEffectiveFrom));
+        }
         return new ReconcileTargets(Collections.unmodifiableSet(authKeys), Collections.unmodifiableSet(entryIds),
                 Collections.unmodifiableSet(orphanRecordIds), Collections.unmodifiableSet(payoutGroups),
                 Collections.unmodifiableSet(depositIds), fileIds);
@@ -131,7 +142,7 @@ public class ReconcileTargetReader {
                 .collect(Collectors.toMap(AcquisitionRequest::requestId, Function.identity()));
     }
 
-    /** 열린 이슈의 source_ref가 가리키는 단위. FILE, RESERVATION은 각 재조정기가 스스로 다시 본다. */
+    /** 열렸거나 수동 종결한 이슈의 source_ref가 가리키는 단위. FILE, RESERVATION은 각 재조정기가 스스로 다시 본다. */
     private void addIssueUnit(List<String> parts, Set<AuthKey> authKeys, Set<Long> entryIds,
             Set<Long> orphanRecordIds, Set<PayoutGroupKey> payoutGroups, Set<Long> depositIds) {
         switch (parts.getFirst()) {
@@ -178,7 +189,24 @@ public class ReconcileTargetReader {
                 new ArrayList<Object>(entryIds).toArray());
     }
 
-    private List<AuthKey> findAuthKeys(Set<Long> entryIds) {
+    /** 매입 영업일이 from 이후인 적재된 지급 예정 가운데 확정(CLOSED)한 회차에 없는 그룹(4c 설계 5.5). */
+    private List<PayoutGroupKey> findUnclosedPayoutGroups(LocalDate from) {
+        return jdbcTemplate.query("""
+                SELECT p.provider, p.payout_group_id
+                FROM payout_record p
+                JOIN import_file f ON f.id = p.import_file_id
+                WHERE f.status = 'LOADED' AND p.business_date >= ?
+                  AND NOT EXISTS (SELECT 1 FROM settlement_item i
+                                  JOIN settlement_run s ON s.id = i.run_id
+                                  WHERE s.status = 'CLOSED' AND i.kind = 'GROUP'
+                                    AND i.provider = p.provider AND i.payout_group_id = p.payout_group_id)
+                ORDER BY p.provider, p.payout_group_id""",
+                (rs, rowNum) -> new PayoutGroupKey(rs.getString("provider"), rs.getString("payout_group_id")),
+                from);
+    }
+
+    /** 원장들의 승인 키. 마감의 딸린 이슈({@link GroupIssueReader})도 같은 키를 봐야 하므로 함께 쓴다. */
+    List<AuthKey> findAuthKeys(Set<Long> entryIds) {
         if (entryIds.isEmpty()) {
             return List.of();
         }

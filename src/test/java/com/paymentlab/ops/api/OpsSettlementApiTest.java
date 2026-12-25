@@ -862,7 +862,7 @@ class OpsSettlementApiTest extends IntegrationTest {
         // 해소된 PAYOUT_MISSING은 세지 않는다
         assertThat(loaded.get("unresolvedIssues").asLong()).isEqualTo(count(
                 "SELECT COUNT(*) FROM reconciliation_issue WHERE source_ref = 'PAYOUT:A:" + acquiredOnly
-                        + "' AND status <> 'RESOLVED'"));
+                        + "' AND status IN ('WAITING', 'OPEN')"));
         assertThat(count("SELECT COUNT(*) FROM reconciliation_issue WHERE issue_type = 'PAYOUT_MISSING'"
                 + " AND status = 'RESOLVED'")).isEqualTo(1);
     }

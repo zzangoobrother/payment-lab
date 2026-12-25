@@ -38,7 +38,7 @@ public class InternalCheckReconciler implements StageReconciler {
             orphanRefs.add(ref);
             apply(ref, new Verdict.Raise(IssueStatus.OPEN, null, null, null, null, orphan.paymentId()), scope);
         }
-        issues.findOpenExcluding(IssueType.SOURCE_CONFLICT).stream()
+        issues.findReevaluatedExcluding(IssueType.SOURCE_CONFLICT).stream()
                 .filter(issue -> issue.issueType() == IssueType.ORPHAN_POINT_RESERVATION)
                 .map(ReconciliationIssue::sourceRef)
                 .filter(ref -> !orphanRefs.contains(ref))

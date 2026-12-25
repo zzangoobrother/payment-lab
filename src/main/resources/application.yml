@@ -65,6 +65,9 @@ settlement:
     max-file-bytes: 20MB
   job:
     lease: 10m
+  close:
+    # 마감 청크 트랜잭션 하나가 처리하는 대상 수
+    chunk-size: 20
   gateway:
     # 매입 청구 전송·파일 내려받기의 timeout. 기본값은 승인용 기본 timeout과 같다.
     # read timeout은 파일 본문 읽기에도 걸리므로 큰 파일을 받으려면 늘려야 할 수 있다

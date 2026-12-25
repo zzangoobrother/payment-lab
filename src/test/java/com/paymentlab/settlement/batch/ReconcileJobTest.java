@@ -11,8 +11,11 @@ import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.InternalCheckReconciler;
+import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -24,6 +27,8 @@ import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.domain.Verdict;
+import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
+import com.paymentlab.settlement.infrastructure.ReconcileTargetReader;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
@@ -31,9 +36,11 @@ import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +68,14 @@ class ReconcileJobTest extends RecoveryScenarios {
     SubmitAcquisitionJob submitJob;
     @Autowired
     ReconciliationIssueRepository issues;
+    @Autowired
+    ReconcileTargetReader targetReader;
+    @Autowired
+    FeePolicyRegistrar registrar;
+    @Autowired
+    IssueCloseService closeService;
+    @Autowired
+    IssueClosureRepository closures;
     @MockitoSpyBean
     SettlementHooks hooks;
     @MockitoSpyBean
@@ -435,5 +450,199 @@ class ReconcileJobTest extends RecoveryScenarios {
         assertThat(unreconciledFiles()).isZero();
         assertThat(issues.findAll()).extracting(ReconciliationIssue::sourceRef)
                 .noneMatch(ref -> ref.startsWith("FILE:DEPOSITS:"));
+    }
+
+    /**
+     * A에 80,000원을 결제·청구하고 D+1에 최종본까지 적재한 뒤 순액 78,800원이 전액 입금된 그룹. 시드 요율로 대사해
+     * 이 그룹에 미해결 이슈가 없다.
+     *
+     * @return 지급 그룹 ID
+     */
+    private String settledGroup() {
+        paidPayment("O-1");
+        submitJob.run(DAY, "A", "ops", "테스트");
+        testTime.advance(Duration.ofDays(1));
+        importFiles("A", "B");
+        String groupId = jdbcTemplate.queryForObject("SELECT payout_group_id FROM payout_record", String.class);
+        LocalDate today = DAY.plusDays(1);
+        importJob.upload(SourceType.DEPOSITS, "BANK-001", today,
+                DepositFile.of("BANK-001", today).row("BT-1", "A:" + groupId, 78_800).build(), "ops", "테스트");
+        // 청구의 마지막 변경이 이 대사의 시작보다 앞서야 다음 대사가 원장을 다시 모으지 않는다
+        testTime.advance(Duration.ofHours(1));
+        reconcile();
+        assertThat(unresolvedOf(groupId)).isEmpty();
+        testTime.advance(Duration.ofHours(1));
+        return groupId;
+    }
+
+    private List<ReconciliationIssue> unresolvedOf(String groupId) {
+        return issues.findAll().stream()
+                .filter(issue -> issue.sourceRef().equals(SourceRef.of("PAYOUT", "A", groupId))
+                        && issue.status().isUnresolved())
+                .toList();
+    }
+
+    private LocalDateTime reconciledAtOf(String version) {
+        return jdbcTemplate.queryForObject(
+                "SELECT reconciled_at FROM settlement_policy_version WHERE version = ?", LocalDateTime.class, version);
+    }
+
+    private static void assertFeeMismatch(List<ReconciliationIssue> unresolved, long expected, String version) {
+        assertThat(unresolved).singleElement().satisfies(issue -> {
+            assertThat(issue.issueType()).isEqualTo(IssueType.FEE_MISMATCH);
+            assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+            assertThat(issue.expectedAmount()).isEqualTo(expected);
+            assertThat(issue.actualAmount()).isEqualTo(1_200);
+            assertThat(issue.detail()).isEqualTo("policyVersion=" + version + ";feeRate=0.020000");
+        });
+    }
+
+    @Test
+    void policyRegistrationReevaluatesUnclosedGroupsFromEffectiveDate() {
+        String groupId = settledGroup();
+        // 새 원천도 청구 변화도 없으면 그룹을 다시 보지 않는다
+        assertThat(job.run(DAY.plusDays(1), "ops", "테스트").counts()).containsEntry("payoutGroups", 0L);
+        feePolicies.register("2", DAY, Map.of("A", "0.020000", "B", "0.020000"));
+
+        JobRunSummary summary = job.run(DAY.plusDays(1), "ops", "테스트");
+
+        assertThat(summary.counts()).containsEntry("payoutGroups", 1L).containsEntry("files", 0L);
+        // 순매입액 80,000원의 2%
+        assertFeeMismatch(unresolvedOf(groupId), 1_600, "2");
+        assertThat(reconciledAtOf("2")).isNotNull();
+    }
+
+    @Test
+    void groupsBeforeEffectiveDateAreNotReevaluated() {
+        String groupId = settledGroup();
+        feePolicies.register("2", DAY.plusDays(1), Map.of("A", "0.020000", "B", "0.020000"));
+
+        JobRunSummary summary = job.run(DAY.plusDays(1), "ops", "테스트");
+
+        assertThat(summary.counts()).containsEntry("payoutGroups", 0L);
+        assertThat(unresolvedOf(groupId)).isEmpty();
+        assertThat(reconciledAtOf("2")).isNotNull();
+    }
+
+    @Test
+    void onlyClosedRunItemsExcludeGroupFromReevaluation() {
+        String groupId = settledGroup();
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, item_count, prepared_by,"
+                + " prepare_reason, prepared_at) VALUES (?, 1, 'PREPARED', 1, 'test', '테스트', UTC_TIMESTAMP(6))", DAY);
+        jdbcTemplate.update("INSERT INTO settlement_item (run_id, kind, source_ref, provider, payout_group_id,"
+                + " our_net, policy_version, created_at)"
+                + " SELECT id, 'GROUP', ?, 'A', ?, 80000, '1', UTC_TIMESTAMP(6) FROM settlement_run",
+                SourceRef.of("PAYOUT", "A", groupId), groupId);
+        // 확정 전 회차의 항목은 아직 고정이 아니다. PREPARED 회차가 있으면 대사를 시작할 수 없으므로 평가 대상을 직접
+        // 모은다. 마지막 대사를 지금보다 뒤로 두어 청구 변화로는 그룹이 들어오지 않게 하고 정책 묶음만 본다
+        Instant lastStart = testTime.now().plusSeconds(1);
+        PayoutGroupKey key = new PayoutGroupKey("A", groupId);
+        assertThat(targetReader.collect(DAY.plusDays(1), lastStart, null).payoutGroups()).doesNotContain(key);
+        assertThat(targetReader.collect(DAY.plusDays(1), lastStart, DAY).payoutGroups()).contains(key);
+
+        jdbcTemplate.update("UPDATE settlement_run SET status = 'CLOSED', snapshot_hash = REPEAT('0', 64)");
+        feePolicies.register("3", DAY, Map.of("A", "0.020000"));
+
+        assertThat(job.run(DAY.plusDays(1), "ops", "테스트").counts()).containsEntry("payoutGroups", 0L);
+    }
+
+    @Test
+    void registrationAfterTargetCollectionStaysUnreconciled() throws Exception {
+        String groupId = settledGroup();
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        // 훅은 대사 스레드를 멈추기만 한다. 여기서 등록하면 이슈 쓰기 트랜잭션에 참여한다
+        doAnswer(invocation -> {
+            if (first.compareAndSet(true, false)) {
+                held.countDown();
+                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+            }
+            return null;
+        }).when(hooks).beforeIssueWrite(anyLong());
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<JobRunSummary> running = executor.submit(() -> job.run(DAY.plusDays(1), "ops", "테스트"));
+            assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+            Map<String, BigDecimal> rates = Map.of("A", new BigDecimal("0.02"), "B", new BigDecimal("0.02"));
+            assertThat(registrar.register(new FeePolicyRegistrar.Registration("2", DAY, rates, "인상"), "ops")
+                    .created()).isTrue();
+            assertThat(count("SELECT COUNT(*) FROM settlement_policy_version WHERE version = '2'")).isEqualTo(1);
+            release.countDown();
+
+            JobRunSummary summary = running.get(10, TimeUnit.SECONDS);
+
+            assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
+            assertThat(summary.counts()).containsEntry("payoutGroups", 0L);
+            assertThat(reconciledAtOf("2")).isNull();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+
+        assertThat(job.run(DAY.plusDays(1), "ops", "테스트").counts()).containsEntry("payoutGroups", 1L);
+        assertFeeMismatch(unresolvedOf(groupId), 1_600, "2");
+        assertThat(reconciledAtOf("2")).isNotNull();
+    }
+
+    @Test
+    void failedReconcileDoesNotMarkVersions() {
+        feePolicies.register("2", DAY, Map.of("A", "0.020000"));
+        doThrow(new IllegalStateException("재조정 실패")).doCallRealMethod()
+                .when(internalCheck).reconcile(any(), any());
+
+        assertThatThrownBy(this::reconcile).hasMessage("재조정 실패");
+
+        assertThat(reconciledAtOf("2")).isNull();
+        reconcile();
+        assertThat(reconciledAtOf("2")).isNotNull();
+    }
+
+    @Test
+    void closedFileMissingAndOrphanReservationStayClosedAfterReconcile() {
+        orphanReservation();
+        testTime.advance(Duration.ofDays(2));
+        reconcile();
+        ReconciliationIssue arriving = fileIssue(IssueStage.AUTHORIZATION, SourceType.TRANSACTIONS, "A");
+        ReconciliationIssue neverArriving = fileIssue(IssueStage.AUTHORIZATION, SourceType.TRANSACTIONS, "B");
+        ReconciliationIssue orphan = issuesOf(IssueType.ORPHAN_POINT_RESERVATION).getFirst();
+        List<Long> ids = List.of(arriving.id(), neverArriving.id(), orphan.id());
+        ids.forEach(id -> closeService.close(id, "확인함", null, "op"));
+        List<String> closureRefs = closures.findByIssueIdInOrderById(ids).stream()
+                .map(closure -> SourceRef.of("CLOSURE", closure.id()))
+                .toList();
+        assertThat(closureRefs).hasSize(3);
+        testTime.advance(Duration.ofHours(1));
+        importFiles("A");
+        Instant evaluated = testTime.now();
+
+        reconcile();
+
+        assertStillClosed(ids, closureRefs);
+        // 파일이 아직 없는 B와 그대로인 예약은 다시 발견돼 lastSeenAt만 바뀐다. 파일이 온 A는 해소 판정이라 그대로다
+        assertThat(issues.findById(neverArriving.id()).orElseThrow().lastSeenAt()).isEqualTo(evaluated);
+        assertThat(issues.findById(orphan.id()).orElseThrow().lastSeenAt()).isEqualTo(evaluated);
+        assertThat(issues.findById(arriving.id()).orElseThrow().lastSeenAt()).isEqualTo(arriving.lastSeenAt());
+
+        // 예약이 더는 이상 예약이 아니어도 사람이 닫은 기록은 그대로다
+        jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'");
+        reconcile();
+
+        assertStillClosed(ids, closureRefs);
+        assertThat(closures.findByIssueIdInOrderById(ids)).hasSize(3);
+    }
+
+    private void assertStillClosed(List<Long> ids, List<String> closureRefs) {
+        for (int i = 0; i < ids.size(); i++) {
+            ReconciliationIssue issue = issues.findById(ids.get(i)).orElseThrow();
+            assertThat(issue.status()).isEqualTo(IssueStatus.CLOSED);
+            assertThat(issue.resolutionRef()).isEqualTo(closureRefs.get(i));
+        }
+    }
+
+    private ReconciliationIssue fileIssue(IssueStage stage, SourceType type, String provider) {
+        return issues.findByStageAndSourceRefAndIssueType(stage, fileRef(type, provider),
+                IssueType.SOURCE_FILE_MISSING).orElseThrow();
     }
 }

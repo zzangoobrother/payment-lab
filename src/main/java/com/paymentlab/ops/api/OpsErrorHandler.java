@@ -2,6 +2,15 @@ package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.settlement.application.AdjustmentNotFoundException;
+import com.paymentlab.settlement.application.AdjustmentRefConflictException;
+import com.paymentlab.settlement.application.IssueNotFoundException;
+import com.paymentlab.settlement.application.IssueNotOpenException;
+import com.paymentlab.settlement.application.SettlementCloseInProgressException;
+import com.paymentlab.settlement.application.SettlementCloseNotAbortableException;
+import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
+import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
+import com.paymentlab.settlement.application.SettlementItemNotFoundException;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
@@ -22,7 +31,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
  */
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes = {OpsRecoveryTaskController.class, OpsPointController.class,
-        OpsSettlementController.class})
+        OpsSettlementController.class, OpsSettlementCloseController.class})
 public class OpsErrorHandler {
 
     @ExceptionHandler(OpsException.class)
@@ -33,6 +42,58 @@ public class OpsErrorHandler {
     @ExceptionHandler(SettlementJobRunningException.class)
     ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    /** 어느 회차 때문인지 알려 준다. 두 값은 서버가 정한 것이라 요청 값이 섞이지 않는다. */
+    @ExceptionHandler(SettlementCloseInProgressException.class)
+    ResponseEntity<ProblemDetail> handleCloseInProgress(SettlementCloseInProgressException e) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SETTLEMENT_CLOSE_IN_PROGRESS);
+        body.setProperty("settlementRunId", e.settlementRunId());
+        body.setProperty("businessDate", e.businessDate().toString());
+        return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    /** 채우지 못한 조건은 정해진 이름이라 요청 값이 섞이지 않는다. */
+    @ExceptionHandler(SettlementCloseNotReadyException.class)
+    ResponseEntity<ProblemDetail> handleCloseNotReady(SettlementCloseNotReadyException e) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SETTLEMENT_CLOSE_NOT_READY);
+        body.setProperty("unmet", e.unmet().stream().map(Enum::name).toList());
+        return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    @ExceptionHandler(SettlementCloseNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleCloseNotFound(SettlementCloseNotFoundException e) {
+        return problem(OpsErrorCode.SETTLEMENT_CLOSE_NOT_FOUND);
+    }
+
+    @ExceptionHandler(SettlementCloseNotAbortableException.class)
+    ResponseEntity<ProblemDetail> handleCloseNotAbortable(SettlementCloseNotAbortableException e) {
+        return problem(OpsErrorCode.SETTLEMENT_CLOSE_NOT_ABORTABLE);
+    }
+
+    @ExceptionHandler(IssueNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleIssueNotFound(IssueNotFoundException e) {
+        return problem(OpsErrorCode.ISSUE_NOT_FOUND);
+    }
+
+    @ExceptionHandler(IssueNotOpenException.class)
+    ResponseEntity<ProblemDetail> handleIssueNotOpen(IssueNotOpenException e) {
+        return problem(OpsErrorCode.ISSUE_NOT_OPEN);
+    }
+
+    @ExceptionHandler(AdjustmentNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleAdjustmentNotFound(AdjustmentNotFoundException e) {
+        return problem(OpsErrorCode.ADJUSTMENT_NOT_FOUND);
+    }
+
+    @ExceptionHandler(AdjustmentRefConflictException.class)
+    ResponseEntity<ProblemDetail> handleAdjustmentRefConflict(AdjustmentRefConflictException e) {
+        return problem(OpsErrorCode.ADJUSTMENT_REF_CONFLICT);
+    }
+
+    @ExceptionHandler(SettlementItemNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleItemNotFound(SettlementItemNotFoundException e) {
+        return problem(OpsErrorCode.SETTLEMENT_ITEM_NOT_FOUND);
     }
 
     @ExceptionHandler(SettlementSourceUnavailableException.class)

@@ -108,7 +108,7 @@ public class OpsSettlementController {
     }
 
     /** offset(page * size)은 JPA가 받는 int 범위를 넘을 수 없다. 곱셈 전에 long으로 올린다. */
-    private static void requirePage(int page, int size) {
+    static void requirePage(int page, int size) {
         if (page < 0 || size < 1 || size > MAX_PAGE_SIZE || (long) page * size > Integer.MAX_VALUE) {
             throw new OpsException(OpsErrorCode.INVALID_REQUEST);
         }

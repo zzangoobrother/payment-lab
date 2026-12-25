@@ -40,31 +40,37 @@ public class PayoutGroupFactsReader {
     private final DepositRecordRepository deposits;
     private final ImportFileRepository files;
     private final AcquisitionFactsReader acquisitionFacts;
-    private final FeePolicyReader feePolicies;
+    private final GroupPolicyResolver groupPolicies;
     private final SettlementProperties properties;
 
     public PayoutGroupFactsReader(PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
             AcquisitionRequestRepository requests, DepositRecordRepository deposits, ImportFileRepository files,
-            AcquisitionFactsReader acquisitionFacts, FeePolicyReader feePolicies, SettlementProperties properties) {
+            AcquisitionFactsReader acquisitionFacts, GroupPolicyResolver groupPolicies,
+            SettlementProperties properties) {
         this.payouts = payouts;
         this.acquisitions = acquisitions;
         this.requests = requests;
         this.deposits = deposits;
         this.files = files;
         this.acquisitionFacts = acquisitionFacts;
-        this.feePolicies = feePolicies;
+        this.groupPolicies = groupPolicies;
         this.properties = properties;
     }
 
-    /** 지금의 활성 정책으로 읽는다. 조회 API가 쓴다. */
+    /** 그룹의 매입 영업일에 적용하는 정책으로 읽는다. 대사와 조회 API가 쓴다. */
     @Transactional(readOnly = true)
     public Optional<PayoutGroupDetail> detail(PayoutGroupKey key, LocalDate today) {
-        return detail(key, today, feePolicies.active());
+        return source(key).map(source -> assemble(key, today, source,
+                groupPolicies.policyFor(key, source.acquisitionDate())));
     }
 
     /** 지급 예정도 없고 그 그룹을 가리키는 ACQUIRED 결과도 없으면 비어 있다. */
     @Transactional(readOnly = true)
     public Optional<PayoutGroupDetail> detail(PayoutGroupKey key, LocalDate today, FeePolicy policy) {
+        return source(key).map(source -> assemble(key, today, source, policy));
+    }
+
+    private Optional<Source> source(PayoutGroupKey key) {
         PayoutRecord payout = payouts.findLoadedByKey(key.provider(), key.payoutGroupId()).orElse(null);
         List<AcquisitionRecord> results =
                 acquisitions.findLoadedAcquiredByProviderAndPayoutGroupId(key.provider(), key.payoutGroupId());
@@ -75,6 +81,13 @@ public class PayoutGroupFactsReader {
                 .concat(Stream.ofNullable(payout).map(PayoutRecord::businessDate),
                         results.stream().map(AcquisitionRecord::businessDate))
                 .collect(Collectors.toCollection(TreeSet::new));
+        return Optional.of(new Source(payout, results, dates));
+    }
+
+    private PayoutGroupDetail assemble(PayoutGroupKey key, LocalDate today, Source source, FeePolicy policy) {
+        PayoutRecord payout = source.payout();
+        List<AcquisitionRecord> results = source.results();
+        SortedSet<LocalDate> dates = source.dates();
         List<Member> members = members(key.provider(), results, today);
         List<DepositRecord> received =
                 deposits.findLoadedByPayoutRef(PayoutRef.of(key.provider(), key.payoutGroupId()));
@@ -87,8 +100,16 @@ public class PayoutGroupFactsReader {
                 policy.version(), policy.rateOf(key.provider()).orElse(null),
                 exactSum(received.stream().map(deposit -> BigInteger.valueOf(deposit.amount().value()))),
                 today, properties.pendingDueDays());
-        return Optional.of(new PayoutGroupDetail(facts, payout, Collections.unmodifiableSortedSet(dates), members,
-                received));
+        return new PayoutGroupDetail(facts, payout, Collections.unmodifiableSortedSet(dates), members, received);
+    }
+
+    /** 저장된 지급 예정과 매입 결과, 그 매입 영업일들. */
+    private record Source(PayoutRecord payout, List<AcquisitionRecord> results, SortedSet<LocalDate> dates) {
+
+        /** 정책을 고를 매입 영업일. 지급 예정이 있으면 그 영업일, 없으면 가장 이른 매입 영업일이다. */
+        LocalDate acquisitionDate() {
+            return payout != null ? payout.businessDate() : dates.first();
+        }
     }
 
     private List<Member> members(String provider, List<AcquisitionRecord> results, LocalDate today) {

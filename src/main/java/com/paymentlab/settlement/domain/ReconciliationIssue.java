@@ -12,6 +12,7 @@ import jakarta.persistence.Version;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.Objects;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -101,8 +102,16 @@ public class ReconciliationIssue {
         return issue;
     }
 
-    /** 다시 발견했다. 상태와 근거를 그때의 값으로 바꾸고, 해소된 이슈였으면 해소 기록을 비운다. */
+    /**
+     * 다시 발견했다. 상태와 근거를 그때의 값으로 바꾸고, 해소된 이슈였으면 해소 기록을 비운다.
+     * 수동 종결한 이슈는 예상·실제 금액이 그대로면 마지막으로 본 시각만 바꾸고, 금액이 달라지면 다시 연다.
+     */
     public void observe(Verdict.Raise verdict, Instant now) {
+        if (status == IssueStatus.CLOSED && Objects.equals(expectedAmount, verdict.expectedAmount())
+                && Objects.equals(actualAmount, verdict.actualAmount())) {
+            lastSeenAt = truncate(now);
+            return;
+        }
         status = verdict.status();
         expectedAmount = verdict.expectedAmount();
         actualAmount = verdict.actualAmount();
@@ -115,9 +124,23 @@ public class ReconciliationIssue {
         resolutionRef = null;
     }
 
-    /** WAITING, OPEN일 때만 RESOLVED로 바꾼다. 이미 해소된 이슈의 기록은 그대로 둔다. */
+    /**
+     * OPEN 이슈를 사람이 종결한다(4c 설계 5.6). 금액과 근거는 그대로 둔다.
+     *
+     * @param closureRef 종결 기록을 가리키는 source_ref
+     */
+    public void closeManually(String closureRef, Instant now) {
+        if (status != IssueStatus.OPEN) {
+            throw new IllegalStateException("OPEN 이슈만 종결할 수 있습니다: " + status);
+        }
+        this.status = IssueStatus.CLOSED;
+        this.resolvedAt = truncate(now);
+        this.resolutionRef = closureRef;
+    }
+
+    /** WAITING, OPEN일 때만 RESOLVED로 바꾼다. 이미 해소됐거나 수동 종결한 이슈의 기록은 그대로 둔다. */
     public void resolve(String resolutionRef, Instant now) {
-        if (status == IssueStatus.RESOLVED) {
+        if (!status.isUnresolved()) {
             return;
         }
         this.status = IssueStatus.RESOLVED;

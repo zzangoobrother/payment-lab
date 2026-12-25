@@ -590,7 +590,7 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
 
         for (long entryId : List.of(rejectedFirst, acquiredFirst)) {
             assertThat(issuesOf(entryId))
-                    .filteredOn(issue -> issue.status() != IssueStatus.RESOLVED)
+                    .filteredOn(issue -> issue.status().isUnresolved())
                     .extracting(ReconciliationIssue::issueType, ReconciliationIssue::status)
                     .containsExactlyInAnyOrder(open(IssueType.ACQUISITION_REJECTED),
                             open(IssueType.DUPLICATE_ACQUISITION));

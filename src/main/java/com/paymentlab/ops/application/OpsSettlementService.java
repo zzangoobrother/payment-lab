@@ -5,10 +5,12 @@ import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupDetail;
 import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.SettlementProperties;
+import com.paymentlab.settlement.batch.CloseSettlementJob;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.IssueClosure;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
@@ -16,14 +18,19 @@ import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.PayoutRecord;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
+import com.paymentlab.settlement.domain.SettlementAdjustment;
 import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.settlement.infrastructure.SettlementAdjustmentRepository;
+import com.paymentlab.settlement.infrastructure.SettlementItemRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -33,6 +40,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
@@ -65,11 +73,16 @@ public class OpsSettlementService {
     private final SubmitAcquisitionJob submitAcquisitionJob;
     private final ImportSourceFileJob importSourceFileJob;
     private final ReconcileJob reconcileJob;
+    private final CloseSettlementJob closeSettlementJob;
     private final SettlementJobRunRepository runs;
     private final ReconciliationIssueRepository issues;
+    private final IssueClosureRepository closures;
+    private final SettlementAdjustmentRepository adjustments;
     private final PayoutRecordRepository payouts;
     private final AcquisitionRecordRepository acquisitions;
     private final PayoutGroupFactsReader payoutGroupFacts;
+    private final SettlementItemRepository settlementItems;
+    private final SettlementRunRepository settlementRuns;
     private final Set<String> settlementProviders;
     private final SettlementProperties properties;
     private final BusinessCalendar calendar;
@@ -77,18 +90,26 @@ public class OpsSettlementService {
     private final JsonMapper jsonMapper;
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
-            ReconcileJob reconcileJob, SettlementJobRunRepository runs, ReconciliationIssueRepository issues,
+            ReconcileJob reconcileJob, CloseSettlementJob closeSettlementJob, SettlementJobRunRepository runs,
+            ReconciliationIssueRepository issues,
+            IssueClosureRepository closures, SettlementAdjustmentRepository adjustments,
             PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
-            PayoutGroupFactsReader payoutGroupFacts, Set<String> settlementProviders,
+            PayoutGroupFactsReader payoutGroupFacts, SettlementItemRepository settlementItems,
+            SettlementRunRepository settlementRuns, Set<String> settlementProviders,
             SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper) {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
         this.reconcileJob = reconcileJob;
+        this.closeSettlementJob = closeSettlementJob;
         this.runs = runs;
         this.issues = issues;
+        this.closures = closures;
+        this.adjustments = adjustments;
         this.payouts = payouts;
         this.acquisitions = acquisitions;
         this.payoutGroupFacts = payoutGroupFacts;
+        this.settlementItems = settlementItems;
+        this.settlementRuns = settlementRuns;
         this.settlementProviders = settlementProviders;
         this.properties = properties;
         this.calendar = calendar;
@@ -114,6 +135,13 @@ public class OpsSettlementService {
             return reconcileJob.run(date, operatorId, reason);
         }
         requireFinished(date);
+        if (type == JobType.CLOSE_SETTLEMENT) {
+            // 마감도 전체가 대상이다
+            if (provider != null) {
+                throw invalid();
+            }
+            return closeSettlementJob.run(date, operatorId, reason);
+        }
         requireProvider(provider);
         return type == JobType.SUBMIT_ACQUISITION
                 ? submitAcquisitionJob.run(date, provider, operatorId, reason)
@@ -164,14 +192,13 @@ public class OpsSettlementService {
                 .toList();
         Page<ReconciliationIssue> result = issues.search(filter.stage(), filter.issueType(), types,
                 filter.status(), filter.provider(), filter.from(), filter.to(), PageRequest.of(page, size));
-        return new SettlementIssuePage(result.getContent().stream().map(OpsSettlementService::toView).toList(),
-                page, size, result.getTotalElements());
+        return new SettlementIssuePage(toViews(result.getContent()), page, size, result.getTotalElements());
     }
 
     @Transactional(readOnly = true)
     public SettlementIssueView issue(long id) {
         return issues.findById(id)
-                .map(OpsSettlementService::toView)
+                .map(issue -> toViews(List.of(issue)).getFirst())
                 .orElseThrow(() -> new OpsException(OpsErrorCode.ISSUE_NOT_FOUND));
     }
 
@@ -215,7 +242,15 @@ public class OpsSettlementService {
                 detail.deposits().stream()
                         .map(deposit -> new PayoutGroupView.Deposit(deposit.bankTransactionId(),
                                 deposit.actualDate(), deposit.amount().value()))
-                        .toList());
+                        .toList(),
+                closeOf(provider, payoutGroupId));
+    }
+
+    private PayoutGroupView.Close closeOf(String provider, String payoutGroupId) {
+        return settlementItems.findClosedGroupItem(provider, payoutGroupId)
+                .map(item -> settlementRuns.findById(item.runId()).orElseThrow())
+                .map(run -> new PayoutGroupView.Close(run.id(), run.businessDate(), run.revision()))
+                .orElse(null);
     }
 
     /** onDate는 조회한 영업일의 지급 예정이다. 없으면 다른 영업일로 적재된 지급 예정이 있는지 본다. */
@@ -226,8 +261,8 @@ public class OpsSettlementService {
         return new PayoutGroupSummaryView(groupId, payout != null,
                 payout == null ? null : payout.netAmount(),
                 payout == null ? null : payout.expectedDate(),
-                issues.countByStageAndSourceRefAndStatusNot(IssueStage.DEPOSIT, payoutSourceRef(provider, groupId),
-                        IssueStatus.RESOLVED));
+                issues.countByStageAndSourceRefAndStatusIn(IssueStage.DEPOSIT, payoutSourceRef(provider, groupId),
+                        IssueStatus.unresolved()));
     }
 
     private static String payoutSourceRef(String provider, String payoutGroupId) {
@@ -260,7 +295,7 @@ public class OpsSettlementService {
         }
     }
 
-    private static <E extends Enum<E>> E parseName(Class<E> type, String name) {
+    static <E extends Enum<E>> E parseName(Class<E> type, String name) {
         return Arrays.stream(type.getEnumConstants())
                 .filter(constant -> constant.name().equals(name))
                 .findFirst()
@@ -268,7 +303,7 @@ public class OpsSettlementService {
     }
 
     /** 길이는 DB 컬럼처럼 글자(코드 포인트) 수로 잰다. */
-    private static void requireReason(String reason) {
+    static void requireReason(String reason) {
         if (reason == null || reason.isBlank() || reason.codePointCount(0, reason.length()) > MAX_REASON_LENGTH) {
             throw invalid();
         }
@@ -280,7 +315,7 @@ public class OpsSettlementService {
         }
     }
 
-    /** 청구와 파일 적재는 영업일이 끝나야 한다. */
+    /** 청구, 파일 적재, 마감은 영업일이 끝나야 한다. */
     private void requireFinished(LocalDate date) {
         if (!date.isBefore(calendar.today(clock))) {
             throw invalid();
@@ -295,7 +330,7 @@ public class OpsSettlementService {
     }
 
     /** 공백만 있는 ID도 적재될 수 있으므로 빈 값인지만 본다. 길이는 코드 포인트 수다. */
-    private static void requirePayoutGroupId(String payoutGroupId) {
+    static void requirePayoutGroupId(String payoutGroupId) {
         if (payoutGroupId.isEmpty()
                 || payoutGroupId.codePointCount(0, payoutGroupId.length()) > MAX_PAYOUT_GROUP_ID_LENGTH) {
             throw invalid();
@@ -320,11 +355,31 @@ public class OpsSettlementService {
                 run.status().name(), run.triggeredBy(), run.reason(), summary, run.startedAt(), run.finishedAt());
     }
 
-    private static SettlementIssueView toView(ReconciliationIssue issue) {
+    /** 종결 기록과 조정 참조는 이슈마다 조회하지 않고 한 번에 읽는다. */
+    private List<SettlementIssueView> toViews(List<ReconciliationIssue> found) {
+        List<IssueClosure> closed = closures.findByIssueIdInOrderById(
+                found.stream().map(ReconciliationIssue::id).toList());
+        Map<Long, String> adjustmentRefs = adjustments.findAllById(
+                        closed.stream().map(IssueClosure::adjustmentId).filter(Objects::nonNull).distinct().toList())
+                .stream()
+                .collect(Collectors.toMap(SettlementAdjustment::id, SettlementAdjustment::adjustmentRef));
+        Map<Long, List<SettlementIssueView.Closure>> byIssue = closed.stream()
+                .collect(Collectors.groupingBy(IssueClosure::issueId, Collectors.mapping(
+                        closure -> new SettlementIssueView.Closure(closure.reason(),
+                                closure.adjustmentId() == null ? null : adjustmentRefs.get(closure.adjustmentId()),
+                                closure.closedBy(), closure.closedAt()),
+                        Collectors.toList())));
+        return found.stream()
+                .map(issue -> toView(issue, byIssue.getOrDefault(issue.id(), List.of())))
+                .toList();
+    }
+
+    private static SettlementIssueView toView(ReconciliationIssue issue,
+            List<SettlementIssueView.Closure> closures) {
         return new SettlementIssueView(issue.id(), issue.paymentId(), issue.stage().name(), issue.issueType().name(),
                 issue.sourceRef(), issue.issueType().handling().name(), issue.status().name(),
                 issue.expectedAmount(), issue.actualAmount(), issue.difference(), issue.provider(),
                 issue.businessDate(), issue.detail(), issue.firstSeenAt(), issue.lastSeenAt(), issue.resolvedAt(),
-                issue.resolutionRef());
+                issue.resolutionRef(), closures);
     }
 }

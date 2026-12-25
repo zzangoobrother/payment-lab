@@ -1,15 +1,18 @@
 package com.paymentlab.settlement.infrastructure;
 
 import static com.paymentlab.support.ConstraintViolations.MYSQL_DUPLICATE_ENTRY;
+import static com.paymentlab.support.ConstraintViolations.MYSQL_FK_CHILD_ROW;
 import static com.paymentlab.support.ConstraintViolations.assertViolation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.TestTime;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class SettlementSchemaTest extends IntegrationTest {
@@ -80,15 +83,86 @@ class SettlementSchemaTest extends IntegrationTest {
     }
 
     @Test
-    void onlyOnePolicyVersionCanBeActive() {
-        // 정책 테이블은 테스트 사이에 비우지 않으므로 넣은 행은 직접 지운다
-        try {
-            insertPolicy("test-inactive", false);
-            assertViolation(catchThrowable(() -> insertPolicy("test-active", true)),
-                    MYSQL_DUPLICATE_ENTRY, "uk_settlement_policy_version_active");
-        } finally {
-            jdbcTemplate.update("DELETE FROM settlement_policy_version WHERE version LIKE 'test-%'");
-        }
+    void onlyOnePreparedRunCanExist() {
+        insertRun(DATE, 1, "PREPARED", null);
+
+        assertViolation(catchThrowable(() -> insertRun(DATE.plusDays(1), 1, "PREPARED", null)),
+                MYSQL_DUPLICATE_ENTRY, "uk_settlement_run_prepared");
+
+        // 끝난 회차는 여럿 있을 수 있다
+        insertRun(DATE, 2, "CLOSED", "a".repeat(64));
+        insertRun(DATE, 3, "CLOSED", "b".repeat(64));
+        insertRun(DATE, 4, "ABORTED", null);
+        insertRun(DATE, 5, "ABORTED", null);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM settlement_run", Long.class)).isEqualTo(5);
+    }
+
+    @Test
+    void revisionIsUniquePerBusinessDate() {
+        insertRun(DATE, 1, "ABORTED", null);
+        insertRun(DATE.plusDays(1), 1, "ABORTED", null);
+
+        assertViolation(catchThrowable(() -> insertRun(DATE, 1, "ABORTED", null)),
+                MYSQL_DUPLICATE_ENTRY, "uk_settlement_run_revision");
+    }
+
+    @Test
+    void closedRunNeedsHashAndOthersMustNotHaveOne() {
+        assertViolation(catchThrowable(() -> insertRun(DATE, 1, "CLOSED", null)),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_run_hash");
+        assertViolation(catchThrowable(() -> insertRun(DATE, 1, "PREPARED", "a".repeat(64))),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_run_hash");
+        assertViolation(catchThrowable(() -> insertRun(DATE, 1, "ABORTED", "a".repeat(64))),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_run_hash");
+    }
+
+    @Test
+    void sameSourceRefCannotBeItemTwice() {
+        long first = insertRun(DATE, 1, "CLOSED", "a".repeat(64));
+        long second = insertRun(DATE.plusDays(1), 1, "CLOSED", "b".repeat(64));
+        insertGroupItem(first, "PAYOUT:A:pg-1");
+
+        assertViolation(catchThrowable(() -> insertGroupItem(second, "PAYOUT:A:pg-1")),
+                MYSQL_DUPLICATE_ENTRY, "uk_settlement_item_source_ref");
+        insertGroupItem(second, "PAYOUT:A:PG-1");
+    }
+
+    @Test
+    void adjustmentAmountCannotBeZero() {
+        long itemId = insertGroupItem(insertRun(DATE, 1, "CLOSED", "a".repeat(64)), "PAYOUT:A:pg-1");
+
+        assertViolation(catchThrowable(() -> insertAdjustment("ADJ-1", itemId, 0)),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_adjustment_amount");
+        insertAdjustment("ADJ-1", itemId, -1);
+    }
+
+    @Test
+    void policyVersionsDifferingOnlyInCaseAreDistinctRows() {
+        feePolicies.register("v2", DATE, Map.of("A", "0.020000"));
+        feePolicies.register("V2", DATE, Map.of("A", "0.030000"));
+        feePolicies.register("v3", DATE, Map.of());
+
+        assertThat(jdbcTemplate.queryForList("SELECT r.fee_rate FROM settlement_policy_version v"
+                + " JOIN settlement_fee_rule r ON r.version = v.version WHERE v.version IN ('v2', 'V2')"
+                + " ORDER BY r.fee_rate", BigDecimal.class))
+                .containsExactly(new BigDecimal("0.020000"), new BigDecimal("0.030000"));
+        // 요율의 외래키도 대소문자를 구분한다
+        assertViolation(catchThrowable(() -> jdbcTemplate.update(
+                "INSERT INTO settlement_fee_rule (version, provider, fee_rate) VALUES ('V3', 'A', 0.01)")),
+                MYSQL_FK_CHILD_ROW, "fk_settlement_fee_rule_version");
+    }
+
+    @Test
+    void excludedTargetNeedsReasonAndIncludedMustNotHaveOne() {
+        long runId = insertRun(DATE, 1, "PREPARED", null);
+
+        assertViolation(catchThrowable(() -> insertTarget(runId, "PAYOUT:A:pg-1", "EXCLUDED", null)),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_run_target_reason");
+        assertViolation(catchThrowable(() -> insertTarget(runId, "PAYOUT:A:pg-1", "INCLUDED", "OPEN_ISSUE")),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_run_target_reason");
+
+        insertTarget(runId, "PAYOUT:A:pg-1", "EXCLUDED", "OPEN_ISSUE");
+        insertTarget(runId, "PAYOUT:A:pg-2", "INCLUDED", null);
     }
 
     @Test
@@ -114,9 +188,29 @@ class SettlementSchemaTest extends IntegrationTest {
                 DATE, "c".repeat(64), status, completeness, AT);
     }
 
-    private void insertPolicy(String version, boolean active) {
-        jdbcTemplate.update("INSERT INTO settlement_policy_version (version, active, created_at) VALUES (?, ?, ?)",
-                version, active, AT);
+    private long insertRun(LocalDate businessDate, int revision, String status, String hash) {
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, snapshot_hash,"
+                + " item_count, prepared_by, prepare_reason, prepared_at) VALUES (?, ?, ?, ?, 0, 'op', '마감', ?)",
+                businessDate, revision, status, hash, AT);
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM settlement_run", Long.class);
+    }
+
+    private void insertTarget(long runId, String sourceRef, String disposition, String exclusionReason) {
+        jdbcTemplate.update("INSERT INTO settlement_run_target (run_id, source_ref, kind, disposition,"
+                + " exclusion_reason, open_issue_count, closed_issue_count, processed)"
+                + " VALUES (?, ?, 'GROUP', ?, ?, 0, 0, FALSE)", runId, sourceRef, disposition, exclusionReason);
+    }
+
+    private long insertGroupItem(long runId, String sourceRef) {
+        jdbcTemplate.update("INSERT INTO settlement_item (run_id, kind, source_ref, provider, payout_group_id,"
+                + " our_net, policy_version, created_at) VALUES (?, 'GROUP', ?, 'A', 'pg-1', 100, '1', ?)",
+                runId, sourceRef, AT);
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM settlement_item", Long.class);
+    }
+
+    private void insertAdjustment(String adjustmentRef, long itemId, long amount) {
+        jdbcTemplate.update("INSERT INTO settlement_adjustment (adjustment_ref, target_item_id, amount, reason,"
+                + " created_by, created_at) VALUES (?, ?, ?, '조정', 'op', ?)", adjustmentRef, itemId, amount, AT);
     }
 
     private void insertPayout(String payoutGroupId, long fileId) {

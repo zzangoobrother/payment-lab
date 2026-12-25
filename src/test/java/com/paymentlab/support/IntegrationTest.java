@@ -32,7 +32,7 @@ import org.testcontainers.mysql.MySQLContainer;
  */
 @SpringBootTest
 @Import({TestOrders.class, TestRoutePolicies.class, TestClockConfig.class, TestRecoveryConfig.class,
-        TestPoints.class})
+        TestPoints.class, TestFeePolicies.class})
 // 통합 테스트에서는 스케줄러가 DB를 폴링하지 않도록 끄고, 필요한 테스트가 runOnce를 직접 부른다
 @TestPropertySource(properties = {"payment.recovery.enabled=false", "payment.ops.token=" + IntegrationTest.OPS_TOKEN,
         // 테스트 중 배경 갱신이 끼어들지 않게 한다. 정책을 바꾸는 테스트는 reload()를 직접 부른다
@@ -46,6 +46,8 @@ public abstract class IntegrationTest {
 
     /** 외래키 의존 순서(자식 먼저)로 비운다. */
     private static final List<String> TABLES_IN_DELETE_ORDER = List.of(
+            "issue_closure", "settlement_adjustment", "settlement_item_line", "settlement_item",
+            "settlement_run_target", "settlement_run",
             "reconciliation_issue", "acquisition_record", "provider_transaction_record",
             "deposit_record", "payout_record", "import_file",
             "acquisition_request", "settlement_job_run",
@@ -158,6 +160,9 @@ public abstract class IntegrationTest {
     protected TestPoints testPoints;
 
     @Autowired
+    protected TestFeePolicies feePolicies;
+
+    @Autowired
     protected MockGatewayClient mockGateway;
 
     @Autowired
@@ -173,6 +178,7 @@ public abstract class IntegrationTest {
         providerCircuits.resetAll();
         // 앞선 테스트가 시드 복원에 실패했어도 시드 정책으로 시작한다
         routePolicies.restoreSeed();
+        feePolicies.restoreSeed();
         for (String table : TABLES_IN_DELETE_ORDER) {
             jdbcTemplate.execute("DELETE FROM " + table);
         }

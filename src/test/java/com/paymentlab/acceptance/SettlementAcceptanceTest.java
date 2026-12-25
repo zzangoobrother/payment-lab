@@ -1,12 +1,14 @@
 package com.paymentlab.acceptance;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -22,40 +24,50 @@ import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
+import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestRoutePolicies;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 import org.assertj.core.groups.Tuple;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 정산 인수 테스트(T09와 PDF 예시, Phase 4a·4b 설계 6장). 정산 작업과 파일 업로드는 운영 API로만 실행하고
- * 결과는 DB 행과 이슈 조회 API로 확인한다. 영업일마다의 순서는 4b 설계 5.1(청구 → 거래 내역 → 지급 예정 →
- * 매입 결과 → 대사)이다.
+ * 정산 인수 테스트(T09·T10·T11과 PDF 예시, Phase 4a·4b·4c 설계 6장). 정산 작업·파일 업로드·마감 명령은 운영
+ * API로만 실행하고 결과는 DB 행과 조회 API로 확인한다. 영업일마다의 순서는 4b 설계 5.1(청구 → 거래 내역 →
+ * 지급 예정 → 매입 결과 → 대사)이고 마감은 그 뒤의 ⑥이다.
  */
 @AutoConfigureMockMvc
+// 중단 시나리오가 대상 하나마다 커밋되는 모습을 보려고 1로 둔다. 청크 크기는 결과를 바꾸지 않는다
+@TestPropertySource(properties = "settlement.close.chunk-size=1")
 class SettlementAcceptanceTest extends RecoveryScenarios {
 
     private static final String BASE = "/v1/ops/settlement";
@@ -79,6 +91,8 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     CancelService cancelService;
     @MockitoSpyBean
     SettlementGateway settlementGateway;
+    @MockitoSpyBean
+    SettlementHooks hooks;
 
     /** 영업일 D의 PDF p.13 예시 결제 3건. canceled(30,000원)는 D에 취소했다. */
     private record PdfExample(long first, long second, long canceled) {
@@ -945,6 +959,597 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
             jdbcTemplate.update("INSERT INTO settlement_fee_rule (version, provider, fee_rate)"
                     + " VALUES ('1', 'A', 0.015000)");
         }
+    }
+
+    // ---- 4c 영업일 마감 ----
+
+    private static final String RUN_ITEMS = "items";
+    private static final String RUN_LINES = "lines";
+
+    /** ⑥ 영업일 마감. */
+    private void close(LocalDate businessDate) throws Exception {
+        runJob("CLOSE_SETTLEMENT", businessDate, null);
+    }
+
+    /** 결과를 단언하지 않는 마감 요청. */
+    private ResultActions postClose(LocalDate businessDate) throws Exception {
+        return postJob("CLOSE_SETTLEMENT", businessDate, null);
+    }
+
+    /** 결제사 B로만 가는 라우팅에서 결제하고 시드 정책으로 되돌린다. */
+    private long payOnB(String orderRef, long amount) {
+        routePolicies.activate("test-b-only", List.of(TestRoutePolicies.Rule.of("*", "*", "B")));
+        long paymentId = pay(orderRef, amount);
+        routePolicies.restoreSeed();
+        return paymentId;
+    }
+
+    private static MockHttpServletRequestBuilder authed(MockHttpServletRequestBuilder request) {
+        return request.header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", OPERATOR);
+    }
+
+    private ResultActions postOps(String path, Map<String, Object> body) throws Exception {
+        return mockMvc.perform(authed(post(BASE + path)).contentType(MediaType.APPLICATION_JSON)
+                .content(jsonMapper.writeValueAsString(body)));
+    }
+
+    private JsonNode query(String path) throws Exception {
+        return jsonMapper.readTree(mockMvc.perform(authed(get(BASE + path)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+    }
+
+    private void registerPolicy(String version, LocalDate effectiveFrom, String rateOfA, String rateOfB)
+            throws Exception {
+        postOps("/fee-policies", Map.of("version", version, "effectiveFrom", effectiveFrom.toString(),
+                "rates", List.of(Map.of("provider", "A", "feeRate", new BigDecimal(rateOfA)),
+                        Map.of("provider", "B", "feeRate", new BigDecimal(rateOfB))),
+                "reason", REASON))
+                .andExpect(status().isCreated());
+    }
+
+    private void recordAdjustment(String ref, String provider, String groupId, long amount) throws Exception {
+        postOps("/adjustments", Map.of("adjustmentRef", ref, "provider", provider, "payoutGroupId", groupId,
+                "amount", amount, "reason", REASON))
+                .andExpect(status().isCreated());
+    }
+
+    /** @param adjustmentRef 관련 조정이 없으면 null */
+    private void closeIssue(long issueId, String adjustmentRef) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("reason", REASON);
+        body.put("adjustmentRef", adjustmentRef);
+        postOps("/issues/" + issueId + "/close", body)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CLOSED"));
+    }
+
+    private long issueId(String issueType, String sourceRef) {
+        return count("SELECT id FROM reconciliation_issue WHERE issue_type = ? AND source_ref = ?", issueType,
+                sourceRef);
+    }
+
+    private String groupRef(String provider) {
+        return "PAYOUT:" + PayoutRef.of(provider, payoutGroupId(provider, DAY));
+    }
+
+    /** 회차 행에 그 회차의 항목과 구성 거래 행을 붙인 것. 뒤에 바뀌지 않았는지 비교하는 데 쓴다. */
+    private Map<String, Object> runRow(LocalDate businessDate, int revision) {
+        Map<String, Object> row = new LinkedHashMap<>(jdbcTemplate.queryForMap(
+                "SELECT * FROM settlement_run WHERE business_date = ? AND revision = ?", businessDate, revision));
+        row.put(RUN_ITEMS, jdbcTemplate.queryForList(
+                "SELECT * FROM settlement_item WHERE run_id = ? ORDER BY id", row.get("id")));
+        row.put(RUN_LINES, jdbcTemplate.queryForList("SELECT l.* FROM settlement_item_line l"
+                + " JOIN settlement_item i ON i.id = l.item_id WHERE i.run_id = ? ORDER BY l.id", row.get("id")));
+        return row;
+    }
+
+    private void assertRunUnchanged(Map<String, Object> runRowBefore) {
+        assertThat(runRow(LocalDate.parse(runRowBefore.get("business_date").toString()),
+                (Integer) runRowBefore.get("revision"))).isEqualTo(runRowBefore);
+    }
+
+    private Map<String, Object> targetRow(LocalDate businessDate, int revision, String provider) {
+        return jdbcTemplate.queryForMap("SELECT t.disposition, t.exclusion_reason, t.open_issue_count,"
+                + " t.closed_issue_count, t.processed FROM settlement_run_target t JOIN settlement_run r"
+                + " ON r.id = t.run_id WHERE r.business_date = ? AND r.revision = ? AND t.provider = ?",
+                businessDate, revision, provider);
+    }
+
+    private void assertExcluded(LocalDate businessDate, int revision, String provider, String reason) {
+        assertThat(targetRow(businessDate, revision, provider))
+                .containsEntry("disposition", "EXCLUDED").containsEntry("exclusion_reason", reason);
+    }
+
+    private List<String> providersOfItems(LocalDate businessDate, int revision) {
+        return jdbcTemplate.queryForList("SELECT i.provider FROM settlement_item i JOIN settlement_run r"
+                + " ON r.id = i.run_id WHERE r.business_date = ? AND r.revision = ? ORDER BY i.provider",
+                String.class, businessDate, revision);
+    }
+
+    private Map<String, Object> groupItem(String provider) {
+        return jdbcTemplate.queryForMap("SELECT * FROM settlement_item WHERE kind = 'GROUP' AND provider = ?",
+                provider);
+    }
+
+    private long runCount() {
+        return count("SELECT COUNT(*) FROM settlement_run");
+    }
+
+    /** 마감 시나리오의 공통 검사. */
+    private void assertCloseInvariants(LedgerSnapshot before) {
+        assertLedgersIntact(before);
+        ExpectedSnapshot.assertStoredHashesMatch(jdbcTemplate);
+    }
+
+    /** S-3의 ⑤까지: A는 PDF 예시, B는 80,000원 한 건. */
+    private LedgerSnapshot bothProvidersSettled() throws Exception {
+        pdfExample();
+        payOnB("O-B", 80_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        daily(DAY);
+        return before;
+    }
+
+    /** S-3: 두 결제사를 D의 1회차로 마감한 상태. */
+    private LedgerSnapshot closedDayWithBothProviders() throws Exception {
+        LedgerSnapshot before = bothProvidersSettled();
+        close(DAY);
+        return before;
+    }
+
+    private void addExpectedLines(ExpectedSnapshot expected, String provider) {
+        jdbcTemplate.query("SELECT external_acquisition_id, request_id, kind, amount FROM acquisition_record"
+                + " WHERE provider = ? AND status = 'ACQUIRED'", rs -> {
+                    expected.line(rs.getString("external_acquisition_id"), rs.getString("request_id"),
+                            rs.getString("kind"), rs.getLong("amount"), rs.getLong("amount"), true, null);
+                }, provider);
+    }
+
+    /** S-3의 1회차 해시. 금액은 시나리오의 값이고 외부 ID만 적재한 행에서 읽는다. */
+    private String expectedS3Hash() {
+        ExpectedSnapshot expected = ExpectedSnapshot.of(DAY, 1, "1")
+                .group("A", payoutGroupId("A", DAY), EXPECTED_DATE, "SCHEDULED", 210_000, 0, 210_000, "0.015",
+                        3_150, 206_850, 3_150, 210_000, 206_850, 0);
+        addExpectedLines(expected, "A");
+        expected.group("B", payoutGroupId("B", DAY), EXPECTED_DATE, "SCHEDULED", 80_000, 0, 80_000, "0.015",
+                1_200, 78_800, 1_200, 80_000, 78_800, 0);
+        addExpectedLines(expected, "B");
+        return expected.hash();
+    }
+
+    private String storedHash(int revision) {
+        return jdbcTemplate.queryForObject("SELECT snapshot_hash FROM settlement_run WHERE revision = ?",
+                String.class, revision);
+    }
+
+    @Test
+    void s3_dailyCloseConfirmsBothProvidersWithExpectedHash() throws Exception {
+        LedgerSnapshot before = closedDayWithBothProviders();
+
+        Map<String, Object> run = runRow(DAY, 1);
+        assertThat(run).containsEntry("status", "CLOSED").containsEntry("policy_version", "1")
+                .containsEntry("item_count", 2);
+        assertThat(providersOfItems(DAY, 1)).containsExactly("A", "B");
+        assertThat(groupItem("A")).containsEntry("our_net", 210_000L).containsEntry("policy_version", "1")
+                .containsEntry("fee_rate", new BigDecimal("0.015000")).containsEntry("our_fee", 3_150L)
+                .containsEntry("expected_deposit", 206_850L);
+        assertThat(count("SELECT COUNT(*) FROM settlement_item_line")).isEqualTo(3);
+        assertThat(storedHash(1)).isEqualTo(expectedS3Hash());
+
+        JsonNode listed = query("/closes?businessDate=" + DAY);
+        assertThat(listed.get("total").asLong()).isEqualTo(1);
+        assertThat(listed.get("items").get(0).get("status").asString()).isEqualTo("CLOSED");
+        assertThat(listed.get("items").get(0).get("snapshotHash").asString()).isEqualTo(expectedS3Hash());
+        JsonNode detail = query("/closes/items/detail?provider=A&payoutGroupId=" + payoutGroupId("A", DAY));
+        assertThat(detail.get("run").get("revision").asInt()).isEqualTo(1);
+        assertThat(detail.get("item").get("ourNet").asLong()).isEqualTo(210_000);
+        assertThat(detail.get("item").get("ourFee").asLong()).isEqualTo(3_150);
+        assertThat(detail.get("item").get("expectedDeposit").asLong()).isEqualTo(206_850);
+        assertThat(detail.get("lines").size()).isEqualTo(2);
+        assertThat(detail.get("adjustments").size()).isZero();
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void t10e_secondCloseCreatesNoRun() throws Exception {
+        LedgerSnapshot before = closedDayWithBothProviders();
+        Map<String, Object> first = runRow(DAY, 1);
+
+        postClose(DAY).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.counts.candidates").value(0))
+                .andExpect(jsonPath("$.counts.included").value(0))
+                .andExpect(jsonPath("$.counts.adjustments").value(0))
+                .andExpect(jsonPath("$.counts.lines").value(0))
+                .andExpect(jsonPath("$.counts.settlementRunId").doesNotExist());
+
+        assertThat(runCount()).isEqualTo(1);
+        assertRunUnchanged(first);
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void c1c2_groupWithOpenIssueWaitsForNextRevision() throws Exception {
+        pdfExample();
+        payOnB("O-B", 80_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        // A의 순액을 바꿔 지급 대상액이 순매입액보다 10,000원 적게 만든다
+        dailyWithTamperedPayout(row -> with(row, 3, "196850"));
+
+        close(DAY);
+
+        assertThat(providersOfItems(DAY, 1)).containsExactly("B");
+        assertExcluded(DAY, 1, "A", "OPEN_ISSUE");
+        assertThat(targetRow(DAY, 1, "A")).containsEntry("open_issue_count", 1);
+        Map<String, Object> first = runRow(DAY, 1);
+
+        closeIssue(issueId("PAYOUT_GROSS_MISMATCH", groupRef("A")), null);
+        close(DAY);
+
+        assertThat(providersOfItems(DAY, 2)).containsExactly("A");
+        assertThat(groupItem("A")).containsEntry("our_net", 210_000L).containsEntry("payout_gross", 200_000L)
+                .containsEntry("closed_issue_count", 1);
+        assertRunUnchanged(first);
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void c5_partialOnlyGroupIsNotClosedByManualClose() throws Exception {
+        pdfExample();
+        // B는 확정되게 해 A의 제외 사유가 회차의 대상에 남게 한다
+        payOnB("O-B", 80_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        reconcileWithAcquisitionsFetchedBeforePayouts();
+        runJob("IMPORT_ACQUISITIONS", DAY, "B");
+        nextDay();
+        nextDay();
+        reconcile(DAY);
+        assertThat(issueStatus("PAYOUT_UNVERIFIED", groupRef("A"))).isEqualTo("OPEN");
+
+        closeIssue(issueId("PAYOUT_UNVERIFIED", groupRef("A")), null);
+
+        JsonNode candidate = query("/closes/candidates?businessDate=" + DAY).get("candidates").get(0);
+        assertThat(candidate.get("provider").asString()).isEqualTo("A");
+        assertThat(candidate.get("included").asBoolean()).isFalse();
+        assertThat(candidate.get("exclusionReason").asString()).isEqualTo("NOT_FINAL");
+
+        close(DAY);
+
+        assertExcluded(DAY, 1, "A", "NOT_FINAL");
+        assertThat(providersOfItems(DAY, 1)).containsExactly("B");
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void c8_heldPayoutClosesAfterManualClose() throws Exception {
+        pdfExample();
+        payOnB("O-B", 80_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        // 컬럼 6은 status다
+        dailyWithTamperedPayout(row -> with(row, 6, "HELD"));
+        assertThat(issueStatus("PAYOUT_HELD", groupRef("A"))).isEqualTo("OPEN");
+
+        close(DAY);
+
+        assertExcluded(DAY, 1, "A", "OPEN_ISSUE");
+        assertThat(providersOfItems(DAY, 1)).containsExactly("B");
+
+        closeIssue(issueId("PAYOUT_HELD", groupRef("A")), null);
+        close(DAY);
+
+        assertThat(providersOfItems(DAY, 2)).containsExactly("A");
+        assertThat(groupItem("A")).containsEntry("payout_status", "HELD").containsEntry("expected_deposit", 0L)
+                .containsEntry("closed_issue_count", 1);
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void c9_providerWithoutRateIsExcluded() throws Exception {
+        pdfExample();
+        payOnB("O-B", 80_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        // 기반 클래스가 다음 테스트 전에 시드를 되돌린다
+        jdbcTemplate.update("DELETE FROM settlement_fee_rule WHERE version = '1' AND provider = 'B'");
+        daily(DAY);
+        assertThat(issueStatus("FEE_MISMATCH", groupRef("B"))).isEqualTo("OPEN");
+
+        close(DAY);
+
+        // 미해결 이슈도 있지만 요율 없음이 앞 순서다
+        assertExcluded(DAY, 1, "B", "NO_FEE_RULE");
+        assertThat(targetRow(DAY, 1, "B")).containsEntry("open_issue_count", 1);
+        assertThat(providersOfItems(DAY, 1)).containsExactly("A");
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void c10_closeBeforeReconcileOrAfterUploadIsNotReady() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        submit(DAY);
+        importFiles(DAY);
+
+        postClose(DAY).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_NOT_READY"))
+                .andExpect(jsonPath("$.unmet[0]").value("NO_RECONCILE_OF_DATE"));
+        assertThat(runCount()).isZero();
+
+        reconcile(DAY);
+        uploadDeposit(NEXT_DAY, "BANK-TX-1", payoutRef(DAY), 206_850);
+
+        postClose(DAY).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_NOT_READY"))
+                .andExpect(jsonPath("$.unmet[0]").value("JOB_AFTER_RECONCILE"))
+                .andExpect(jsonPath("$.unmet[1]").value("UNRECONCILED_FILE"));
+        assertThat(runCount()).isZero();
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void t11a_closedRunSurvivesRetroactivePolicy() throws Exception {
+        LedgerSnapshot before = closedDayWithBothProviders();
+        Map<String, Object> first = runRow(DAY, 1);
+
+        registerPolicy("2", DAY, "0.02", "0.02");
+
+        assertRunUnchanged(first);
+        reconcile(DAY);
+
+        assertRunUnchanged(first);
+        assertThat(storedHash(1)).isEqualTo(expectedS3Hash());
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+        JsonNode group = query("/payout-groups/detail?provider=A&payoutGroupId=" + payoutGroupId("A", DAY));
+        assertThat(group.get("policyVersion").asString()).isEqualTo("1");
+        assertThat(group.get("feeRate").decimalValue()).isEqualByComparingTo("0.015");
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void t11b_registeredPolicyBlocksCloseUntilReconciled() throws Exception {
+        LedgerSnapshot before = bothProvidersSettled();
+        nextDay();
+        upload("DEPOSITS", BANK_ACCOUNT_REF, EXPECTED_DATE, DepositFile.of(BANK_ACCOUNT_REF, EXPECTED_DATE)
+                .row("BANK-TX-1", payoutRef(DAY), 206_850)
+                .row("BANK-TX-2", PayoutRef.of("B", payoutGroupId("B", DAY)), 78_800)
+                .build());
+        reconcile(DAY);
+        assertThat(unresolvedOfAllStages()).isEmpty();
+
+        registerPolicy("2", DAY, "0.02", "0.02");
+
+        postClose(DAY).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_NOT_READY"))
+                .andExpect(jsonPath("$.unmet[0]").value("UNRECONCILED_POLICY"));
+
+        // 새 원천도 청구 변화도 없으므로 D의 그룹은 정책 등록만으로 다시 평가된다
+        reconcile(NEXT_DAY);
+
+        assertThat(issueStatus("FEE_MISMATCH", groupRef("A"))).isEqualTo("OPEN");
+        assertThat(issueStatus("FEE_MISMATCH", groupRef("B"))).isEqualTo("OPEN");
+        Map<String, Object> feeOfA = jdbcTemplate.queryForMap("SELECT expected_amount, actual_amount, detail"
+                + " FROM reconciliation_issue WHERE issue_type = 'FEE_MISMATCH' AND source_ref = ?", groupRef("A"));
+        assertThat(feeOfA).containsEntry("expected_amount", 4_200L).containsEntry("actual_amount", 3_150L);
+        assertThat((String) feeOfA.get("detail")).contains("policyVersion=2");
+
+        postClose(DAY).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.counts.candidates").value(2))
+                .andExpect(jsonPath("$.counts.included").value(0))
+                .andExpect(jsonPath("$.counts.excluded").value(2))
+                .andExpect(jsonPath("$.counts.adjustments").value(0))
+                .andExpect(jsonPath("$.counts.lines").value(0));
+        assertThat(query("/closes/candidates?businessDate=" + DAY).get("candidates").valueStream()
+                .map(candidate -> candidate.get("exclusionReason").asString()))
+                .containsExactly("OPEN_ISSUE", "OPEN_ISSUE");
+        assertThat(runCount()).isZero();
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void t11bPrime_closedFeeMismatchReopensUnderNewPolicy() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        // 컬럼 3은 netAmount, 4는 feeAmount다. 지급 대상액은 그대로다
+        dailyWithTamperedPayout(row -> with(with(row, 3, "206750"), 4, "3250"));
+        assertThat(amounts("FEE_MISMATCH")).containsExactly(3_150L, 3_250L, 100L);
+        long issueId = issueId("FEE_MISMATCH", groupRef("A"));
+
+        closeIssue(issueId, null);
+        registerPolicy("2", DAY, "0.02", "0.02");
+        reconcile(DAY);
+
+        assertThat(issueStatus("FEE_MISMATCH", groupRef("A"))).isEqualTo("OPEN");
+        assertThat(amounts("FEE_MISMATCH")).containsExactly(4_200L, 3_250L, -950L);
+        assertThat(query("/issues/" + issueId).get("closures").size()).isEqualTo(1);
+        assertCloseInvariants(before);
+    }
+
+    /**
+     * T11-c의 ⑥ 전까지: S-3 뒤 A에 100원 적게 입금해 DEPOSIT_SHORT가 OPEN이 되고, 조정을 기록해 그 조정으로
+     * 이슈를 종결한다. B는 전액 입금한다.
+     */
+    private LedgerSnapshot depositShortClosedByAdjustment() throws Exception {
+        LedgerSnapshot before = closedDayWithBothProviders();
+        nextDay();
+        upload("DEPOSITS", BANK_ACCOUNT_REF, EXPECTED_DATE, DepositFile.of(BANK_ACCOUNT_REF, EXPECTED_DATE)
+                .row("BANK-TX-1", payoutRef(DAY), 206_750)
+                .row("BANK-TX-2", PayoutRef.of("B", payoutGroupId("B", DAY)), 78_800)
+                .build());
+        nextDay();
+        reconcile(DAY);
+        assertThat(issueStatus("DEPOSIT_SHORT", groupRef("A"))).isEqualTo("OPEN");
+        assertThat(amounts("DEPOSIT_SHORT")).containsExactly(206_850L, 206_750L, -100L);
+
+        recordAdjustment("ADJ-1", "A", payoutGroupId("A", DAY), -100);
+        closeIssue(issueId("DEPOSIT_SHORT", groupRef("A")), "ADJ-1");
+        return before;
+    }
+
+    @Test
+    void t11c_depositShortIsAdjustedClosedAndConfirmedLater() throws Exception {
+        LedgerSnapshot before = depositShortClosedByAdjustment();
+        Map<String, Object> first = runRow(DAY, 1);
+        long issueId = issueId("DEPOSIT_SHORT", groupRef("A"));
+        JsonNode closure = query("/issues/" + issueId).get("closures").get(0);
+        assertThat(closure.get("reason").asString()).isEqualTo(REASON);
+        assertThat(closure.get("adjustmentRef").asString()).isEqualTo("ADJ-1");
+        assertThat(closure.get("closedBy").asString()).isEqualTo(OPERATOR);
+
+        reconcile(DAY);
+
+        assertThat(issueStatus("DEPOSIT_SHORT", groupRef("A"))).isEqualTo("CLOSED");
+
+        close(DAY);
+
+        assertThat(jdbcTemplate.queryForList("SELECT i.kind, i.adjustment_ref, i.amount FROM settlement_item i"
+                + " JOIN settlement_run r ON r.id = i.run_id WHERE r.revision = 2"))
+                .extracting(row -> row.get("kind"), row -> row.get("adjustment_ref"), row -> row.get("amount"))
+                .containsExactly(tuple("ADJUSTMENT", "ADJ-1", -100L));
+        assertRunUnchanged(first);
+        assertThat(storedHash(1)).isEqualTo(expectedS3Hash());
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void t11d_closedIssueReopensWhenAmountChanges() throws Exception {
+        LedgerSnapshot before = depositShortClosedByAdjustment();
+        uploadDeposit(DAY.plusDays(3), "BANK-TX-3", payoutRef(DAY), 50);
+
+        reconcile(DAY);
+
+        assertThat(issueStatus("DEPOSIT_SHORT", groupRef("A"))).isEqualTo("OPEN");
+        assertThat(amounts("DEPOSIT_SHORT")).containsExactly(206_850L, 206_800L, -50L);
+        assertThat(query("/issues/" + issueId("DEPOSIT_SHORT", groupRef("A"))).get("closures").size())
+                .isEqualTo(1);
+        assertCloseInvariants(before);
+    }
+
+    @Test
+    void m5_groupLeftUnmatchedByV10IsClosedManually() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_TRANSACTIONS", DAY, provider);
+        }
+        submit(DAY);
+        // 지급 예정보다 먼저 받은 매입 결과(PARTIAL)를 V10 이전 적재분처럼 만든 뒤 FINAL을 다시 받는다
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_ACQUISITIONS", DAY, provider);
+        }
+        jdbcTemplate.update("UPDATE acquisition_record SET original_ext_tx_id = NULL, payout_group_id = NULL");
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_PAYOUTS", DAY, provider);
+            runJob("IMPORT_ACQUISITIONS", DAY, provider);
+        }
+        reconcile(DAY);
+        assertThat(issueCount("SOURCE_CONFLICT")).isEqualTo(2);
+        assertThat(amounts("PAYOUT_GROSS_MISMATCH")).containsExactly(0L, 210_000L, 210_000L);
+        String groupRef = groupRef("A");
+
+        closeIssue(issueId("PAYOUT_GROSS_MISMATCH", groupRef), null);
+        close(DAY);
+
+        assertThat(providersOfItems(DAY, 1)).containsExactly("A");
+        assertThat(groupItem("A")).containsEntry("our_net", 0L).containsEntry("payout_gross", 210_000L)
+                .containsEntry("payout_net", 206_850L).containsEntry("payout_fee", 3_150L);
+        assertThat(count("SELECT COUNT(*) FROM settlement_item_line")).isZero();
+        assertCloseInvariants(before);
+    }
+
+    private List<Long> sourceRowCounts() {
+        return Stream.of("settlement_job_run", "import_file", "provider_transaction_record", "acquisition_record",
+                        "payout_record", "deposit_record", "acquisition_request", "reconciliation_issue")
+                .map(table -> count("SELECT COUNT(*) FROM " + table))
+                .toList();
+    }
+
+    @Test
+    void refundOnlyGroupClosesAfterManualCloseOfNegativePayout() throws Exception {
+        long paymentId = pay("O-1", 100_000);
+        nextDay();
+        daily(DAY);
+        cancel(paymentId);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        daily(NEXT_DAY);
+        String refundGroup = "PAYOUT:" + payoutRef(NEXT_DAY);
+        assertThat(issueStatus("NEGATIVE_PAYOUT", refundGroup)).isEqualTo("OPEN");
+
+        closeIssue(issueId("NEGATIVE_PAYOUT", refundGroup), null);
+        close(NEXT_DAY);
+
+        String groupId = payoutGroupId("A", NEXT_DAY);
+        assertThat(providersOfItems(NEXT_DAY, 1)).containsExactly("A");
+        Map<String, Object> item = groupItem("A");
+        assertThat(item).containsEntry("payout_group_id", groupId).containsEntry("purchase_sum", 0L)
+                .containsEntry("refund_sum", 100_000L).containsEntry("our_net", -100_000L)
+                .containsEntry("our_fee", 0L).containsEntry("expected_deposit", 0L)
+                .containsEntry("closed_issue_count", 1);
+        Map<String, Object> line = jdbcTemplate.queryForMap("SELECT * FROM settlement_item_line WHERE item_id = ?",
+                item.get("id"));
+        assertThat(line).containsEntry("kind", "REFUND").containsEntry("counted", true);
+        ExpectedSnapshot expected = ExpectedSnapshot.of(NEXT_DAY, 1, "1")
+                .group("A", groupId, NEXT_DAY.plusDays(2), "SCHEDULED", 0, 100_000, -100_000, "0.015", 0, -100_000, 0,
+                        -100_000, 0, 1);
+        jdbcTemplate.query("SELECT external_acquisition_id, request_id FROM acquisition_record"
+                + " WHERE kind = 'REFUND' AND status = 'ACQUIRED'", rs -> {
+                    expected.line(rs.getString("external_acquisition_id"), rs.getString("request_id"), "REFUND",
+                            100_000, 100_000L, true, null);
+                });
+        assertThat(storedHash(1)).isEqualTo(expected.hash());
+        assertCloseInvariants(before);
+    }
+
+    private void assertCloseInProgress(ResultActions result) throws Exception {
+        result.andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_IN_PROGRESS"));
+    }
+
+    @Test
+    void t10c_preparedRunBlocksDailyJobsUntilResumed() throws Exception {
+        LedgerSnapshot before = bothProvidersSettled();
+        doThrow(new IllegalStateException("중단")).doCallRealMethod()
+                .when(hooks).afterCloseChunkCommitted(anyLong(), eq(0));
+
+        // 처리기가 없는 예외는 응답이 되지 않고 perform이 던진다
+        assertThatThrownBy(() -> postClose(DAY)).hasRootCauseMessage("중단");
+
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM settlement_job_run"
+                + " WHERE job_type = 'CLOSE_SETTLEMENT'", String.class)).isEqualTo("FAILED");
+        assertThat(runRow(DAY, 1)).containsEntry("status", "PREPARED");
+        long runId = count("SELECT id FROM settlement_run");
+        assertThat(count("SELECT COUNT(*) FROM settlement_item")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM settlement_run_target WHERE disposition = 'INCLUDED'"
+                + " AND processed = FALSE")).isEqualTo(1);
+        List<Long> counts = sourceRowCounts();
+
+        assertCloseInProgress(postJob("SUBMIT_ACQUISITION", DAY, "A"));
+        assertCloseInProgress(postJob("IMPORT_TRANSACTIONS", DAY, "A"));
+        assertCloseInProgress(mockMvc.perform(authed(post(BASE + "/source-files"))
+                .queryParam("type", "DEPOSITS").queryParam("source", BANK_ACCOUNT_REF)
+                .queryParam("businessDate", NEXT_DAY.toString()).queryParam("reason", REASON)
+                .contentType("text/csv").content(DepositFile.of(BANK_ACCOUNT_REF, NEXT_DAY)
+                        .row("BANK-TX-1", payoutRef(DAY), 206_850).build())));
+        assertCloseInProgress(postJob("RECONCILE", DAY, null));
+        assertCloseInProgress(postClose(DAY.minusDays(1)));
+        assertThat(sourceRowCounts()).isEqualTo(counts);
+
+        reset(hooks);
+        close(DAY);
+
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(count("SELECT id FROM settlement_run")).isEqualTo(runId);
+        assertThat(runRow(DAY, 1)).containsEntry("status", "CLOSED");
+        assertThat(storedHash(1)).isEqualTo(expectedS3Hash());
+        assertCloseInvariants(before);
     }
 
     private String acquisitionRequestId(long paymentId) {

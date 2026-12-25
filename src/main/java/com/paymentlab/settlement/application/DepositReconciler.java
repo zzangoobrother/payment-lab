@@ -1,7 +1,6 @@
 package com.paymentlab.settlement.application;
 
 import com.paymentlab.settlement.domain.DepositRecord;
-import com.paymentlab.settlement.domain.FeePolicy;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
@@ -9,7 +8,6 @@ import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.DepositRecordRepository;
-import com.paymentlab.settlement.infrastructure.FeePolicyReader;
 import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import java.util.Map;
@@ -24,25 +22,21 @@ public class DepositReconciler implements StageReconciler {
     private final PayoutGroupFactsReader reader;
     private final DepositRecordRepository deposits;
     private final PayoutRecordRepository payouts;
-    private final FeePolicyReader feePolicies;
     private final IssueRecorder recorder;
 
     public DepositReconciler(PayoutGroupFactsReader reader, DepositRecordRepository deposits,
-            PayoutRecordRepository payouts, FeePolicyReader feePolicies, IssueRecorder recorder) {
+            PayoutRecordRepository payouts, IssueRecorder recorder) {
         this.reader = reader;
         this.deposits = deposits;
         this.payouts = payouts;
-        this.feePolicies = feePolicies;
         this.recorder = recorder;
     }
 
     @Override
     public void reconcile(ReconcileTargets targets, ReconcileScope scope) {
-        // 한 번의 대사는 모든 그룹에 같은 정책을 쓴다
-        FeePolicy policy = feePolicies.active();
         for (PayoutGroupKey key : targets.payoutGroups()) {
             // 입금의 payout_ref만 가리키는 없는 그룹은 판정하지 않는다
-            reader.detail(key, scope.today(), policy).ifPresent(detail -> recorder.apply(IssueStage.DEPOSIT,
+            reader.detail(key, scope.today()).ifPresent(detail -> recorder.apply(IssueStage.DEPOSIT,
                     SourceRef.of("PAYOUT", key.provider(), key.payoutGroupId()),
                     DepositRules.judgeGroup(detail.facts()), scope.businessDate(), scope.run()));
         }

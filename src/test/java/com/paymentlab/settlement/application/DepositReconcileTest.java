@@ -31,6 +31,7 @@ import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestRoutePolicies;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -38,12 +39,14 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.assertj.core.groups.Tuple;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
@@ -84,21 +87,14 @@ class DepositReconcileTest extends RecoveryScenarios {
     PayoutGroupFactsReader reader;
     @Autowired
     ReconciliationIssueRepository issues;
+    @Autowired
+    IssueCloseService closeService;
     @MockitoSpyBean
     SettlementHooks hooks;
     @MockitoSpyBean
     SettlementGateway settlementGateway;
 
     private int bankSequence;
-
-    /** 기반 클래스의 정리 목록은 정책 테이블을 지우지 않으므로 여기서 시드로 되돌린다. */
-    @AfterEach
-    void restoreSeedPolicy() {
-        jdbcTemplate.update("UPDATE settlement_policy_version SET active = TRUE WHERE version = '1'");
-        jdbcTemplate.update("""
-                INSERT IGNORE INTO settlement_fee_rule (version, provider, fee_rate)
-                VALUES ('1', 'A', 0.015000), ('1', 'B', 0.015000)""");
-    }
 
     private JobRunSummary reconcile(LocalDate businessDate) {
         return job.run(businessDate, "ops", "테스트");
@@ -206,7 +202,7 @@ class DepositReconcileTest extends RecoveryScenarios {
 
     private List<ReconciliationIssue> unresolved(String sourceRef) {
         return issues.findAll().stream()
-                .filter(issue -> issue.sourceRef().equals(sourceRef) && issue.status() != IssueStatus.RESOLVED)
+                .filter(issue -> issue.sourceRef().equals(sourceRef) && issue.status().isUnresolved())
                 .toList();
     }
 
@@ -664,19 +660,41 @@ class DepositReconcileTest extends RecoveryScenarios {
     }
 
     @Test
-    void noActivePolicyRaisesFeeMismatchNotFailure() {
+    void noApplicablePolicyRaisesFeeMismatchNotFailure() {
         paidAndSubmitted(1);
         byte[] payouts = payoutFile(DAY);
         String groupId = groupIdOf(payouts);
         uploadPayouts(DAY, payouts);
         uploadAcquisitions(DAY, acquisitionFile(DAY));
-        jdbcTemplate.update("UPDATE settlement_policy_version SET active = FALSE");
+        jdbcTemplate.update("UPDATE settlement_policy_version SET effective_from = '9999-12-31'");
 
         reconcile(DAY);
 
         assertThat(issue(groupRef(groupId), IssueType.FEE_MISMATCH)).satisfies(issue -> {
             assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
             assertThat(issue.detail()).isEqualTo("NO_FEE_RULE");
+        });
+    }
+
+    @Test
+    void feeIsJudgedWithVersionApplicableOnAcquisitionDate() {
+        String groupId = cleanGroup();
+        // 매입 영업일 뒤에 시작하는 버전은 이 그룹에 적용하지 않는다
+        feePolicies.register("2", NEXT_DAY, Map.of("A", "0.020000"));
+
+        reconcile(DAY);
+
+        assertThat(hasIssue(groupRef(groupId), IssueType.FEE_MISMATCH)).isFalse();
+
+        feePolicies.register("3", DAY, Map.of("A", "0.020000"));
+
+        reconcile(DAY);
+
+        assertThat(issue(groupRef(groupId), IssueType.FEE_MISMATCH)).satisfies(issue -> {
+            assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+            assertThat(issue.expectedAmount()).isEqualTo(1_600);
+            assertThat(issue.actualAmount()).isEqualTo(FEE);
+            assertThat(issue.detail()).isEqualTo("policyVersion=3;feeRate=0.020000");
         });
     }
 
@@ -714,6 +732,25 @@ class DepositReconcileTest extends RecoveryScenarios {
     }
 
     @Test
+    void policyOfPayoutBusinessDateIsUsedWhenAcquisitionDateIsEarlier() {
+        paidAndSubmitted(1);
+        byte[] payouts = payoutFile(DAY);
+        String groupId = groupIdOf(payouts);
+        byte[] file = acquisitionFile(DAY);
+        uploadAcquisitions(DAY, file);
+        // 같은 그룹의 지급 예정이 다음 영업일로 적재되고, 그날부터 정책 버전 2가 적용된다
+        upload(SourceType.PAYOUTS, "A", NEXT_DAY,
+                CsvTamper.of(payouts).header(set(HEADER_DATE, NEXT_DAY.toString())).build());
+        feePolicies.register("2", NEXT_DAY, Map.of("A", "0.020000"));
+
+        PayoutGroupDetail detail = detail(groupId);
+
+        assertThat(detail.acquisitionDates()).containsExactly(DAY, NEXT_DAY);
+        assertThat(detail.facts().policyVersion()).isEqualTo("2");
+        assertThat(detail.facts().feeRate()).isEqualTo(new BigDecimal("0.020000"));
+    }
+
+    @Test
     void repeatedReconcileKeepsRowsAndFirstSeen() {
         paidAndSubmitted(1);
         byte[] payouts = payoutFile(DAY);
@@ -723,7 +760,7 @@ class DepositReconcileTest extends RecoveryScenarios {
         Instant first = testTime.now();
         reconcile(DAY);
         List<ReconciliationIssue> before = depositStageIssues().stream()
-                .filter(issue -> issue.status() != IssueStatus.RESOLVED
+                .filter(issue -> issue.status().isUnresolved()
                         && issue.issueType() != IssueType.SOURCE_FILE_MISSING)
                 .toList();
         assertThat(before).extracting(ReconciliationIssue::issueType)
@@ -842,7 +879,7 @@ class DepositReconcileTest extends RecoveryScenarios {
                 .containsExactly("LOADED", "LOADED");
         assertThat(count("SELECT COUNT(*) FROM acquisition_record WHERE payout_group_id IS NULL")).isEqualTo(2);
         // 거래 내역 파일을 적재하지 않아 생기는 승인 단계·파일 도착 이슈는 이 테스트의 관심 밖이다
-        assertThat(issues.findAll()).filteredOn(issue -> issue.status() != IssueStatus.RESOLVED
+        assertThat(issues.findAll()).filteredOn(issue -> issue.status().isUnresolved()
                         && issue.stage() != IssueStage.AUTHORIZATION
                         && issue.issueType() != IssueType.SOURCE_FILE_MISSING)
                 .extracting(ReconciliationIssue::stage, ReconciliationIssue::issueType,
@@ -855,5 +892,48 @@ class DepositReconcileTest extends RecoveryScenarios {
                         tuple(IssueStage.DEPOSIT, IssueType.PAYOUT_GROSS_MISMATCH, IssueStatus.OPEN, null),
                         tuple(IssueStage.DEPOSIT, IssueType.NOT_DEPOSITED, IssueStatus.WAITING, null));
         assertGross(groupId, 0, 2 * AMOUNT);
+    }
+
+    /**
+     * C-13. 닫은 대기 이슈만이 그 그룹을 다시 모으는 길이다. closeByOperator가 false면 같은 준비에서 이슈를
+     * RESOLVED로 바꿔, 다른 길로는 그룹이 수집되지 않음을 보이는 대조 경우다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void closedPayoutUnverifiedGroupIsReevaluatedWhenFinalArrivesWithoutItsRows(boolean closeByOperator) {
+        paidAndSubmitted(1);
+        byte[] payouts = payoutFile(DAY);
+        String groupId = groupIdOf(payouts);
+        long tamperedNet = 70_000;
+        uploadPayouts(DAY, CsvTamper.of(payouts).replace(row -> true, set(NET_COLUMN, Long.toString(tamperedNet)))
+                .build());
+        byte[] file = acquisitionFile(DAY);
+        uploadAcquisitions(DAY, CsvTamper.of(file).header(set(HEADER_COMPLETENESS, "PARTIAL")).build());
+        deposit(NEXT_DAY, "A:" + groupId, tamperedNet);
+        // 매입 영업일 D의 대기 기한(D+1)이 지난다
+        nextDay();
+        reconcile(DAY);
+        assertUnresolved(groupRef(groupId), open(IssueType.PAYOUT_UNVERIFIED));
+        ReconciliationIssue unverified = issue(groupRef(groupId), IssueType.PAYOUT_UNVERIFIED);
+
+        if (closeByOperator) {
+            closeService.close(unverified.id(), "최종본을 기다리지 않는다", null, "op");
+        } else {
+            assertThat(jdbcTemplate.update("UPDATE reconciliation_issue SET status = 'RESOLVED' WHERE id = ?",
+                    unverified.id())).isEqualTo(1);
+        }
+        assertUnresolved(groupRef(groupId));
+        // 청구의 updated_at이 마지막 성공 대사의 시작보다 앞서 원장으로는 다시 모이지 않는다
+        testTime.advance(Duration.ofHours(1));
+        uploadAcquisitions(DAY, CsvTamper.of(file).removeRow(row -> true).build());
+
+        reconcile(NEXT_DAY);
+
+        if (closeByOperator) {
+            assertGross(groupId, AMOUNT, tamperedNet + FEE);
+            assertThat(issue(groupRef(groupId), IssueType.PAYOUT_UNVERIFIED).status()).isEqualTo(IssueStatus.CLOSED);
+        } else {
+            assertThat(hasIssue(groupRef(groupId), IssueType.PAYOUT_GROSS_MISMATCH)).isFalse();
+        }
     }
 }

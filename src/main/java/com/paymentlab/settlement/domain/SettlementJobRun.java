@@ -80,10 +80,14 @@ public class SettlementJobRun {
         return new SettlementJobRun(jobType, businessDate, scope, triggeredBy, reason, leaseUntil, now);
     }
 
-    /** 이 실행이 도는 동안 새 작업을 시작할 수 없으면 true. 대사는 모든 작업과 배타이며 영업일은 보지 않는다. */
+    /** 이 실행이 도는 동안 새 작업을 시작할 수 없으면 true. 대사와 마감은 모든 작업과 배타이며 영업일은 보지 않는다. */
     public boolean conflictsWith(JobType otherType, String otherScope) {
-        return jobType == JobType.RECONCILE || otherType == JobType.RECONCILE
+        return excludesAll(jobType) || excludesAll(otherType)
                 || (jobType == otherType && scope.equals(otherScope));
+    }
+
+    private static boolean excludesAll(JobType type) {
+        return type == JobType.RECONCILE || type == JobType.CLOSE_SETTLEMENT;
     }
 
     public boolean isRunning() {

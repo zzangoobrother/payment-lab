@@ -2,6 +2,7 @@ package com.paymentlab.ops.application;
 
 import com.paymentlab.ops.domain.OpsAuditLog;
 import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
+import com.paymentlab.settlement.application.AdjustmentService;
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.SettlementCloseAborter;
@@ -25,14 +26,17 @@ public class OpsSettlementCloseTransaction {
     private final FeePolicyRegistrar feePolicyRegistrar;
     private final IssueCloseService issueCloseService;
     private final SettlementCloseAborter closeAborter;
+    private final AdjustmentService adjustmentService;
     private final OpsAuditLogRepository auditLogs;
     private final Clock clock;
 
     public OpsSettlementCloseTransaction(FeePolicyRegistrar feePolicyRegistrar, IssueCloseService issueCloseService,
-            SettlementCloseAborter closeAborter, OpsAuditLogRepository auditLogs, Clock clock) {
+            SettlementCloseAborter closeAborter, AdjustmentService adjustmentService, OpsAuditLogRepository auditLogs,
+            Clock clock) {
         this.feePolicyRegistrar = feePolicyRegistrar;
         this.issueCloseService = issueCloseService;
         this.closeAborter = closeAborter;
+        this.adjustmentService = adjustmentService;
         this.auditLogs = auditLogs;
         this.clock = clock;
     }
@@ -56,6 +60,18 @@ public class OpsSettlementCloseTransaction {
         IssueClosure closure = issueCloseService.close(issueId, reason, adjustmentRef, operatorId);
         auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.CLOSE_ISSUE, OpsAuditLog.RECONCILIATION_ISSUE, issueId,
                 IssueStatus.OPEN.name(), IssueStatus.CLOSED.name(), closure.closedAt()));
+    }
+
+    /** 조정 기록의 첫 문장도 작업 시작 잠금이어야 한다. 재전송은 아무것도 바꾸지 않으므로 감사 로그를 남기지 않는다. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdjustmentService.Recorded recordAdjustment(AdjustmentService.Command command, String operatorId) {
+        AdjustmentService.Recorded recorded = adjustmentService.record(command, operatorId);
+        if (recorded.created()) {
+            auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.RECORD_ADJUSTMENT,
+                    OpsAuditLog.SETTLEMENT_ADJUSTMENT, recorded.adjustment().id(), "NONE", "RECORDED",
+                    recorded.adjustment().createdAt()));
+        }
+        return recorded;
     }
 
     /** 포기의 첫 문장도 작업 시작 잠금이어야 하므로 그 앞에서 DB를 읽지 않는다. */

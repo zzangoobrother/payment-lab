@@ -1,5 +1,6 @@
 package com.paymentlab.ops.api;
 
+import com.paymentlab.ops.application.AdjustmentView;
 import com.paymentlab.ops.application.FeePolicyView;
 import com.paymentlab.ops.application.OpsSettlementCloseService;
 import com.paymentlab.ops.application.SettlementIssueView;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /** 영업일 마감 운영 API. 인증은 OpsAuthInterceptor가 먼저 처리한다. */
@@ -45,6 +47,27 @@ public class OpsSettlementCloseController {
             @RequestBody CloseAbortRequest body,
             @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
         return service.abortClose(id, body.reason(), operatorId);
+    }
+
+    /** 새 조정은 201, 같은 내용의 재전송은 200이다. */
+    @PostMapping("/adjustments")
+    public ResponseEntity<AdjustmentView> recordAdjustment(@RequestBody AdjustmentRequest body,
+            @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
+        OpsSettlementCloseService.AdjustmentRecording recording = service.recordAdjustment(body.adjustmentRef(),
+                body.provider(), body.payoutGroupId(), body.externalAcquisitionId(), body.amount(), body.reason(),
+                operatorId);
+        return ResponseEntity.status(recording.created() ? HttpStatus.CREATED : HttpStatus.OK)
+                .body(recording.adjustment());
+    }
+
+    @GetMapping("/adjustments")
+    public AdjustmentView.Listing adjustments(
+            @RequestParam(name = "provider", required = false) String provider,
+            @RequestParam(name = "payoutGroupId", required = false) String payoutGroupId,
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @RequestParam(name = "size", defaultValue = "20") int size) {
+        OpsSettlementController.requirePage(page, size);
+        return service.adjustments(provider, payoutGroupId, page, size);
     }
 
     @GetMapping("/fee-policies")

@@ -23,6 +23,8 @@ public class OpsAuditLog {
     public static final String RECONCILIATION_ISSUE = "RECONCILIATION_ISSUE";
     public static final String ABORT_SETTLEMENT_CLOSE = "ABORT_SETTLEMENT_CLOSE";
     public static final String SETTLEMENT_RUN = "SETTLEMENT_RUN";
+    public static final String RECORD_ADJUSTMENT = "RECORD_ADJUSTMENT";
+    public static final String SETTLEMENT_ADJUSTMENT = "SETTLEMENT_ADJUSTMENT";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

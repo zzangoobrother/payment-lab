@@ -24,10 +24,10 @@ final class OpsProblems {
             case OPS_UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
             case INVALID_REQUEST, SOURCE_FILE_REJECTED -> HttpStatus.BAD_REQUEST;
             case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND, ADJUSTMENT_NOT_FOUND,
-                    SETTLEMENT_CLOSE_NOT_FOUND -> HttpStatus.NOT_FOUND;
+                    SETTLEMENT_CLOSE_NOT_FOUND, SETTLEMENT_ITEM_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING,
                     FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN, SETTLEMENT_CLOSE_IN_PROGRESS,
-                    SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE -> HttpStatus.CONFLICT;
+                    SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE, ADJUSTMENT_REF_CONFLICT -> HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
             case SETTLEMENT_SOURCE_UNAVAILABLE -> HttpStatus.BAD_GATEWAY;
         };
@@ -53,6 +53,8 @@ final class OpsProblems {
             case ISSUE_NOT_FOUND -> "대사 이슈를 찾을 수 없습니다";
             case ISSUE_NOT_OPEN -> "OPEN 상태의 이슈만 종결할 수 있습니다";
             case ADJUSTMENT_NOT_FOUND -> "조정을 찾을 수 없습니다";
+            case ADJUSTMENT_REF_CONFLICT -> "같은 adjustmentRef가 다른 내용으로 이미 기록되었습니다";
+            case SETTLEMENT_ITEM_NOT_FOUND -> "확정한 정산 항목을 찾을 수 없습니다";
             case PAYOUT_GROUP_NOT_FOUND -> "지급 그룹을 찾을 수 없습니다";
             case FEE_POLICY_VERSION_CONFLICT -> "같은 버전이 다른 내용으로 이미 등록되었습니다";
         };

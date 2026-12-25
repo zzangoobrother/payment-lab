@@ -3,12 +3,14 @@ package com.paymentlab.ops.api;
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.settlement.application.AdjustmentNotFoundException;
+import com.paymentlab.settlement.application.AdjustmentRefConflictException;
 import com.paymentlab.settlement.application.IssueNotFoundException;
 import com.paymentlab.settlement.application.IssueNotOpenException;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementCloseNotAbortableException;
 import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
 import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
+import com.paymentlab.settlement.application.SettlementItemNotFoundException;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
@@ -78,6 +80,16 @@ public class OpsErrorHandler {
     @ExceptionHandler(AdjustmentNotFoundException.class)
     ResponseEntity<ProblemDetail> handleAdjustmentNotFound(AdjustmentNotFoundException e) {
         return problem(OpsErrorCode.ADJUSTMENT_NOT_FOUND);
+    }
+
+    @ExceptionHandler(AdjustmentRefConflictException.class)
+    ResponseEntity<ProblemDetail> handleAdjustmentRefConflict(AdjustmentRefConflictException e) {
+        return problem(OpsErrorCode.ADJUSTMENT_REF_CONFLICT);
+    }
+
+    @ExceptionHandler(SettlementItemNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleItemNotFound(SettlementItemNotFoundException e) {
+        return problem(OpsErrorCode.SETTLEMENT_ITEM_NOT_FOUND);
     }
 
     @ExceptionHandler(SettlementSourceUnavailableException.class)

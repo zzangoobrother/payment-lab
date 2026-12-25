@@ -6,10 +6,16 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.paymentlab.payment.application.PayCommand;
+import com.paymentlab.payment.application.PaymentService;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.settlement.application.IssueRecorder;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
+import com.paymentlab.settlement.batch.ReconcileJob;
+import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
@@ -19,8 +25,11 @@ import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
+import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.IntegrationTest;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -28,6 +37,11 @@ import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -59,6 +73,12 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
     SettlementJobRunner runner;
     @Autowired
     ImportSourceFileJob importJob;
+    @Autowired
+    ReconcileJob reconcileJob;
+    @Autowired
+    SubmitAcquisitionJob submitJob;
+    @Autowired
+    PaymentService paymentService;
 
     private static MockHttpServletRequestBuilder authed(MockHttpServletRequestBuilder request) {
         return request.header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", OPERATOR);
@@ -411,5 +431,250 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
         assertThat(auditLogs()).containsExactly(Map.of("operator_id", OPERATOR, "action", "ABORT_SETTLEMENT_CLOSE",
                 "target_type", "SETTLEMENT_RUN", "target_id", prepared,
                 "before_state", "PREPARED", "after_state", "ABORTED"));
+    }
+
+    // ---- 조정 ----
+
+    /** A에 한 건을 결제·청구·적재·대사하고 그 지급 그룹 ID를 준다. 마감은 하지 않는다. */
+    private String reconciledGroupOfA() {
+        testOrders.create("O-1", Channel.ONLINE, 80_000);
+        paymentService.pay(new PayCommand("PAY-O-1", "O-1", Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve"));
+        submitJob.run(DAY, "A", "ops", "테스트");
+        testTime.advance(Duration.ofDays(1));
+        // 지급 예정 파일을 먼저 받아야 그 뒤의 매입 결과 파일이 FINAL이다
+        byte[] payouts = mockGateway.settlementFile("payouts", DAY);
+        importJob.upload(SourceType.TRANSACTIONS, "A", DAY, mockGateway.settlementFile("transactions", DAY), "ops",
+                "테스트");
+        importJob.upload(SourceType.ACQUISITIONS, "A", DAY, mockGateway.settlementFile("acquisitions", DAY), "ops",
+                "테스트");
+        importJob.upload(SourceType.PAYOUTS, "A", DAY, payouts, "ops", "테스트");
+        reconcileJob.run(DAY, "ops", "테스트");
+        return jdbcTemplate.queryForObject("SELECT DISTINCT payout_group_id FROM acquisition_record", String.class);
+    }
+
+    private void closeDay() throws Exception {
+        runJob("CLOSE_SETTLEMENT", DAY, null).andExpect(status().isOk());
+    }
+
+    private String closedGroupOfA() throws Exception {
+        String groupId = reconciledGroupOfA();
+        closeDay();
+        return groupId;
+    }
+
+    private static Map<String, Object> adjustmentBody(String ref, String groupId, Object amount, String reason) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("adjustmentRef", ref);
+        body.put("provider", "A");
+        body.put("payoutGroupId", groupId);
+        body.put("amount", amount);
+        body.put("reason", reason);
+        return body;
+    }
+
+    private ResultActions adjustRaw(String body) throws Exception {
+        return mockMvc.perform(authed(post(BASE + "/adjustments")).contentType(MediaType.APPLICATION_JSON)
+                .content(body));
+    }
+
+    private ResultActions adjust(Map<String, Object> body) throws Exception {
+        return adjustRaw(jsonMapper.writeValueAsString(body));
+    }
+
+    private JsonNode adjustmentsOf(String groupId) throws Exception {
+        return json(mockMvc.perform(authed(get(BASE + "/adjustments")).param("provider", "A")
+                .param("payoutGroupId", groupId)).andExpect(status().isOk()));
+    }
+
+    @Test
+    void recordsAdjustmentAndListsItWithItsRun() throws Exception {
+        String groupId = closedGroupOfA();
+        String acquisitionId = jdbcTemplate.queryForObject(
+                "SELECT external_acquisition_id FROM acquisition_record", String.class);
+        assertThat(adjustmentsOf(groupId).get("total").asLong()).isZero();
+
+        JsonNode first = json(adjust(adjustmentBody("ADJ-1", groupId, -100, "입금 차이"))
+                .andExpect(status().isCreated()));
+        Map<String, Object> lineBody = adjustmentBody("ADJ-2", groupId, 500, "원거래 정정");
+        lineBody.put("externalAcquisitionId", acquisitionId);
+        JsonNode second = json(adjust(lineBody).andExpect(status().isCreated()));
+
+        assertThat(first.get("adjustmentRef").asString()).isEqualTo("ADJ-1");
+        assertThat(first.get("provider").asString()).isEqualTo("A");
+        assertThat(first.get("payoutGroupId").asString()).isEqualTo(groupId);
+        assertThat(first.get("externalAcquisitionId").isNull()).isTrue();
+        assertThat(first.get("amount").asLong()).isEqualTo(-100);
+        assertThat(first.get("reason").asString()).isEqualTo("입금 차이");
+        assertThat(first.get("createdBy").asString()).isEqualTo(OPERATOR);
+        assertThat(first.get("createdAt").asString()).isEqualTo("2026-12-17T01:00:00Z");
+        assertThat(first.get("includedIn").isNull()).isTrue();
+        assertThat(second.get("externalAcquisitionId").asString()).isEqualTo(acquisitionId);
+
+        JsonNode pending = adjustmentsOf(groupId);
+        assertThat(pending.get("total").asLong()).isEqualTo(2);
+        assertThat(pending.get("page").asInt()).isZero();
+        assertThat(pending.get("size").asInt()).isEqualTo(20);
+        // 최근 것부터다
+        assertThat(pending.get("items").get(0)).isEqualTo(second);
+        assertThat(pending.get("items").get(1)).isEqualTo(first);
+        assertThat(query("/adjustments?page=1&size=1").get("items").get(0)).isEqualTo(first);
+        assertThat(query("/adjustments?page=1&size=1").get("total").asLong()).isEqualTo(2);
+
+        closeDay();
+
+        long runId = jdbcTemplate.queryForObject("SELECT id FROM settlement_run WHERE revision = 2", Long.class);
+        JsonNode included = adjustmentsOf(groupId).get("items").get(1).get("includedIn");
+        assertThat(included).isEqualTo(jsonMapper.readTree("{\"settlementRunId\":" + runId + ",\"businessDate\":\""
+                + DAY + "\",\"revision\":2,\"status\":\"CLOSED\"}"));
+        assertThat(query("/adjustments").get("items").get(1).get("includedIn")).isEqualTo(included);
+        assertThat(auditLogs()).containsExactly(recordedLog(first), recordedLog(second));
+    }
+
+    private static Map<String, Object> recordedLog(JsonNode adjustment) {
+        return Map.of("operator_id", OPERATOR, "action", "RECORD_ADJUSTMENT", "target_type", "SETTLEMENT_ADJUSTMENT",
+                "target_id", adjustment.get("id").asLong(), "before_state", "NONE", "after_state", "RECORDED");
+    }
+
+    @Test
+    void adjustmentReplayIs200AndChangedIs409() throws Exception {
+        String groupId = closedGroupOfA();
+        JsonNode created = json(adjust(adjustmentBody("ADJ-1", groupId, -100, "사유"))
+                .andExpect(status().isCreated()));
+
+        JsonNode replayed = json(adjust(adjustmentBody("ADJ-1", groupId, -100, "사유")).andExpect(status().isOk()));
+
+        assertThat(replayed).isEqualTo(created);
+        expectCode(adjust(adjustmentBody("ADJ-1", groupId, -101, "사유")), 409, "ADJUSTMENT_REF_CONFLICT");
+        expectCode(adjust(adjustmentBody("ADJ-1", groupId, -100, "다른 사유")), 409, "ADJUSTMENT_REF_CONFLICT");
+        assertThat(count("settlement_adjustment")).isEqualTo(1);
+        assertThat(auditLogs()).containsExactly(recordedLog(created));
+    }
+
+    @Test
+    void concurrentSameRefAdjustmentsCreateOne() throws Exception {
+        String groupId = closedGroupOfA();
+        Map<String, Object> body = adjustmentBody("ADJ-1", groupId, -100, "사유");
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<Integer>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                    return adjust(body).andReturn().getResponse().getStatus();
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            assertThat(List.of(futures.get(0).get(30, TimeUnit.SECONDS), futures.get(1).get(30, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(201, 200);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+        }
+        assertThat(count("settlement_adjustment")).isEqualTo(1);
+        assertThat(auditLogs()).extracting(log -> log.get("action")).containsExactly("RECORD_ADJUSTMENT");
+    }
+
+    @Test
+    void rejectsMalformedAmountsAndAcceptsLongMin() throws Exception {
+        String groupId = closedGroupOfA();
+        String prefix = "{\"adjustmentRef\":\"ADJ-1\",\"provider\":\"A\",\"payoutGroupId\":"
+                + jsonMapper.writeValueAsString(groupId) + ",\"reason\":\"사유\"";
+
+        for (String amount : List.of("0", "1.5", "9223372036854775808", "-9223372036854775809", "null")) {
+            assertBadRequest(adjustRaw(prefix + ",\"amount\":" + amount + "}"));
+        }
+        assertBadRequest(adjustRaw(prefix + "}"));
+        assertThat(count("settlement_adjustment")).isZero();
+        assertThat(auditLogs()).isEmpty();
+
+        JsonNode created = json(adjustRaw(prefix + ",\"amount\":-9223372036854775808}")
+                .andExpect(status().isCreated()));
+
+        assertThat(created.get("amount").asLong()).isEqualTo(Long.MIN_VALUE);
+        closeDay();
+        ExpectedSnapshot.assertStoredHashesMatch(jdbcTemplate);
+    }
+
+    @Test
+    void adjustmentValidationAndNotFound() throws Exception {
+        String groupId = reconciledGroupOfA();
+        // 마감되지 않은 그룹
+        expectCode(adjust(adjustmentBody("ADJ-1", groupId, -100, "사유")), 404, "SETTLEMENT_ITEM_NOT_FOUND");
+        assertThat(adjustmentsOf(groupId).get("items").size()).isZero();
+        closeDay();
+
+        for (String ref : new String[] {"", "   ", "r".repeat(65), null}) {
+            assertBadRequest(adjust(adjustmentBody(ref, groupId, -100, "사유")));
+        }
+        for (String reason : new String[] {"", "  ", "사".repeat(201), null}) {
+            assertBadRequest(adjust(adjustmentBody("ADJ-1", groupId, -100, reason)));
+        }
+        for (String id : new String[] {"", "g".repeat(65), null}) {
+            assertBadRequest(adjust(adjustmentBody("ADJ-1", id, -100, "사유")));
+        }
+        for (String provider : new String[] {"C", "a", null}) {
+            Map<String, Object> body = adjustmentBody("ADJ-1", groupId, -100, "사유");
+            body.put("provider", provider);
+            assertBadRequest(adjust(body));
+        }
+        for (String acquisitionId : new String[] {"", "x".repeat(65)}) {
+            Map<String, Object> body = adjustmentBody("ADJ-1", groupId, -100, "사유");
+            body.put("externalAcquisitionId", acquisitionId);
+            assertBadRequest(adjust(body));
+        }
+        Map<String, Object> unknownLine = adjustmentBody("ADJ-1", groupId, -100, "사유");
+        unknownLine.put("externalAcquisitionId", "NONE");
+        expectCode(adjust(unknownLine), 404, "SETTLEMENT_ITEM_NOT_FOUND");
+
+        for (String path : new String[] {"/adjustments?provider=A", "/adjustments?payoutGroupId=G-1",
+                "/adjustments?provider=C&payoutGroupId=G-1", "/adjustments?provider=A&payoutGroupId=",
+                "/adjustments?page=-1", "/adjustments?size=0", "/adjustments?size=101"}) {
+            assertBadRequest(mockMvc.perform(authed(get(BASE + path))));
+        }
+        assertThat(count("settlement_adjustment")).isZero();
+        assertThat(auditLogs()).isEmpty();
+
+        // 길이 상한은 그대로 받는다
+        adjust(adjustmentBody("r".repeat(64), groupId, 1, "사".repeat(200))).andExpect(status().isCreated());
+    }
+
+    @Test
+    void adjustmentRefAndReasonWithOddCharactersRoundTrip() throws Exception {
+        String groupId = closedGroupOfA();
+        String reason = "첫 줄\n둘째 줄\r\uD83D\uDE00 | \\";
+
+        JsonNode created = json(adjust(adjustmentBody("ADJ:1|x", groupId, -100, reason))
+                .andExpect(status().isCreated()));
+
+        assertThat(created.get("adjustmentRef").asString()).isEqualTo("ADJ:1|x");
+        assertThat(created.get("reason").asString()).isEqualTo(reason);
+        assertThat(adjustmentsOf(groupId).get("items").get(0)).isEqualTo(created);
+        closeDay();
+        assertThat(adjustmentsOf(groupId).get("items").get(0).get("includedIn").get("status").asString())
+                .isEqualTo("CLOSED");
+        assertThat(jdbcTemplate.queryForObject("SELECT source_ref FROM settlement_item WHERE kind = 'ADJUSTMENT'",
+                String.class)).isEqualTo(SourceRef.of("ADJ", "ADJ:1|x"));
+        ExpectedSnapshot.assertStoredHashesMatch(jdbcTemplate);
+    }
+
+    @Test
+    void closingIssueWithAdjustmentShowsRefInIssueViews() throws Exception {
+        String groupId = closedGroupOfA();
+        adjust(adjustmentBody("ADJ-1", groupId, -100, "입금 차이")).andExpect(status().isCreated());
+        long id = save(IssueStage.AUTHORIZATION, "AUTH:A:R-1", IssueType.AMOUNT_MISMATCH, IssueStatus.OPEN);
+
+        JsonNode closed = json(close(id, "조정으로 처리", "ADJ-1").andExpect(status().isOk()));
+
+        assertThat(closed.get("closures").get(0).get("adjustmentRef").asString()).isEqualTo("ADJ-1");
+        assertThat(query("/issues/" + id).get("closures").get(0).get("adjustmentRef").asString())
+                .isEqualTo("ADJ-1");
+        assertThat(query("/issues?status=CLOSED").get("items").get(0).get("closures").get(0).get("adjustmentRef")
+                .asString()).isEqualTo("ADJ-1");
     }
 }

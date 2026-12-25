@@ -10,6 +10,7 @@ import static org.mockito.Mockito.doThrow;
 
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
+import com.paymentlab.settlement.application.AdjustmentService;
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRunSummary;
@@ -22,6 +23,7 @@ import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SnapshotHash;
 import com.paymentlab.settlement.domain.ExclusionReason;
+import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.SettlementAdjustment;
@@ -42,6 +44,7 @@ import com.paymentlab.settlement.infrastructure.SettlementRunTargetRepository;
 import com.paymentlab.settlement.infrastructure.SnapshotReader;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MockGatewayClient;
@@ -98,6 +101,8 @@ class CloseSettlementJobTest extends RecoveryScenarios {
     SettlementCloseAborter aborter;
     @Autowired
     IssueCloseService closeService;
+    @Autowired
+    AdjustmentService adjustmentService;
     @Autowired
     FeePolicyRegistrar registrar;
     @Autowired
@@ -805,5 +810,140 @@ class CloseSettlementJobTest extends RecoveryScenarios {
         addGroupA(expected, groupId);
         assertThat(run.snapshotHash()).isEqualTo(expected.hash());
         assertThat(expected.text()).contains("G|A|" + groupId.replace("\\", "\\\\").replace("|", "\\|") + "|");
+    }
+
+    // ---- 조정 ----
+
+    /** 마감한 그룹 전체에 대한 조정을 기록한다. */
+    private void adjust(String ref, String provider, long amount) {
+        adjustmentService.record(new AdjustmentService.Command(ref, provider, groupId(provider), null, amount,
+                "입금 차이 조정"), "op");
+    }
+
+    @Test
+    void pendingAdjustmentEntersNextRunOfAnyDateOnce() {
+        settledDay();
+        close();
+        adjust("ADJ-1", "A", -100);
+        // 확정 뒤에 등록한 버전이 조정만 있는 회차에도 적힌다
+        feePolicies.register("2", DAY, Map.of("A", "0.020000", "B", "0.015000"));
+        reconcile();
+
+        JobRunSummary summary = close();
+
+        SettlementRun second = revision(2);
+        assertThat(second.status()).isEqualTo(SettlementRunStatus.CLOSED);
+        assertThat(second.policyVersion()).isEqualTo("2");
+        assertThat(items.findByRunIdOrderById(second.id()))
+                .extracting(SettlementItem::kind, SettlementItem::sourceRef)
+                .containsExactly(tuple(TargetKind.ADJUSTMENT, "ADJ:ADJ-1"));
+        assertThat(summary.counts()).containsEntry("adjustments", 1L).containsEntry("included", 0L);
+
+        assertThat(close().counts()).containsEntry("adjustments", 0L).doesNotContainKey("settlementRunId");
+        assertThat(runs.count()).isEqualTo(2);
+
+        // 대상 그룹의 매입 영업일이 아닌 날의 마감에도 들어간다
+        adjust("ADJ-2", "B", 100);
+        testTime.advance(Duration.ofDays(1));
+        reconcileJob.run(DAY.plusDays(1), "ops", "테스트");
+        job.run(DAY.plusDays(1), "closer", "일일 마감");
+
+        SettlementRun nextDay = runs.findAll().stream()
+                .filter(run -> run.businessDate().equals(DAY.plusDays(1)))
+                .findFirst().orElseThrow();
+        assertThat(nextDay.revision()).isEqualTo(1);
+        assertThat(nextDay.policyVersion()).isEqualTo("2");
+        assertThat(items.findByRunIdOrderById(nextDay.id())).extracting(SettlementItem::sourceRef)
+                .containsExactly("ADJ:ADJ-2");
+    }
+
+    @Test
+    void adjustmentRecordedAfterPrepareWaitsForNextRun() {
+        // 1회차에는 A만 있다. B의 파일은 확정한 뒤에 받는다
+        paidAndSubmitted();
+        importAll("A");
+        reconcile();
+        close();
+        importAll("B");
+        reconcile();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        assertThat(revision(2).status()).isEqualTo(SettlementRunStatus.PREPARED);
+
+        adjust("ADJ-1", "A", -100);
+        close();
+
+        assertThat(revision(2).status()).isEqualTo(SettlementRunStatus.CLOSED);
+        assertThat(items.findByRunIdOrderById(revision(2).id())).extracting(SettlementItem::kind)
+                .containsExactly(TargetKind.GROUP);
+
+        close();
+
+        assertThat(revision(3).status()).isEqualTo(SettlementRunStatus.CLOSED);
+        assertThat(items.findByRunIdOrderById(revision(3).id())).extracting(SettlementItem::sourceRef)
+                .containsExactly("ADJ:ADJ-1");
+    }
+
+    @Test
+    void adjustmentDoesNotChangeTargetItemOrItsRunHash() {
+        settledDay();
+        close();
+        long runId = onlyRun().id();
+        List<Map<String, Object>> before = storedRows(runId);
+
+        adjust("ADJ-1", "A", -100);
+
+        assertThat(storedRows(runId)).isEqualTo(before);
+        close();
+        assertThat(storedRows(runId)).isEqualTo(before);
+        assertThat(revision(1).snapshotHash()).isEqualTo(expectedHash());
+        SnapshotReader.Snapshot snapshot = snapshotReader.read(runId);
+        assertThat(SnapshotHash.of(snapshot.run(), snapshot.groups(), snapshot.adjustments()))
+                .isEqualTo(expectedHash());
+    }
+
+    private void deposit(LocalDate date, String bankTransactionId, long amount) {
+        importJob.upload(SourceType.DEPOSITS, "BANK-001", date, DepositFile.of("BANK-001", date)
+                .row(bankTransactionId, "A:" + groupId("A"), amount).build(), "ops", "테스트");
+    }
+
+    private Map<String, Object> depositShort() {
+        return jdbcTemplate.queryForMap("SELECT id, status, expected_amount, actual_amount FROM reconciliation_issue"
+                + " WHERE issue_type = 'DEPOSIT_SHORT' AND source_ref = ?",
+                SourceRef.of("PAYOUT", "A", groupId("A")));
+    }
+
+    @Test
+    void depositShortIsClosedByAdjustmentAndStaysClosed() {
+        settledDay();
+        close();
+        long runId = onlyRun().id();
+        List<Map<String, Object>> before = storedRows(runId);
+        // D+2에 100원 적게 들어오고 D+3에 대사한다
+        testTime.advance(Duration.ofDays(1));
+        deposit(DAY.plusDays(2), "BT-1", 206_750);
+        testTime.advance(Duration.ofDays(1));
+        reconcileJob.run(DAY.plusDays(3), "ops", "테스트");
+        assertThat(depositShort()).containsEntry("status", IssueStatus.OPEN.name())
+                .containsEntry("expected_amount", 206_850L).containsEntry("actual_amount", 206_750L);
+        long issueId = (Long) depositShort().get("id");
+
+        adjust("ADJ-1", "A", -100);
+        closeService.close(issueId, "입금 차이를 조정", "ADJ-1", "op");
+        reconcileJob.run(DAY.plusDays(3), "ops", "테스트");
+
+        assertThat(depositShort()).containsEntry("status", IssueStatus.CLOSED.name());
+        close();
+        assertThat(items.findByRunIdOrderById(revision(2).id())).extracting(SettlementItem::sourceRef)
+                .containsExactly("ADJ:ADJ-1");
+        assertThat(storedRows(runId)).isEqualTo(before);
+
+        // 50원이 더 들어오면 차이가 달라져 다시 열린다. 종결 기록은 남는다
+        deposit(DAY.plusDays(3), "BT-2", 50);
+        reconcileJob.run(DAY.plusDays(3), "ops", "테스트");
+
+        assertThat(depositShort()).containsEntry("status", IssueStatus.OPEN.name())
+                .containsEntry("expected_amount", 206_850L).containsEntry("actual_amount", 206_800L);
+        assertThat(count("SELECT COUNT(*) FROM issue_closure WHERE issue_id = ?", issueId)).isEqualTo(1);
     }
 }

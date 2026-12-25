@@ -315,7 +315,7 @@ public class OpsSettlementService {
     }
 
     /** 공백만 있는 ID도 적재될 수 있으므로 빈 값인지만 본다. 길이는 코드 포인트 수다. */
-    private static void requirePayoutGroupId(String payoutGroupId) {
+    static void requirePayoutGroupId(String payoutGroupId) {
         if (payoutGroupId.isEmpty()
                 || payoutGroupId.codePointCount(0, payoutGroupId.length()) > MAX_PAYOUT_GROUP_ID_LENGTH) {
             throw invalid();

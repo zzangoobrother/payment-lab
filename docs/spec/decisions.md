@@ -1142,6 +1142,8 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 소유권 확인과 주문 잠금 사이를 재현하는 훅 `PayHooks.afterOwnershipCheck`를 두었다. `(channel, orderRef)`로 잠그던 `findForUpdate`는 지우고 `findOwner`·`findForUpdateById`로 나눴다.
 - 조회는 검사하는 `viewOwnedBy`(공개)와 검사하지 않는 `view`(패키지 전용, 서비스의 응답용)로 나눴다.
 - 로그 형식은 `소유권 거부: operation=PAY|GET|CANCEL, caller=MEMBER:{id}|TERMINAL:{id}, targetId=`와 `POS 요청: operation=PAY|CANCEL, paymentId=, terminalId=, started=`다. `started`는 이 요청이 결제나 취소를 새로 시작했는지다(포인트 단독은 true, 재생과 이미 진행·완료된 취소는 false).
+- 인터셉터가 결제 API의 모든 응답(401·404 포함)에 `Cache-Control: no-store`를 넣는다. 신원을 자체 헤더로 받아 공유 캐시가 호출자를 구분하지 못하므로, 한 호출자의 응답이 다른 호출자에게 나가지 않게 한다.
+- 컨트롤러는 `HttpHeaders` 대신 `HttpServletRequest`에서 `Idempotency-Key`만 읽는다. Spring MVC의 TRACE 로그가 핸들러 인자를 문자열로 남겨 `HttpHeaders`로 받으면 `X-Client-Token` 값이 로그에 남는다.
 
 #### 알려진 한계(5a에서 고치지 않음)
 
@@ -1163,7 +1165,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 #### 전체 확인
 
-`./gradlew --offline --init-script <힙 2GB 초기화 스크립트> :mock-gateway:test --rerun :test --rerun`(2026-12-26): 앱 1572건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0. README의 "로컬 실행"과 결제 API 명령은 별도 compose 프로젝트의 빈 볼륨에서 실제로 실행해 확인했다. 실제 Tomcat에서 헤더 없이 보낸 경로 변형(퍼센트 인코딩, `;` 파라미터, 이중 슬래시, `..`, 대문자, HEAD)은 401·404·400이었고 결제 내용을 돌려주지 않았다.
+`./gradlew --offline --init-script <힙 2GB 초기화 스크립트> :mock-gateway:test --rerun :test --rerun`(2026-12-26): 앱 1574건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0. README의 "로컬 실행"과 결제 API 명령은 별도 compose 프로젝트의 빈 볼륨에서 실제로 실행해 확인했다. 실제 Tomcat에서 헤더 없이 보낸 경로 변형(퍼센트 인코딩, `;` 파라미터, 이중 슬래시, `..`, 대문자, HEAD)은 401·404·400이었고 결제 내용을 돌려주지 않았다.
 
 #### 설계·계획 리뷰
 

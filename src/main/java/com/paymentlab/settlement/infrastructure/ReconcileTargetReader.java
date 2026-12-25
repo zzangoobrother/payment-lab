@@ -1,12 +1,15 @@
 package com.paymentlab.settlement.infrastructure;
 
 import com.paymentlab.settlement.application.AuthKey;
+import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.ReconcileTargets;
 import com.paymentlab.settlement.domain.AcquisitionRecord;
 import com.paymentlab.settlement.domain.AcquisitionRequest;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.DepositRecord;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.IssueType;
+import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import java.time.Instant;
@@ -25,7 +28,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 /**
- * 대사가 평가할 단위를 모은다(설계 5.7 평가 대상 1~3). 결제 테이블은 잠금 없이 읽기만 한다.
+ * 대사가 평가할 단위를 모은다(4a 설계 5.7 평가 대상 1~3, 4b 설계 5.8). 결제 테이블은 잠금 없이 읽기만 한다.
  * 대사는 다른 정산 작업과 동시에 돌지 않으므로 읽는 동안 원천과 청구는 바뀌지 않는다.
  */
 @Repository
@@ -38,10 +41,13 @@ public class ReconcileTargetReader {
     private final AcquisitionRecordRepository acquisitions;
     private final AcquisitionRequestRepository requests;
     private final ReconciliationIssueRepository issues;
+    private final PayoutRecordRepository payouts;
+    private final DepositRecordRepository deposits;
 
     public ReconcileTargetReader(JdbcTemplate jdbcTemplate, BusinessCalendar calendar, ImportFileRepository files,
             ProviderTransactionRecordRepository transactions, AcquisitionRecordRepository acquisitions,
-            AcquisitionRequestRepository requests, ReconciliationIssueRepository issues) {
+            AcquisitionRequestRepository requests, ReconciliationIssueRepository issues,
+            PayoutRecordRepository payouts, DepositRecordRepository deposits) {
         this.jdbcTemplate = jdbcTemplate;
         this.calendar = calendar;
         this.files = files;
@@ -49,6 +55,8 @@ public class ReconcileTargetReader {
         this.acquisitions = acquisitions;
         this.requests = requests;
         this.issues = issues;
+        this.payouts = payouts;
+        this.deposits = deposits;
     }
 
     /**
@@ -58,6 +66,8 @@ public class ReconcileTargetReader {
         Set<AuthKey> authKeys = new LinkedHashSet<>();
         Set<Long> entryIds = new LinkedHashSet<>(findInternalEntryIds(businessDate, lastSuccessfulStart));
         Set<Long> orphanRecordIds = new LinkedHashSet<>();
+        Set<PayoutGroupKey> payoutGroups = new LinkedHashSet<>();
+        Set<Long> depositIds = new LinkedHashSet<>();
 
         List<Long> fileIds = files.findLoadedUnreconciled().stream().map(ImportFile::id).toList();
         if (!fileIds.isEmpty()) {
@@ -66,6 +76,10 @@ public class ReconcileTargetReader {
             List<AcquisitionRecord> results = acquisitions.findLoadedByImportFileIds(fileIds);
             Map<String, AcquisitionRequest> matching = requestsOf(results);
             results.forEach(result -> {
+                // 대응 청구가 없어도 결제사가 지급 그룹에 넣은 결과다
+                if (result.payoutGroupId() != null) {
+                    payoutGroups.add(new PayoutGroupKey(result.provider(), result.payoutGroupId()));
+                }
                 AcquisitionRequest request = matching.get(result.requestId());
                 if (request != null && request.provider().equals(result.provider())) {
                     entryIds.add(request.paymentEntryId());
@@ -73,16 +87,24 @@ public class ReconcileTargetReader {
                     orphanRecordIds.add(result.id());
                 }
             });
+            payouts.findLoadedByImportFileIds(fileIds).forEach(payout ->
+                    payoutGroups.add(new PayoutGroupKey(payout.provider(), payout.payoutGroupId())));
+            deposits.findLoadedByImportFileIds(fileIds)
+                    .forEach(deposit -> addDeposit(deposit, payoutGroups, depositIds));
         }
 
         for (ReconciliationIssue issue : issues.findOpenExcluding(IssueType.SOURCE_CONFLICT)) {
-            addIssueUnit(SourceRef.parts(issue.sourceRef()), authKeys, entryIds, orphanRecordIds);
+            addIssueUnit(SourceRef.parts(issue.sourceRef()), authKeys, entryIds, orphanRecordIds, payoutGroups,
+                    depositIds);
         }
 
         // 어느 길로 들어온 원장이든 그 원장의 승인 키를 함께 평가한다
         authKeys.addAll(findAuthKeys(entryIds));
+        // 청구 상태가 바뀌면 순매입액이 바뀌므로 그 원장의 결과가 가리키는 지급 그룹도 함께 평가한다
+        payoutGroups.addAll(findPayoutGroups(entryIds));
         return new ReconcileTargets(Collections.unmodifiableSet(authKeys), Collections.unmodifiableSet(entryIds),
-                Collections.unmodifiableSet(orphanRecordIds), fileIds);
+                Collections.unmodifiableSet(orphanRecordIds), Collections.unmodifiableSet(payoutGroups),
+                Collections.unmodifiableSet(depositIds), fileIds);
     }
 
     /** 내부에서 온 원장: D의 원장과 청구, 청구가 없는 원장, 마지막 대사 뒤에 만들거나 바뀐 청구의 원장. */
@@ -111,7 +133,7 @@ public class ReconcileTargetReader {
 
     /** 열린 이슈의 source_ref가 가리키는 단위. FILE, RESERVATION은 각 재조정기가 스스로 다시 본다. */
     private void addIssueUnit(List<String> parts, Set<AuthKey> authKeys, Set<Long> entryIds,
-            Set<Long> orphanRecordIds) {
+            Set<Long> orphanRecordIds, Set<PayoutGroupKey> payoutGroups, Set<Long> depositIds) {
         switch (parts.getFirst()) {
             case "AUTH", "CANCEL" -> authKeys.add(new AuthKey(parts.get(1), parts.getFirst(), parts.get(2)));
             case "ENTRY" -> entryIds.add(Long.valueOf(parts.get(1)));
@@ -123,9 +145,37 @@ public class ReconcileTargetReader {
                     entryIds.add(request.paymentEntryId());
                 }
             });
+            case "PAYOUT" -> payoutGroups.add(new PayoutGroupKey(parts.get(1), parts.get(2)));
+            case "DEPOSIT" -> deposits.findLoadedByKey(parts.get(1), parts.get(2))
+                    .ifPresent(deposit -> addDeposit(deposit, payoutGroups, depositIds));
             default -> {
             }
         }
+    }
+
+    /** 입금 단위와, payout_ref를 읽을 수 있으면 그것이 가리키는 지급 그룹. */
+    private static void addDeposit(DepositRecord deposit, Set<PayoutGroupKey> payoutGroups, Set<Long> depositIds) {
+        depositIds.add(deposit.id());
+        PayoutRef.parse(deposit.payoutRef())
+                .ifPresent(ref -> payoutGroups.add(new PayoutGroupKey(ref.provider(), ref.payoutGroupId())));
+    }
+
+    /** 원장들의 청구와 결제사·requestId가 같은 적재된 ACQUIRED 결과 전부의 지급 그룹. */
+    private List<PayoutGroupKey> findPayoutGroups(Set<Long> entryIds) {
+        if (entryIds.isEmpty()) {
+            return List.of();
+        }
+        String placeholders = String.join(",", Collections.nCopies(entryIds.size(), "?"));
+        return jdbcTemplate.query("""
+                SELECT DISTINCT r.provider, r.payout_group_id
+                FROM acquisition_request q
+                JOIN acquisition_record r ON r.provider = q.provider AND r.request_id = q.request_id
+                JOIN import_file f ON f.id = r.import_file_id
+                WHERE q.payment_entry_id IN (%s)
+                  AND f.status = 'LOADED' AND r.status = 'ACQUIRED' AND r.payout_group_id IS NOT NULL
+                ORDER BY r.provider, r.payout_group_id""".formatted(placeholders),
+                (rs, rowNum) -> new PayoutGroupKey(rs.getString("provider"), rs.getString("payout_group_id")),
+                new ArrayList<Object>(entryIds).toArray());
     }
 
     private List<AuthKey> findAuthKeys(Set<Long> entryIds) {

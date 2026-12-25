@@ -38,6 +38,14 @@ public interface AcquisitionRecordRepository extends JpaRepository<AcquisitionRe
     List<AcquisitionRecord> findLoadedByProviderAndRequestId(@Param("provider") String provider,
             @Param("requestId") String requestId);
 
+    /** 그 지급 그룹을 가리키는 ACQUIRED 결과. 적재 순이다. */
+    @Query("select r from AcquisitionRecord r, ImportFile f where f.id = r.importFileId"
+            + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
+            + " and r.provider = :provider and r.payoutGroupId = :payoutGroupId and r.status = 'ACQUIRED'"
+            + " order by r.id")
+    List<AcquisitionRecord> findLoadedAcquiredByProviderAndPayoutGroupId(@Param("provider") String provider,
+            @Param("payoutGroupId") String payoutGroupId);
+
     @Query("select r from AcquisitionRecord r, ImportFile f where f.id = r.importFileId"
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED and r.id = :id")
     Optional<AcquisitionRecord> findLoadedById(@Param("id") long id);

@@ -154,8 +154,17 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         reconcile(businessDate);
     }
 
-    /** 이슈 조회 API에서 아직 풀리지 않은(WAITING·OPEN) 이슈. */
+    /** 입금 단계를 뺀 미해결 이슈. 승인·매입·내부 단계의 기대는 4a 그대로다. */
     private List<JsonNode> unresolved() throws Exception {
+        return unresolvedOfAllStages().stream().filter(item -> !isDeposit(item)).toList();
+    }
+
+    private static boolean isDeposit(JsonNode item) {
+        return "DEPOSIT".equals(item.get("stage").asString());
+    }
+
+    /** 이슈 조회 API에서 아직 풀리지 않은(WAITING·OPEN) 이슈. */
+    private List<JsonNode> unresolvedOfAllStages() throws Exception {
         List<JsonNode> items = new ArrayList<>();
         for (String issueStatus : List.of("WAITING", "OPEN")) {
             String body = mockMvc.perform(get(BASE + "/issues")
@@ -170,6 +179,12 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
 
     private void assertUnresolved(Tuple... expected) throws Exception {
         assertThat(unresolved())
+                .extracting(item -> item.get("issueType").asString(), item -> item.get("status").asString())
+                .containsExactlyInAnyOrder(expected);
+    }
+
+    private void assertUnresolvedDeposit(Tuple... expected) throws Exception {
+        assertThat(unresolvedOfAllStages().stream().filter(SettlementAcceptanceTest::isDeposit))
                 .extracting(item -> item.get("issueType").asString(), item -> item.get("status").asString())
                 .containsExactlyInAnyOrder(expected);
     }
@@ -228,6 +243,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertThat(count("SELECT SUM(amount) FROM provider_transaction_record WHERE kind = 'CANCEL'"))
                 .isEqualTo(30_000);
         assertNoUnresolvedIssues();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(before);
     }
 
@@ -242,6 +258,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         daily(DAY);
 
         assertUnresolved(tuple("NOT_ACQUIRED", "WAITING"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         Map<String, Object> waiting = issueRow("NOT_ACQUIRED");
         assertThat(waiting.get("source_ref")).isEqualTo("ENTRY:" + entryId);
 
@@ -249,6 +266,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         daily(NEXT_DAY);
 
         assertUnresolved(tuple("NOT_ACQUIRED", "OPEN"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         Map<String, Object> open = issueRow("NOT_ACQUIRED");
         assertThat(open.get("id")).isEqualTo(waiting.get("id"));
         assertThat(open.get("first_seen_at")).isEqualTo(waiting.get("first_seen_at"));
@@ -274,6 +292,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         reconcile(DAY);
 
         assertUnresolved(tuple("DUPLICATE_ACQUISITION", "OPEN"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(before);
     }
 
@@ -296,6 +315,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         reconcile(DAY);
 
         assertUnresolved(tuple("EXTERNAL_MISSING", "OPEN"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertThat(issueRow("EXTERNAL_MISSING").get("source_ref")).isEqualTo("AUTH:A:" + omitted);
         assertLedgersIntact(before);
     }
@@ -308,6 +328,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         daily(DAY);
         assertThat(requestStatus(paymentId, "AUTHORIZE")).isEqualTo("ACCEPTED");
         assertNoUnresolvedIssues();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(beforeCancel);
 
         cancel(paymentId);
@@ -328,6 +349,8 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 .containsExactly(tuple("PURCHASE", "ACQUIRED", DAY.toString()),
                         tuple("REFUND", "ACQUIRED", NEXT_DAY.toString()));
         assertNoUnresolvedIssues();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"),
+                tuple("NEGATIVE_PAYOUT", "OPEN"));
         assertLedgersIntact(before);
     }
 
@@ -344,6 +367,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertThat(requestStatus(paymentId, "AUTHORIZE")).isEqualTo("UNKNOWN");
         assertThat(mockGateway.stats().acquisitionAcceptedCount()).isZero();
         assertUnresolved(tuple("NOT_ACQUIRED", "WAITING"));
+        assertUnresolvedDeposit();
 
         reset(settlementGateway);
         nextDay();
@@ -352,6 +376,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertThat(requestStatus(paymentId, "AUTHORIZE")).isEqualTo("ACCEPTED");
         assertThat(issueRow("NOT_ACQUIRED").get("status")).isEqualTo("RESOLVED");
         assertUnresolved(tuple("ACQUISITION_LATE", "OPEN"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(before);
     }
 
@@ -373,6 +398,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 .isEqualTo(new AcquisitionSubmitResult.Accepted(NEXT_DAY));
         reconcile(DAY);
         assertUnresolved(tuple("NOT_ACQUIRED", "WAITING"));
+        assertUnresolvedDeposit();
         assertThat(count("SELECT COUNT(*) FROM acquisition_record")).isZero();
 
         nextDay();
@@ -383,6 +409,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 .isEqualTo(NEXT_DAY.toString());
         assertThat(issueRow("NOT_ACQUIRED").get("status")).isEqualTo("RESOLVED");
         assertUnresolved(tuple("ACQUISITION_LATE", "OPEN"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(before);
     }
 
@@ -410,6 +437,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         reconcile(DAY);
 
         assertUnresolved(tuple("SOURCE_FILE_MISSING", "WAITING"));
+        assertUnresolvedDeposit();
         assertThat(issueRow("SOURCE_FILE_MISSING").get("source_ref"))
                 .isEqualTo("FILE:TRANSACTIONS:A:" + DAY);
 
@@ -417,15 +445,18 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         reconcile(DAY);
 
         assertUnresolved(tuple("SOURCE_FILE_MISSING", "OPEN"));
+        assertUnresolvedDeposit();
 
         reset(settlementGateway);
         runJob("IMPORT_TRANSACTIONS", DAY, "A");
         // 파일을 적재했지만 대사 전이라 이슈는 그대로 남아 있다
         assertUnresolved(tuple("SOURCE_FILE_MISSING", "OPEN"));
+        assertUnresolvedDeposit();
         reconcile(DAY);
 
         assertThat(issueRow("SOURCE_FILE_MISSING").get("status")).isEqualTo("RESOLVED");
         assertUnresolved(tuple("INTERNAL_MISSING", "OPEN"));
+        assertUnresolvedDeposit();
         assertThat(unresolved().getFirst().get("paymentId").longValue()).isEqualTo(paymentId);
         assertLedgersIntact(before);
     }
@@ -454,6 +485,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertThat(requestStatus(compensated, "CANCEL")).isEqualTo("NETTED");
         assertThat(acquiredSum("PURCHASE")).isEqualTo(80_000);
         assertNoUnresolvedIssues();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(before);
     }
 

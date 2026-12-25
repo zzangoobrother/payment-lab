@@ -1,5 +1,6 @@
 package com.paymentlab.settlement.infrastructure;
 
+import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.SourceType;
 import java.time.Instant;
@@ -45,6 +46,13 @@ public interface ImportFileRepository extends JpaRepository<ImportFile, Long> {
     default Optional<Long> findFirstLoadedId(SourceType type, String source, LocalDate businessDate) {
         return findLoadedIds(type, source, businessDate).stream().findFirst();
     }
+
+    /** 그 영업일에 그 최종본 표시의 LOADED 파일이 있는지. */
+    @Query("select count(f) > 0 from ImportFile f where f.sourceType = :sourceType and f.source = :source"
+            + " and f.businessDate = :businessDate and f.completeness = :completeness"
+            + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED")
+    boolean existsLoaded(@Param("sourceType") SourceType type, @Param("source") String source,
+            @Param("businessDate") LocalDate businessDate, @Param("completeness") Completeness completeness);
 
     @Query("select f.id from ImportFile f where f.sourceType = :sourceType and f.source = :source"
             + " and f.businessDate = :businessDate"

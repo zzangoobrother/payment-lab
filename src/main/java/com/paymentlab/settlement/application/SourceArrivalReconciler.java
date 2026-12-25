@@ -18,7 +18,7 @@ import org.springframework.stereotype.Component;
 
 /** 기대하는 원천 파일이 도착했는지 본다(설계 5.7 원천 도착). */
 @Component
-@Order(3)
+@Order(4)
 public class SourceArrivalReconciler implements StageReconciler {
 
     private static final String REF_PREFIX = "FILE";

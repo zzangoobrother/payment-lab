@@ -125,7 +125,8 @@ class ReconcileJobTest extends RecoveryScenarios {
         assertThat(summary.jobType()).isEqualTo(JobType.RECONCILE);
         assertThat(summary.scope()).isEqualTo("*");
         assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
-        assertThat(summary.counts()).isEqualTo(Map.of("authKeys", 0L, "entries", 0L, "orphans", 0L, "files", 0L));
+        assertThat(summary.counts()).isEqualTo(Map.of("authKeys", 0L, "entries", 0L, "orphans", 0L,
+                "payoutGroups", 0L, "deposits", 0L, "files", 0L));
         assertThat(issues.findAll())
                 .extracting(ReconciliationIssue::sourceRef, ReconciliationIssue::stage,
                         ReconciliationIssue::issueType, ReconciliationIssue::status,
@@ -239,7 +240,11 @@ class ReconcileJobTest extends RecoveryScenarios {
         testTime.advance(Duration.ofDays(1));
         importFiles("A", "B");
         reconcile();
-        assertThat(issues.findAll()).isEmpty();
+        // 매입 결과가 지급 그룹을 가리키므로 예정일 전의 입금 대기만 남는다
+        assertThat(issues.findAll())
+                .extracting(ReconciliationIssue::stage, ReconciliationIssue::issueType, ReconciliationIssue::status)
+                .containsExactly(org.assertj.core.api.Assertions.tuple(IssueStage.DEPOSIT, IssueType.NOT_DEPOSITED,
+                        IssueStatus.WAITING));
 
         testTime.advance(Duration.ofHours(1));
         // 재전송으로 청구 하나만 바뀐다. 평가됐는지 보려고 금액을 어긋나게 한다

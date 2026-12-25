@@ -687,7 +687,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertUnresolved();
         assertUnresolvedDeposit(tuple("FEE_MISMATCH", "OPEN"), tuple("NOT_DEPOSITED", "WAITING"));
         assertThat(amounts("FEE_MISMATCH")).containsExactly(3_150L, 3_250L, 100L);
-        assertThat((String) issueRow("FEE_MISMATCH").get("detail")).contains("policyVersion=1");
+        assertThat((String) issueRow("FEE_MISMATCH").get("detail")).contains("policyVersion=1;feeRate=0.015000");
         assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
         assertThat(issueRow("NOT_DEPOSITED").get("expected_amount")).isEqualTo(206_750L);
         assertLedgersIntact(before);

@@ -1,6 +1,5 @@
 package com.paymentlab.settlement.domain;
 
-import com.paymentlab.settlement.application.RejectReason;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -114,11 +113,14 @@ public class ImportFile {
     }
 
     /** 저장해 둔 원본을 지금의 규칙으로 읽을 수 없어 끝내지 못한 사유. 상태는 LOADING 그대로다. */
-    public void noteStuck(RejectReason reason) {
+    public void noteStuck(String rejectReason) {
+        if (rejectReason == null || rejectReason.isBlank()) {
+            throw new IllegalArgumentException("중단 사유가 비어 있습니다: id=" + id);
+        }
         if (status != ImportFileStatus.LOADING) {
             throw new IllegalStateException("LOADING 파일에만 사유를 적습니다: id=" + id + ", status=" + status);
         }
-        rejectReason = reason.name();
+        this.rejectReason = rejectReason;
     }
 
     public Long id() {

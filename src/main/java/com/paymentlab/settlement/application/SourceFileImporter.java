@@ -191,7 +191,7 @@ public class SourceFileImporter {
             // 상태와 넣어 둔 레코드는 그대로 두고 사유만 남긴다
             writeTx.executeWithoutResult(tx -> {
                 guard.requireOwned(run);
-                files.findById(importFileId).orElseThrow().noteStuck(e.reason());
+                files.findById(importFileId).orElseThrow().noteStuck(e.reason().name());
             });
             throw new SourceFileRejectedException(e.reason(), importFileId, file.businessDate(),
                     FailureNote.Phase.PRECOMPLETION);

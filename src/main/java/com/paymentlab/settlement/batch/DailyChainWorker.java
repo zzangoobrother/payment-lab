@@ -25,6 +25,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
@@ -42,6 +43,7 @@ import org.springframework.transaction.annotation.Transactional;
  * 일별 체인의 주기 한 번(4d 설계 5.3, 5.4). 미완료 회차를 먼저 이어 가고, 영업일 행을 열고 만료시킨 뒤, 차례가 된
  * 영업일마다 단계를 작업 클래스로 실행한다. 단계가 끝났는지는 작업의 반환값이나 예외가 아니라 다음 판정이 정하며,
  * 예외는 바쁨과 주기를 끝낼지를 가리는 데만 쓴다(실패한 단계가 있었는지는 행의 시도 횟수와 요약에만 반영한다).
+ * 작업을 부르기 직전마다 lease를 연장하고, 다른 주기에 넘어갔으면 더 부르지 않고 끝낸다.
  * 이 클래스는 트랜잭션을 열지 않고, 영업일 행과 lease를 쓰는 짧은 트랜잭션은 리포지토리가 연다.
  */
 @Component
@@ -142,7 +144,9 @@ public class DailyChainWorker {
         if (state.resumeNextAt(id).filter(nextAt -> nextAt.isAfter(now)).isPresent()) {
             return false;
         }
-        extendLease(tick);
+        if (!extendLease(tick)) {
+            return false;
+        }
         Optional<JobRunSummary> resumed;
         try {
             resumed = closeJob.resume(id, prepared.get().businessDate(), JobRequest.SCHEDULER,
@@ -189,6 +193,10 @@ public class DailyChainWorker {
 
     // ---- 영업일의 시도 ----
 
+    /** 이번 시도에서 주기가 부른(시작한) 결제사 단계. */
+    private record Called(String provider, ChainStep step) {
+    }
+
     /** 영업일 하나를 시도한 뒤 주기를 이어 갈지. */
     private enum Next {
         NEXT_DAY, END_TICK
@@ -208,6 +216,7 @@ public class DailyChainWorker {
      */
     private Next attempt(Tick tick, LocalDate date, int seen) {
         Map<String, Map<ChainStep, String>> failures = new HashMap<>();
+        List<Called> called = new ArrayList<>();
         for (String provider : settlementProviders) {
             for (ChainStep step : ChainStep.values()) {
                 List<StepView> views = planner.steps(date).get(provider);
@@ -219,22 +228,26 @@ public class DailyChainWorker {
                 Call call = call(tick, () -> run(date, provider, step, reason));
                 switch (call.outcome()) {
                     case BUSY -> {
-                        return stopBusy(date, seen, Next.NEXT_DAY, failures, Map.of());
+                        return stopBusy(date, seen, Next.NEXT_DAY, called, failures, Map.of());
                     }
                     case CLOSE_IN_PROGRESS -> {
-                        return stopBusy(date, seen, Next.END_TICK, failures, Map.of());
+                        return stopBusy(date, seen, Next.END_TICK, called, failures, Map.of());
+                    }
+                    case LEASE_LOST -> {
+                        return Next.END_TICK;
                     }
                     case FAILED -> failures.computeIfAbsent(provider, key -> new EnumMap<>(ChainStep.class))
                             .put(step, call.failure());
                     case OK -> {
                     }
                 }
+                called.add(new Called(provider, step));
             }
         }
-        return reconcileAndClose(tick, date, seen, failures);
+        return reconcileAndClose(tick, date, seen, called, failures);
     }
 
-    private Next reconcileAndClose(Tick tick, LocalDate date, int seen,
+    private Next reconcileAndClose(Tick tick, LocalDate date, int seen, List<Called> called,
             Map<String, Map<ChainStep, String>> failures) {
         Map<JobType, String> dayFailures = new EnumMap<>(JobType.class);
         DayPlan plan = readPlan(date);
@@ -244,11 +257,14 @@ public class DailyChainWorker {
         if (plan.reconcileNeeded()) {
             hooks.beforeChainStep(date, ALL_PROVIDERS, JobType.RECONCILE);
             Call call = call(tick, () -> reconcileJob.run(date, JobRequest.SCHEDULER, reason(date)));
+            if (call.outcome() == Outcome.LEASE_LOST) {
+                return Next.END_TICK;
+            }
             if (call.outcome() == Outcome.BUSY) {
-                return stopBusy(date, seen, Next.NEXT_DAY, failures, dayFailures);
+                return stopBusy(date, seen, Next.NEXT_DAY, called, failures, dayFailures);
             }
             if (call.outcome() == Outcome.CLOSE_IN_PROGRESS) {
-                return stopBusy(date, seen, Next.END_TICK, failures, dayFailures);
+                return stopBusy(date, seen, Next.END_TICK, called, failures, dayFailures);
             }
             if (call.outcome() == Outcome.FAILED) {
                 dayFailures.put(JobType.RECONCILE, call.failure());
@@ -262,20 +278,25 @@ public class DailyChainWorker {
         if (plan.closeNeeded()) {
             hooks.beforeChainStep(date, ALL_PROVIDERS, JobType.CLOSE_SETTLEMENT);
             Call call = call(tick, () -> closeJob.run(date, JobRequest.SCHEDULER, reason(date)));
+            if (call.outcome() == Outcome.LEASE_LOST) {
+                return Next.END_TICK;
+            }
             // 시작하지 못했으면 그 뒤에 회차가 생겼더라도 이 마감의 실패가 아니다
             if (call.outcome() == Outcome.BUSY) {
-                return stopBusy(date, seen, Next.NEXT_DAY, failures, dayFailures);
+                return stopBusy(date, seen, Next.NEXT_DAY, called, failures, dayFailures);
             }
             if (call.outcome() == Outcome.CLOSE_IN_PROGRESS) {
-                return stopBusy(date, seen, Next.END_TICK, failures, dayFailures);
+                return stopBusy(date, seen, Next.END_TICK, called, failures, dayFailures);
             }
             if (call.outcome() == Outcome.FAILED) {
                 dayFailures.put(JobType.CLOSE_SETTLEMENT, call.failure());
             }
             Optional<SettlementRun> left = settlementRuns.findPrepared();
             if (left.isPresent()) {
-                // 마감은 모든 작업과 배타라, 실패한 마감 뒤에 남은 그 영업일의 회차는 이 실행이 준비한 것이다
-                if (call.outcome() == Outcome.FAILED && left.get().businessDate().equals(date)) {
+                // 배타는 실행이 끝나면 풀려, 실패한 직후 사람이 같은 영업일의 회차를 준비할 수 있다. 준비한 사람이
+                // 스케줄일 때만 이 마감의 실패로 적는다
+                if (call.outcome() == Outcome.FAILED && left.get().businessDate().equals(date)
+                        && JobRequest.SCHEDULER.equals(left.get().preparedBy())) {
                     retryLater(date, seen, ChainDetail.of(plan, failures, left.get().id(), dayFailures));
                     state.recordResumeFailure(left.get().id(), now(), schedule.retryMin(), schedule.retryMax());
                     return Next.END_TICK;
@@ -308,16 +329,27 @@ public class DailyChainWorker {
     }
 
     /**
-     * 배타나 미완료 회차 때문에 시도를 멈춘다. 이번 시도에서 이미 예외로 끝난 단계가 있으면 실제 시도로 세고 간격을
-     * 늘린다. 세지 않으면 막은 작업이 끝날 때까지 앞 단계의 실패 실행이 주기마다 쌓인다.
+     * 배타나 미완료 회차 때문에 시도를 멈춘다. 이번 시도에서 예외로 끝난 단계가 있거나, 부른 결제사 단계가 지금도
+     * 실행할 단계로 남았으면 실제 시도로 세고 간격을 늘린다. 세지 않으면 막은 작업이 끝날 때까지 앞 단계의 실행이
+     * 주기마다 쌓인다. 작업은 끝내지 못한 채 정상으로 돌아오기도 한다(미확정 청구를 남긴 ① 등).
      */
-    private Next stopBusy(LocalDate date, int seen, Next next, Map<String, Map<ChainStep, String>> failures,
-            Map<JobType, String> dayFailures) {
-        if (failures.isEmpty() && dayFailures.isEmpty()) {
+    private Next stopBusy(LocalDate date, int seen, Next next, List<Called> called,
+            Map<String, Map<ChainStep, String>> failures, Map<JobType, String> dayFailures) {
+        if (failures.isEmpty() && dayFailures.isEmpty() && !anyStillRun(date, called)) {
             return lookAgain(date, seen, next);
         }
         retryLater(date, seen, ChainDetail.of(readPlan(date), failures, null, dayFailures));
         return next;
+    }
+
+    /** 다음 주기가 같은 작업을 다시 부르게 되는지. */
+    private boolean anyStillRun(LocalDate date, List<Called> called) {
+        if (called.isEmpty()) {
+            return false;
+        }
+        Map<String, List<StepView>> providers = planner.steps(date);
+        return called.stream().anyMatch(
+                call -> providers.get(call.provider()).get(call.step().ordinal()).state() == StepState.RUN);
     }
 
     private void retryLater(LocalDate date, int seen, String detail) {
@@ -351,7 +383,7 @@ public class DailyChainWorker {
     // ---- 작업 호출 ----
 
     private enum Outcome {
-        OK, FAILED, BUSY, CLOSE_IN_PROGRESS
+        OK, FAILED, BUSY, CLOSE_IN_PROGRESS, LEASE_LOST
     }
 
     /** @param failure FAILED일 때의 표시. 실패 코드 이름이거나 {@link #RUN_LOST} */
@@ -359,7 +391,9 @@ public class DailyChainWorker {
     }
 
     private Call call(Tick tick, Runnable job) {
-        extendLease(tick);
+        if (!extendLease(tick)) {
+            return new Call(Outcome.LEASE_LOST, null);
+        }
         try {
             job.run();
         } catch (SettlementJobRunningException e) {
@@ -381,8 +415,13 @@ public class DailyChainWorker {
         return code;
     }
 
-    private void extendLease(Tick tick) {
-        state.extendLease(tick.owner, now().plus(schedule.lease()));
+    /** 거짓이면 다른 주기가 맡았다. 작업을 부르지 않고, 영업일 행과 재시도 상태도 건드리지 않고 끝낸다. */
+    private boolean extendLease(Tick tick) {
+        boolean extended = state.extendLease(tick.owner, now().plus(schedule.lease()));
+        if (!extended) {
+            log.info("lease를 잃어 주기를 끝낸다: owner={}", tick.owner);
+        }
+        return extended;
     }
 
     private Instant now() {

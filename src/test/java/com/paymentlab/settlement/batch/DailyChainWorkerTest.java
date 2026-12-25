@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -21,6 +22,7 @@ import com.paymentlab.settlement.application.AdjustmentService;
 import com.paymentlab.settlement.application.CloseEvaluation;
 import com.paymentlab.settlement.application.CloseEvaluator;
 import com.paymentlab.settlement.application.IssueCloseService;
+import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementCloseAborter;
@@ -93,7 +95,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
 
     @Autowired
     DailyChainWorker worker;
-    @Autowired
+    @MockitoSpyBean
     CloseSettlementJob closeJob;
     @Autowired
     ReconcileJob reconcileJob;
@@ -907,7 +909,8 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             long before = closeRuns();
 
             hold.release();
-            result(late);
+            // lease를 잃었으므로 이어 가기를 부르지 않고 영업일도 보지 않는다
+            assertThat(result(late)).isEqualTo(new DailyChainWorker.TickResult(true, 0, 0));
 
             assertThat(closeRuns()).isEqualTo(before);
             assertThat(scheduleStateRow()).isEqualTo(saved);
@@ -1021,6 +1024,35 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         assertThat(day(DAY).status()).isEqualTo(ScheduleDayStatus.DONE);
         assertThat(scheduled(NEXT_DAY)).isNotEmpty();
         assertThat(day(NEXT_DAY).status()).isEqualTo(ScheduleDayStatus.DONE);
+    }
+
+    @Test
+    void preparedRunOfAnotherOperatorAfterAFailedCloseIsNotChargedToTheSchedule() {
+        paid();
+        takeLedger();
+        nextDay();
+        submit(DAY);
+        nextDay();
+        // 스케줄의 마감이 회차 없이 실패한 직후 사람이 같은 영업일의 마감을 준비하고 중단한다
+        doAnswer(invocation -> {
+            interruptedClose(DAY);
+            throw new IllegalStateException("준비 실패");
+        }).doCallRealMethod().when(closeJob).run(eq(DAY), eq(JobRequest.SCHEDULER), anyString());
+
+        tick();
+
+        long runId = runs.findPrepared().orElseThrow().id();
+        assertThat(runs.findPrepared().orElseThrow().preparedBy()).isEqualTo("closer");
+        assertThat(day(DAY).attempts()).isZero();
+        assertThat(day(DAY).nextAttemptAt()).isEqualTo(testTime.now());
+        assertThat(scheduleStateRow().get("resume_attempts")).isEqualTo(0);
+        assertThat(scheduleStateRow().get("resume_settlement_run_id")).isNull();
+        assertThat(scheduled(NEXT_DAY)).isEmpty();
+
+        tick();
+
+        assertThat(runs.findById(runId).orElseThrow().status()).isEqualTo(SettlementRunStatus.CLOSED);
+        assertThat(day(DAY).status()).isEqualTo(ScheduleDayStatus.DONE);
     }
 
     @Test
@@ -1455,6 +1487,44 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     }
 
     @Test
+    void busyAfterAStepThatSucceededWithoutFinishingIsCountedSoItBacksOff() throws Exception {
+        paidDay();
+        unreachable("B");
+        Hold hold = new Hold();
+        doAnswer(invocation -> {
+            hold.pause();
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> human = executor.submit(
+                    () -> importJob.run(JobType.IMPORT_TRANSACTIONS, DAY, "B", "ops", "테스트"));
+            hold.awaitHeld();
+
+            tick();
+            tick();
+            tick();
+
+            // ①B는 미확정 청구를 남긴 채 성공했다. 되풀이하지 않고 간격을 둔다
+            assertThat(jdbcTemplate.queryForList("SELECT summary FROM settlement_job_run"
+                    + " WHERE job_type = 'SUBMIT_ACQUISITION' AND scope = 'B' AND status = 'SUCCEEDED'",
+                    String.class)).singleElement().asString().contains("\"unknown\":1");
+            assertThat(scheduledCount(DAY, JobType.SUBMIT_ACQUISITION, "B")).isEqualTo(1);
+            assertThat(scheduledCount(DAY, JobType.IMPORT_TRANSACTIONS, "B")).isZero();
+            assertThat(day(DAY).attempts()).isEqualTo(1);
+            assertThat(day(DAY).nextAttemptAt()).isEqualTo(testTime.now().plus(properties.schedule().retryMin()));
+            assertThat(day(DAY).lastDetail()).contains("B:SUBMIT=RUN", "B:TRANSACTIONS=RUN")
+                    .doesNotContain("!");
+
+            hold.release();
+            result(human);
+        } finally {
+            hold.release();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void busyAfterAFailedStepIsCountedSoFailedRunsBackOff() throws Exception {
         paidDay();
         doThrow(new IllegalStateException("전송 실패")).when(settlementGateway)
@@ -1598,9 +1668,12 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             ScheduleDay finished = day(DAY);
             assertThat(finished.status()).isEqualTo(ScheduleDayStatus.DONE);
             testTime.advance(Duration.ofMinutes(5));
+            long before = jobRuns();
 
             hold.release();
-            assertThat(result(late).leased()).isTrue();
+            assertThat(result(late)).isEqualTo(new DailyChainWorker.TickResult(true, 1, 0));
+            // lease를 잃은 주기는 판정해 둔 단계를 더 부르지 않는다
+            assertThat(jobRuns()).isEqualTo(before);
 
             ScheduleDay after = day(DAY);
             assertThat(after.status()).isEqualTo(ScheduleDayStatus.DONE);
@@ -1613,6 +1686,19 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             hold.release();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void leaseHeldByAnotherOwnerCannotBeExtended() {
+        takeLedger();
+        Instant now = testTime.now();
+        assertThat(scheduleState.acquireLease("holder", now, now.plusSeconds(60))).isTrue();
+        Map<String, Object> held = scheduleStateRow();
+
+        assertThat(scheduleState.extendLease("other", now.plusSeconds(600))).isFalse();
+
+        assertThat(scheduleStateRow()).isEqualTo(held);
+        assertThat(scheduleState.extendLease("holder", now.plusSeconds(600))).isTrue();
     }
 
     @Test

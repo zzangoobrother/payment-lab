@@ -11,7 +11,8 @@ import org.springframework.context.SmartLifecycle;
 
 /**
  * 일별 체인의 주기를 전용 스레드 하나에서 돌린다(4d 설계 5.4). 간격은 앞 주기가 끝난 시각부터 재므로 주기가 겹치지
- * 않고, 주기가 길어져도 공용 스케줄 스레드를 잡지 않는다. owner는 인스턴스마다 UUID 문자열 하나다.
+ * 않고, 주기가 길어져도 공용 스케줄 스레드를 잡지 않는다. owner는 시작할 때마다 하나인 UUID 문자열이다. 멈추기
+ * 전의 주기가 아직 돌고 있으면 다시 시작한 뒤의 주기는 lease를 얻지 못해 겹치지 않는다.
  *
  * <p>SmartLifecycle이라 컨텍스트가 다 뜬 뒤에 시작한다. 멈춘 뒤 다시 시작할 수 있어 실행기는 시작할 때마다 만든다.
  */
@@ -21,7 +22,6 @@ public class SettlementScheduler implements SmartLifecycle {
 
     private final DailyChainWorker worker;
     private final Duration pollInterval;
-    private final String owner = UUID.randomUUID().toString();
     /** 돌고 있지 않으면 null이다. */
     private ScheduledExecutorService executor;
 
@@ -38,7 +38,8 @@ public class SettlementScheduler implements SmartLifecycle {
         executor = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofPlatform().name("settlement-schedule").daemon().factory());
         long interval = pollInterval.toNanos();
-        executor.scheduleWithFixedDelay(this::tick, interval, interval, TimeUnit.NANOSECONDS);
+        String owner = UUID.randomUUID().toString();
+        executor.scheduleWithFixedDelay(() -> tick(owner), interval, interval, TimeUnit.NANOSECONDS);
     }
 
     /**
@@ -60,7 +61,7 @@ public class SettlementScheduler implements SmartLifecycle {
     }
 
     /** 예외가 밖으로 나가면 뒤의 주기가 모두 멈추므로 무엇이든 여기서 잡는다. */
-    private void tick() {
+    private void tick(String owner) {
         try {
             worker.runOnce(owner);
         } catch (Throwable e) {

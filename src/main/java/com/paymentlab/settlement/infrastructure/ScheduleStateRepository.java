@@ -40,11 +40,15 @@ public class ScheduleStateRepository {
                 owner, utc(until), utc(now), owner) == 1);
     }
 
-    /** 다른 주기가 가져간 lease는 건드리지 않는다. */
-    public void extendLease(String owner, Instant until) {
-        tx.executeWithoutResult(status -> jdbcTemplate.update(
+    /**
+     * 다른 주기가 가져간 lease는 건드리지 않는다. 만료됐어도 아무도 가져가지 않았으면 연장한다.
+     *
+     * @return 자신의 lease를 연장했으면 true
+     */
+    public boolean extendLease(String owner, Instant until) {
+        return tx.execute(status -> jdbcTemplate.update(
                 "UPDATE settlement_schedule_state SET lease_until = ? WHERE id = 1 AND lease_owner = ?",
-                utc(until), owner));
+                utc(until), owner) == 1);
     }
 
     public void releaseLease(String owner) {

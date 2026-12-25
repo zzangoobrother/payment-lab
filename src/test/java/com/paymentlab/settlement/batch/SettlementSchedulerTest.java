@@ -132,6 +132,38 @@ class SettlementSchedulerTest {
     }
 
     @Test
+    void restartedSchedulerUsesANewOwnerSoItCannotOverlapTheOldTick() throws Exception {
+        List<String> owners = new CopyOnWriteArrayList<>();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch second = new CountDownLatch(2);
+        doAnswer(invocation -> {
+            owners.add(invocation.getArgument(0));
+            second.countDown();
+            if (owners.size() == 1) {
+                started.countDown();
+                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+            }
+            return null;
+        }).when(worker).runOnce(anyString());
+        SettlementScheduler scheduler = new SettlementScheduler(worker, Duration.ofMillis(20));
+        scheduler.start();
+        try {
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // 앞 주기가 아직 도는 채 멈췄다 다시 시작한다
+            scheduler.stop();
+            scheduler.start();
+
+            assertThat(second.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(owners.get(1)).hasSize(36).isNotEqualTo(owners.get(0));
+        } finally {
+            release.countDown();
+            scheduler.stop();
+        }
+    }
+
+    @Test
     void ticksOnlyBetweenStartAndStop() throws Exception {
         CountDownLatch called = new CountDownLatch(1);
         doAnswer(invocation -> {

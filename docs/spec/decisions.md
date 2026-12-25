@@ -430,7 +430,9 @@
   | 사유 | 대상 |
   |---|---|
   | `INVALID_ENCODING` | 잘못된 UTF-8, BOM |
-  | `HEADER_MISMATCH` / `COLUMN_MISMATCH` | 머리행 / 컬럼 이름 행이 기대와 다름 |
+  | `HEADER_MISMATCH` / `COLUMN_MISMATCH` | 머리행 / 컬럼 이름 행이 기대와 다름. 매입 결과가 아닌 파일의 `PARTIAL` 머리행은 `HEADER_MISMATCH`다(4b) |
+  | `MERCHANT_MISMATCH` | 지급 예정 행의 가맹점 ID가 `settlement.merchant-id`와 다름(4b) |
+  | `UNSUPPORTED_CURRENCY` | 지급 예정 행의 통화가 `KRW`가 아님(4b) |
   | `MALFORMED_ROW` | 인용 밖 `\r`·CRLF, 닫히지 않은 인용, 컬럼 수, 필드 값 규칙, 꼬리행 뒤 내용, 꼬리행 형식 |
   | `ROW_OUT_OF_BUSINESS_DATE` | 행이 그 파일의 영업일에 속하지 않음 |
   | `TRAILER_MISSING` | 꼬리행 전에 파일이 끝남 |
@@ -536,6 +538,11 @@
 - 결과의 원승인 ID가 청구의 원승인(그 Leg의 승인 시도의 외부 거래 ID)과 다르면 `ACQUISITION_ORIGINAL_MISMATCH`다. 이때 금액과 지연은 비교하지 않는다. 원승인 ID가 비어 있는 결과(V10 이전 적재)는 비교하지 않는다.
 - **인정 결과**: 전송된 청구의, 전송보다 먼저 오지 않은, 먼저 적재된 `ACQUIRED` 결과 한 건이 종류와 원승인까지 청구와 같을 때다. 다르면 둘째 결과로 넘어가지 않고 인정 결과가 없다. 금액은 달라도 인정한다(`ACQUISITION_AMOUNT_MISMATCH`가 드러낸다). 결과를 고르는 코드는 매입 대사와 공유한다.
 
+#### 내려받기 직전의 실행 소유 확인
+
+- `IMPORT_*`는 파일을 내려받기 직전에 짧은 트랜잭션으로 실행 소유를 확인하고 lease를 연장한 뒤, 트랜잭션 밖에서 요청한다(업로드는 외부 호출이 없어 해당 없다). 지급 예정 내려받기는 Mock의 영업일을 닫는 되돌릴 수 없는 요청이라, lease를 잃어 `ABANDONED`가 된 실행이 다음 파일(D)을 요청하면 D가 닫힌다.
+- 한계: 확인을 통과한 뒤 요청이 나가기 전에 멈춘 실행의 요청과 이미 나간 요청이 일으키는 닫힘은 막거나 되돌릴 수 없다.
+
 #### 입금 대사
 
 - 지급 대상액(①), 수수료(②), 입금액(③)을 따로 비교해 차이가 어느 층에서 생겼는지 남긴다. ①이 다르면 ②는 평가하지 않는다. 지급 상태(`NEGATIVE_PAYOUT`, `PAYOUT_HELD`)와 ③은 ①·②와 독립이다.
@@ -589,8 +596,11 @@
 
 #### 알려진 한계(4b에서 고치지 않음)
 
-- V10 이전에 적재된 `acquisition_record`는 원승인 비교와 지급 그룹 계산에서 빠진다. 그런 영업일의 파일을 새 형식으로 다시 받으면 새 컬럼 때문에 "내용 다름"(`SOURCE_CONFLICT`)으로 잡힌다.
-- 파서가 `settlement.merchant-id`에 의존한다. 지급 예정 파일이 `LOADING`으로 남은 채 이 설정을 바꾸면 선완료(재파싱)가 `MERCHANT_MISMATCH`로 실패해 그 결제사의 지급 예정 적재가 막힌다.
+- V10 이전에 적재된 `acquisition_record`는 원승인 비교와 지급 그룹 계산에서 빠진다. 그런 영업일의 파일을 새 형식으로 다시 받으면 새 컬럼 때문에 "내용 다름"(`SOURCE_CONFLICT`)으로 잡힌다. `DepositReconcileTest.recordsLoadedBeforeV10ConflictAndLeaveGroupUnmatched`가 이 동작을 고정한다.
+  - 4a로 적재한 영업일이 있으면 올린 뒤 첫 일별 실행의 D−1 재수집에서 저절로 일어난다. 운영자가 따로 다시 받지 않아도 된다.
+  - 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`(`originalExtTxId, payoutGroupId`, 파일은 `LOADED`), 그 지급 그룹에 `PAYOUT_GROSS_MISMATCH` `OPEN`이 남는다(테스트처럼 그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부).
+  - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결 전에는 닫을 수단이 없다.
+- 파서가 `settlement.merchant-id`에 의존한다. 지급 예정 파일이 `LOADING`으로 남은 채 이 설정을 바꾸면 선완료(재파싱)가 `MERCHANT_MISMATCH`로 실패해 그 결제사의 지급 예정 적재가 막힌다. `LOADING`이 아니라 파일이 `MERCHANT_MISMATCH`로 `REJECTED`가 된 경우도 막힌다. 같은 바이트는 저장된 사유로 다시 거부되고 닫힌 영업일의 지급 예정 파일은 늘 같은 바이트라, `IMPORT_PAYOUTS`를 다시 실행해도 풀리지 않고 그 영업일의 `PAYOUT_MISSING`이 남는다.
 - 지급 그룹 하나를 읽을 때 구성 거래마다 사실을 다시 읽어 조회 수가 거래 수에 비례한다. 읽는 동안에는 쓰기가 없어 실행 lease가 연장되지 않는다. 큰 그룹의 성능은 Phase 5에서 본다.
 - Mock의 그룹 합산이 `long`을 넘으면 지급 예정 내려받기가 500으로 실패하고 영업일이 닫히지 않는다.
 - Mock은 청구의 가맹점 ID를 검증하지 않는다. 다른 가맹점 ID로 직접 청구하면 그 결제사의 지급 예정 파일 전체를 앱이 거부한다(단일 가맹점 전제).

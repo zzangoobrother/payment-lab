@@ -114,13 +114,47 @@ public class ImportFile {
 
     /** 저장해 둔 원본을 지금의 규칙으로 읽을 수 없어 끝내지 못한 사유. 상태는 LOADING 그대로다. */
     public void noteStuck(String rejectReason) {
-        if (rejectReason == null || rejectReason.isBlank()) {
-            throw new IllegalArgumentException("중단 사유가 비어 있습니다: id=" + id);
-        }
-        if (status != ImportFileStatus.LOADING) {
-            throw new IllegalStateException("LOADING 파일에만 사유를 적습니다: id=" + id + ", status=" + status);
-        }
+        requireReason(rejectReason);
+        requireStatus(ImportFileStatus.LOADING, "LOADING 파일에만 사유를 적습니다");
         this.rejectReason = rejectReason;
+    }
+
+    /** 중단된 파일을 거부로 돌린다. 넣어 둔 원천 레코드는 호출자가 같은 트랜잭션에서 지운다. */
+    public void reject(String rejectReason) {
+        requireReason(rejectReason);
+        requireStatus(ImportFileStatus.LOADING, "LOADING 파일만 REJECTED로 바꿉니다");
+        status = ImportFileStatus.REJECTED;
+        this.rejectReason = rejectReason;
+        completeness = null;
+        rowCount = 0;
+        resetCounts();
+    }
+
+    /** 거부했던 파일을 다시 적재하려고 LOADING으로 돌린다. */
+    public void reopenForLoad(Completeness completeness, int rowCount) {
+        requireStatus(ImportFileStatus.REJECTED, "REJECTED 파일만 다시 엽니다");
+        status = ImportFileStatus.LOADING;
+        rejectReason = null;
+        this.completeness = completeness;
+        this.rowCount = rowCount;
+    }
+
+    public void changeRejectReason(String rejectReason) {
+        requireReason(rejectReason);
+        requireStatus(ImportFileStatus.REJECTED, "REJECTED 파일의 사유만 바꿉니다");
+        this.rejectReason = rejectReason;
+    }
+
+    private void requireReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            throw new IllegalArgumentException("사유가 비어 있습니다: id=" + id);
+        }
+    }
+
+    private void requireStatus(ImportFileStatus required, String message) {
+        if (status != required) {
+            throw new IllegalStateException(message + ": id=" + id + ", status=" + status);
+        }
     }
 
     public Long id() {

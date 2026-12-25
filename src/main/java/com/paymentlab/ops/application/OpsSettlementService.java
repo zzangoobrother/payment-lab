@@ -1,10 +1,13 @@
 package com.paymentlab.ops.application;
 
+import com.paymentlab.ops.domain.OpsAuditLog;
+import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
 import com.paymentlab.settlement.application.DepositRules;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupDetail;
 import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.SettlementProperties;
+import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.batch.CloseSettlementJob;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
@@ -95,6 +98,7 @@ public class OpsSettlementService {
     private final Clock clock;
     private final JsonMapper jsonMapper;
     private final ImportFileRepository importFiles;
+    private final OpsAuditLogRepository auditLogs;
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
             ReconcileJob reconcileJob, CloseSettlementJob closeSettlementJob, SettlementJobRunRepository runs,
@@ -104,7 +108,7 @@ public class OpsSettlementService {
             PayoutGroupFactsReader payoutGroupFacts, SettlementItemRepository settlementItems,
             SettlementRunRepository settlementRuns, Set<String> settlementProviders,
             SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper,
-            ImportFileRepository importFiles) {
+            ImportFileRepository importFiles, OpsAuditLogRepository auditLogs) {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
         this.reconcileJob = reconcileJob;
@@ -124,6 +128,7 @@ public class OpsSettlementService {
         this.clock = clock;
         this.jsonMapper = jsonMapper;
         this.importFiles = importFiles;
+        this.auditLogs = auditLogs;
     }
 
     public JobRunSummary runJob(String jobType, String businessDate, String provider, String reason,
@@ -180,6 +185,32 @@ public class OpsSettlementService {
             throw invalid();
         }
         return importSourceFileJob.upload(sourceType, source, date, content, operatorId, reason);
+    }
+
+    /**
+     * 중단됐거나 거부된 원천 파일을 다시 판정한다. 대상 파일을 판정했으면 성공이든 거부든 감사 로그를 남긴다. 전후
+     * 상태는 실행이 돌려준 값이다. 실행이 끝난 뒤에 파일을 다시 읽으면 다른 실행이 바꾼 값을 적을 수 있다.
+     */
+    public JobRunSummary revalidate(long importFileId, String reason, String operatorId) {
+        requireReason(reason);
+        ImportSourceFileJob.Revalidated result;
+        try {
+            result = importSourceFileJob.revalidate(importFileId, operatorId, reason);
+        } catch (SourceFileRejectedException e) {
+            // 선완료 거부는 대상을 건드리지 않아 상태가 비어 있다
+            if (e.statusBefore() != null) {
+                auditRevalidation(operatorId, importFileId, e.statusBefore(), e.statusAfter());
+            }
+            throw e;
+        }
+        auditRevalidation(operatorId, importFileId, result.before(), result.after());
+        return result.summary();
+    }
+
+    private void auditRevalidation(String operatorId, long importFileId, ImportFileStatus before,
+            ImportFileStatus after) {
+        auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.REVALIDATE_SOURCE_FILE, OpsAuditLog.IMPORT_FILE,
+                importFileId, before.name(), after.name(), clock.instant().truncatedTo(ChronoUnit.MICROS)));
     }
 
     @Transactional(readOnly = true)

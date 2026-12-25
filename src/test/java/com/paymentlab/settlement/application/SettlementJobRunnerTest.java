@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
@@ -451,6 +452,50 @@ class SettlementJobRunnerTest extends IntegrationTest {
         assertThat(runCount()).isZero();
         assertThat(runner.run(request(JobType.CLOSE_SETTLEMENT, "*"), run -> { }).status())
                 .isEqualTo(JobRunStatus.SUCCEEDED);
+    }
+
+    @Test
+    void startCheckFailureLeavesNoRunRowAndNoAbandonment() {
+        // lease가 지난 실행. 시작이 거부되면 중단 처리도 남지 않는다
+        jdbcTemplate.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at) VALUES ('IMPORT_TRANSACTIONS', ?, 'A', 'RUNNING', ?, 'ops',"
+                + " '테스트', ?)", DAY, utc(testTime.now()), utc(testTime.now()));
+        AtomicBoolean entered = new AtomicBoolean();
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"),
+                () -> {
+                    throw new IllegalStateException("시작 확인 실패");
+                },
+                run -> entered.set(true), run -> { }))
+                .isInstanceOf(IllegalStateException.class).hasMessage("시작 확인 실패");
+
+        assertThat(entered).isFalse();
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(statusCount("RUNNING")).isEqualTo(1);
+    }
+
+    @Test
+    void startCheckRunsAfterExclusionChecks() throws Exception {
+        AtomicBoolean checked = new AtomicBoolean();
+        Runnable startCheck = () -> checked.set(true);
+        HeldRun held = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), startCheck,
+                run -> { }, run -> { }))
+                .isInstanceOf(SettlementJobRunningException.class);
+        assertThat(checked).isFalse();
+        held.finish();
+
+        // 미완료 회차 검사도 앞선다
+        insertPreparedRun(DAY);
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), startCheck,
+                run -> { }, run -> { }))
+                .isInstanceOf(SettlementCloseInProgressException.class);
+        assertThat(checked).isFalse();
+
+        jdbcTemplate.update("DELETE FROM settlement_run");
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), startCheck, run -> { }, run -> { });
+        assertThat(checked).isTrue();
     }
 
     @Test

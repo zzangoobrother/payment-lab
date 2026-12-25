@@ -106,6 +106,60 @@ public class SourceFileImporter {
         return importContent(type, source, businessDate, content, true, run);
     }
 
+    /**
+     * 중단(LOADING)됐거나 거부(REJECTED)된 파일을 저장해 둔 원본으로 지금의 규칙에 맞춰 다시 판정한다. 내려받은 시각은
+     * 바꾸지 않는다. 대상이 LOADED가 아님은 호출자가 배타를 얻은 뒤에 확인한다.
+     *
+     * @throws SourceFileRejectedException 대상이 거부됐거나, 대상보다 먼저 끝낼 중단 파일이 거부됐을 때
+     */
+    @Transactional(propagation = Propagation.NEVER)
+    public ImportSummary revalidate(long importFileId, RunContext run) {
+        ImportFile target = files.findById(importFileId).orElseThrow();
+        ImportFileStatus before = target.status();
+        // 거부했던 파일도 새 파일처럼 같은 출처의 중단 파일을 먼저 끝낸 뒤에 적재한다
+        if (before == ImportFileStatus.REJECTED) {
+            for (long loadingId : files.findLoadingIds(target.sourceType(), target.source())) {
+                resume(loadingId, run);
+            }
+        }
+
+        ParsedSourceFile parsed;
+        try {
+            parsed = parser.parse(target.sourceType(), target.source(), target.businessDate(),
+                    files.findContentById(importFileId));
+        } catch (SourceFileRejectedException e) {
+            rejectTarget(importFileId, e.reason(), run);
+            throw SourceFileRejectedException.onRevalidation(e.reason(), importFileId, target.businessDate(), before,
+                    ImportFileStatus.REJECTED);
+        }
+        if (before == ImportFileStatus.REJECTED) {
+            // load가 청크마다 커밋하므로 이 트랜잭션은 여기서 끝낸다
+            writeTx.executeWithoutResult(tx -> {
+                guard.requireOwned(run);
+                files.findById(importFileId).orElseThrow()
+                        .reopenForLoad(parsed.completeness(), rows(parsed).size());
+            });
+        }
+        return load(importFileId, parsed, run);
+    }
+
+    /** 중단된 파일이면 넣어 둔 레코드를 지우고 REJECTED로 바꾼다. 거부했던 파일이면 사유만 고친다. */
+    private void rejectTarget(long importFileId, RejectReason reason, RunContext run) {
+        writeTx.executeWithoutResult(tx -> {
+            guard.requireOwned(run);
+            ImportFile file = files.findById(importFileId).orElseThrow();
+            if (file.status() == ImportFileStatus.LOADING) {
+                transactions.deleteByImportFileId(importFileId);
+                acquisitions.deleteByImportFileId(importFileId);
+                payouts.deleteByImportFileId(importFileId);
+                deposits.deleteByImportFileId(importFileId);
+                file.reject(reason.name());
+            } else if (!reason.name().equals(file.rejectReason())) {
+                file.changeRejectReason(reason.name());
+            }
+        });
+    }
+
     private ImportSummary importContent(SourceType type, String source, LocalDate businessDate, byte[] content,
             boolean downloaded, RunContext run) {
         String hash = sha256(content);

@@ -56,6 +56,12 @@ public class OpsSettlementController {
         return service.upload(type, source, businessDate, reason, request.getInputStream(), operatorId);
     }
 
+    @PostMapping("/source-files/{id}/revalidate")
+    public JobRunSummary revalidate(@PathVariable("id") long id, @RequestBody SourceFileRevalidateRequest body,
+            @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
+        return service.revalidate(id, body.reason(), operatorId);
+    }
+
     @GetMapping("/source-files")
     public SourceFilePage sourceFiles(
             @RequestParam(name = "type", required = false) String type,

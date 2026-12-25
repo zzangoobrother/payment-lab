@@ -25,11 +25,12 @@ final class OpsProblems {
             case INVALID_REQUEST, SOURCE_FILE_REJECTED -> HttpStatus.BAD_REQUEST;
             case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND, ADJUSTMENT_NOT_FOUND,
                     SETTLEMENT_CLOSE_NOT_FOUND, SETTLEMENT_ITEM_NOT_FOUND,
-                    SETTLEMENT_JOB_RUN_NOT_FOUND -> HttpStatus.NOT_FOUND;
+                    SETTLEMENT_JOB_RUN_NOT_FOUND,
+                    SOURCE_FILE_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING,
                     FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN, SETTLEMENT_CLOSE_IN_PROGRESS,
                     SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE, ADJUSTMENT_REF_CONFLICT,
-                    SETTLEMENT_RUN_LOST -> HttpStatus.CONFLICT;
+                    SETTLEMENT_RUN_LOST, SOURCE_FILE_ALREADY_LOADED -> HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
             case SETTLEMENT_SOURCE_UNAVAILABLE, SETTLEMENT_PROVIDER_UNRESPONSIVE -> HttpStatus.BAD_GATEWAY;
         };
@@ -55,6 +56,8 @@ final class OpsProblems {
             case SETTLEMENT_CLOSE_NOT_ABORTABLE -> "PREPARED 회차만 포기할 수 있습니다";
             case SETTLEMENT_SOURCE_UNAVAILABLE -> "결제사에서 원천 파일을 받지 못했습니다";
             case SOURCE_FILE_REJECTED -> "원천 파일이 검증을 통과하지 못했습니다";
+            case SOURCE_FILE_NOT_FOUND -> "원천 파일을 찾을 수 없습니다";
+            case SOURCE_FILE_ALREADY_LOADED -> "이미 적재한 원천 파일입니다";
             case ISSUE_NOT_FOUND -> "대사 이슈를 찾을 수 없습니다";
             case ISSUE_NOT_OPEN -> "OPEN 상태의 이슈만 종결할 수 있습니다";
             case ADJUSTMENT_NOT_FOUND -> "조정을 찾을 수 없습니다";

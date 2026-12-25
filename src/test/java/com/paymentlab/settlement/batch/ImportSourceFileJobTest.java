@@ -20,14 +20,19 @@ import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.RunLostException;
+import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
+import com.paymentlab.settlement.application.SourceFileAlreadyLoadedException;
+import com.paymentlab.settlement.application.SourceFileNotFoundException;
 import com.paymentlab.settlement.application.SourceFileParser;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
+import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
@@ -35,6 +40,8 @@ import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.SourceFileFixtures;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,7 +52,8 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /** 원천 파일 적재 작업(IMPORT_*): 두 영업일 내려받기, 실패 처리, 배타를 검증한다. */
 // 거래 몇 건이면 상한을 넘도록 작게 둔다. 1건짜리 파일은 통과한다
-@TestPropertySource(properties = "settlement.import.max-file-bytes=600B")
+// 청크를 1행으로 둬 첫 행만 커밋된 중단 파일을 만든다
+@TestPropertySource(properties = {"settlement.import.max-file-bytes=600B", "settlement.import.chunk-size=1"})
 class ImportSourceFileJobTest extends IntegrationTest {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
@@ -56,6 +64,8 @@ class ImportSourceFileJobTest extends IntegrationTest {
     ImportSourceFileJob job;
     @Autowired
     SettlementJobRunner runner;
+    @Autowired
+    ReconcileJob reconcileJob;
     @MockitoSpyBean
     SettlementGateway settlementGateway;
     @MockitoSpyBean
@@ -453,5 +463,410 @@ class ImportSourceFileJobTest extends IntegrationTest {
                 "SELECT business_date FROM import_file WHERE downloaded_at IS NOT NULL ORDER BY business_date",
                 LocalDate.class)).containsExactly(DAY, NEXT_DAY);
         assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(2);
+    }
+
+    // ---- 재검증 ----
+
+    private static final String BANK = "BANK-001";
+
+    /** 같은 계좌·같은 영업일의 입금 파일. 행의 내용은 거래 ID가 같으면 같다. */
+    private static byte[] deposits(String... bankTransactionIds) {
+        DepositFile file = DepositFile.of(BANK, DAY);
+        for (String id : bankTransactionIds) {
+            file.row(id, "A:G-1", 100);
+        }
+        return file.build();
+    }
+
+    private void uploadDeposits(byte[] content) {
+        job.upload(SourceType.DEPOSITS, BANK, DAY, content, "ops", "테스트");
+    }
+
+    private long lastFileId() {
+        return count("SELECT MAX(id) FROM import_file");
+    }
+
+    /** 지금의 규칙으로는 통과하지만 올릴 때는 거부돼 REJECTED로 남은 파일. 파서의 스텁을 모두 지운다. */
+    private long rejectedDeposits(byte[] content) {
+        SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+        assertThatThrownBy(() -> uploadDeposits(content)).isInstanceOf(SourceFileRejectedException.class);
+        SourceFileFixtures.acceptAgain(parser);
+        return lastFileId();
+    }
+
+    /** 첫 청크를 커밋한 직후에 끊겨 LOADING으로 남은 파일. */
+    private long stuckDeposits(byte[] content) {
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+        assertThatThrownBy(() -> uploadDeposits(content)).hasMessage("중단");
+        reset(hooks);
+        return lastFileId();
+    }
+
+    private ImportSourceFileJob.Revalidated revalidate(long importFileId) {
+        return job.revalidate(importFileId, "ops", "재검증");
+    }
+
+    private Map<String, Object> fileRow(long importFileId) {
+        return SourceFileFixtures.row(jdbcTemplate, importFileId);
+    }
+
+    private long records(long importFileId) {
+        return SourceFileFixtures.recordCount(jdbcTemplate, importFileId);
+    }
+
+    private long runCount() {
+        return count("SELECT COUNT(*) FROM settlement_job_run");
+    }
+
+    /** 입금 레코드의 (거래 ID, 소유 파일). */
+    private List<String> depositOwners() {
+        return jdbcTemplate.query("SELECT bank_transaction_id, import_file_id FROM deposit_record"
+                + " ORDER BY bank_transaction_id", (rs, n) -> rs.getString(1) + "@" + rs.getLong(2));
+    }
+
+    private void assertSummaryTarget(long importFileId) {
+        assertThat(lastRun("summary")).contains("\"importFileId\":" + importFileId);
+    }
+
+    @Test
+    void rejectedFileThatNowPassesIsLoadedWithSameBytes() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        SourceFileFixtures.rejectWhen(parser, SourceType.TRANSACTIONS, "A", DAY, RejectReason.MERCHANT_MISMATCH);
+        assertThatThrownBy(() -> runTransactions(DAY)).isInstanceOf(SourceFileRejectedException.class);
+        long id = fileId(DAY);
+        byte[] content = SourceFileFixtures.content(jdbcTemplate, id);
+        Object hash = fileRow(id).get("content_hash");
+        reconcileJob.run(DAY, "ops", "테스트");
+        String missingRef = SourceRef.of("FILE", SourceType.TRANSACTIONS.name(), "A", DAY);
+        String missingStatus = "SELECT status FROM reconciliation_issue"
+                + " WHERE issue_type = 'SOURCE_FILE_MISSING' AND source_ref = ?";
+        assertThat(jdbcTemplate.queryForObject(missingStatus, String.class, missingRef)).isEqualTo("WAITING");
+        SourceFileFixtures.acceptAgain(parser);
+
+        ImportSourceFileJob.Revalidated result = revalidate(id);
+
+        assertThat(result.before()).isEqualTo(ImportFileStatus.REJECTED);
+        assertThat(result.after()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(result.summary().status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(result.summary().jobType()).isEqualTo(JobType.IMPORT_TRANSACTIONS);
+        assertThat(result.summary().scope()).isEqualTo("A");
+        assertThat(result.summary().businessDate()).isEqualTo(DAY);
+        assertThat(result.summary().counts()).containsEntry("files", 1L).containsEntry("inserted", 1L)
+                .containsEntry("importFileId", id);
+        assertThat(fileRow(id)).containsEntry("status", "LOADED").containsEntry("reject_reason", null)
+                .containsEntry("completeness", "FINAL").containsEntry("row_count", 1)
+                .containsEntry("inserted_count", 1).containsEntry("content_hash", hash)
+                .containsEntry("reconciled_at", null);
+        assertThat(SourceFileFixtures.content(jdbcTemplate, id)).isEqualTo(content);
+        assertThat(records(id)).isEqualTo(1);
+
+        reconcileJob.run(DAY, "ops", "테스트");
+
+        assertThat(jdbcTemplate.queryForObject(missingStatus, String.class, missingRef)).isEqualTo("RESOLVED");
+    }
+
+    @Test
+    void rejectedFileThatStillFailsStaysRejectedWithCurrentReason() {
+        byte[] content = deposits("BT-1");
+        long id = rejectedDeposits(content);
+        SourceFileFixtures.rejectContent(parser, content, RejectReason.MERCHANT_MISMATCH);
+
+        assertThatThrownBy(() -> revalidate(id))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class, e -> {
+                    assertThat(e.reason()).isEqualTo(RejectReason.MERCHANT_MISMATCH);
+                    assertThat(e.importFileId()).isEqualTo(id);
+                    assertThat(e.statusBefore()).isEqualTo(ImportFileStatus.REJECTED);
+                    assertThat(e.statusAfter()).isEqualTo(ImportFileStatus.REJECTED);
+                });
+
+        assertThat(fileRow(id)).containsEntry("status", "REJECTED")
+                .containsEntry("reject_reason", "MERCHANT_MISMATCH");
+        assertThat(records(id)).isZero();
+        assertThat(lastRun("status")).isEqualTo("FAILED");
+        assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=MERCHANT_MISMATCH file=" + id + " phase=REVALIDATION");
+    }
+
+    @Test
+    void stuckLoadingFileBecomesRejectedAndItsRowsArePurged() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        runTransactions(DAY);
+        long otherSourceFile = fileId(DAY);
+        uploadDeposits(deposits("BT-9"));
+        long loadedSameSource = lastFileId();
+        byte[] stuck = deposits("BT-1", "BT-2");
+        long id = stuckDeposits(stuck);
+        assertThat(records(id)).isEqualTo(1);
+        SourceFileFixtures.rejectContent(parser, stuck, RejectReason.MALFORMED_ROW);
+        byte[] next = deposits("BT-3");
+        assertThatThrownBy(() -> uploadDeposits(next)).isInstanceOf(SourceFileRejectedException.class);
+
+        assertThatThrownBy(() -> revalidate(id))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class, e -> {
+                    assertThat(e.statusBefore()).isEqualTo(ImportFileStatus.LOADING);
+                    assertThat(e.statusAfter()).isEqualTo(ImportFileStatus.REJECTED);
+                });
+
+        assertThat(fileRow(id)).containsEntry("status", "REJECTED").containsEntry("reject_reason", "MALFORMED_ROW")
+                .containsEntry("completeness", null).containsEntry("row_count", 0)
+                .containsEntry("inserted_count", 0).containsEntry("duplicate_count", 0)
+                .containsEntry("conflict_count", 0);
+        assertThat(records(id)).isZero();
+        assertThat(records(loadedSameSource)).isEqualTo(1);
+        assertThat(records(otherSourceFile)).isEqualTo(1);
+
+        uploadDeposits(next);
+
+        assertThat(fileRow(lastFileId())).containsEntry("status", "LOADED");
+        assertThat(records(lastFileId())).isEqualTo(1);
+    }
+
+    @Test
+    void rejectionPurgesRowsOfEveryProviderFileType() {
+        acquireOnDay();
+        testTime.advance(Duration.ofDays(1));
+        // 거래 내역은 지급 그룹을 만들려고 이미 적재했으므로 지우고 중단 파일로 다시 만든다
+        jdbcTemplate.update("DELETE FROM provider_transaction_record");
+        jdbcTemplate.update("DELETE FROM import_file");
+        for (SourceType type : List.of(SourceType.TRANSACTIONS, SourceType.ACQUISITIONS, SourceType.PAYOUTS)) {
+            byte[] content = mockGateway.settlementFile(type.fileType(), DAY);
+            doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+            assertThatThrownBy(() -> job.upload(type, "A", DAY, content, "ops", "테스트")).hasMessage("중단");
+            reset(hooks);
+            long id = lastFileId();
+            assertThat(records(id)).as("%s", type).isEqualTo(1);
+            SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+
+            assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SourceFileRejectedException.class);
+
+            assertThat(records(id)).as("%s", type).isZero();
+            assertThat(fileRow(id)).containsEntry("status", "REJECTED");
+            SourceFileFixtures.acceptAgain(parser);
+        }
+    }
+
+    @Test
+    void interruptedLoadingFileIsFinishedByRevalidation() {
+        long id = stuckDeposits(deposits("BT-1", "BT-2", "BT-3"));
+
+        ImportSourceFileJob.Revalidated result = revalidate(id);
+
+        assertThat(result.before()).isEqualTo(ImportFileStatus.LOADING);
+        assertThat(result.after()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(result.summary().counts()).containsEntry("files", 1L).containsEntry("inserted", 3L)
+                .containsEntry("duplicates", 0L).containsEntry("conflicts", 0L);
+        assertThat(fileRow(id)).containsEntry("status", "LOADED").containsEntry("row_count", 3)
+                .containsEntry("inserted_count", 3).containsEntry("duplicate_count", 0);
+        assertThat(depositOwners()).containsExactly("BT-1@" + id, "BT-2@" + id, "BT-3@" + id);
+    }
+
+    @Test
+    void loadedOrUnknownFileIsRejectedBeforeAnyRunRow() {
+        uploadDeposits(deposits("BT-1"));
+        long id = lastFileId();
+        Map<String, Object> before = fileRow(id);
+        long runs = runCount();
+
+        assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SourceFileAlreadyLoadedException.class);
+        assertThatThrownBy(() -> revalidate(id + 999)).isInstanceOf(SourceFileNotFoundException.class);
+
+        assertThat(runCount()).isEqualTo(runs);
+        assertThat(fileRow(id)).isEqualTo(before);
+    }
+
+    @Test
+    void revalidationIsExclusiveWithImportOfSameSourceAndWithReconcile() {
+        long id = rejectedDeposits(deposits("BT-1"));
+        Map<String, Object> before = fileRow(id);
+        AtomicBoolean checked = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (checked.compareAndSet(false, true)) {
+                long runs = runCount();
+                assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SettlementJobRunningException.class);
+                assertThat(runCount()).isEqualTo(runs);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        uploadDeposits(deposits("BT-2"));
+        assertThat(checked).isTrue();
+
+        runner.run(new JobRequest(JobType.RECONCILE, DAY, "*", "ops", "테스트"), context ->
+                assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SettlementJobRunningException.class));
+
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, item_count, prepared_by,"
+                + " prepare_reason, prepared_at) VALUES (?, 1, 'PREPARED', 0, 'ops', '테스트', ?)", DAY,
+                LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC));
+        long runs = runCount();
+        assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SettlementCloseInProgressException.class);
+
+        assertThat(runCount()).isEqualTo(runs);
+        assertThat(fileRow(id)).isEqualTo(before);
+        assertThat(records(id)).isZero();
+    }
+
+    @Test
+    void rejectedTargetWaitsForStuckLoadingFileOfSameSource() {
+        byte[] x = deposits("BT-1", "BT-2");
+        long targetId = rejectedDeposits(deposits("BT-1", "BT-3"));
+        long stuckId = stuckDeposits(x);
+        assertThat(depositOwners()).containsExactly("BT-1@" + stuckId);
+        SourceFileFixtures.rejectContent(parser, x, RejectReason.MERCHANT_MISMATCH);
+        Map<String, Object> target = fileRow(targetId);
+        Map<String, Object> stuck = fileRow(stuckId);
+
+        assertThatThrownBy(() -> revalidate(targetId))
+                .isInstanceOfSatisfying(SourceFileRejectedException.class, e -> {
+                    assertThat(e.importFileId()).isEqualTo(stuckId);
+                    assertThat(e.statusBefore()).isNull();
+                    assertThat(e.statusAfter()).isNull();
+                });
+
+        assertThat(fileRow(targetId)).isEqualTo(target);
+        stuck.put("reject_reason", "MERCHANT_MISMATCH");
+        assertThat(fileRow(stuckId)).isEqualTo(stuck);
+        assertThat(depositOwners()).containsExactly("BT-1@" + stuckId);
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=MERCHANT_MISMATCH file=" + stuckId + " phase=PRECOMPLETION");
+
+        assertThatThrownBy(() -> revalidate(stuckId)).isInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(fileRow(stuckId)).containsEntry("status", "REJECTED");
+        assertThat(records(stuckId)).isZero();
+
+        ImportSourceFileJob.Revalidated result = revalidate(targetId);
+
+        assertThat(result.after()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(result.summary().counts()).containsEntry("inserted", 2L).containsEntry("duplicates", 0L);
+        assertThat(fileRow(targetId)).containsEntry("status", "LOADED").containsEntry("inserted_count", 2)
+                .containsEntry("duplicate_count", 0);
+        assertThat(depositOwners()).containsExactly("BT-1@" + targetId, "BT-3@" + targetId);
+    }
+
+    @Test
+    void resumableLoadingFileIsFinishedBeforeTheRejectedTarget() {
+        long targetId = rejectedDeposits(deposits("BT-1", "BT-3"));
+        long stuckId = stuckDeposits(deposits("BT-1", "BT-2"));
+
+        ImportSourceFileJob.Revalidated result = revalidate(targetId);
+
+        assertThat(result.after()).isEqualTo(ImportFileStatus.LOADED);
+        assertThat(result.summary().counts()).containsEntry("files", 2L).containsEntry("inserted", 3L)
+                .containsEntry("duplicates", 1L).containsEntry("importFileId", targetId);
+        assertThat(fileRow(stuckId)).containsEntry("status", "LOADED").containsEntry("inserted_count", 2);
+        assertThat(fileRow(targetId)).containsEntry("status", "LOADED").containsEntry("inserted_count", 1)
+                .containsEntry("duplicate_count", 1);
+        assertThat(depositOwners()).containsExactly("BT-1@" + stuckId, "BT-2@" + stuckId, "BT-3@" + targetId);
+    }
+
+    @Test
+    void secondRevalidationOfSameFileNeverLoadsTwice() {
+        long id = rejectedDeposits(deposits("BT-1", "BT-2"));
+        long runs = runCount();
+        AtomicBoolean checked = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (checked.compareAndSet(false, true)) {
+                assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SettlementJobRunningException.class);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        revalidate(id);
+
+        assertThat(checked).isTrue();
+        assertThatThrownBy(() -> revalidate(id)).isInstanceOf(SourceFileAlreadyLoadedException.class);
+        assertThat(runCount()).isEqualTo(runs + 1);
+        assertThat(depositOwners()).containsExactly("BT-1@" + id, "BT-2@" + id);
+    }
+
+    @Test
+    void reopenedFileInterruptedAfterFirstChunkStaysLoadingAndIsResumed() {
+        long id = rejectedDeposits(deposits("BT-1", "BT-2"));
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+
+        assertThatThrownBy(() -> revalidate(id)).hasMessage("중단");
+
+        assertThat(fileRow(id)).containsEntry("status", "LOADING").containsEntry("reject_reason", null)
+                .containsEntry("completeness", "FINAL").containsEntry("row_count", 2);
+        assertThat(depositOwners()).containsExactly("BT-1@" + id);
+        reset(hooks);
+
+        ImportSourceFileJob.Revalidated result = revalidate(id);
+
+        assertThat(result.before()).isEqualTo(ImportFileStatus.LOADING);
+        assertThat(fileRow(id)).containsEntry("status", "LOADED").containsEntry("inserted_count", 2);
+        assertThat(depositOwners()).containsExactly("BT-1@" + id, "BT-2@" + id);
+    }
+
+    @Test
+    void runSummaryCarriesTheTargetFileIdEvenWhenTheRunFails() {
+        byte[] x = deposits("BT-1", "BT-2");
+        long targetId = rejectedDeposits(deposits("BT-3"));
+        byte[] targetContent = SourceFileFixtures.content(jdbcTemplate, targetId);
+        long stuckId = stuckDeposits(x);
+
+        // 선완료 거부
+        SourceFileFixtures.rejectContent(parser, x, RejectReason.MALFORMED_ROW);
+        assertThatThrownBy(() -> revalidate(targetId)).isInstanceOf(SourceFileRejectedException.class);
+        assertThat(lastRun("status")).isEqualTo("FAILED");
+        assertSummaryTarget(targetId);
+
+        // 대상 거부
+        assertThatThrownBy(() -> revalidate(stuckId)).isInstanceOf(SourceFileRejectedException.class);
+        assertSummaryTarget(stuckId);
+        SourceFileFixtures.rejectContent(parser, targetContent, RejectReason.MALFORMED_ROW);
+        assertThatThrownBy(() -> revalidate(targetId)).isInstanceOf(SourceFileRejectedException.class);
+        assertSummaryTarget(targetId);
+
+        // 성공
+        SourceFileFixtures.acceptAgain(parser);
+        assertThat(revalidate(targetId).summary().counts()).containsEntry("importFileId", targetId);
+        assertThat(lastRun("status")).isEqualTo("SUCCEEDED");
+        assertSummaryTarget(targetId);
+    }
+
+    @Test
+    void revalidationNeverTouchesDownloadedAt() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        SourceFileFixtures.rejectWhen(parser, SourceType.TRANSACTIONS, "A", DAY, RejectReason.MERCHANT_MISMATCH);
+        assertThatThrownBy(() -> runTransactions(DAY)).isInstanceOf(SourceFileRejectedException.class);
+        long downloaded = fileId(DAY);
+        Object downloadedAt = fileRow(downloaded).get("downloaded_at");
+        assertThat(downloadedAt).isNotNull();
+        testTime.advance(Duration.ofHours(1));
+
+        assertThatThrownBy(() -> revalidate(downloaded)).isInstanceOf(SourceFileRejectedException.class);
+        assertThat(fileRow(downloaded)).containsEntry("downloaded_at", downloadedAt);
+        SourceFileFixtures.acceptAgain(parser);
+        revalidate(downloaded);
+        assertThat(fileRow(downloaded)).containsEntry("status", "LOADED").containsEntry("downloaded_at",
+                downloadedAt);
+
+        // 중단된 파일도 통과와 거부 어느 쪽에서나 그대로다
+        for (boolean pass : new boolean[] {true, false}) {
+            byte[] content = deposits("BT-S" + pass, "BT-T" + pass);
+            long stuck = stuckDeposits(content);
+            jdbcTemplate.update("UPDATE import_file SET downloaded_at = ? WHERE id = ?",
+                    LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC), stuck);
+            Object stuckAt = fileRow(stuck).get("downloaded_at");
+            testTime.advance(Duration.ofMinutes(1));
+            if (pass) {
+                revalidate(stuck);
+            } else {
+                SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+                assertThatThrownBy(() -> revalidate(stuck)).isInstanceOf(SourceFileRejectedException.class);
+                SourceFileFixtures.acceptAgain(parser);
+            }
+            assertThat(fileRow(stuck)).containsEntry("status", pass ? "LOADED" : "REJECTED")
+                    .containsEntry("downloaded_at", stuckAt);
+        }
+
+        // 업로드로만 들어온 파일은 비어 있는 채다
+        long uploaded = rejectedDeposits(deposits("BT-1"));
+        revalidate(uploaded);
+        assertThat(fileRow(uploaded)).containsEntry("status", "LOADED").containsEntry("downloaded_at", null);
     }
 }

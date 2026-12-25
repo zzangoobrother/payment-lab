@@ -15,6 +15,7 @@ import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupKey;
+import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementCloseAborter;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
@@ -22,6 +23,8 @@ import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SnapshotHash;
+import com.paymentlab.settlement.application.SourceFileParser;
+import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.domain.ExclusionReason;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.JobRunStatus;
@@ -49,6 +52,7 @@ import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MockGatewayClient;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.SourceFileFixtures;
 import com.paymentlab.support.TestRoutePolicies;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -123,6 +127,8 @@ class CloseSettlementJobTest extends RecoveryScenarios {
     JsonMapper jsonMapper;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SourceFileParser parser;
 
     /** 결제를 마친 뒤의 결제·포인트 행. 대사와 마감은 이를 바꾸지 않는다. */
     private LedgerSnapshot ledger;
@@ -736,6 +742,29 @@ class CloseSettlementJobTest extends RecoveryScenarios {
         SettlementRun run = onlyRun();
         assertThat(target(run.id(), "A").exclusionReason()).isEqualTo(ExclusionReason.OPEN_ISSUE);
         assertThat(items.findByRunIdOrderById(run.id())).extracting(SettlementItem::provider).containsExactly("B");
+    }
+
+    @Test
+    void closeIsNotReadyRightAfterRevalidation() {
+        paidAndSubmitted();
+        importAll("A");
+        SourceFileFixtures.rejectWhen(parser, SourceType.TRANSACTIONS, "B", DAY, RejectReason.MERCHANT_MISMATCH);
+        byte[] payouts = mockGatewayB.settlementFile("payouts", DAY);
+        assertThatThrownBy(() -> upload(SourceType.TRANSACTIONS, "B",
+                mockGatewayB.settlementFile("transactions", DAY)))
+                .isInstanceOf(SourceFileRejectedException.class);
+        long rejectedId = count("SELECT MAX(id) FROM import_file");
+        upload(SourceType.ACQUISITIONS, "B", mockGatewayB.settlementFile("acquisitions", DAY));
+        upload(SourceType.PAYOUTS, "B", payouts);
+        reconcile();
+        SourceFileFixtures.acceptAgain(parser);
+
+        importJob.revalidate(rejectedId, "ops", "설정을 고쳤다");
+
+        assertThatThrownBy(this::close).isInstanceOfSatisfying(SettlementCloseNotReadyException.class,
+                e -> assertThat(e.unmet()).containsExactlyInAnyOrder(Unmet.JOB_AFTER_RECONCILE,
+                        Unmet.UNRECONCILED_FILE));
+        assertThat(count("SELECT COUNT(*) FROM settlement_run")).isZero();
     }
 
     @Test

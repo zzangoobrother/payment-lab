@@ -58,7 +58,15 @@ public class SettlementJobRunner {
         return run(request, body, context -> { });
     }
 
+    @Transactional(propagation = Propagation.NEVER)
+    public JobRunSummary run(JobRequest request, Consumer<RunContext> body,
+            Consumer<RunContext> onSuccessInFinishTx) {
+        return run(request, () -> { }, body, onSuccessInFinishTx);
+    }
+
     /**
+     * @param startCheck          시작 트랜잭션 안에서 배타 검사와 미완료 회차 검사 뒤, 실행 행을 넣기 전에 돈다. 던지면
+     *                            실행 행도 만료 실행의 중단 처리도 남지 않는다
      * @param body                본문. 처리 건수는 run.counters()에 쌓는다
      * @param onSuccessInFinishTx 성공 표시와 같은 트랜잭션에서 할 일
      * @throws SettlementJobRunningException 배타 관계인 작업이 실행 중일 때
@@ -66,9 +74,9 @@ public class SettlementJobRunner {
      * @throws RunLostException              실행이 중단 처리돼 종료를 기록하지 못했을 때
      */
     @Transactional(propagation = Propagation.NEVER)
-    public JobRunSummary run(JobRequest request, Consumer<RunContext> body,
+    public JobRunSummary run(JobRequest request, Runnable startCheck, Consumer<RunContext> body,
             Consumer<RunContext> onSuccessInFinishTx) {
-        long runId = startTx.execute(status -> start(request));
+        long runId = startTx.execute(status -> start(request, startCheck));
         RunContext context = new RunContext(runId, request, new RunCounters());
         try {
             body.accept(context);
@@ -83,7 +91,7 @@ public class SettlementJobRunner {
         }
     }
 
-    private long start(JobRequest request) {
+    private long start(JobRequest request, Runnable startCheck) {
         Instant now = jobStartLock.acquireAndAbandonExpired();
         boolean conflict = repository.findByStatus(JobRunStatus.RUNNING).stream()
                 .anyMatch(run -> run.conflictsWith(request.type(), request.scope()));
@@ -91,6 +99,7 @@ public class SettlementJobRunner {
             throw new SettlementJobRunningException(request);
         }
         requireNoOtherPreparedClose(request);
+        startCheck.run();
         return repository.save(SettlementJobRun.start(request.type(), request.businessDate(), request.scope(),
                 request.triggeredBy(), request.reason(), now.plus(properties.job().lease()), now)).id();
     }

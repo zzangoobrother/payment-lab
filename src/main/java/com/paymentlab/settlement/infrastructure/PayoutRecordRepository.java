@@ -6,6 +6,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -33,4 +34,9 @@ public interface PayoutRecordRepository extends JpaRepository<PayoutRecord, Long
             + " and r.provider = :provider and r.businessDate = :businessDate order by r.id")
     List<PayoutRecord> findLoadedByProviderAndBusinessDate(@Param("provider") String provider,
             @Param("businessDate") LocalDate businessDate);
+
+    /** 중단된 파일을 거부로 돌릴 때만 쓴다. 원천 레코드를 지우는 곳은 그 한 곳뿐이다. */
+    @Modifying
+    @Query("delete from PayoutRecord r where r.importFileId = :importFileId")
+    int deleteByImportFileId(@Param("importFileId") long importFileId);
 }

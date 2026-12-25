@@ -880,4 +880,18 @@ class SourceFileImporterTest extends RecoveryScenarios {
         assertThat(SourceFileFixtures.row(jdbcTemplate, id).get("reject_reason")).isNull();
         assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isEqualTo(5);
     }
+
+    @Test
+    void rejectAndReopenGuardStatusAndReason() {
+        load(SourceType.TRANSACTIONS, DAY, transactionFile(auth("T1", 100)));
+        ImportFile loaded = files.findAll().getFirst();
+
+        assertThatThrownBy(() -> loaded.reject("MALFORMED_ROW")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> loaded.reopenForLoad(Completeness.FINAL, 1))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> loaded.changeRejectReason("MALFORMED_ROW"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> loaded.reject(" ")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> loaded.changeRejectReason(null)).isInstanceOf(IllegalArgumentException.class);
+    }
 }

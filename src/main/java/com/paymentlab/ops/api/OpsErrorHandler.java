@@ -15,6 +15,8 @@ import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
 import com.paymentlab.settlement.application.SettlementItemNotFoundException;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
+import com.paymentlab.settlement.application.SourceFileAlreadyLoadedException;
+import com.paymentlab.settlement.application.SourceFileNotFoundException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -122,6 +124,16 @@ public class OpsErrorHandler {
         ProblemDetail body = OpsProblems.body(OpsErrorCode.SOURCE_FILE_REJECTED);
         body.setProperty("reason", e.reason().name());
         return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    @ExceptionHandler(SourceFileNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleSourceFileNotFound(SourceFileNotFoundException e) {
+        return problem(OpsErrorCode.SOURCE_FILE_NOT_FOUND);
+    }
+
+    @ExceptionHandler(SourceFileAlreadyLoadedException.class)
+    ResponseEntity<ProblemDetail> handleSourceFileAlreadyLoaded(SourceFileAlreadyLoadedException e) {
+        return problem(OpsErrorCode.SOURCE_FILE_ALREADY_LOADED);
     }
 
     @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class,

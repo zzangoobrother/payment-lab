@@ -6,9 +6,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -25,9 +28,13 @@ import com.paymentlab.payment.application.PaymentService;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.ops.application.OpsSettlementService;
+import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.application.SourceFileParser;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
+import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.domain.PayoutRef;
+import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
@@ -35,6 +42,7 @@ import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MutableClock;
+import com.paymentlab.support.SourceFileFixtures;
 import com.paymentlab.support.TestGatewayFaults;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -90,6 +98,10 @@ class OpsSettlementApiTest extends IntegrationTest {
     SettlementGateway settlementGateway;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SourceFileParser parser;
+    @MockitoSpyBean
+    ImportSourceFileJob importSourceFileJob;
     @Autowired
     PaymentService paymentService;
     @Autowired
@@ -1076,6 +1088,149 @@ class OpsSettlementApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.code").value("OPS_UNAUTHORIZED"));
 
         assertThat(runCount()).isZero();
+    }
+
+    private static byte[] depositsOfDay(String... bankTransactionIds) {
+        DepositFile file = DepositFile.of("BANK-001", DAY);
+        for (String id : bankTransactionIds) {
+            file.row(id, "A:G-1", 100);
+        }
+        return file.build();
+    }
+
+    private void uploadDeposits(byte[] content) {
+        importSourceFileJob.upload(SourceType.DEPOSITS, "BANK-001", DAY, content, "ops", "테스트");
+    }
+
+    private long rejectedDeposits(byte[] content) {
+        SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+        assertThatThrownBy(() -> uploadDeposits(content)).isInstanceOf(SourceFileRejectedException.class);
+        SourceFileFixtures.acceptAgain(parser);
+        return count("SELECT MAX(id) FROM import_file");
+    }
+
+    private long stuckDeposits(byte[] content) {
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+        assertThatThrownBy(() -> uploadDeposits(content)).hasMessage("중단");
+        reset(hooks);
+        return count("SELECT MAX(id) FROM import_file");
+    }
+
+    private ResultActions revalidate(Object importFileId, String reason) throws Exception {
+        Map<String, Object> body = new HashMap<>();
+        body.put("reason", reason);
+        return mockMvc.perform(authed(post(BASE + "/source-files/" + importFileId + "/revalidate"))
+                .contentType(MediaType.APPLICATION_JSON).content(jsonMapper.writeValueAsString(body)));
+    }
+
+    /** "대상ID:전 상태>후 상태" 목록. 재검증의 감사 로그만 본다. */
+    private List<String> revalidationAudits() {
+        return jdbcTemplate.query("SELECT target_id, before_state, after_state, operator_id FROM ops_audit_log"
+                        + " WHERE action = 'REVALIDATE_SOURCE_FILE' AND target_type = 'IMPORT_FILE' ORDER BY id",
+                (rs, n) -> {
+                    assertThat(rs.getString("operator_id")).isEqualTo(OPERATOR);
+                    return rs.getLong("target_id") + ":" + rs.getString("before_state") + ">"
+                            + rs.getString("after_state");
+                });
+    }
+
+    @Test
+    void revalidateEndpointReturnsSummaryAndAuditsTheChange() throws Exception {
+        long id = rejectedDeposits(depositsOfDay("BT-1"));
+
+        JsonNode summary = json(revalidate(id, "설정을 고쳤다"));
+
+        assertThat(summary.get("jobType").asString()).isEqualTo("IMPORT_DEPOSITS");
+        assertThat(summary.get("status").asString()).isEqualTo("SUCCEEDED");
+        assertThat(summary.get("counts").get("importFileId").asLong()).isEqualTo(id);
+        assertThat(revalidationAudits()).containsExactly(id + ":REJECTED>LOADED");
+        assertThat(jdbcTemplate.queryForMap("SELECT triggered_by, reason FROM settlement_job_run"
+                + " ORDER BY id DESC LIMIT 1"))
+                .containsEntry("triggered_by", OPERATOR)
+                .containsEntry("reason", "설정을 고쳤다");
+    }
+
+    @Test
+    void revalidateRejectionIs400AndIsAuditedWithTheStatesThisRunSaw() throws Exception {
+        byte[] x = depositsOfDay("BT-1", "BT-2");
+        long targetId = rejectedDeposits(depositsOfDay("BT-3"));
+        byte[] target = SourceFileFixtures.content(jdbcTemplate, targetId);
+        long stuckId = stuckDeposits(x);
+        SourceFileFixtures.rejectContent(parser, x, RejectReason.MALFORMED_ROW);
+
+        // 선완료 거부는 대상을 건드리지 않았다
+        revalidate(targetId, "재검증").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_REJECTED"));
+        assertThat(revalidationAudits()).isEmpty();
+
+        revalidate(stuckId, "재검증").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_REJECTED"))
+                .andExpect(jsonPath("$.reason").value("MALFORMED_ROW"));
+        assertThat(revalidationAudits()).containsExactly(stuckId + ":LOADING>REJECTED");
+
+        SourceFileFixtures.rejectContent(parser, target, RejectReason.MALFORMED_ROW);
+        revalidate(targetId, "재검증").andExpect(status().isBadRequest());
+        assertThat(revalidationAudits()).containsExactly(stuckId + ":LOADING>REJECTED",
+                targetId + ":REJECTED>REJECTED");
+
+        // 404와 409는 남기지 않는다
+        revalidate(targetId + 999, "재검증").andExpect(status().isNotFound());
+        SourceFileFixtures.acceptAgain(parser);
+        uploadDeposits(depositsOfDay("BT-9"));
+        revalidate(count("SELECT MAX(id) FROM import_file"), "재검증").andExpect(status().isConflict());
+        assertThat(revalidationAudits()).hasSize(2);
+    }
+
+    @Test
+    void auditStatesComeFromTheRunNotFromALaterRead() throws Exception {
+        byte[] content = depositsOfDay("BT-1");
+        long id = stuckDeposits(content);
+        SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+        revalidate(id, "첫 재검증").andExpect(status().isBadRequest());
+        SourceFileFixtures.acceptAgain(parser);
+        // 실행이 끝난 뒤 ops가 감사 로그를 쓰기 전에 다른 실행이 상태를 바꾼 것을 흉내 낸다
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            jdbcTemplate.update("UPDATE import_file SET status = 'REJECTED', completeness = NULL WHERE id = ?", id);
+            return result;
+        }).when(importSourceFileJob).revalidate(anyLong(), anyString(), anyString());
+
+        revalidate(id, "둘째 재검증").andExpect(status().isOk());
+
+        assertThat(revalidationAudits()).containsExactly(id + ":LOADING>REJECTED", id + ":REJECTED>LOADED");
+    }
+
+    @Test
+    void revalidateErrorCodes() throws Exception {
+        uploadDeposits(depositsOfDay("BT-1"));
+        long loaded = count("SELECT MAX(id) FROM import_file");
+        long runs = runCount();
+
+        revalidate(loaded, "재검증").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_ALREADY_LOADED"));
+        revalidate(loaded + 999, "재검증").andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_NOT_FOUND"));
+        expectInvalid(revalidate(loaded, null));
+        expectInvalid(revalidate(loaded, "  "));
+        expectInvalid(revalidate(loaded, "가".repeat(201)));
+        // 200자는 형식 오류가 아니다
+        revalidate(loaded, "가".repeat(200)).andExpect(status().isConflict());
+
+        assertThat(runCount()).isEqualTo(runs);
+        assertThat(revalidationAudits()).isEmpty();
+    }
+
+    @Test
+    void revalidateWithBadIdsIsClientError() throws Exception {
+        for (String id : List.of("0", "-1")) {
+            revalidate(id, "재검증").andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("SOURCE_FILE_NOT_FOUND"));
+        }
+        expectInvalid(revalidate("abc", "재검증"));
+        expectInvalid(revalidate("9223372036854775808", "재검증"));
+
+        assertThat(runCount()).isZero();
+        assertThat(revalidationAudits()).isEmpty();
     }
 
     private long insertRun(String status, String triggeredBy, LocalDateTime leaseUntil) {

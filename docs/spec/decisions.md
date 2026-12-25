@@ -59,7 +59,7 @@
 | 포인트 적립, 같은 `earnRef` 다른 내용 | 409 `EARN_REF_CONFLICT` |
 | 포인트 적립, 잔액이 `long` 범위를 넘음 | 422 `POINT_BALANCE_LIMIT_EXCEEDED` |
 | 포인트 적립·조회, 형식 오류·0 이하 회원 ID·신규 적립의 과거 만료 시각 | 400 `INVALID_REQUEST` |
-| 정산 작업·업로드, 배타 관계인 정산 작업이 실행 중(Phase 4a) | 409 `SETTLEMENT_JOB_RUNNING` |
+| 정산 작업·업로드, 배타 관계인 정산 작업이 실행 중(Phase 4a). Phase 4c부터 이슈 수동 종결(대사 실행 중)과 마감 회차 포기(마감 실행 중)도 같다 | 409 `SETTLEMENT_JOB_RUNNING` |
 | 정산 작업, 결제사에서 원천 파일을 받지 못함(Phase 4a) | 502 `SETTLEMENT_SOURCE_UNAVAILABLE` |
 | 원천 파일 검증 실패, 업로드·내려받기 모두. 본문 `reason`에 거부 사유(Phase 4a) | 400 `SOURCE_FILE_REJECTED` |
 | 이슈 조회, 없는 이슈 ID(Phase 4a) | 404 `ISSUE_NOT_FOUND` |
@@ -710,6 +710,7 @@ Phase 4의 남은 이월을 4c(영업일 마감, 스냅샷과 해시, 중단 후
 #### 중단, 재실행, 포기
 
 - `PREPARED` 회차는 전체에서 하나뿐이다(DB 제약). 있는 동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. 조정 기록, 이슈 수동 종결, 정책 등록, 조회는 막지 않는다. 준비 단계가 대상과 정책을 이미 고정했다.
+- 실행 충돌 검사가 미완료 회차 검사보다 앞선다. `PREPARED` 회차가 있어도 마감 실행이 아직 `RUNNING`이고 lease가 남았으면 다른 작업은 409 `SETTLEMENT_JOB_RUNNING`이고, 그 실행이 `FAILED`이거나 lease가 지난 뒤에는 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다.
 - 다음 `CLOSE_SETTLEMENT(D)`는 선행 조건과 준비를 건너뛰고 `processed`가 거짓인 대상부터 이어 간다. 항목의 삽입과 대상의 처리 표시는 한 트랜잭션이고, `settlement_item.source_ref` 유일 키가 중복을 한 번 더 막는다.
 - 포기는 `PREPARED` 회차의 항목과 행을 지우고 회차를 `ABORTED`로 남긴다. 대상 행은 남기고 회차 번호는 다시 쓰지 않는다. 그룹과 조정은 다음 회차의 후보로 돌아간다. `CLOSED` 회차는 포기할 수 없다.
 - 포기 명령은 lease가 지난 `RUNNING` 실행을 직접 `ABANDONED`로 바꾼다. `PREPARED` 회차가 있는 동안 다른 작업의 시작 트랜잭션은 거부되며 롤백되어 중단 처리가 남지 않기 때문이다. lease가 남은 마감 실행이 있으면 409 `SETTLEMENT_JOB_RUNNING`이다.
@@ -763,7 +764,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 - 대상 그룹은 `CLOSED` 회차의 그룹 항목이어야 한다. 마감되지 않은 그룹의 차이는 조정이 아니라 이슈로 다룬다.
 - 조정은 대사 판정, 이슈 상태, 결제·포인트 상태를 바꾸지 않는다. 대상 항목과 그 회차의 해시도 바꾸지 않는다.
-- 조정은 바꾸거나 지우지 않는다. 잘못 넣은 조정은 반대 부호의 조정을 하나 더 기록해 상쇄한다.
+- 조정은 바꾸거나 지우지 않는다. 잘못 넣은 조정은 반대 부호의 조정을 하나 더 기록해 상쇄한다. 금액은 0과 `Long.MIN_VALUE`가 아니어야 한다.
 
 #### 설계서에 없던 것을 구현하며 정한 것
 
@@ -781,6 +782,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 마감의 승인 키 조회는 대사의 `ReconcileTargetReader.findAuthKeys`를 그대로 부른다. "대사가 원장과 함께 평가하는 키"가 한 곳에만 있어야 마감이 승인 단계의 미해결 이슈를 놓치지 않는다.
 - 후보 조회(`GET /closes/candidates`)는 오늘 영업일도 400이다(마감과 같은 조건).
 - `GET /adjustments`의 `provider`·`payoutGroupId`도 POST와 같은 규칙으로 검증한다. 마감되지 않은 그룹은 빈 목록이다.
+- 조정 금액 `Long.MIN_VALUE`는 400이다. 조정은 반대 부호의 조정으로 상쇄하는데(설계 5.8) 이 값의 반대 부호는 `long`에 없다. 계획서 Review Focus 3의 "`-9223372036854775808`은 201"과 다르게 했다.
 
 #### 고친 테스트
 
@@ -798,7 +800,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 | `IntegrationTest` | 새 테이블을 비우고 수수료 정책을 시드로 되돌린다 | 테스트 격리 |
 | `SettlementAcceptanceTest` | 클래스에 청크 크기 1과 `SettlementHooks` 스파이 | 4c 시나리오. 기존 시나리오의 기대는 그대로다 |
 
-4c 안에서 앞 작업이 더했다가 뒤 작업이 고친 테스트는 다음과 같다. `ReconcileJobTest.onlyClosedRunItemsExcludeGroupFromReevaluation`(`PREPARED` 회차에서는 대사를 시작할 수 없어 앞 절반을 평가 대상 수집으로 확인), `ReconcileJobTest.unresolvedOf`(미해결 판별식), `OpsSettlementApiTest.closeSettlementJobIs400UntilConnected`(삭제하고 `OpsSettlementCloseApiTest.closeSettlementJobValidation`으로 대체).
+4c 안에서 앞 작업이 더했다가 뒤 작업이 고친 테스트는 다음과 같다. `InsertOnlyEntitiesTest.insertOnlyEntitiesHaveNoUpdatableColumnOrMutator`(52d5179에서 대상 엔티티 `SettlementItem`·`SettlementItemLine` 추가), `ReconcileJobTest.onlyClosedRunItemsExcludeGroupFromReevaluation`(`PREPARED` 회차에서는 대사를 시작할 수 없어 앞 절반을 평가 대상 수집으로 확인), `ReconcileJobTest.unresolvedOf`(미해결 판별식), `OpsSettlementApiTest.closeSettlementJobIs400UntilConnected`(삭제하고 `OpsSettlementCloseApiTest.closeSettlementJobValidation`으로 대체).
 
 #### 알려진 한계(4c에서 고치지 않음)
 
@@ -812,6 +814,9 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 정책 버전을 등록하면 다음 대사가 그 시작일 이후의 미마감 그룹 전부를 다시 평가한다. 오래된 시작일로 소급하면 그만큼 많다.
 - 4a의 "마지막 대사 뒤에 바뀐 청구" 수집은 지금처럼 마지막으로 성공한 대사의 시작 시각을 쓴다.
 - 준비 트랜잭션이 그 영업일의 후보 전부와 딸린 이슈를 한 번에 읽는다. 후보 조회도 같은 코드이고 페이지가 없다. 큰 영업일의 성능은 Phase 5에서 측정한다.
+  - 준비 트랜잭션은 작업 시작 잠금을 쥔 채 후보 전부를 평가한다. 그동안 모든 정산 작업의 시작과 운영 명령 네 가지(정책 등록, 조정, 수동 종결, 포기)가 그 잠금을 기다리고, InnoDB 잠금 대기 시간을 넘기면 409가 아니라 500이 된다.
+  - 원천 상충 이슈 조회(`GroupIssueReader`)는 접두마다 `reconciliation_issue`를 `LEFT(source_ref, …)`로 훑어 인덱스를 쓰지 못한다. 접두 수는 그룹당 1 + 구성 거래 수 + 거래 내역 행 수다. 범위 조건(`stage = ? AND source_ref >= ? AND source_ref < ?`)으로 바꾸는 것은 Phase 5의 측정과 함께 본다.
+  - 준비 중에는 lease가 트랜잭션을 시작할 때 한 번만 연장된다(`RunGuard.requireOwned`). 준비가 lease보다 길면, 잠금을 기다리던 수동 종결·포기의 만료 실행 중단 처리가 살아 있는 마감 실행을 `ABANDONED`로 만들 수 있다. 수동 종결이었다면 회차는 `PREPARED`로 남아 다시 실행하면 이어 간다. 포기였다면 중단 처리에 이어 그 회차가 포기된다.
 - 조정 목록은 조정마다 들어간 회차를 따로 읽고, 확정 항목 상세의 조정 수에는 상한이 없다.
 - 미완료 회차가 있는 동안 청구·적재·대사가 멈춘다. 이어 가거나 포기해야 풀린다. 자동으로 이어 가는 것은 4d의 스케줄 실행과 함께 본다.
 - 4b의 이월(지급 보류의 해제, 음수 지급의 상계, 입금 반환, 달력, 다중 가맹점·통화·계좌, 부분 취소, 최종본이 빠뜨린 행)은 그대로다.
@@ -827,3 +832,4 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 - 설계서는 Codex 리뷰 3회에서 모두 FAIL이었고, 지적 12건(높음 2·중간 6·낮음 4)을 전부 반영했다. 기각은 없다. 3회차의 수정 2건은 다시 검증하지 않았다.
 - 구현 계획서는 Codex 리뷰 3회에서 모두 FAIL이었다(1회차 높음 4·중간 6·낮음 2, 2회차 중간 3·낮음 3, 3회차 중간 1·낮음 2). 전부 반영했고 기각은 없다. 3회차의 수정 3건은 다시 검증하지 않았다.
+- 구현: 1회차 FAIL(높음 0, 중간 2, 낮음 3), 전부 반영(V11의 버전 값 맞춤, 수동 종결·조정 응답을 명령 트랜잭션 안에서 조립, 오류 코드 우선순위 문서화, 조정 금액 `Long.MIN_VALUE` 거부).

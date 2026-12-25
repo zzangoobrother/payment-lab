@@ -410,6 +410,8 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
   V10이 넣는 것은 활성 버전 `1` 하나라, 손으로 행을 더하지 않았으면 결과가 비어 있다. 실패한 뒤에는 비활성 행을 정리하고 Flyway `repair`를 실행한 다음 다시 올린다(마이그레이션 테스트가 이 순서를 확인한다).
 - 기존 버전은 적용 시작일 `1970-01-01`, 대사에 반영된 것으로 채워진다.
+- V11은 정책 버전 컬럼의 정렬을 바이트 비교(`utf8mb4_0900_bin`)로 바꾼다. 그 전에 요율 행의 버전 값을 버전 행의 값과 바이트로 맞춘다(대소문자만 다른 값이 외래키를 만족하고 있었을 수 있다).
+- **올리기 전에 백업한다.** MySQL의 DDL은 문장마다 커밋되므로 V11이 확인 문장 뒤에서 실패하면 일부만 바뀐 상태가 남을 수 있고, 실패한 자리에 따라 Flyway `repair`만으로는 다시 올릴 수 없다. 예를 들어 외래키를 지운 뒤 다시 걸기 전에 실패하면 다시 실행한 `DROP FOREIGN KEY`가 실패하고, `effective_from`을 더하고 `active`를 지운 뒤에 실패하면 첫 확인 문장이 실패한다. 그때는 백업에서 되돌린다.
 
 ### 4a에서 올리기 (V10)
 
@@ -528,7 +530,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 | 409 `ADJUSTMENT_REF_CONFLICT` | 같은 `adjustmentRef`가 다른 내용으로 있다 |
 | 409 `FEE_POLICY_VERSION_CONFLICT` | 같은 정책 버전이 다른 내용으로 있다 |
 | 409 `ISSUE_NOT_OPEN` | `OPEN`이 아닌 이슈의 수동 종결 |
-| 409 `SETTLEMENT_CLOSE_IN_PROGRESS` | 끝나지 않은 마감 회차가 있다. 아래 "중단된 마감" |
+| 409 `SETTLEMENT_CLOSE_IN_PROGRESS` | 끝나지 않은 마감 회차가 있다. 본문 `settlementRunId`·`businessDate`가 그 회차다. 아래 "중단된 마감" |
 | 409 `SETTLEMENT_CLOSE_NOT_READY` | 마감의 선행 조건을 채우지 못했다. 본문 `unmet`. 아래 "마감이 거부될 때" |
 | 409 `SETTLEMENT_JOB_RUNNING` | 배타 관계인 작업이 실행 중이다. 대사와 마감은 다른 모든 정산 작업과, 그 밖의 작업은 같은 (작업 종류, 출처)끼리 배타다. 출처는 결제사 ID이고 입금 업로드는 계좌 참조다 |
 | 415 | 업로드의 `Content-Type`이 `text/csv`가 아니다 |
@@ -593,7 +595,12 @@ curl -s -G http://localhost:8080/v1/ops/settlement/closes/items/detail \
 
 #### 중단된 마감
 
-마감이 중간에 죽으면 `PREPARED` 회차가 남는다. 그동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. `GET /closes?status=PREPARED`로 영업일을 확인한다. 후보 조회도 그 회차의 ID·영업일을 돌려준다.
+마감이 중간에 죽으면 `PREPARED` 회차가 남는다. 그동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. `GET /closes?status=PREPARED`로 영업일을 확인한다. 409 본문의 `settlementRunId`·`businessDate`와 후보 조회도 그 회차의 ID·영업일을 돌려준다.
+
+| 마감 실행의 상태 | 다른 작업의 응답 |
+|---|---|
+| 아직 `RUNNING`이고 lease가 남았다 | 409 `SETTLEMENT_JOB_RUNNING`(실행 충돌을 먼저 검사한다) |
+| `FAILED`이거나 lease가 지났다 | 409 `SETTLEMENT_CLOSE_IN_PROGRESS` |
 
 - **이어 가기(보통의 대응)**: 같은 영업일로 `CLOSE_SETTLEMENT`를 다시 실행한다. 준비 때 고정한 대상과 정책으로 남은 것부터 처리한다. 죽은 실행이 `RUNNING`으로 남아 있으면 lease(`settlement.job.lease`)가 지날 때까지 409 `SETTLEMENT_JOB_RUNNING`이다.
 - **포기**: 이어 갈 수 없거나 입력을 고쳐야 하면 포기한다. 그 회차의 항목과 행을 지우고 `ABORTED`로 남기며, 그룹과 조정은 다음 회차의 후보로 돌아간다. 마감 실행의 lease가 남아 있으면 409 `SETTLEMENT_JOB_RUNNING`, `PREPARED`가 아닌 회차는 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`이다. `CLOSED` 회차는 되돌리거나 다시 열 수 없다.
@@ -610,7 +617,7 @@ curl -s -X POST http://localhost:8080/v1/ops/settlement/closes/1/abort \
 마감한 그룹의 차이는 조정으로 기록하고 그 조정을 근거로 이슈를 닫는다. 예: 예상 입금 206,850원으로 확정한 그룹에 206,750원만 들어와 `DEPOSIT_SHORT`(차이 −100)가 `OPEN`이 됐다.
 
 ```bash
-# 조정 기록. amount는 0이 아닌 부호 있는 원 단위, externalAcquisitionId(구성 거래)는 선택이다
+# 조정 기록. amount는 0이 아닌 부호 있는 원 단위(long의 최솟값은 받지 않는다), externalAcquisitionId(구성 거래)는 선택이다
 curl -s -X POST http://localhost:8080/v1/ops/settlement/adjustments \
   -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
   -H 'Content-Type: application/json' \
@@ -628,7 +635,7 @@ curl -s -G http://localhost:8080/v1/ops/settlement/adjustments \
   -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
 ```
 
-- 조정은 확정(`CLOSED`)한 그룹에만 기록한다. 처음이면 201, 같은 `adjustmentRef`를 같은 내용으로 다시 보내면 200, 내용이 다르면 409 `ADJUSTMENT_REF_CONFLICT`다. 바꾸거나 지울 수 없으므로 잘못 넣었으면 반대 부호의 조정을 더 기록한다.
+- 조정은 확정(`CLOSED`)한 그룹에만 기록한다. 처음이면 201, 같은 `adjustmentRef`를 같은 내용으로 다시 보내면 200, 내용이 다르면 409 `ADJUSTMENT_REF_CONFLICT`다. 바꾸거나 지울 수 없으므로 잘못 넣었으면 반대 부호의 조정을 더 기록한다. 그래서 반대 부호가 없는 `-9223372036854775808`은 400이다.
 - 조정은 대사 판정과 이슈 상태를 바꾸지 않는다. 다음에 준비되는 마감 회차(영업일 무관)의 항목이 되고, 대상 항목과 그 회차의 해시는 그대로다.
 - 수동 종결은 `OPEN` 이슈만 된다(409 `ISSUE_NOT_OPEN`). 대사가 실행 중이면 409 `SETTLEMENT_JOB_RUNNING`이다. 사유는 1~200자다. 종결 기록(사유, 조정, 실행자, 시각)은 이슈 조회의 `closures`에 남고 `GET /issues?status=CLOSED`로 거른다.
 - 종결한 이슈는 조건이 사라져도 `CLOSED`로 남고, 다음 대사의 예상·실제 금액이 종결 때와 달라지면 다시 `OPEN`이 된다.

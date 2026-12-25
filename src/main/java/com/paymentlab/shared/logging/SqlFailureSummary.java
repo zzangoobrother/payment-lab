@@ -84,9 +84,30 @@ public final class SqlFailureSummary {
             Map.entry("chk_deposit_record_amount", "deposit_record"),
             Map.entry("fk_deposit_record_file", "deposit_record"),
             Map.entry("uk_deposit_record_bank_transaction", "deposit_record"),
+            // V11이 지운 제약이지만 V10의 정의가 대조 테스트에 잡히므로 남긴다
             Map.entry("uk_settlement_policy_version_active", "settlement_policy_version"),
             Map.entry("fk_settlement_fee_rule_version", "settlement_fee_rule"),
-            Map.entry("chk_settlement_fee_rule_rate", "settlement_fee_rule"));
+            Map.entry("chk_settlement_fee_rule_rate", "settlement_fee_rule"),
+            Map.entry("uk_settlement_policy_version_seq", "settlement_policy_version"),
+            Map.entry("uk_settlement_run_revision", "settlement_run"),
+            Map.entry("uk_settlement_run_prepared", "settlement_run"),
+            Map.entry("chk_settlement_run_status", "settlement_run"),
+            Map.entry("chk_settlement_run_hash", "settlement_run"),
+            Map.entry("fk_settlement_run_target_run", "settlement_run_target"),
+            Map.entry("uk_settlement_run_target", "settlement_run_target"),
+            Map.entry("chk_settlement_run_target_reason", "settlement_run_target"),
+            Map.entry("fk_settlement_item_run", "settlement_item"),
+            Map.entry("uk_settlement_item_source_ref", "settlement_item"),
+            Map.entry("uk_settlement_item_adjustment", "settlement_item"),
+            Map.entry("chk_settlement_item_kind", "settlement_item"),
+            Map.entry("fk_settlement_item_line_item", "settlement_item_line"),
+            Map.entry("uk_settlement_item_line", "settlement_item_line"),
+            Map.entry("uk_settlement_adjustment_ref", "settlement_adjustment"),
+            Map.entry("fk_settlement_adjustment_item", "settlement_adjustment"),
+            Map.entry("fk_settlement_adjustment_line", "settlement_adjustment"),
+            Map.entry("chk_settlement_adjustment_amount", "settlement_adjustment"),
+            Map.entry("fk_issue_closure_issue", "issue_closure"),
+            Map.entry("fk_issue_closure_adjustment", "issue_closure"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

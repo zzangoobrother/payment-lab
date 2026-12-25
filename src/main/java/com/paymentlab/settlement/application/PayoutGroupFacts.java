@@ -11,7 +11,7 @@ import java.time.LocalDate;
  * @param payoutFilesLoaded 매입 영업일들 모두에 그 결제사의 지급 예정 파일이 LOADED
  * @param finalLoaded 매입 영업일들 모두에 FINAL 매입 결과 파일이 LOADED
  * @param ourNet 우리 순매입액. 합산이 넘치면 null
- * @param policyVersion 활성 정책 버전
+ * @param policyVersion 적용한 정책 버전. 적용할 버전이 없으면 null
  * @param feeRate 그 결제사의 요율. 없으면 null
  * @param depositSum 입금 합계. 합산이 넘치면 null
  */

@@ -6,9 +6,9 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * 대사 시점의 수수료 정책(설계 5.5). 활성 정책 버전과 그 버전의 결제사별 요율이다.
+ * 수수료 정책(설계 5.5). 정책 버전 하나와 그 버전의 결제사별 요율이다.
  *
- * @param version 활성 정책 버전. 활성 버전이 없으면 null
+ * @param version 정책 버전. 적용할 버전이 없으면 null
  */
 public record FeePolicy(String version, Map<String, BigDecimal> ratesByProvider) {
 

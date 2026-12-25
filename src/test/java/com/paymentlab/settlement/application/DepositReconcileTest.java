@@ -38,11 +38,11 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.assertj.core.groups.Tuple;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -90,15 +90,6 @@ class DepositReconcileTest extends RecoveryScenarios {
     SettlementGateway settlementGateway;
 
     private int bankSequence;
-
-    /** 기반 클래스의 정리 목록은 정책 테이블을 지우지 않으므로 여기서 시드로 되돌린다. */
-    @AfterEach
-    void restoreSeedPolicy() {
-        jdbcTemplate.update("UPDATE settlement_policy_version SET active = TRUE WHERE version = '1'");
-        jdbcTemplate.update("""
-                INSERT IGNORE INTO settlement_fee_rule (version, provider, fee_rate)
-                VALUES ('1', 'A', 0.015000), ('1', 'B', 0.015000)""");
-    }
 
     private JobRunSummary reconcile(LocalDate businessDate) {
         return job.run(businessDate, "ops", "테스트");
@@ -664,19 +655,41 @@ class DepositReconcileTest extends RecoveryScenarios {
     }
 
     @Test
-    void noActivePolicyRaisesFeeMismatchNotFailure() {
+    void noApplicablePolicyRaisesFeeMismatchNotFailure() {
         paidAndSubmitted(1);
         byte[] payouts = payoutFile(DAY);
         String groupId = groupIdOf(payouts);
         uploadPayouts(DAY, payouts);
         uploadAcquisitions(DAY, acquisitionFile(DAY));
-        jdbcTemplate.update("UPDATE settlement_policy_version SET active = FALSE");
+        jdbcTemplate.update("UPDATE settlement_policy_version SET effective_from = '9999-12-31'");
 
         reconcile(DAY);
 
         assertThat(issue(groupRef(groupId), IssueType.FEE_MISMATCH)).satisfies(issue -> {
             assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
             assertThat(issue.detail()).isEqualTo("NO_FEE_RULE");
+        });
+    }
+
+    @Test
+    void feeIsJudgedWithVersionApplicableOnAcquisitionDate() {
+        String groupId = cleanGroup();
+        // 매입 영업일 뒤에 시작하는 버전은 이 그룹에 적용하지 않는다
+        feePolicies.register("2", NEXT_DAY, Map.of("A", "0.020000"));
+
+        reconcile(DAY);
+
+        assertThat(hasIssue(groupRef(groupId), IssueType.FEE_MISMATCH)).isFalse();
+
+        feePolicies.register("3", DAY, Map.of("A", "0.020000"));
+
+        reconcile(DAY);
+
+        assertThat(issue(groupRef(groupId), IssueType.FEE_MISMATCH)).satisfies(issue -> {
+            assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
+            assertThat(issue.expectedAmount()).isEqualTo(1_600);
+            assertThat(issue.actualAmount()).isEqualTo(FEE);
+            assertThat(issue.detail()).isEqualTo("policyVersion=3;feeRate=0.020000");
         });
     }
 

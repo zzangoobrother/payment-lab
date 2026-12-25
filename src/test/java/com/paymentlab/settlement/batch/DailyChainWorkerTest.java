@@ -1056,6 +1056,34 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     }
 
     @Test
+    void preparedRunOfAnotherScheduleTickIsNotChargedToTheTickThatLostItsLease() {
+        paidDay();
+        AtomicBoolean first = new AtomicBoolean(true);
+        // 이 주기의 마감이 회차 없이 실패한 직후 lease가 넘어가고, 다른 스케줄 주기가 회차를 준비하고 중단한다
+        doAnswer(invocation -> {
+            if (!first.getAndSet(false)) {
+                return invocation.callRealMethod();
+            }
+            expireScheduleLease();
+            Instant now = testTime.now();
+            assertThat(scheduleState.acquireLease("other", now, now.plusSeconds(600))).isTrue();
+            doThrow(new IllegalStateException("중단")).doCallRealMethod()
+                    .when(hooks).afterCloseChunkCommitted(anyLong(), eq(0));
+            assertThatThrownBy(() -> closeJob.run(DAY, JobRequest.SCHEDULER, "다른 주기")).hasMessage("중단");
+            throw new IllegalStateException("준비 실패");
+        }).when(closeJob).run(eq(DAY), eq(JobRequest.SCHEDULER), anyString());
+
+        tick();
+
+        assertThat(runs.findPrepared().orElseThrow().preparedBy()).isEqualTo(JobRequest.SCHEDULER);
+        assertThat(day(DAY).attempts()).isZero();
+        assertThat(day(DAY).lastAttemptAt()).isNull();
+        assertThat(scheduleStateRow().get("resume_attempts")).isEqualTo(0);
+        assertThat(scheduleStateRow().get("resume_settlement_run_id")).isNull();
+        assertThat(scheduleStateRow().get("lease_owner")).isEqualTo("other");
+    }
+
+    @Test
     void closeThatCouldNotStartIsBusyEvenIfAPreparedRunNowExists() throws Exception {
         paidDay();
         Hold hold = new Hold();
@@ -1338,6 +1366,32 @@ class DailyChainWorkerTest extends RecoveryScenarios {
 
         // 포함될 그룹은 없고 대기 중인 조정만 있는 날이다
         assertThat(scheduled(NEXT_DAY)).contains("CLOSE_SETTLEMENT *");
+        assertThat(jdbcTemplate.queryForList("SELECT i.adjustment_ref FROM settlement_item i"
+                + " JOIN settlement_run r ON r.id = i.run_id WHERE r.business_date = ? AND r.status = 'CLOSED'",
+                String.class, NEXT_DAY)).containsExactly("ADJ-1");
+        assertThat(day(NEXT_DAY).status()).isEqualTo(ScheduleDayStatus.DONE);
+    }
+
+    @Test
+    void adjustmentOnlyDayStaysOpenWhenItsCloseFails() {
+        paidDay();
+        tick();
+        adjustmentService.record(
+                new AdjustmentService.Command("ADJ-1", "A", groupId("A"), null, -1_000, "수기 조정"), "op");
+        nextDay();
+        doThrow(new IllegalStateException("준비 실패")).when(hooks).beforeClosePrepareCommit(NEXT_DAY);
+
+        tick();
+
+        assertThat(day(NEXT_DAY).status()).isEqualTo(ScheduleDayStatus.OPEN);
+        assertThat(day(NEXT_DAY).attempts()).isEqualTo(1);
+        assertThat(day(NEXT_DAY).lastDetail()).contains("failed=CLOSE_SETTLEMENT!INTERNAL_ERROR");
+        assertThat(runs.findAll()).extracting(SettlementRun::businessDate).containsExactly(DAY);
+
+        healHooks();
+        testTime.set(day(NEXT_DAY).nextAttemptAt());
+        tick();
+
         assertThat(jdbcTemplate.queryForList("SELECT i.adjustment_ref FROM settlement_item i"
                 + " JOIN settlement_run r ON r.id = i.run_id WHERE r.business_date = ? AND r.status = 'CLOSED'",
                 String.class, NEXT_DAY)).containsExactly("ADJ-1");
@@ -1686,6 +1740,52 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             hold.release();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void ledgerCommittedAfterTheSubmitIsStillClaimedAndShowsUpLate() {
+        // start-delay의 전제가 깨진 경우: D의 시각을 가진 원장이 D의 ①이 성공한 뒤에 커밋된다
+        paid();
+        nextDay();
+        AtomicBoolean once = new AtomicBoolean(true);
+        // 감시(onStep)는 이 결제를 넣기 전의 상태를 본다
+        onStep((date, scope, type) -> {
+            if (date.equals(DAY) && scope.equals("B") && type == JobType.IMPORT_PAYOUTS && once.getAndSet(false)) {
+                Instant current = testTime.now();
+                testTime.set(TestTime.BASE_TIME);
+                payB("-late");
+                testTime.set(current);
+                takeLedger();
+            }
+        });
+
+        tick();
+
+        String requestId = requestIdOf("O-B-late");
+        assertThat(mockGatewayB.stats().closedThrough()).isEqualTo(DAY);
+        assertThat(count("SELECT COUNT(*) FROM acquisition_request WHERE request_id = ?", requestId)).isZero();
+        // D는 ①이 다시 실행할 단계가 되어 끝나지 않는다
+        assertThat(day(DAY).status()).isEqualTo(ScheduleDayStatus.OPEN);
+        assertThat(day(DAY).lastDetail()).contains("B:SUBMIT=RUN");
+
+        testTime.set(day(DAY).nextAttemptAt());
+        tick();
+
+        // ①의 기한 안이라 D의 다음 시도가 청구한다. D는 닫혔으므로 결제사의 매입 영업일은 D+1이다
+        assertThat(requestStatus(requestId)).isEqualTo("ACCEPTED");
+        assertThat(jdbcTemplate.queryForList("SELECT business_date FROM acquisition_request WHERE request_id = ?",
+                LocalDate.class, requestId)).containsExactly(DAY);
+
+        testTime.set(calendar.endOf(NEXT_DAY).plus(Duration.ofHours(10)));
+        tick();
+
+        assertThat(jdbcTemplate.queryForList("SELECT business_date FROM acquisition_record WHERE request_id = ?",
+                LocalDate.class, requestId)).containsExactly(NEXT_DAY);
+        assertThat(openIssues("ACQUISITION_LATE")).isEqualTo(1);
+        assertThat(closeEvaluator.evaluate(NEXT_DAY).candidates())
+                .extracting(candidate -> candidate.key().provider(), candidate -> candidate.decision().disposition(),
+                        candidate -> candidate.decision().reason())
+                .containsExactly(tuple("B", TargetDisposition.EXCLUDED, ExclusionReason.OPEN_ISSUE));
     }
 
     @Test

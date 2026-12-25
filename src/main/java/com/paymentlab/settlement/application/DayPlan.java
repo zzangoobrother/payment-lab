@@ -42,8 +42,11 @@ public record DayPlan(LocalDate businessDate, Instant submitDeadline, boolean su
         return prepared == null && unmet.isEmpty() && (included > 0 || pendingAdjustments > 0);
     }
 
-    /** 미완료 회차가 있으면 "후보가 없다"가 확정됐다는 뜻이 아니므로 거짓이다. */
+    /**
+     * 미완료 회차가 있으면 "후보가 없다"가 확정됐다는 뜻이 아니므로 거짓이다. 대기 중인 조정이 있으면 마감이 남은
+     * 것이라 거짓이다.
+     */
     public boolean done() {
-        return prepared == null && stepsFinished() && unmet.isEmpty() && candidates == 0;
+        return prepared == null && stepsFinished() && unmet.isEmpty() && candidates == 0 && pendingAdjustments == 0;
     }
 }

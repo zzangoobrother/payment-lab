@@ -274,7 +274,7 @@ public class DailyChainWorker {
                 return lookAgain(date, seen, Next.END_TICK);
             }
         }
-        // 대기 중인 조정만 있는 날은 closeNeeded와 done이 함께 참일 수 있어 마감을 먼저 본다
+        // closeNeeded인 날은 done이 아니다. 마감한 뒤에 다시 읽어 끝났는지 본다
         if (plan.closeNeeded()) {
             hooks.beforeChainStep(date, ALL_PROVIDERS, JobType.CLOSE_SETTLEMENT);
             Call call = call(tick, () -> closeJob.run(date, JobRequest.SCHEDULER, reason(date)));
@@ -297,6 +297,10 @@ public class DailyChainWorker {
                 // 스케줄일 때만 이 마감의 실패로 적는다
                 if (call.outcome() == Outcome.FAILED && left.get().businessDate().equals(date)
                         && JobRequest.SCHEDULER.equals(left.get().preparedBy())) {
+                    // 그사이 다른 스케줄 주기가 lease를 가져가 준비한 회차일 수 있다. 준비자로는 가려지지 않는다
+                    if (!extendLease(tick)) {
+                        return Next.END_TICK;
+                    }
                     retryLater(date, seen, ChainDetail.of(plan, failures, left.get().id(), dayFailures));
                     state.recordResumeFailure(left.get().id(), now(), schedule.retryMin(), schedule.retryMax());
                     return Next.END_TICK;

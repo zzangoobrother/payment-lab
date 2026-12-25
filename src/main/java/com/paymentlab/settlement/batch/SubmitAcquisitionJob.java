@@ -17,7 +17,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * 매입 청구 작업(SUBMIT_ACQUISITION). 청구를 만든 뒤 그 영업일까지의 미확정 청구를 한 번씩 보낸다.
- * 스케줄 없이 호출될 때만 돈다. UNKNOWN이 남아도 작업은 성공이며 다음 실행이 다시 보낸다.
+ * 운영 API와 일별 체인이 같은 클래스를 부른다. UNKNOWN이 남아도 작업은 성공이며 다음 실행이 다시 보낸다.
  * 다만 결제사가 연속으로 응답하지 않으면 남은 청구를 보내지 않고 실패로 끝낸다(4d 설계 5.5).
  */
 @Component

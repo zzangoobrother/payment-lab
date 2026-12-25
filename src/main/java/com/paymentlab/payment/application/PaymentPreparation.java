@@ -96,11 +96,16 @@ public class PaymentPreparation {
         requireAuthTokenForCard(command);
         Caller caller = command.caller();
         if (!caller.handles(command.channel())) {
+            // 주문을 조회하지 않았으므로 대상 ID가 없다
+            CallerLog.denied("PAY", caller, null);
             throw orderNotFound(command);
         }
         OrderOwner owner = orders.findOwner(command.channel(), command.orderRef())
-                .filter(found -> caller.owns(found.channel(), found.memberId()))
                 .orElseThrow(() -> orderNotFound(command));
+        if (!caller.owns(owner.channel(), owner.memberId())) {
+            CallerLog.denied("PAY", caller, owner.orderId());
+            throw orderNotFound(command);
+        }
         hooks.afterOwnershipCheck(owner.orderId());
         OrderStub order = orders.findForUpdateById(owner.orderId())
                 .orElseThrow(() -> orderNotFound(command));

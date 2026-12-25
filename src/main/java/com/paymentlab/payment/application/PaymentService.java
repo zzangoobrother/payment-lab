@@ -42,6 +42,8 @@ public class PaymentService {
     @Transactional(propagation = Propagation.NEVER)
     public PayOutcome pay(PayCommand command) {
         PreparedPayment prepared = prepare(command);
+        // 결제사 호출 전에 남겨야 호출 중에 죽거나 거절된 건에도 단말이 남는다
+        CallerLog.posRequest("PAY", prepared.paymentId(), command.caller(), prepared.ownedByCaller());
         if (!prepared.ownedByCaller()) {
             return new PayOutcome(query.view(prepared.paymentId()), false);
         }

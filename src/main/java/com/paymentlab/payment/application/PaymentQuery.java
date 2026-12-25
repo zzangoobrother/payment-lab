@@ -24,6 +24,7 @@ public class PaymentQuery {
         List<PaymentLegRow> rows = rowsOf(paymentId);
         PaymentLegRow head = rows.getFirst();
         if (!caller.owns(head.channel(), head.memberId())) {
+            CallerLog.denied("GET", caller, paymentId);
             throw notFound(paymentId);
         }
         return toView(rows);

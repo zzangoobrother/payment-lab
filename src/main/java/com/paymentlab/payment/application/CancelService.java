@@ -42,6 +42,8 @@ public class CancelService {
     public CancelOutcome cancel(CancelCommand command) {
         PreparedCancel prepared = IdempotentPrepare.run(() -> preparation.prepare(command),
                 () -> preparation.findExisting(command));
+        // 결제사 호출 전에 남겨야 호출 중에 죽거나 거절된 건에도 단말이 남는다
+        CallerLog.posRequest("CANCEL", prepared.paymentId(), command.caller(), prepared.ownedByCaller());
         hooks.afterPrepare(prepared.paymentId());
         // TX2가 반영한 종류. 호출자 자신의 결과이므로 응답 직전에 다른 요청이 끼어들어도 바뀌지 않는다
         Optional<CancelResultKind> applied = Optional.empty();

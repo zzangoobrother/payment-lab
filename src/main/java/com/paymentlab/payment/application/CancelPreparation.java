@@ -203,6 +203,7 @@ public class CancelPreparation {
     /** 남의 결제는 없는 결제와 같은 오류다. 회원과 채널은 바뀌지 않으므로 잠근 뒤에 다시 검사하지 않는다. */
     private static void requireOwner(CancelCommand command, PaymentOwner owner) {
         if (!command.caller().owns(owner.channel(), owner.memberId())) {
+            CallerLog.denied("CANCEL", command.caller(), command.paymentId());
             throw notFound(command.paymentId());
         }
     }

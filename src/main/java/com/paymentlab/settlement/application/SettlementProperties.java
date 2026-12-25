@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.util.regex.Pattern;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.boot.context.properties.bind.Name;
 import org.springframework.util.unit.DataSize;
@@ -18,6 +19,7 @@ import org.springframework.util.unit.DataSize;
  * @param pendingDueDays     내부 미확정, 원천 파일 미도착의 대기 기한
  * @param importFile         파일 적재 설정(settlement.import.*)
  * @param job                작업 실행 설정(settlement.job.*)
+ * @param close              영업일 마감 설정(settlement.close.*)
  */
 @ConfigurationProperties("settlement")
 public record SettlementProperties(
@@ -27,12 +29,15 @@ public record SettlementProperties(
         @DefaultValue("1") int acquisitionDueDays,
         @DefaultValue("1") int pendingDueDays,
         @Name("import") @DefaultValue Import importFile,
-        @DefaultValue Job job) {
+        @DefaultValue Job job,
+        @DefaultValue Close close) {
 
     private static final int MERCHANT_ID_MAX_LENGTH = 32;
     /** 입금 상충 이슈의 source_ref가 길이 제한을 넘지 않게 짧고 인코딩이 필요 없는 값만 받는다. */
     private static final Pattern BANK_ACCOUNT_REF = Pattern.compile("[A-Za-z0-9_-]{1,32}");
 
+    /** 설정 바인딩은 이 생성자를 쓴다. */
+    @ConstructorBinding
     public SettlementProperties {
         if (merchantId.isBlank() || merchantId.length() > MERCHANT_ID_MAX_LENGTH) {
             throw new IllegalArgumentException("settlement.merchant-id: 1~32자여야 합니다");
@@ -46,6 +51,13 @@ public record SettlementProperties(
         if (pendingDueDays < 0) {
             throw new IllegalArgumentException("settlement.pending-due-days: 음수일 수 없습니다");
         }
+    }
+
+    /** 마감 설정을 기본값으로 둔다. */
+    public SettlementProperties(ZoneId businessZone, String merchantId, String bankAccountRef,
+            int acquisitionDueDays, int pendingDueDays, Import importFile, Job job) {
+        this(businessZone, merchantId, bankAccountRef, acquisitionDueDays, pendingDueDays, importFile, job,
+                new Close(20));
     }
 
     /**
@@ -70,6 +82,16 @@ public record SettlementProperties(
         public Job {
             if (lease.isZero() || lease.isNegative()) {
                 throw new IllegalArgumentException("settlement.job.lease: 양수여야 합니다");
+            }
+        }
+    }
+
+    /** @param chunkSize 마감 청크 트랜잭션 하나가 처리하는 대상 수 */
+    public record Close(@DefaultValue("20") int chunkSize) {
+
+        public Close {
+            if (chunkSize < 1) {
+                throw new IllegalArgumentException("settlement.close.chunk-size: 1 이상이어야 합니다");
             }
         }
     }

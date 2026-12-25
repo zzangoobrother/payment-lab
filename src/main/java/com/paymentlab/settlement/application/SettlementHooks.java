@@ -29,4 +29,8 @@ public class SettlementHooks {
     /** 마감의 준비 트랜잭션이 커밋되기 직전에 호출된다. */
     public void beforeClosePrepareCommit(LocalDate businessDate) {
     }
+
+    /** 마감의 청크 트랜잭션이 커밋되기 직전에 호출된다. */
+    public void beforeCloseChunkCommit(long settlementRunId, int chunkIndex) {
+    }
 }

@@ -16,7 +16,8 @@ class InsertOnlyEntitiesTest {
 
     @Test
     void insertOnlyEntitiesHaveNoUpdatableColumnOrMutator() {
-        for (Class<?> entity : List.of(IssueClosure.class, SettlementAdjustment.class)) {
+        for (Class<?> entity : List.of(IssueClosure.class, SettlementAdjustment.class,
+                SettlementItem.class, SettlementItemLine.class)) {
             List<Field> fields = Arrays.stream(entity.getDeclaredFields())
                     .filter(field -> !Modifier.isStatic(field.getModifiers()) && !field.isSynthetic()
                             && !field.isAnnotationPresent(Id.class))

@@ -493,8 +493,9 @@ class SettlementScheduleAcceptanceTest extends RecoveryScenarios {
 
         assertThat(scheduled().subList(before, scheduled().size())).containsExactlyElementsOf(runsOf(DAY,
                 "IMPORT_ACQUISITIONS B", "RECONCILE *", "CLOSE_SETTLEMENT *"));
-        assertThat(jdbcTemplate.queryForObject("SELECT completeness FROM import_file WHERE source_type ="
-                + " 'ACQUISITIONS' AND source = 'B' AND business_date = ?", String.class, DAY)).isEqualTo("FINAL");
+        assertThat(items(query("/source-files?type=ACQUISITIONS&source=B&businessDate=" + DAY + "&status=LOADED")))
+                .extracting(file -> file.get("completeness").asString())
+                .containsExactly("FINAL");
         assertThat(closeOfRevision(DAY, 2).get("status").asString()).isEqualTo("CLOSED");
         assertThat(itemProviders(DAY, 2)).containsExactly("B");
         assertThat(dayStatus(DAY)).isEqualTo("DONE");
@@ -514,7 +515,8 @@ class SettlementScheduleAcceptanceTest extends RecoveryScenarios {
         while (true) {
             ResultActions result = postOps("/jobs", body);
             if (result.andReturn().getResponse().getStatus() != 503 || System.nanoTime() > deadline) {
-                long runId = json(result.andExpect(status().isAccepted())).get("runId").asLong();
+                long runId = json(result.andExpect(status().isAccepted())
+                        .andExpect(jsonPath("$.status").value("RUNNING"))).get("runId").asLong();
                 assertThat(result.andReturn().getResponse().getHeader("Location"))
                         .isEqualTo(BASE + "/job-runs/" + runId);
                 return runId;

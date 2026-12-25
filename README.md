@@ -460,9 +460,12 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 - **영업일마다 ⑤를 실행한다.** 파일 미도착(`SOURCE_FILE_MISSING`)은 대사를 실행한 영업일에 대해서만 생긴다. 입금 파일은 기대하지 않는다(입금이 없는 날이 정상일 수 있다).
 - 다시 실행해도 청구·원천 레코드·이슈는 중복되지 않는다. 순서를 어기면 대기 이슈가 생길 수 있고 빠진 작업을 실행한 뒤의 대사에서 풀린다(위 ①·③의 순서는 예외다). 매입 영업일이 원장 영업일보다 늦으면 `ACQUISITION_LATE`가 남는다(①을 거른 날의 건도 지연으로 남는다).
 - 결과를 확정하지 못한 청구(`UNKNOWN`)는 다음 ① 실행이 같은 `requestId`로 다시 보낸다.
-- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다. D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
+- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다(스케줄을 켰으면 `OPEN`인 영업일에서 그날의 파일이 적재되지 않은 단계는 주기가 다시 실행한다). 파일이 거부된 것(`SOURCE_FILE_REJECTED`)이고 결제사가 같은 바이트를 주면 다시 실행해도 같으므로 원인을 고치고 재검증하거나 고친 파일을 업로드한다(아래 "원천 파일 조회와 재검증"). D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
 
-**지급 예정 내려받기가 여러 날 실패했을 때**: 일별 실행은 D와 D−1만 받으므로, 이틀 연속(D+1, D+2) 실패하면 D의 지급 예정은 저절로 들어오지 않는다(실패가 더 이어지면 그 사이 영업일도 같다). 기한이 지나면 그 영업일의 `SOURCE_FILE_MISSING`과 `PAYOUT_MISSING`이 `OPEN`으로 드러난다. 빠진 영업일 D마다 `IMPORT_PAYOUTS(D)`와 `IMPORT_ACQUISITIONS(D)`를 순서대로 실행한 뒤 `RECONCILE`을 실행한다(열린 이슈는 어느 영업일의 대사에서든 다시 평가된다). 그 사이 늦게 접수된 청구는 "처음 접수한 날 − 1일" 하한 때문에 접수한 날의 일별 실행 ④가 받는 범위 안에 기록된다.
+**지급 예정 내려받기가 여러 날 실패했을 때**
+
+- 스케줄을 켠 경우: `start-date` 이후이고 `lookback-days` 안인 영업일은 주기가 간격을 늘려 가며 ③을 다시 실행하고, 성공하면 ④⑤⑥을 이어서 실행한다. 사람이 할 일은 없다. `EXPIRED`가 됐거나 `start-date`보다 앞선 영업일은 아래 절차를 따른다. 파일이 거부돼 `BLOCKED`가 된 단계는 "멈춘 까닭 보기"를 따른다.
+- 스케줄을 끈 경우: 일별 실행은 D와 D−1만 받으므로, 이틀 연속(D+1, D+2) 실패하면 D의 지급 예정은 저절로 들어오지 않는다(실패가 더 이어지면 그 사이 영업일도 같다). 기한이 지나면 그 영업일의 `SOURCE_FILE_MISSING`과 `PAYOUT_MISSING`이 `OPEN`으로 드러난다. 빠진 영업일 D마다 `IMPORT_PAYOUTS(D)`와 `IMPORT_ACQUISITIONS(D)`를 순서대로 실행한 뒤 `RECONCILE`을 실행한다(열린 이슈는 어느 영업일의 대사에서든 다시 평가된다). 그 사이 늦게 접수된 청구는 "처음 접수한 날 − 1일" 하한 때문에 접수한 날의 일별 실행 ④가 받는 범위 안에 기록된다.
 
 ### 일별 체인 스케줄
 
@@ -494,7 +497,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 **하루 넘게 밀린 청구**: 앱이 며칠 내려가 있었다면 오래된 영업일의 ①은 기한이 지나 실행하지 않고, 그 원장은 가장 최근 영업일의 ①이 청구한다. 그 건은 `ACQUISITION_LATE`로 드러나고, 든 그룹은 이슈를 수동 종결해야 확정된다.
 
-**마감 회차를 포기할 때**: 그 영업일이 아직 `OPEN`이면 스케줄이 다음 시도에서 새 회차를 준비해 마감할 수 있다. 입력을 고치는 동안 마감을 막으려면 스케줄을 끄고 다시 띄운다. 스케줄이 이어 가는 마감이 실행 중이면 포기는 409 `SETTLEMENT_JOB_RUNNING`이다.
+**마감 회차를 포기할 때**: 스케줄이 켜져 있고 그 영업일 행이 `OPEN`이면, 포기 뒤의 주기(그 영업일의 다음 시도 시각이 지난 첫 주기)가 같은 영업일을 새 회차로 다시 마감한다. 그 영업일의 마감을 막으려면 **포기하기 전에** 스케줄을 끄고 다시 띄운 뒤 포기한다. 새 회차가 `CLOSED`가 되면 되돌릴 수 없다. 마감 실행의 lease가 남아 있으면 포기는 409 `SETTLEMENT_JOB_RUNNING`이다.
 
 #### 멈춘 까닭 보기
 
@@ -748,7 +751,7 @@ curl -s -G http://localhost:8080/v1/ops/settlement/closes/items/detail \
 | `FAILED`이거나 lease가 지났다 | 409 `SETTLEMENT_CLOSE_IN_PROGRESS` |
 
 - **이어 가기(보통의 대응)**: 스케줄을 켰으면 주기가 이어 간다(실패하면 간격을 늘려 다시 시도한다). 꺼져 있거나 바로 끝내려면 같은 영업일로 `CLOSE_SETTLEMENT`를 다시 실행한다. 준비 때 고정한 대상과 정책으로 남은 것부터 처리한다. 죽은 실행이 `RUNNING`으로 남아 있으면 lease(`settlement.job.lease`)가 지날 때까지 409 `SETTLEMENT_JOB_RUNNING`이다.
-- **포기**: 이어 갈 수 없거나 입력을 고쳐야 하면 포기한다. 그 회차의 항목과 행을 지우고 `ABORTED`로 남기며, 그룹과 조정은 다음 회차의 후보로 돌아간다. 마감 실행의 lease가 남아 있으면 409 `SETTLEMENT_JOB_RUNNING`, `PREPARED`가 아닌 회차는 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`이다. `CLOSED` 회차는 되돌리거나 다시 열 수 없다.
+- **포기**: 이어 갈 수 없거나 입력을 고쳐야 하면 포기한다. 스케줄을 켰으면 먼저 끈다(위 "마감 회차를 포기할 때"). 그 회차의 항목과 행을 지우고 `ABORTED`로 남기며, 그룹과 조정은 다음 회차의 후보로 돌아간다. 마감 실행의 lease가 남아 있으면 409 `SETTLEMENT_JOB_RUNNING`, `PREPARED`가 아닌 회차는 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`이다. `CLOSED` 회차는 되돌리거나 다시 열 수 없다.
 
 ```bash
 curl -s -X POST http://localhost:8080/v1/ops/settlement/closes/1/abort \
@@ -943,7 +946,7 @@ TRAILER,1,206750
 - 지급 예정의 `merchantId`는 `settlement.merchant-id`와 같아야 하고 `currency`는 `KRW`, `status`는 `SCHEDULED` 또는 `HELD`다. 가맹점이 다르면 `MERCHANT_MISMATCH`, 통화가 다르면 `UNSUPPORTED_CURRENCY`로 파일 전체를 거부한다.
 - 입금의 `actualDate`는 머리행 날짜와 같아야 한다. `payoutRef`의 약속된 형식은 `{결제사}:{지급 그룹 ID}`(값 안의 `%`·`:`는 `%25`·`%3A`)이고 형식은 검증하지 않는다.
 - 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다. 두 시각 필드(`occurredAt`, `acquiredAt`) 모두 시는 00~23, 분·초는 00~59이고(24:00:00과 `:60`은 거부한다), `1582-10-15T00:00:00Z`보다 이르면 거부한다.
-- 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다. 같은 식별자(지급 그룹 ID, 은행 거래 ID)가 다른 내용으로 오면 처음 값을 두고 `SOURCE_CONFLICT`를 만든다.
+- 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다(지금의 규칙으로 다시 판정하려면 재검증한다). 같은 식별자(지급 그룹 ID, 은행 거래 ID)가 다른 내용으로 오면 처음 값을 두고 `SOURCE_CONFLICT`를 만든다.
 
 ### 영업일과 시계 전제
 
@@ -956,7 +959,7 @@ TRAILER,1,206750
 | 설정 | 기본값 | 의미 |
 |---|---|---|
 | `settlement.business-zone` | `Asia/Seoul` | 영업일 시간대 |
-| `settlement.merchant-id` | `M001` | 청구에 넣는 가맹점 ID. 지급 예정 행의 검증에도 쓴다. 지급 예정 파일이 `LOADING`인 채로 바꾸면 그 결제사의 적재가 막힌다. `MERCHANT_MISMATCH`로 `REJECTED`가 된 파일도 설정을 고친 뒤 같은 바이트면 다시 거부되므로, 닫힌 영업일의 지급 예정은 다시 받아도 적재되지 않고 `PAYOUT_MISSING`이 남는다 |
+| `settlement.merchant-id` | `M001` | 청구에 넣는 가맹점 ID. 지급 예정 행의 검증에도 쓴다. 지급 예정 파일이 `LOADING`인 채로 바꾸면 그 결제사의 적재가 막힌다. 설정을 되돌리거나 고쳐 다시 띄운 뒤 그 `LOADING` 파일을 재검증하면 풀린다. `MERCHANT_MISMATCH`로 `REJECTED`가 된 파일은 설정을 고친 뒤에도 다시 받거나 업로드해서는 같은 바이트면 거부된다(닫힌 영업일의 지급 예정은 늘 같은 바이트다). 설정을 고쳐 다시 띄운 뒤 그 파일을 재검증하면 적재된다(위 "원천 파일 조회와 재검증") |
 | `settlement.bank-account-ref` | `BANK-001` | 입금 파일을 받는 단일 계좌 참조(영문·숫자·`-`·`_` 1~32자). 실행 기록의 `scope`와 실패 로그에 남으므로 실제 계좌번호가 아닌 별칭을 쓴다 |
 | `settlement.acquisition-due-days` | `1` | 매입 기한(원장 영업일 + N일) |
 | `settlement.pending-due-days` | `1` | 내부 미확정, 원천 파일 미도착, `PAYOUT_MISSING`·`PAYOUT_UNVERIFIED`의 대기 기한. 입금의 기한은 지급 예정일이다 |

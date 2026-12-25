@@ -2,6 +2,7 @@ package com.paymentlab.settlement.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -34,11 +35,13 @@ import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.SourceFileFixtures;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +87,8 @@ class SourceFileImporterTest extends RecoveryScenarios {
     PlatformTransactionManager transactionManager;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SourceFileParser parser;
 
     /** 적재 결과와 그 실행의 요약. */
     private record Imported(ImportSummary summary, Map<String, Long> counts) {
@@ -723,5 +728,156 @@ class SourceFileImporterTest extends RecoveryScenarios {
 
         assertThat(statuses()).containsExactly("REJECTED");
         assertThat(deposits.count()).isZero();
+    }
+    private void download(SourceType type, LocalDate businessDate, byte[] content) {
+        JobType jobType = JobType.valueOf("IMPORT_" + type.name());
+        runner.run(new JobRequest(jobType, businessDate, "A", "ops", "테스트"),
+                context -> importer.importDownloaded(type, "A", businessDate, content, context));
+    }
+
+    /** 첫 청크를 커밋한 직후에 업로드를 끊어 LOADING 파일을 남기고 그 ID를 돌려준다. */
+    private long interruptAfterFirstChunk(byte[] content, LocalDate businessDate) {
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+        assertThatThrownBy(() -> load(SourceType.TRANSACTIONS, businessDate, content))
+                .isInstanceOf(IllegalStateException.class).hasMessage("중단");
+        reset(hooks);
+        return count("SELECT MAX(id) FROM import_file");
+    }
+
+    /** PREVIOUS_DAY의 다섯 행 파일. 첫 청크는 두 행이다. */
+    private static byte[] stuckFile() {
+        return transactionFile(PREVIOUS_DAY, auth("P1", 100, PREVIOUS_DAY), auth("P2", 200, PREVIOUS_DAY),
+                auth("P3", 300, PREVIOUS_DAY), auth("P4", 400, PREVIOUS_DAY), auth("P5", 500, PREVIOUS_DAY));
+    }
+
+    private void rejectStuckFile() {
+        SourceFileFixtures.rejectWhen(parser, SourceType.TRANSACTIONS, "A", PREVIOUS_DAY,
+                RejectReason.MALFORMED_ROW);
+    }
+
+    private Object downloadedAt(long importFileId) {
+        return SourceFileFixtures.row(jdbcTemplate, importFileId).get("downloaded_at");
+    }
+
+    private LocalDateTime utcNow() {
+        return LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC);
+    }
+
+    private static void assertRejected(Throwable thrown, RejectReason reason, Long importFileId,
+            LocalDate businessDate, FailureNote.Phase phase) {
+        assertThat(thrown).isInstanceOfSatisfying(SourceFileRejectedException.class, e -> {
+            assertThat(e.reason()).isEqualTo(reason);
+            assertThat(e.importFileId()).isEqualTo(importFileId);
+            assertThat(e.businessDate()).isEqualTo(businessDate);
+            assertThat(e.phase()).isEqualTo(phase);
+        });
+    }
+
+    @Test
+    void downloadMarksNewLoadedFile() {
+        download(SourceType.TRANSACTIONS, DAY, transactionFile(auth("T1", 100)));
+
+        assertThat(statuses()).containsExactly("LOADED");
+        assertThat(files.findAll()).singleElement().extracting(ImportFile::downloadedAt)
+                .isEqualTo(testTime.now().truncatedTo(ChronoUnit.MICROS));
+    }
+
+    @Test
+    void downloadMarksNewRejectedFileBeforeThrowing() {
+        byte[] broken = {'x'};
+
+        Throwable thrown = catchThrowable(() -> download(SourceType.TRANSACTIONS, DAY, broken));
+
+        long id = count("SELECT id FROM import_file");
+        assertRejected(thrown, RejectReason.HEADER_MISMATCH, id, DAY, FailureNote.Phase.LOAD);
+        assertThat(statuses()).containsExactly("REJECTED");
+        assertThat(downloadedAt(id)).isEqualTo(utcNow());
+    }
+
+    @Test
+    void downloadOfKnownBytesMarksExistingRowWhateverItsStatus() {
+        byte[] loaded = transactionFile(auth("T1", 100), auth("T2", 200));
+        byte[] rejected = transactionFile(auth("T3", 300));
+        long loadedId = load(loaded).summary().importFileId();
+        SourceFileFixtures.rejectContent(parser, rejected, RejectReason.MALFORMED_ROW);
+        assertThatThrownBy(() -> load(rejected)).isInstanceOf(SourceFileRejectedException.class);
+        SourceFileFixtures.acceptAgain(parser);
+        long rejectedId = count("SELECT MAX(id) FROM import_file");
+        Map<String, Object> loadedRow = SourceFileFixtures.row(jdbcTemplate, loadedId);
+        Map<String, Object> rejectedRow = SourceFileFixtures.row(jdbcTemplate, rejectedId);
+        assertThat(loadedRow.get("downloaded_at")).isNull();
+        assertThat(rejectedRow.get("downloaded_at")).isNull();
+        testTime.advance(Duration.ofHours(1));
+
+        download(SourceType.TRANSACTIONS, DAY, loaded);
+        Throwable thrown = catchThrowable(() -> download(SourceType.TRANSACTIONS, DAY, rejected));
+
+        // 저장해 둔 사유로 다시 거부한다
+        assertRejected(thrown, RejectReason.MALFORMED_ROW, rejectedId, DAY, FailureNote.Phase.LOAD);
+        loadedRow.put("downloaded_at", utcNow());
+        rejectedRow.put("downloaded_at", utcNow());
+        assertThat(SourceFileFixtures.row(jdbcTemplate, loadedId)).isEqualTo(loadedRow);
+        assertThat(SourceFileFixtures.row(jdbcTemplate, rejectedId)).isEqualTo(rejectedRow);
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, loadedId)).isEqualTo(2);
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, rejectedId)).isZero();
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(2);
+    }
+
+    @Test
+    void downloadOfBytesStuckInLoadingIsMarkedEvenThoughPrecompletionIsRejected() {
+        byte[] content = stuckFile();
+        long id = interruptAfterFirstChunk(content, PREVIOUS_DAY);
+        rejectStuckFile();
+
+        Throwable thrown = catchThrowable(() -> download(SourceType.TRANSACTIONS, PREVIOUS_DAY, content));
+
+        assertRejected(thrown, RejectReason.MALFORMED_ROW, id, PREVIOUS_DAY, FailureNote.Phase.PRECOMPLETION);
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id))
+                .containsEntry("status", "LOADING")
+                .containsEntry("reject_reason", "MALFORMED_ROW")
+                .containsEntry("downloaded_at", utcNow());
+    }
+
+    @Test
+    void uploadNeverMarksDownloaded() {
+        byte[] content = transactionFile(auth("T1", 100));
+        load(content);
+        load(content);
+        assertThatThrownBy(() -> load(new byte[] {'x'})).isInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(jdbcTemplate.queryForList("SELECT downloaded_at FROM import_file", LocalDateTime.class))
+                .containsExactly(null, null);
+    }
+
+    @Test
+    void rejectedPrecompletionWritesReasonOnLoadingRowAndKeepsItsRecords() {
+        byte[] content = stuckFile();
+        long id = interruptAfterFirstChunk(content, PREVIOUS_DAY);
+        rejectStuckFile();
+
+        Throwable thrown = catchThrowable(() -> load(transactionFile(auth("T1", 100))));
+
+        assertRejected(thrown, RejectReason.MALFORMED_ROW, id, PREVIOUS_DAY, FailureNote.Phase.PRECOMPLETION);
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id))
+                .containsEntry("status", "LOADING")
+                .containsEntry("reject_reason", "MALFORMED_ROW");
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isEqualTo(2);
+        assertThat(SourceFileFixtures.content(jdbcTemplate, id)).isEqualTo(content);
+        assertThat(statuses()).containsExactly("LOADING");
+    }
+
+    @Test
+    void successfulPrecompletionClearsTheReason() {
+        long id = interruptAfterFirstChunk(stuckFile(), PREVIOUS_DAY);
+        rejectStuckFile();
+        byte[] next = transactionFile(auth("T1", 100));
+        assertThatThrownBy(() -> load(next)).isInstanceOf(SourceFileRejectedException.class);
+        SourceFileFixtures.acceptAgain(parser);
+
+        load(next);
+
+        assertThat(statuses()).containsExactly("LOADED", "LOADED");
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id).get("reject_reason")).isNull();
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isEqualTo(5);
     }
 }

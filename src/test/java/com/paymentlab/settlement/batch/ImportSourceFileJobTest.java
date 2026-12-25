@@ -9,7 +9,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.SettlementFileResult;
@@ -22,6 +24,7 @@ import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
+import com.paymentlab.settlement.application.SourceFileParser;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
@@ -29,6 +32,7 @@ import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
+import com.paymentlab.support.SourceFileFixtures;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
@@ -56,6 +60,8 @@ class ImportSourceFileJobTest extends IntegrationTest {
     SettlementGateway settlementGateway;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SourceFileParser parser;
 
     private JobRunSummary run(JobType type, LocalDate businessDate, String provider) {
         return job.run(type, businessDate, provider, "ops", "테스트");
@@ -83,6 +89,10 @@ class ImportSourceFileJobTest extends IntegrationTest {
 
     private long count(String sql) {
         return jdbcTemplate.queryForObject(sql, Long.class);
+    }
+
+    private long fileId(LocalDate businessDate) {
+        return count("SELECT id FROM import_file WHERE business_date = '" + businessDate + "'");
     }
 
     private List<LocalDate> loadedDates() {
@@ -217,7 +227,8 @@ class ImportSourceFileJobTest extends IntegrationTest {
 
         assertThat(lastRun("failure_code")).isEqualTo("SETTLEMENT_SOURCE_UNAVAILABLE");
         assertThat(lastRun("failure_detail"))
-                .isEqualTo("date=2026-12-16 reason=HTTP_STATUS;date=2026-12-17 reason=HEADER_MISMATCH");
+                .isEqualTo("date=2026-12-16 reason=HTTP_STATUS;date=2026-12-17 reason=HEADER_MISMATCH file="
+                        + fileId(NEXT_DAY));
 
         // 반대 순서
         doReturn(broken).when(settlementGateway).download(anyString(), anyString(), eq(DAY), anyLong());
@@ -227,7 +238,8 @@ class ImportSourceFileJobTest extends IntegrationTest {
 
         assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
         assertThat(lastRun("failure_detail"))
-                .isEqualTo("date=2026-12-16 reason=HEADER_MISMATCH;date=2026-12-17 reason=HTTP_STATUS");
+                .isEqualTo("date=2026-12-16 reason=HEADER_MISMATCH file=" + fileId(DAY)
+                        + ";date=2026-12-17 reason=HTTP_STATUS");
     }
 
     @Test
@@ -252,7 +264,8 @@ class ImportSourceFileJobTest extends IntegrationTest {
                 .isInstanceOf(SourceFileRejectedException.class);
 
         assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
-        assertThat(lastRun("failure_detail")).isEqualTo("date=2026-12-16 reason=HEADER_MISMATCH");
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=HEADER_MISMATCH file=" + fileId(DAY));
     }
 
     @Test
@@ -395,5 +408,50 @@ class ImportSourceFileJobTest extends IntegrationTest {
                         .isInstanceOf(SettlementJobRunningException.class));
         assertThat(job.upload(SourceType.DEPOSITS, "BANK-001", DAY, deposit, "ops", "테스트").jobType())
                 .isEqualTo(JobType.IMPORT_DEPOSITS);
+    }
+    @Test
+    void failureDetailCarriesFileIdAndPrecompletionPhase() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        byte[] stuck = mockGateway.settlementFile("transactions", DAY);
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+        assertThatThrownBy(() -> job.upload(SourceType.TRANSACTIONS, "A", DAY, stuck, "ops", "테스트"))
+                .hasMessage("중단");
+        reset(hooks);
+        long stuckId = fileId(DAY);
+        testTime.advance(Duration.ofDays(3));
+        LocalDate requested = DAY.plusDays(3);
+        SourceFileFixtures.rejectWhen(parser, SourceType.TRANSACTIONS, "A", DAY, RejectReason.MALFORMED_ROW);
+
+        assertThatThrownBy(() -> runTransactions(requested)).isInstanceOf(SourceFileRejectedException.class);
+
+        // 두 영업일의 내려받기가 같은 중단 파일에서 막혀도 한 번만 적는다
+        assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=MALFORMED_ROW file=" + stuckId + " phase=PRECOMPLETION");
+
+        SourceFileFixtures.acceptAgain(parser);
+        doReturn(new SettlementFileResult.Downloaded(new byte[] {'x'})).when(settlementGateway)
+                .download(anyString(), anyString(), eq(requested), anyLong());
+
+        assertThatThrownBy(() -> runTransactions(requested)).isInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-19 reason=HEADER_MISMATCH file=" + fileId(requested));
+    }
+
+    @Test
+    void downloadJobMarksBothDatesAndUploadJobMarksNone() {
+        authorizeOnTwoDays();
+        job.upload(SourceType.TRANSACTIONS, "A", DAY, mockGateway.settlementFile("transactions", DAY), "ops",
+                "테스트");
+        assertThat(count("SELECT COUNT(downloaded_at) FROM import_file")).isZero();
+
+        runTransactions(NEXT_DAY);
+
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT business_date FROM import_file WHERE downloaded_at IS NOT NULL ORDER BY business_date",
+                LocalDate.class)).containsExactly(DAY, NEXT_DAY);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(2);
     }
 }

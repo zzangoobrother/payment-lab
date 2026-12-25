@@ -16,7 +16,9 @@ import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.SourceType;
 import java.time.LocalDate;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -55,17 +57,17 @@ public class ImportSourceFileJob {
         return runner.run(request, run -> {
             initCounts(run);
             RuntimeException failure = null;
+            // 두 영업일이 같은 중단 파일의 선완료에서 막히면 노트가 같으므로 한 번만 남긴다
+            Set<FailureNote> notes = new LinkedHashSet<>();
             for (LocalDate date : List.of(businessDate.minusDays(1), businessDate)) {
                 try {
                     downloadAndImport(sourceType, provider, date, run);
-                } catch (SettlementSourceUnavailableException e) {
-                    note(run, date, e.reason());
-                    failure = failure == null ? e : failure;
-                } catch (SourceFileRejectedException e) {
-                    note(run, date, e.reason().name());
+                } catch (SettlementSourceUnavailableException | SourceFileRejectedException e) {
+                    notes.add(noteOf(date, e));
                     failure = failure == null ? e : failure;
                 }
             }
+            notes.forEach(run.failures()::add);
             if (failure != null) {
                 throw failure;
             }
@@ -84,7 +86,7 @@ public class ImportSourceFileJob {
             try {
                 importer.importFile(type, source, businessDate, content, run);
             } catch (SourceFileRejectedException e) {
-                note(run, businessDate, e.reason().name());
+                run.failures().add(noteOf(businessDate, e));
                 throw e;
             }
         });
@@ -97,7 +99,7 @@ public class ImportSourceFileJob {
         SettlementFileResult result = gateway.download(provider, type.fileType(), date, maxFileBytes());
         switch (result) {
             case SettlementFileResult.Downloaded downloaded ->
-                    importer.importFile(type, provider, date, downloaded.content(), run);
+                    importer.importDownloaded(type, provider, date, downloaded.content(), run);
             case SettlementFileResult.TooLarge tooLarge ->
                     throw new SourceFileRejectedException(RejectReason.TOO_LARGE);
             case SettlementFileResult.Unavailable unavailable ->
@@ -105,8 +107,18 @@ public class ImportSourceFileJob {
         }
     }
 
-    private static void note(RunContext run, LocalDate date, String reason) {
-        run.failures().add(new FailureNote(date, reason, null, FailureNote.Phase.LOAD));
+    /**
+     * 적재의 실패를 적는 한 곳. 거부된 파일 행이 있으면 그 파일의 영업일을 적고, 없으면 받으려던 영업일을 적는다.
+     */
+    private static FailureNote noteOf(LocalDate requested, RuntimeException failure) {
+        return switch (failure) {
+            case SourceFileRejectedException rejected -> new FailureNote(
+                    rejected.businessDate() == null ? requested : rejected.businessDate(), rejected.reason().name(),
+                    rejected.importFileId(), rejected.phase());
+            case SettlementSourceUnavailableException unavailable ->
+                    new FailureNote(requested, unavailable.reason(), null, FailureNote.Phase.LOAD);
+            default -> throw new IllegalArgumentException("파일 실패가 아닙니다: " + failure.getClass());
+        };
     }
 
     private long maxFileBytes() {

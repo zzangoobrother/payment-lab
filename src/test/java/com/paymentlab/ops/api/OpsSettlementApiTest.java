@@ -43,6 +43,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -984,6 +985,61 @@ class OpsSettlementApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.runId").value(lostRunId));
         assertThat(jdbcTemplate.queryForObject("SELECT status FROM settlement_job_run WHERE id = ?",
                 String.class, lostRunId)).isEqualTo("ABANDONED");
+    }
+
+    @Test
+    void sourceFilesAreListedByFilterWithoutContent() throws Exception {
+        byte[] file = transactionFileOfDay();
+        upload("TRANSACTIONS", "A", DAY, "직접 적재", file).andExpect(status().isOk());
+        upload("TRANSACTIONS", "A", DAY, "깨진 파일", new byte[] {'x'}).andExpect(status().isBadRequest());
+        // 내려받기는 DAY와 전 영업일의 파일 두 개를 받는다
+        runJob("IMPORT_PAYOUTS", DAY, "B").andExpect(status().isOk());
+
+        JsonNode all = json(query("/source-files"));
+        assertThat(all.get("totalElements").asLong()).isEqualTo(4);
+        assertThat(all.get("page").asInt()).isZero();
+        assertThat(all.get("size").asInt()).isEqualTo(20);
+        List<Long> ids = all.get("items").valueStream().map(item -> item.get("id").asLong()).toList();
+        assertThat(ids).isSortedAccordingTo(Comparator.reverseOrder());
+        for (JsonNode item : all.get("items")) {
+            assertThat(item.propertyNames()).containsExactlyInAnyOrder("id", "type", "source", "businessDate",
+                    "status", "rejectReason", "completeness", "rowCount", "insertedCount", "duplicateCount",
+                    "conflictCount", "importedBy", "createdAt", "completedAt", "reconciledAt", "downloadedAt");
+            assertThat(item.get("downloadedAt").isNull()).isEqualTo(!item.get("source").asString().equals("B"));
+        }
+
+        JsonNode rejected = json(query("/source-files?status=REJECTED"));
+        assertThat(rejected.get("totalElements").asLong()).isEqualTo(1);
+        JsonNode row = rejected.get("items").get(0);
+        assertThat(row.get("rejectReason").asString()).isEqualTo("HEADER_MISMATCH");
+        assertThat(row.get("completeness").isNull()).isTrue();
+        assertThat(row.get("type").asString()).isEqualTo("TRANSACTIONS");
+        assertThat(row.get("source").asString()).isEqualTo("A");
+        assertThat(row.get("businessDate").asString()).isEqualTo(DAY.toString());
+        assertThat(row.get("importedBy").asString()).isEqualTo(OPERATOR);
+        assertThat(row.get("createdAt").asString()).isNotEmpty();
+
+        assertThat(json(query("/source-files?type=PAYOUTS")).get("totalElements").asLong()).isEqualTo(2);
+        assertThat(texts(json(query("/source-files?source=A")), "type")).containsExactly("TRANSACTIONS",
+                "TRANSACTIONS");
+        assertThat(texts(json(query("/source-files?businessDate=" + DAY.minusDays(1))), "type"))
+                .containsExactly("PAYOUTS");
+        assertThat(texts(json(query("/source-files?type=TRANSACTIONS&source=A&businessDate=" + DAY
+                + "&status=LOADED")), "status")).containsExactly("LOADED");
+        assertThat(json(query("/source-files?source=Z")).get("totalElements").asLong()).isZero();
+
+        JsonNode second = json(query("/source-files?page=1&size=3"));
+        assertThat(second.get("totalElements").asLong()).isEqualTo(4);
+        assertThat(second.get("items").size()).isEqualTo(1);
+        assertThat(second.get("items").get(0).get("id").asLong()).isEqualTo(ids.getLast());
+    }
+
+    @Test
+    void sourceFileQueriesRejectMalformedParameters() throws Exception {
+        for (String parameters : List.of("type=X", "status=X", "businessDate=2026-13-01", "size=0", "size=101",
+                "page=-1", "source=", "type=", "status=", "businessDate=")) {
+            expectInvalid(query("/source-files?" + parameters));
+        }
     }
 
     @Test

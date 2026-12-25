@@ -91,11 +91,33 @@ public class SourceFileImporter {
     @Transactional(propagation = Propagation.NEVER)
     public ImportSummary importFile(SourceType type, String source, LocalDate businessDate, byte[] content,
             RunContext run) {
+        return importContent(type, source, businessDate, content, false, run);
+    }
+
+    /**
+     * 결제사에서 내려받은 파일을 importFile과 같게 적재하고, 이 바이트의 파일 행(상태를 가리지 않는다)에 내려받은
+     * 시각을 적는다.
+     *
+     * @throws SourceFileRejectedException 검증을 통과하지 못했거나 이미 거부한 파일일 때
+     */
+    @Transactional(propagation = Propagation.NEVER)
+    public ImportSummary importDownloaded(SourceType type, String source, LocalDate businessDate, byte[] content,
+            RunContext run) {
+        return importContent(type, source, businessDate, content, true, run);
+    }
+
+    private ImportSummary importContent(SourceType type, String source, LocalDate businessDate, byte[] content,
+            boolean downloaded, RunContext run) {
+        String hash = sha256(content);
+        // 선완료가 거부돼도 내려받은 사실은 남아야 하므로(지급 예정이면 결제사의 영업일이 이미 닫혔다) 먼저 적는다
+        if (downloaded) {
+            files.findBySourceTypeAndSourceAndBusinessDateAndContentHash(type, source, businessDate, hash)
+                    .ifPresent(file -> markDownloaded(file.id(), run));
+        }
         for (long loadingId : files.findLoadingIds(type, source)) {
             resume(loadingId, run);
         }
 
-        String hash = sha256(content);
         Optional<ImportFile> existing =
                 files.findBySourceTypeAndSourceAndBusinessDateAndContentHash(type, source, businessDate, hash);
         if (existing.isPresent()) {
@@ -106,17 +128,19 @@ public class SourceFileImporter {
         try {
             parsed = parser.parse(type, source, businessDate, content);
         } catch (SourceFileRejectedException e) {
-            create(type, source, businessDate, hash, content, 0, ImportFileStatus.REJECTED, null, e.reason(), run);
-            throw e;
+            long rejectedId = create(type, source, businessDate, hash, content, 0, ImportFileStatus.REJECTED, null,
+                    e.reason(), downloaded, run);
+            throw new SourceFileRejectedException(e.reason(), rejectedId, businessDate, FailureNote.Phase.LOAD);
         }
         long importFileId = create(type, source, businessDate, hash, content, rows(parsed).size(),
-                ImportFileStatus.LOADING, parsed.completeness(), null, run);
+                ImportFileStatus.LOADING, parsed.completeness(), null, downloaded, run);
         return load(importFileId, parsed, run);
     }
 
     private ImportSummary known(ImportFile file, RunContext run) {
         if (file.status() == ImportFileStatus.REJECTED) {
-            throw new SourceFileRejectedException(RejectReason.valueOf(file.rejectReason()));
+            throw new SourceFileRejectedException(RejectReason.valueOf(file.rejectReason()), file.id(),
+                    file.businessDate(), FailureNote.Phase.LOAD);
         }
         // 이 실행에서 방금 끝낸 파일이면 이미 반영했다
         if (run.counters().markFile(file.id())) {
@@ -131,23 +155,47 @@ public class SourceFileImporter {
     }
 
     private long create(SourceType type, String source, LocalDate businessDate, String hash, byte[] content,
-            int rowCount, ImportFileStatus status, Completeness completeness, RejectReason reason, RunContext run) {
+            int rowCount, ImportFileStatus status, Completeness completeness, RejectReason reason,
+            boolean downloaded, RunContext run) {
         return writeTx.execute(tx -> {
             guard.requireOwned(run);
             files.insert(type.name(), source, businessDate, hash, content, rowCount, status.name(),
                     reason == null ? null : reason.name(), completeness == null ? null : completeness.name(),
                     run.request().triggeredBy(),
                     clock.instant().truncatedTo(ChronoUnit.MICROS));
-            return files.findBySourceTypeAndSourceAndBusinessDateAndContentHash(type, source, businessDate, hash)
-                    .orElseThrow().id();
+            ImportFile file = files
+                    .findBySourceTypeAndSourceAndBusinessDateAndContentHash(type, source, businessDate, hash)
+                    .orElseThrow();
+            if (downloaded) {
+                file.markDownloaded(clock.instant());
+            }
+            return file.id();
+        });
+    }
+
+    private void markDownloaded(long importFileId, RunContext run) {
+        writeTx.executeWithoutResult(tx -> {
+            guard.requireOwned(run);
+            files.findById(importFileId).orElseThrow().markDownloaded(clock.instant());
         });
     }
 
     /** 저장해 둔 원본으로 중단된 파일을 처음부터 다시 훑는다. */
     private void resume(long importFileId, RunContext run) {
         ImportFile file = files.findById(importFileId).orElseThrow();
-        ParsedSourceFile parsed = parser.parse(file.sourceType(), file.source(), file.businessDate(),
-                files.findContentById(importFileId));
+        ParsedSourceFile parsed;
+        try {
+            parsed = parser.parse(file.sourceType(), file.source(), file.businessDate(),
+                    files.findContentById(importFileId));
+        } catch (SourceFileRejectedException e) {
+            // 상태와 넣어 둔 레코드는 그대로 두고 사유만 남긴다
+            writeTx.executeWithoutResult(tx -> {
+                guard.requireOwned(run);
+                files.findById(importFileId).orElseThrow().noteStuck(e.reason());
+            });
+            throw new SourceFileRejectedException(e.reason(), importFileId, file.businessDate(),
+                    FailureNote.Phase.PRECOMPLETION);
+        }
         load(importFileId, parsed, run);
     }
 

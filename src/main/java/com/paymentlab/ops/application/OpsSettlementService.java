@@ -10,6 +10,8 @@ import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.ImportFile;
+import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.IssueClosure;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
@@ -23,6 +25,7 @@ import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.ImportFileRepository;
 import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
@@ -91,6 +94,7 @@ public class OpsSettlementService {
     private final BusinessCalendar calendar;
     private final Clock clock;
     private final JsonMapper jsonMapper;
+    private final ImportFileRepository importFiles;
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
             ReconcileJob reconcileJob, CloseSettlementJob closeSettlementJob, SettlementJobRunRepository runs,
@@ -99,7 +103,8 @@ public class OpsSettlementService {
             PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
             PayoutGroupFactsReader payoutGroupFacts, SettlementItemRepository settlementItems,
             SettlementRunRepository settlementRuns, Set<String> settlementProviders,
-            SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper) {
+            SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper,
+            ImportFileRepository importFiles) {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
         this.reconcileJob = reconcileJob;
@@ -118,6 +123,7 @@ public class OpsSettlementService {
         this.calendar = calendar;
         this.clock = clock;
         this.jsonMapper = jsonMapper;
+        this.importFiles = importFiles;
     }
 
     public JobRunSummary runJob(String jobType, String businessDate, String provider, String reason,
@@ -190,6 +196,20 @@ public class OpsSettlementService {
                 PageRequest.of(page, size));
         return new SettlementJobRunPage(result.getContent().stream().map(this::toView).toList(), page, size,
                 result.getTotalElements());
+    }
+
+    /** 조건은 모두 선택이다. 출처는 저장된 값과 그대로 비교한다. */
+    @Transactional(readOnly = true)
+    public SourceFilePage sourceFiles(String type, String source, String businessDate, String status, int page,
+            int size) {
+        Page<ImportFile> result = importFiles.search(
+                type == null ? null : parseName(SourceType.class, type),
+                source,
+                businessDate == null ? null : parseDate(businessDate),
+                status == null ? null : parseName(ImportFileStatus.class, status),
+                PageRequest.of(page, size));
+        return new SourceFilePage(result.getContent().stream().map(OpsSettlementService::toView).toList(), page,
+                size, result.getTotalElements());
     }
 
     /** 아무것도 쓰지 않는다. lease가 지난 실행도 그대로 둔다. */
@@ -397,6 +417,14 @@ public class OpsSettlementService {
         return found.stream()
                 .map(issue -> toView(issue, byIssue.getOrDefault(issue.id(), List.of())))
                 .toList();
+    }
+
+    private static SourceFileView toView(ImportFile file) {
+        return new SourceFileView(file.id(), file.sourceType().name(), file.source(), file.businessDate(),
+                file.status().name(), file.rejectReason(),
+                file.completeness() == null ? null : file.completeness().name(), file.rowCount(),
+                file.insertedCount(), file.duplicateCount(), file.conflictCount(), file.importedBy(),
+                file.createdAt(), file.completedAt(), file.reconciledAt(), file.downloadedAt());
     }
 
     private static SettlementIssueView toView(ReconciliationIssue issue,

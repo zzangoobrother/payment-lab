@@ -1,5 +1,6 @@
 package com.paymentlab.settlement.domain;
 
+import com.paymentlab.settlement.application.RejectReason;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -79,6 +80,10 @@ public class ImportFile {
     @Column(name = "reconciled_at")
     private Instant reconciledAt;
 
+    /** 이 바이트를 결제사에서 내려받은 마지막 시각. 업로드로만 들어온 파일은 비어 있다. */
+    @Column(name = "downloaded_at")
+    private Instant downloadedAt;
+
     protected ImportFile() {
     }
 
@@ -100,7 +105,20 @@ public class ImportFile {
             throw new IllegalStateException("LOADING 파일만 LOADED로 바꿉니다: id=" + id + ", status=" + status);
         }
         status = ImportFileStatus.LOADED;
+        rejectReason = null;
         completedAt = now.truncatedTo(ChronoUnit.MICROS);
+    }
+
+    public void markDownloaded(Instant now) {
+        downloadedAt = now.truncatedTo(ChronoUnit.MICROS);
+    }
+
+    /** 저장해 둔 원본을 지금의 규칙으로 읽을 수 없어 끝내지 못한 사유. 상태는 LOADING 그대로다. */
+    public void noteStuck(RejectReason reason) {
+        if (status != ImportFileStatus.LOADING) {
+            throw new IllegalStateException("LOADING 파일에만 사유를 적습니다: id=" + id + ", status=" + status);
+        }
+        rejectReason = reason.name();
     }
 
     public Long id() {
@@ -165,5 +183,9 @@ public class ImportFile {
 
     public Instant reconciledAt() {
         return reconciledAt;
+    }
+
+    public Instant downloadedAt() {
+        return downloadedAt;
     }
 }

@@ -10,6 +10,7 @@ import com.paymentlab.ops.application.SettlementIssuePage;
 import com.paymentlab.ops.application.SettlementIssueView;
 import com.paymentlab.ops.application.SettlementJobRunPage;
 import com.paymentlab.ops.application.SettlementJobRunView;
+import com.paymentlab.ops.application.SourceFilePage;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.domain.IssueHandling;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -53,6 +54,20 @@ public class OpsSettlementController {
             @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId,
             HttpServletRequest request) throws IOException {
         return service.upload(type, source, businessDate, reason, request.getInputStream(), operatorId);
+    }
+
+    @GetMapping("/source-files")
+    public SourceFilePage sourceFiles(
+            @RequestParam(name = "type", required = false) String type,
+            @RequestParam(name = "source", required = false) String source,
+            @RequestParam(name = "businessDate", required = false) String businessDate,
+            @RequestParam(name = "status", required = false) String status,
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @RequestParam(name = "size", defaultValue = "20") int size,
+            HttpServletRequest request) {
+        requirePage(page, size);
+        rejectBlankParameters(request);
+        return service.sourceFiles(type, source, businessDate, status, page, size);
     }
 
     @GetMapping("/job-runs")

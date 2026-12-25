@@ -1,6 +1,5 @@
 package com.paymentlab.settlement.domain;
 
-import com.paymentlab.settlement.application.PayoutGroupKey;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -76,12 +75,12 @@ public class SettlementRunTarget {
         this.exclusionReason = exclusionReason;
     }
 
-    public static SettlementRunTarget group(long runId, PayoutGroupKey key, TargetDisposition disposition,
-            ExclusionReason reason, int openIssueCount, int closedIssueCount) {
-        SettlementRunTarget target = new SettlementRunTarget(runId,
-                SourceRef.of("PAYOUT", key.provider(), key.payoutGroupId()), TargetKind.GROUP, disposition, reason);
-        target.provider = key.provider();
-        target.payoutGroupId = key.payoutGroupId();
+    public static SettlementRunTarget group(long runId, String provider, String payoutGroupId,
+            TargetDisposition disposition, ExclusionReason reason, int openIssueCount, int closedIssueCount) {
+        SettlementRunTarget target = new SettlementRunTarget(runId, SourceRef.of("PAYOUT", provider, payoutGroupId),
+                TargetKind.GROUP, disposition, reason);
+        target.provider = provider;
+        target.payoutGroupId = payoutGroupId;
         target.openIssueCount = openIssueCount;
         target.closedIssueCount = closedIssueCount;
         return target;

@@ -43,14 +43,12 @@ class SettlementRunTest {
 
     @Test
     void excludedTargetIsNeverProcessed() {
-        SettlementRunTarget excluded = SettlementRunTarget.group(1L,
-                new com.paymentlab.settlement.application.PayoutGroupKey("A", "G-1"), TargetDisposition.EXCLUDED,
+        SettlementRunTarget excluded = SettlementRunTarget.group(1L, "A", "G-1", TargetDisposition.EXCLUDED,
                 ExclusionReason.OPEN_ISSUE, 1, 0);
         assertThatThrownBy(excluded::markProcessed).isInstanceOf(IllegalStateException.class);
         assertThat(excluded.processed()).isFalse();
 
-        SettlementRunTarget included = SettlementRunTarget.group(1L,
-                new com.paymentlab.settlement.application.PayoutGroupKey("A", "G-2"), TargetDisposition.INCLUDED,
+        SettlementRunTarget included = SettlementRunTarget.group(1L, "A", "G-2", TargetDisposition.INCLUDED,
                 null, 0, 1);
         assertThat(included.processed()).isFalse();
         assertThat(included.sourceRef()).isEqualTo("PAYOUT:A:G-2");

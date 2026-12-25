@@ -83,7 +83,8 @@ public class ClosePreparer {
 
     private static SettlementRunTarget target(long runId, Candidate candidate) {
         CloseRules.Decision decision = candidate.decision();
-        return SettlementRunTarget.group(runId, candidate.key(), decision.disposition(), decision.reason(),
-                decision.openIssueIds().size(), decision.closedIssueCount());
+        return SettlementRunTarget.group(runId, candidate.key().provider(), candidate.key().payoutGroupId(),
+                decision.disposition(), decision.reason(), decision.openIssueIds().size(),
+                decision.closedIssueCount());
     }
 }

@@ -64,6 +64,7 @@ settlement:
     chunk-size: 500
     max-file-bytes: 20MB
   job:
+    # 작업 실행 lease. 지나면 다음 작업이 시작할 때 그 실행을 ABANDONED로 바꾼다
     lease: 10m
     # 비동기 실행(POST /jobs의 async)의 스레드 수. 대기열이 없어 동시에 받는 비동기 작업의 상한이다
     async-threads: 2
@@ -74,7 +75,7 @@ settlement:
     # 결제사가 연속으로 이 건수만큼 응답하지 않으면 남은 청구를 보내지 않고 실행을 실패로 끝낸다
     halt-after-unresponsive: 5
   schedule:
-    # 일별 체인 스케줄 사용 여부
+    # 일별 체인 스케줄 사용 여부. 꺼져 있으면(기본) 정산 작업은 운영 API로만 실행한다
     enabled: false
     # 스케줄이 여는 첫 영업일. 켜면 필수다
     # start-date: 2026-01-01
@@ -89,7 +90,7 @@ settlement:
     # 끝나지 않은 영업일을 다시 보는 간격의 하한과 상한
     retry-min: 1m
     retry-max: 1h
-    # 주기 lease
+    # 주기 lease. 한 인스턴스의 주기만 돌게 한다. 프로세스가 죽으면 이 시간 뒤에 다른 인스턴스가 잡는다
     lease: 10m
   gateway:
     # 매입 청구 전송·파일 내려받기의 timeout. 기본값은 승인용 기본 timeout과 같다.

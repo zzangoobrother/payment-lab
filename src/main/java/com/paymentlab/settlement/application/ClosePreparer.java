@@ -4,10 +4,13 @@ import com.paymentlab.settlement.application.CloseEvaluation.Candidate;
 import com.paymentlab.settlement.domain.SettlementRun;
 import com.paymentlab.settlement.domain.SettlementRunTarget;
 import com.paymentlab.settlement.domain.TargetDisposition;
+import com.paymentlab.settlement.infrastructure.ClosePreconditionReader;
+import com.paymentlab.settlement.infrastructure.ClosePreconditionReader.Unmet;
 import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
 import com.paymentlab.settlement.infrastructure.SettlementRunTargetRepository;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,15 +24,18 @@ public class ClosePreparer {
 
     private final JobStartLock jobStartLock;
     private final RunGuard guard;
+    private final ClosePreconditionReader preconditions;
     private final CloseEvaluator evaluator;
     private final SettlementRunRepository runs;
     private final SettlementRunTargetRepository targets;
     private final SettlementHooks hooks;
 
-    public ClosePreparer(JobStartLock jobStartLock, RunGuard guard, CloseEvaluator evaluator,
-            SettlementRunRepository runs, SettlementRunTargetRepository targets, SettlementHooks hooks) {
+    public ClosePreparer(JobStartLock jobStartLock, RunGuard guard, ClosePreconditionReader preconditions,
+            CloseEvaluator evaluator, SettlementRunRepository runs, SettlementRunTargetRepository targets,
+            SettlementHooks hooks) {
         this.jobStartLock = jobStartLock;
         this.guard = guard;
+        this.preconditions = preconditions;
         this.evaluator = evaluator;
         this.runs = runs;
         this.targets = targets;
@@ -48,10 +54,12 @@ public class ClosePreparer {
     public Prepared prepare(RunContext run, LocalDate businessDate) {
         Instant now = jobStartLock.acquire();
         guard.requireOwned(run);
-        CloseEvaluation evaluation = evaluator.evaluate(businessDate);
-        if (!evaluation.unmet().isEmpty()) {
-            throw new SettlementCloseNotReadyException(evaluation.unmet());
+        // 잠금을 쥔 채 버릴 평가를 하지 않도록 선행 조건부터 확인한다
+        Set<Unmet> unmet = preconditions.unmet(businessDate);
+        if (!unmet.isEmpty()) {
+            throw new SettlementCloseNotReadyException(unmet);
         }
+        CloseEvaluation evaluation = evaluator.evaluate(businessDate);
         long included = evaluation.candidates().stream()
                 .filter(candidate -> candidate.decision().disposition() == TargetDisposition.INCLUDED)
                 .count();

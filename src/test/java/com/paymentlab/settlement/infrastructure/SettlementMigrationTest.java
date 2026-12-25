@@ -112,6 +112,24 @@ class SettlementMigrationTest {
     }
 
     @Test
+    void v11AlignsFeeRuleVersionBytesWithPolicyVersion() {
+        flyway().target("10").load().migrate();
+        // V10의 정렬은 대소문자를 구분하지 않아 요율 행의 'seed'가 버전 행 'Seed'의 외래키를 만족한다
+        jdbc.update("DELETE FROM settlement_fee_rule");
+        jdbc.update("UPDATE settlement_policy_version SET version = 'Seed' WHERE version = '1'");
+        jdbc.update("INSERT INTO settlement_fee_rule (version, provider, fee_rate)"
+                + " VALUES ('seed', 'A', 0.015000), ('Seed', 'B', 0.015000)");
+
+        flyway().load().migrate();
+
+        assertThat(jdbc.queryForList("SELECT BINARY r.version = BINARY v.version FROM settlement_fee_rule r"
+                + " JOIN settlement_policy_version v ON r.version = v.version ORDER BY r.provider", Boolean.class))
+                .containsExactly(true, true);
+        assertThat(jdbc.queryForList("SELECT version FROM settlement_fee_rule ORDER BY provider", String.class))
+                .containsExactly("Seed", "Seed");
+    }
+
+    @Test
     void v11KeepsSeedFromEpochAndAlreadyReconciled() {
         flyway().load().migrate();
 

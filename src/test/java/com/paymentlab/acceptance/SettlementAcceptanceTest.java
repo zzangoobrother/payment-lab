@@ -1472,6 +1472,43 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
                 .toList();
     }
 
+    @Test
+    void refundOnlyGroupClosesAfterManualCloseOfNegativePayout() throws Exception {
+        long paymentId = pay("O-1", 100_000);
+        nextDay();
+        daily(DAY);
+        cancel(paymentId);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        daily(NEXT_DAY);
+        String refundGroup = "PAYOUT:" + payoutRef(NEXT_DAY);
+        assertThat(issueStatus("NEGATIVE_PAYOUT", refundGroup)).isEqualTo("OPEN");
+
+        closeIssue(issueId("NEGATIVE_PAYOUT", refundGroup), null);
+        close(NEXT_DAY);
+
+        String groupId = payoutGroupId("A", NEXT_DAY);
+        assertThat(providersOfItems(NEXT_DAY, 1)).containsExactly("A");
+        Map<String, Object> item = groupItem("A");
+        assertThat(item).containsEntry("payout_group_id", groupId).containsEntry("purchase_sum", 0L)
+                .containsEntry("refund_sum", 100_000L).containsEntry("our_net", -100_000L)
+                .containsEntry("our_fee", 0L).containsEntry("expected_deposit", 0L)
+                .containsEntry("closed_issue_count", 1);
+        Map<String, Object> line = jdbcTemplate.queryForMap("SELECT * FROM settlement_item_line WHERE item_id = ?",
+                item.get("id"));
+        assertThat(line).containsEntry("kind", "REFUND").containsEntry("counted", true);
+        ExpectedSnapshot expected = ExpectedSnapshot.of(NEXT_DAY, 1, "1")
+                .group("A", groupId, NEXT_DAY.plusDays(2), "SCHEDULED", 0, 100_000, -100_000, "0.015", 0, -100_000, 0,
+                        -100_000, 0, 1);
+        jdbcTemplate.query("SELECT external_acquisition_id, request_id FROM acquisition_record"
+                + " WHERE kind = 'REFUND' AND status = 'ACQUIRED'", rs -> {
+                    expected.line(rs.getString("external_acquisition_id"), rs.getString("request_id"), "REFUND",
+                            100_000, 100_000L, true, null);
+                });
+        assertThat(storedHash(1)).isEqualTo(expected.hash());
+        assertCloseInvariants(before);
+    }
+
     private void assertCloseInProgress(ResultActions result) throws Exception {
         result.andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_IN_PROGRESS"));
     }

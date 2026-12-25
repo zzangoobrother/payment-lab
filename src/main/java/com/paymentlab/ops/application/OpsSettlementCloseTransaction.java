@@ -12,6 +12,8 @@ import com.paymentlab.settlement.domain.SettlementRun;
 import com.paymentlab.settlement.domain.SettlementRunStatus;
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -54,24 +56,34 @@ public class OpsSettlementCloseTransaction {
         return registered;
     }
 
-    /** 종결의 첫 문장이 작업 시작 잠금이어야 하므로 그 앞에서 DB를 읽지 않는다. */
+    /**
+     * 종결의 첫 문장이 작업 시작 잠금이어야 하므로 그 앞에서 DB를 읽지 않는다.
+     *
+     * @param view 응답을 만든다. 커밋한 뒤에 읽으면 그 사이에 대사가 이슈를 다시 열 수 있어 같은 트랜잭션에서 부른다
+     */
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void closeIssue(long issueId, String reason, String adjustmentRef, String operatorId) {
+    public <T> T closeIssue(long issueId, String reason, String adjustmentRef, String operatorId, Supplier<T> view) {
         IssueClosure closure = issueCloseService.close(issueId, reason, adjustmentRef, operatorId);
         auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.CLOSE_ISSUE, OpsAuditLog.RECONCILIATION_ISSUE, issueId,
                 IssueStatus.OPEN.name(), IssueStatus.CLOSED.name(), closure.closedAt()));
+        return view.get();
     }
 
-    /** 조정 기록의 첫 문장도 작업 시작 잠금이어야 한다. 재전송은 아무것도 바꾸지 않으므로 감사 로그를 남기지 않는다. */
+    /**
+     * 조정 기록의 첫 문장도 작업 시작 잠금이어야 한다. 재전송은 아무것도 바꾸지 않으므로 감사 로그를 남기지 않는다.
+     *
+     * @param view 응답을 만든다. 잠금을 쥔 같은 트랜잭션에서 불러야 들어간 회차를 읽는 사이에 포기가 끼어들지 않는다
+     */
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public AdjustmentService.Recorded recordAdjustment(AdjustmentService.Command command, String operatorId) {
+    public <T> T recordAdjustment(AdjustmentService.Command command, String operatorId,
+            Function<AdjustmentService.Recorded, T> view) {
         AdjustmentService.Recorded recorded = adjustmentService.record(command, operatorId);
         if (recorded.created()) {
             auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.RECORD_ADJUSTMENT,
                     OpsAuditLog.SETTLEMENT_ADJUSTMENT, recorded.adjustment().id(), "NONE", "RECORDED",
                     recorded.adjustment().createdAt()));
         }
-        return recorded;
+        return view.apply(recorded);
     }
 
     /** 포기의 첫 문장도 작업 시작 잠금이어야 하므로 그 앞에서 DB를 읽지 않는다. */

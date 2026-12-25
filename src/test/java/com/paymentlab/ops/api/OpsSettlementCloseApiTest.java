@@ -383,6 +383,35 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
     }
 
     @Test
+    void newEndpointsRequireOpsToken() throws Exception {
+        long issueId = save(IssueStage.AUTHORIZATION, "AUTH:A:R-1", IssueType.AMOUNT_MISMATCH, IssueStatus.OPEN);
+        long runId = insertRun(1, "PREPARED");
+        List<Long> before = settlementRowCounts();
+        List<Map<String, Object>> runsBefore = runRows();
+        List<MockHttpServletRequestBuilder> requests = List.of(
+                post(BASE + "/fee-policies").contentType(MediaType.APPLICATION_JSON).content(
+                        "{\"version\":\"2\",\"effectiveFrom\":\"2026-12-16\",\"rates\":" + RATES
+                                + ",\"reason\":\"사유\"}"),
+                post(BASE + "/adjustments").contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonMapper.writeValueAsString(adjustmentBody("ADJ-1", "G-1", -100, "사유"))),
+                post(BASE + "/issues/" + issueId + "/close").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"사유\"}"),
+                post(BASE + "/closes/" + runId + "/abort").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"사유\"}"),
+                get(BASE + "/closes"),
+                get(BASE + "/closes/candidates?businessDate=" + DAY));
+
+        for (MockHttpServletRequestBuilder request : requests) {
+            expectCode(mockMvc.perform(request.header("X-Operator-Id", OPERATOR)), 401, "OPS_UNAUTHORIZED");
+        }
+
+        assertThat(settlementRowCounts()).isEqualTo(before);
+        assertThat(runRows()).isEqualTo(runsBefore);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM reconciliation_issue WHERE id = ?", String.class,
+                issueId)).isEqualTo("OPEN");
+    }
+
+    @Test
     void closeSettlementJobValidation() throws Exception {
         expectCode(runJob("CLOSE_SETTLEMENT", DAY, null), 400, "INVALID_REQUEST");
         expectCode(runJob("CLOSE_SETTLEMENT", DAY.plusDays(1), null), 400, "INVALID_REQUEST");
@@ -408,11 +437,15 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
         assertThat(json(runJob("CLOSE_SETTLEMENT", DAY, null)).get("unmet").valueStream().map(JsonNode::asString))
                 .containsExactly("NO_RECONCILE_OF_DATE", "UNRECONCILED_FILE");
 
-        insertRun(1, "PREPARED");
+        long preparedId = insertRun(1, "PREPARED");
         List<Long> before = List.of(count("settlement_job_run"), count("import_file"), count("acquisition_request"),
                 count("reconciliation_issue"));
 
-        expectCode(runJob("SUBMIT_ACQUISITION", DAY, "A"), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+        ResultActions inProgress = runJob("SUBMIT_ACQUISITION", DAY, "A");
+        expectCode(inProgress, 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+        // 어느 회차 때문인지 알려 준다
+        assertThat(json(inProgress).get("settlementRunId").asLong()).isEqualTo(preparedId);
+        assertThat(json(inProgress).get("businessDate").asString()).isEqualTo(DAY.toString());
         expectCode(runJob("IMPORT_PAYOUTS", DAY, "A"), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
         expectCode(uploadDeposits(DAY), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
         expectCode(runJob("RECONCILE", DAY, null), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
@@ -523,6 +556,8 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
 
         JsonNode first = json(adjust(adjustmentBody("ADJ-1", groupId, -100, "입금 차이"))
                 .andExpect(status().isCreated()));
+        // 미완료 회차가 없으면 후보 조회가 대기 중인 조정 수를 싣는다
+        assertThat(candidates(DAY).get("pendingAdjustments").asInt()).isEqualTo(1);
         Map<String, Object> lineBody = adjustmentBody("ADJ-2", groupId, 500, "원거래 정정");
         lineBody.put("externalAcquisitionId", acquisitionId);
         JsonNode second = json(adjust(lineBody).andExpect(status().isCreated()));
@@ -608,22 +643,24 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
     }
 
     @Test
-    void rejectsMalformedAmountsAndAcceptsLongMin() throws Exception {
+    void rejectsMalformedAmountsIncludingLongMin() throws Exception {
         String groupId = closedGroupOfA();
         String prefix = "{\"adjustmentRef\":\"ADJ-1\",\"provider\":\"A\",\"payoutGroupId\":"
                 + jsonMapper.writeValueAsString(groupId) + ",\"reason\":\"사유\"";
 
-        for (String amount : List.of("0", "1.5", "9223372036854775808", "-9223372036854775809", "null")) {
+        // Long.MIN_VALUE는 반대 부호의 조정으로 상쇄할 수 없어 받지 않는다
+        for (String amount : List.of("0", "1.5", "9223372036854775808", "-9223372036854775809",
+                "-9223372036854775808", "null")) {
             assertBadRequest(adjustRaw(prefix + ",\"amount\":" + amount + "}"));
         }
         assertBadRequest(adjustRaw(prefix + "}"));
         assertThat(count("settlement_adjustment")).isZero();
         assertThat(auditLogs()).isEmpty();
 
-        JsonNode created = json(adjustRaw(prefix + ",\"amount\":-9223372036854775808}")
+        JsonNode created = json(adjustRaw(prefix + ",\"amount\":-9223372036854775807}")
                 .andExpect(status().isCreated()));
 
-        assertThat(created.get("amount").asLong()).isEqualTo(Long.MIN_VALUE);
+        assertThat(created.get("amount").asLong()).isEqualTo(-Long.MAX_VALUE);
         closeDay();
         ExpectedSnapshot.assertStoredHashesMatch(jdbcTemplate);
     }

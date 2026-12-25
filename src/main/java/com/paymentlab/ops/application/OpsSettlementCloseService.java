@@ -120,8 +120,8 @@ public class OpsSettlementCloseService {
         if (adjustmentRef != null) {
             requireLength(adjustmentRef, MAX_ADJUSTMENT_REF_LENGTH);
         }
-        transaction.closeIssue(issueId, reason, adjustmentRef, operatorId);
-        return settlementService.issue(issueId);
+        return transaction.closeIssue(issueId, reason, adjustmentRef, operatorId,
+                () -> settlementService.issue(issueId));
     }
 
     /** 포기한 회차. */
@@ -148,14 +148,15 @@ public class OpsSettlementCloseService {
         if (externalAcquisitionId != null) {
             requireLength(externalAcquisitionId, MAX_ACQUISITION_ID_LENGTH);
         }
-        if (amount == null || amount == 0) {
+        // Long.MIN_VALUE는 반대 부호의 조정으로 상쇄할 수 없어 받지 않는다
+        if (amount == null || amount == 0 || amount == Long.MIN_VALUE) {
             throw invalid();
         }
         OpsSettlementService.requireReason(reason);
-        AdjustmentService.Recorded recorded = transaction.recordAdjustment(new AdjustmentService.Command(
-                adjustmentRef, provider, payoutGroupId, externalAcquisitionId, amount, reason), operatorId);
-        return new AdjustmentRecording(recorded.created(),
-                toAdjustmentViews(List.of(recorded.adjustment())).getFirst());
+        return transaction.recordAdjustment(new AdjustmentService.Command(
+                        adjustmentRef, provider, payoutGroupId, externalAcquisitionId, amount, reason), operatorId,
+                recorded -> new AdjustmentRecording(recorded.created(),
+                        toAdjustmentViews(List.of(recorded.adjustment())).getFirst()));
     }
 
     /** 두 조건은 함께 주거나 함께 생략한다. 마감되지 않은 그룹은 빈 목록이다. */

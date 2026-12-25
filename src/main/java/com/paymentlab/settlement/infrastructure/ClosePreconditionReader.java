@@ -8,8 +8,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 /**
- * 마감의 선행 조건(4c 설계 5.3)을 확인한다. 아무것도 쓰지 않는다. 확인과 정책 선택이 어긋나지 않으려면 호출자가
- * 작업 시작 잠금을 잡고 있어야 한다.
+ * 마감의 선행 조건(4c 설계 5.3)을 확인한다. 아무것도 쓰지 않는다. 마감의 준비는 확인한 것이 바뀌지 않도록 작업
+ * 시작 잠금 아래에서 부르고, 후보 조회는 잠금 없이 읽기 전용 트랜잭션의 일관된 읽기로 부른다.
  */
 @Repository
 public class ClosePreconditionReader {

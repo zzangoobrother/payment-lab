@@ -25,8 +25,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * 대사 작업(RECONCILE). 평가할 단위를 모아 단계별 재조정기를 순서대로 돌린다. 중간에 실패하면 이미 커밋한
- * 이슈는 남고 파일과 수수료
- * 정책 버전은 반영됐다고 표시하지 않아 다음 대사가 다시 본다(설계 5.8).
+ * 이슈는 남고, 파일과 수수료 정책 버전은 반영됐다고 표시하지 않아 다음 대사가 다시 본다(설계 5.8).
  */
 @Component
 public class ReconcileJob {

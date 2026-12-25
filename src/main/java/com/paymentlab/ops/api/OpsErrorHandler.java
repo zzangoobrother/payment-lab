@@ -44,9 +44,13 @@ public class OpsErrorHandler {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
     }
 
+    /** 어느 회차 때문인지 알려 준다. 두 값은 서버가 정한 것이라 요청 값이 섞이지 않는다. */
     @ExceptionHandler(SettlementCloseInProgressException.class)
     ResponseEntity<ProblemDetail> handleCloseInProgress(SettlementCloseInProgressException e) {
-        return problem(OpsErrorCode.SETTLEMENT_CLOSE_IN_PROGRESS);
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SETTLEMENT_CLOSE_IN_PROGRESS);
+        body.setProperty("settlementRunId", e.settlementRunId());
+        body.setProperty("businessDate", e.businessDate().toString());
+        return ResponseEntity.status(body.getStatus()).body(body);
     }
 
     /** 채우지 못한 조건은 정해진 이름이라 요청 값이 섞이지 않는다. */

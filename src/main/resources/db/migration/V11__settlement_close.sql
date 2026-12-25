@@ -6,6 +6,10 @@
 ALTER TABLE settlement_policy_version ADD CONSTRAINT chk_settlement_policy_version_v11_all_active CHECK (active = TRUE);
 ALTER TABLE settlement_policy_version DROP CHECK chk_settlement_policy_version_v11_all_active;
 
+-- 지금 정렬은 대소문자를 구분하지 않아 요율 행과 버전 행의 값이 바이트로는 다를 수 있다. 그대로 정렬을 바꾸면
+-- 외래키를 다시 걸 때 실패하므로, 외래키가 걸려 있는 동안 버전 행의 값으로 맞춘다
+UPDATE settlement_fee_rule r JOIN settlement_policy_version v ON r.version = v.version SET r.version = v.version;
+
 -- 대소문자만 다른 버전이 다른 버전이 되도록 바이트 정렬로 바꾼다. 외래키는 지웠다가 다시 건다
 ALTER TABLE settlement_fee_rule
     DROP FOREIGN KEY fk_settlement_fee_rule_version;

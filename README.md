@@ -595,7 +595,7 @@ curl -s -G http://localhost:8080/v1/ops/settlement/closes/items/detail \
 
 #### 중단된 마감
 
-마감이 중간에 죽으면 `PREPARED` 회차가 남는다. 그동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. `GET /closes?status=PREPARED`로 영업일을 확인한다. 409 본문의 `settlementRunId`·`businessDate`와 후보 조회도 그 회차의 ID·영업일을 돌려준다.
+마감이 준비 단계를 커밋한 뒤에 죽으면 `PREPARED` 회차가 남는다. 준비가 커밋되기 전에 죽었으면 회차도 대상도 남지 않고, 다시 실행하면 선행 조건부터 새로 준비한다(`GET /closes?status=PREPARED`가 비어 있다). `PREPARED` 회차가 남아 있는 동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. `GET /closes?status=PREPARED`로 영업일을 확인한다. 409 본문의 `settlementRunId`·`businessDate`와 후보 조회도 그 회차의 ID·영업일을 돌려준다.
 
 | 마감 실행의 상태 | 다른 작업의 응답 |
 |---|---|

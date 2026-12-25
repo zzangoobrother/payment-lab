@@ -29,15 +29,17 @@ public class SettlementJobRunner {
 
     private final SettlementJobRunRepository repository;
     private final RunGuard guard;
+    private final JobStartLock jobStartLock;
     private final SettlementProperties properties;
     private final Clock clock;
     private final TransactionTemplate startTx;
     private final TransactionTemplate finishTx;
 
-    public SettlementJobRunner(SettlementJobRunRepository repository, RunGuard guard, SettlementProperties properties,
-            Clock clock, PlatformTransactionManager transactionManager) {
+    public SettlementJobRunner(SettlementJobRunRepository repository, RunGuard guard, JobStartLock jobStartLock,
+            SettlementProperties properties, Clock clock, PlatformTransactionManager transactionManager) {
         this.repository = repository;
         this.guard = guard;
+        this.jobStartLock = jobStartLock;
         this.properties = properties;
         this.clock = clock;
         this.startTx = new TransactionTemplate(transactionManager);
@@ -76,14 +78,7 @@ public class SettlementJobRunner {
     }
 
     private long start(JobRequest request) {
-        repository.lockJobStart();
-        Instant now = now();
-        for (long expiredId : repository.findExpiredRunningIds(now)) {
-            // 잠근 뒤 다시 확인한다. 그 사이 실행이 lease를 연장했거나 끝났을 수 있다
-            repository.findForUpdateById(expiredId)
-                    .filter(run -> run.isExpired(now))
-                    .ifPresent(run -> run.abandon(now));
-        }
+        Instant now = jobStartLock.acquireAndAbandonExpired();
         boolean conflict = repository.findByStatus(JobRunStatus.RUNNING).stream()
                 .anyMatch(run -> run.conflictsWith(request.type(), request.scope()));
         if (conflict) {

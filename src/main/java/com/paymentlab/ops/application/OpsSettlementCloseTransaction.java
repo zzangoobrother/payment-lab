@@ -1,0 +1,42 @@
+package com.paymentlab.ops.application;
+
+import com.paymentlab.ops.domain.OpsAuditLog;
+import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
+import com.paymentlab.settlement.application.FeePolicyRegistrar;
+import java.time.Clock;
+import java.time.temporal.ChronoUnit;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * 마감 운영 명령과 감사 로그를 한 트랜잭션으로 묶는다. 감사 로그 쓰기가 실패하면 명령도 롤백된다. 명령이 작업 시작
+ * 잠금을 잡으므로 격리 수준은 READ_COMMITTED다.
+ */
+@Component
+public class OpsSettlementCloseTransaction {
+
+    private final FeePolicyRegistrar feePolicyRegistrar;
+    private final OpsAuditLogRepository auditLogs;
+    private final Clock clock;
+
+    public OpsSettlementCloseTransaction(FeePolicyRegistrar feePolicyRegistrar, OpsAuditLogRepository auditLogs,
+            Clock clock) {
+        this.feePolicyRegistrar = feePolicyRegistrar;
+        this.auditLogs = auditLogs;
+        this.clock = clock;
+    }
+
+    /** 같은 내용의 재전송은 상태를 바꾸지 않으므로 새 버전일 때만 감사 로그를 남긴다. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public FeePolicyRegistrar.Registered registerFeePolicy(FeePolicyRegistrar.Registration registration,
+            String operatorId) {
+        FeePolicyRegistrar.Registered registered = feePolicyRegistrar.register(registration, operatorId);
+        if (registered.created()) {
+            auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.REGISTER_FEE_POLICY,
+                    OpsAuditLog.FEE_POLICY_VERSION, registered.seq(), "NONE", "REGISTERED",
+                    clock.instant().truncatedTo(ChronoUnit.MICROS)));
+        }
+        return registered;
+    }
+}

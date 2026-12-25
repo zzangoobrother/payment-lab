@@ -268,7 +268,7 @@ public class OpsSettlementService {
     }
 
     /** 길이는 DB 컬럼처럼 글자(코드 포인트) 수로 잰다. */
-    private static void requireReason(String reason) {
+    static void requireReason(String reason) {
         if (reason == null || reason.isBlank() || reason.codePointCount(0, reason.length()) > MAX_REASON_LENGTH) {
             throw invalid();
         }

@@ -63,6 +63,14 @@ public class ReconcileTargetReader {
      * @param lastSuccessfulStart 마지막으로 성공한 대사의 시작 시각. 없으면 null이고 모든 청구의 원장을 본다
      */
     public ReconcileTargets collect(LocalDate businessDate, Instant lastSuccessfulStart) {
+        return collect(businessDate, lastSuccessfulStart, null);
+    }
+
+    /**
+     * @param policyEffectiveFrom 대사에 반영되지 않은 수수료 정책의 가장 이른 적용 시작일. 없으면 null
+     */
+    public ReconcileTargets collect(LocalDate businessDate, Instant lastSuccessfulStart,
+            LocalDate policyEffectiveFrom) {
         Set<AuthKey> authKeys = new LinkedHashSet<>();
         Set<Long> entryIds = new LinkedHashSet<>(findInternalEntryIds(businessDate, lastSuccessfulStart));
         Set<Long> orphanRecordIds = new LinkedHashSet<>();
@@ -102,6 +110,9 @@ public class ReconcileTargetReader {
         authKeys.addAll(findAuthKeys(entryIds));
         // 청구 상태가 바뀌면 순매입액이 바뀌므로 그 원장의 결과가 가리키는 지급 그룹도 함께 평가한다
         payoutGroups.addAll(findPayoutGroups(entryIds));
+        if (policyEffectiveFrom != null) {
+            payoutGroups.addAll(findUnclosedPayoutGroups(policyEffectiveFrom));
+        }
         return new ReconcileTargets(Collections.unmodifiableSet(authKeys), Collections.unmodifiableSet(entryIds),
                 Collections.unmodifiableSet(orphanRecordIds), Collections.unmodifiableSet(payoutGroups),
                 Collections.unmodifiableSet(depositIds), fileIds);
@@ -176,6 +187,22 @@ public class ReconcileTargetReader {
                 ORDER BY r.provider, r.payout_group_id""".formatted(placeholders),
                 (rs, rowNum) -> new PayoutGroupKey(rs.getString("provider"), rs.getString("payout_group_id")),
                 new ArrayList<Object>(entryIds).toArray());
+    }
+
+    /** 매입 영업일이 from 이후인 적재된 지급 예정 가운데 확정(CLOSED)한 회차에 없는 그룹(4c 설계 5.5). */
+    private List<PayoutGroupKey> findUnclosedPayoutGroups(LocalDate from) {
+        return jdbcTemplate.query("""
+                SELECT p.provider, p.payout_group_id
+                FROM payout_record p
+                JOIN import_file f ON f.id = p.import_file_id
+                WHERE f.status = 'LOADED' AND p.business_date >= ?
+                  AND NOT EXISTS (SELECT 1 FROM settlement_item i
+                                  JOIN settlement_run s ON s.id = i.run_id
+                                  WHERE s.status = 'CLOSED' AND i.kind = 'GROUP'
+                                    AND i.provider = p.provider AND i.payout_group_id = p.payout_group_id)
+                ORDER BY p.provider, p.payout_group_id""",
+                (rs, rowNum) -> new PayoutGroupKey(rs.getString("provider"), rs.getString("payout_group_id")),
+                from);
     }
 
     private List<AuthKey> findAuthKeys(Set<Long> entryIds) {

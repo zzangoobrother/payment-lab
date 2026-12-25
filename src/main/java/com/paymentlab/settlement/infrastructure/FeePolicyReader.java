@@ -4,8 +4,13 @@ import com.paymentlab.settlement.domain.FeePolicy;
 import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -42,6 +47,63 @@ public class FeePolicyReader {
                 LEFT JOIN settlement_fee_rule r ON r.version = v.version
                 WHERE v.version = ?""", FeePolicyReader::read, version);
         return Optional.ofNullable(policy.version() == null ? null : policy);
+    }
+
+    /** 아직 대사에 반영되지 않은 버전. */
+    public record PendingVersion(String version, LocalDate effectiveFrom) {
+    }
+
+    /**
+     * @param seq          등록 순서
+     * @param rates        결제사 → 요율. 결제사 이름 순이다
+     * @param reconciledAt 대사에 반영한 시각. 아직이면 null
+     */
+    public record VersionRow(String version, LocalDate effectiveFrom, long seq, Map<String, BigDecimal> rates,
+            String registeredBy, String reason, Instant createdAt, Instant reconciledAt) {
+    }
+
+    /** 대사에 반영되지 않은 버전을 등록 순서로 읽는다. */
+    public List<PendingVersion> unreconciled() {
+        return jdbcTemplate.query("""
+                SELECT version, effective_from FROM settlement_policy_version
+                WHERE reconciled_at IS NULL ORDER BY seq""",
+                (rs, rowNum) -> new PendingVersion(rs.getString("version"),
+                        rs.getObject("effective_from", LocalDate.class)));
+    }
+
+    /** 모든 버전을 등록 순서로 읽는다. */
+    public List<VersionRow> all() {
+        return jdbcTemplate.query("""
+                SELECT v.version, v.effective_from, v.seq, v.registered_by, v.reason, v.created_at,
+                       v.reconciled_at, r.provider, r.fee_rate
+                FROM settlement_policy_version v
+                LEFT JOIN settlement_fee_rule r ON r.version = v.version
+                ORDER BY v.seq, r.provider""", FeePolicyReader::readRows);
+    }
+
+    private static List<VersionRow> readRows(ResultSet rs) throws SQLException {
+        Map<String, VersionRow> rows = new LinkedHashMap<>();
+        while (rs.next()) {
+            String version = rs.getString("version");
+            VersionRow row = rows.get(version);
+            if (row == null) {
+                row = new VersionRow(version, rs.getObject("effective_from", LocalDate.class), rs.getLong("seq"),
+                        new LinkedHashMap<>(), rs.getString("registered_by"), rs.getString("reason"),
+                        instant(rs, "created_at"), instant(rs, "reconciled_at"));
+                rows.put(version, row);
+            }
+            String provider = rs.getString("provider");
+            if (provider != null) {
+                row.rates().put(provider, rs.getBigDecimal("fee_rate"));
+            }
+        }
+        return List.copyOf(rows.values());
+    }
+
+    /** DATETIME 컬럼은 UTC다. */
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        LocalDateTime value = rs.getObject(column, LocalDateTime.class);
+        return value == null ? null : value.toInstant(ZoneOffset.UTC);
     }
 
     private static FeePolicy read(ResultSet rs) throws SQLException {

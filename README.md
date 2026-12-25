@@ -14,6 +14,8 @@ Phase 4c에서 영업일 마감과 스냅샷 해시, 중단 후 재실행과 포
 
 Phase 4d에서 일별 체인 스케줄과 따라잡기, 운영 API의 비동기 실행, 결제사 무응답 시 청구 작업 중단, 원천 파일 재검증을 구현했다.
 
+Phase 5a에서 결제 API의 호출자 신원, 거래 소유권 검사, 회원별 멱등성 범위를 구현했다(아래 "결제 API의 호출자").
+
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
 - Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
@@ -22,6 +24,7 @@ Phase 4d에서 일별 체인 스케줄과 따라잡기, 운영 API의 비동기 
 - Phase 4b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4b-payout-deposit.md)
 - Phase 4c 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4c-settlement-close.md)
 - Phase 4d 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4d-schedule-async.md)
+- Phase 5a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5a-ownership.md)
 
 ## 사전 요구사항
 
@@ -48,7 +51,12 @@ Mock Gateway jar를 먼저 만들고 Docker로 MySQL과 Mock Gateway 컨테이�
 #    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 Mock이 시작된다(depends_on: service_healthy)
 docker compose up -d --build
 
-# 3. 앱 기동 (local 프로파일이 MySQL과 Mock Gateway 주소를 설정한다)
+# 3. 결제 API 앞단의 비밀값 (앱 기동 전에 설정한다)
+#    두 값은 서로 달라야 한다. 같으면 앱이 기동하지 않고, 비우면 그 채널의 요청이 모두 401이다
+export PAYMENT_ONLINE_TOKEN='<충분히 긴 임의 문자열>'
+export PAYMENT_POS_TOKEN='<위와 다른 충분히 긴 임의 문자열>'
+
+# 4. 앱 기동 (local 프로파일이 MySQL과 Mock Gateway 주소를 설정한다)
 ./gradlew bootRun --args='--spring.profiles.active=local'
 ```
 
@@ -65,14 +73,69 @@ SQL
 
 결제 요청 (본문은 엄격 JSON: 중복 키·알 수 없는 enum·소수 금액은 400). `authToken`이 `mock-approve`/`mock-decline`/`mock-delay-<ms>`이면 Mock Gateway가 승인/거절/지연한다.
 
+아래 `curl` 명령은 앱을 띄운 터미널이 아니면 위의 두 `export`를 같은 값으로 다시 해야 한다. 신원 헤더는 아래 "결제 API의 호출자"를 본다.
+
 ```bash
 curl -i -X POST http://localhost:8080/v1/payments \
+  -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1' \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: key-0001' \
   -d '{"orderRef":"O-1001","channel":"ONLINE","legs":[{"method":"CARD","amount":80000}],"authToken":"mock-approve"}'
 ```
 
-응답: 새 결제 최종 201, 비최종 202, 같은 키 재요청 최종 200·비최종 202, 같은 키에 다른 내용 409.
+응답: 새 결제 최종 201, 비최종 202, 같은 키 재요청 최종 200·비최종 202, 같은 키에 다른 내용 409. 멱등 키는 회원별로 구분한다(POS는 채널 전체에서 하나).
+
+조회는 위 응답의 `paymentId`로 한다.
+
+```bash
+PAYMENT_ID=<결제 생성 응답의 paymentId>
+
+curl -i http://localhost:8080/v1/payments/$PAYMENT_ID \
+  -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1'
+```
+
+## 결제 API의 호출자
+
+`/v1/payments`와 그 아래의 모든 요청은 호출자의 신원을 요구한다. 호출자는 온라인 회원과 매장 단말 두 종류이며, 어느 비밀값을 보냈는지로 정한다(본문의 `channel`로 정하지 않는다).
+
+| 헤더 | 값 |
+|---|---|
+| `X-Client-Token` | 채널별 비밀값. `PAYMENT_ONLINE_TOKEN` 또는 `PAYMENT_POS_TOKEN` |
+| `X-Member-Id` | ONLINE 비밀값일 때 필수. 앞에 0이 없는 양의 10진수(`long` 범위) |
+| `X-Terminal-Id` | POS 비밀값일 때 필수. 영문·숫자·`-`·`_` 1~64자 |
+
+| 호출자 | 다룰 수 있는 거래 |
+|---|---|
+| 회원 | `channel`이 `ONLINE`이고 자기 회원 ID의 것 |
+| 매장 단말 | `channel`이 `POS`인 것 전부(매장을 구분하지 않는다) |
+
+**401 `UNAUTHENTICATED`**: 비밀값이 없거나 틀림, 신원 헤더가 없거나 형식이 틀림, 세 헤더 중 하나라도 두 번 이상 옴, 종류에 맞지 않는 신원 헤더가 함께 옴(ONLINE 비밀값에 `X-Terminal-Id` 등), 그 채널의 비밀값이 설정되지 않음. 어느 헤더가 문제인지는 알려 주지 않는다. 경로는 맞고 HTTP 메서드가 틀린 요청은 인증 전에 405가 될 수 있다.
+
+**남의 거래는 404다.** 없는 거래와 같은 본문(생성은 `ORDER_NOT_FOUND`, 조회·취소는 `PAYMENT_NOT_FOUND`)이라 거래가 있는지 알 수 없다. 운영자는 앱 로그의 `소유권 거부: operation=..., caller=..., targetId=...` WARN으로 구분한다. 없는 거래에는 이 로그가 남지 않는다.
+
+**신뢰 경계.** 비밀값은 앞단(ONLINE 게이트웨이, 매장 서버)만 가진다. 회원의 기기나 단말에 두지 않는다. 앞단은 밖에서 들어온 세 헤더를 지우고, 자기가 인증한 회원 ID나 단말 ID로 다시 채워야 한다. 이 앱은 앞단이 보낸 ID가 맞는지 확인하지 못한다. 앞단은 이 프로젝트에 없으며, 아래 `curl` 예시는 앞단의 자리에서 보내는 것이다.
+
+### POS 결제
+
+```bash
+docker exec -i payment-lab-mysql mysql -upaymentlab -ppaymentlab payment_lab <<'SQL'
+INSERT INTO orders (order_ref, channel, member_id, amount, created_at)
+VALUES ('O-2001', 'POS', 1, 30000, NOW(6));
+SQL
+
+curl -i -X POST http://localhost:8080/v1/payments \
+  -H "X-Client-Token: $PAYMENT_POS_TOKEN" -H 'X-Terminal-Id: T-01' \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: pos-0001' \
+  -d '{"orderRef":"O-2001","channel":"POS","legs":[{"method":"CARD","amount":30000}],"authToken":"mock-approve"}'
+```
+
+멱등 키의 범위가 단말을 구분하지 않으므로, 어느 단말이 결제하거나 취소했는지는 앱 로그로만 찾는다. 결제 ID로 검색한다.
+
+```
+POS 요청: operation=PAY, paymentId=5, terminalId=T-01, started=true
+```
+
+`operation`은 `PAY`·`CANCEL`이고, `started=true`가 그 작업을 새로 시작한 요청이다. 재생이나 이미 진행·완료된 취소를 만난 요청은 `started=false`다. 결제를 정하기 전에 실패한 요청(4xx, 503)은 남지 않으며, 저장이 끝난 직후 로그를 쓰기 전에 앱이 죽어도 남지 않는다.
 
 ## 포인트
 
@@ -111,11 +174,13 @@ curl -s http://localhost:8080/v1/ops/points/1 \
 ```bash
 # 복합결제: 카드 80,000 + 포인트 20,000
 curl -i -X POST http://localhost:8080/v1/payments \
+  -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1' \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: key-0002' \
   -d '{"orderRef":"O-1002","channel":"ONLINE","legs":[{"method":"CARD","amount":80000},{"method":"POINT","amount":20000}],"authToken":"mock-approve"}'
 
 # 포인트 단독 결제: 결제사를 호출하지 않고 바로 PAID
 curl -i -X POST http://localhost:8080/v1/payments \
+  -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1' \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: key-0003' \
   -d '{"orderRef":"O-1003","channel":"ONLINE","legs":[{"method":"POINT","amount":20000}]}'
 ```
@@ -137,7 +202,11 @@ curl -i -X POST http://localhost:8080/v1/payments \
 전액 취소만 지원한다(카드 단독, 카드+포인트, 포인트 단독). 복합결제는 카드 취소가 확정되는 트랜잭션에서 포인트를 원래 Lot으로 복원하고, 복원한 Lot이 이미 만료됐으면 같은 트랜잭션에서 만료 처리한다. 포인트 단독 결제는 결제사 호출 없이 바로 200 `CANCELED`다. 본문은 없고 `Idempotency-Key` 헤더가 필수다. 같은 키로 다시 요청하면 새 취소를 만들지 않고 현재 상태로 응답한다.
 
 ```bash
-curl -i -X POST http://localhost:8080/v1/payments/1/cancel -H 'Idempotency-Key: cancel-0001'
+PAYMENT_ID=<결제 생성 응답의 paymentId>
+
+curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
+  -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1' \
+  -H 'Idempotency-Key: cancel-0001'
 ```
 
 응답 본문 예시(카드 단독 결제). 복합결제면 `legs`에 `POINT` Leg가 함께 나온다.
@@ -153,11 +222,12 @@ curl -i -X POST http://localhost:8080/v1/payments/1/cancel -H 'Idempotency-Key: 
 | 422 `CANCEL_REJECTED` | 결제사가 거절했다. 또는 거절·미처리 확정으로 PAID에 돌아온 결제를 같은 취소 키로 다시 요청한 경우다(항상 결제사의 명시적 거절은 아니다). 새 취소에는 새 키를 쓴다 |
 | 400 `IDEMPOTENCY_KEY_REQUIRED` | `Idempotency-Key` 누락 또는 공백 |
 | 400 `INVALID_REQUEST` | 숫자로 변환할 수 없는 paymentId, 100자 초과 `Idempotency-Key`, 또는 `Idempotency-Key` 헤더를 두 번 이상 보낸 경우 |
-| 404 `PAYMENT_NOT_FOUND` | 대상 결제 없음 |
-| 409 `IDEMPOTENCY_KEY_REUSED` | 같은 channel의 취소 키를 다른 paymentId에 사용 |
+| 401 `UNAUTHENTICATED` | 신원 헤더가 없거나 틀림(위 "결제 API의 호출자") |
+| 404 `PAYMENT_NOT_FOUND` | 대상 결제 없음. 또는 호출자의 결제가 아님 |
+| 409 `IDEMPOTENCY_KEY_REUSED` | 같은 회원(POS는 채널 전체)의 취소 키를 다른 paymentId에 사용 |
 | 409 `PAYMENT_NOT_CANCELABLE` | PROCESSING·UNKNOWN·RECOVERING·FAILED 결제 |
 
-오류 본문은 `{"code": "CANCEL_REJECTED", ...}`처럼 오류 코드만 담고 결제사 거절 코드는 넣지 않는다. 지금은 인증이 없어 `paymentId`만 알면 취소할 수 있다.
+오류 본문은 `{"code": "CANCEL_REJECTED", ...}`처럼 오류 코드만 담고 결제사 거절 코드는 넣지 않는다.
 
 ## 복구 설정
 
@@ -199,6 +269,8 @@ curl -i -X POST http://localhost:8080/v1/payments/1/cancel -H 'Idempotency-Key: 
 무중단 배포가 필요하다면 먼저 구버전 요청을 처리하는 별도의 LEGACY 계약을 정의해야 한다. `requestedAt`이 없는 요청에 현재 시각을 채워 WINDOWED로 취급하지 않으며, 누락은 계속 400이다.
 
 **Phase 3 마이그레이션(V6~V8).** V6은 `idempotency_request.payment_id`·`orders.active_payment_id`에 FK를 추가한다. 없는 결제를 가리키는 행이 있으면 실패하므로 원인을 확인해 수동으로 바로잡는다(두 번째 `ALTER TABLE`만 실패하면 첫 FK가 남는다. 남은 FK를 지우고 Flyway 이력을 복구한 뒤 다시 적용한다). V7은 포인트 테이블을 만들고, V8은 예약 금액·상태 제약을 더한다(기존 데이터가 어기면 실패).
+
+**Phase 5a 마이그레이션(V13).** V13은 `ONLINE` 채널의 멱등 행(`idempotency_request.client_scope = 'ONLINE'`, 결제 생성·취소)을 결제의 회원 범위 `ONLINE:{memberId}`로 옮긴다. POS 행은 그대로다. **적용하기 전에 옛 버전 앱을 모두 내린다.** 내리지 않으면 적용 뒤에 옛 앱이 `'ONLINE'`으로 쓴 행을 새 앱이 찾지 못해, 같은 키의 재요청이 새 요청으로 처리된다. 이중 승인은 활성 결제 검사가 막지만, 재요청이 저장된 결과를 받지 못하고, `FAILED`로 끝난 결제의 재요청은 새 결제를 만든다. 거절로 PAID에 돌아온 취소를 같은 키로 다시 보내면 저장된 거절 대신 새 취소를 시작한다. 신원 헤더가 없는 기존 호출은 새 앱에서 모두 401이므로 호출하는 쪽도 함께 바꾼다.
 
 ## 결제사 승인 기록 보존 전제
 
@@ -269,7 +341,7 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 
 1. 목록 조회: `GET /v1/ops/recovery-tasks?state=PARKED`로 격리 작업을 찾는다.
 2. 원인 확인: 응답의 `lastFailure`(`APPLY_ROLLBACK`, `INQUIRY_EXCEPTION`, `ATTEMPT_RESOLVED` 등)와 격리 시점의 WARN 로그(taskId, paymentId, attemptId, lastFailure)를 본다. 원장 유일 제약 위반 같은 롤백 원인은 앱 로그의 `constraint=` 요약에 나온다.
-3. 대상 구분: 응답의 `taskType`, 결제 상태(`GET /v1/payments/{paymentId}`), Attempt 상태(`SELECT status FROM payment_attempt WHERE id = <attemptId>`)를 먼저 확인한다.
+3. 대상 구분: 응답의 `taskType`, 결제 상태(`SELECT status FROM payment WHERE id = <paymentId>`), Attempt 상태(`SELECT status FROM payment_attempt WHERE id = <attemptId>`)를 먼저 확인한다.
 
    | 대상 | 대응 |
    |---|---|

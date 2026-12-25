@@ -49,6 +49,9 @@
 | 취소, 포인트 단독 결제(결제사 호출 없이 한 트랜잭션에서 복원, Phase 3) | 200 CANCELED |
 | 결제 생성, 포인트 부족(계정 없음, 사용 가능 잔액 부족, 유효 Lot 가용액 부족). 결제·멱등 행을 만들지 않아 같은 키로 재시도할 수 있다(Phase 3) | 422 `INSUFFICIENT_POINTS` |
 | 취소, 같은 Idempotency-Key에 다른 paymentId | 409 `IDEMPOTENCY_KEY_REUSED` |
+| 결제 API, 신원이 없거나 틀림(Phase 5a) | 401 `UNAUTHENTICATED` |
+| 결제 생성, 호출자의 주문이 아니거나 호출자의 채널이 아님(Phase 5a) | 404 `ORDER_NOT_FOUND` (없는 주문과 같은 본문) |
+| 조회·취소, 호출자의 결제가 아님(Phase 5a) | 404 `PAYMENT_NOT_FOUND` (없는 결제와 같은 본문) |
 
 위 표는 결제 API다. Phase 3에서 더한 운영 API(`/v1/ops/**`) 응답은 다음과 같다.
 
@@ -91,7 +94,7 @@
 ### Phase 1 구현 결정 (Phase 1 계획 작성 시 확정)
 - Mock Gateway는 별도 Gradle 서브프로젝트 `mock-gateway`(패키지 `com.mockpg`)로 만들고, 테스트에서는 Testcontainers 컨테이너로 띄운다. PDF p.3·p.16 "별도 프로세스/컨테이너, 외부 호출은 mock만 사용"을 따른다.
 - 결제사 응답은 본문에 명시된 `APPROVED`/`DECLINED`만 확정 결과로 본다. timeout, 연결 실패, 모든 4xx/5xx, 해석할 수 없는 본문은 UNKNOWN이다 (PDF p.6 "4xx/5xx만으로 외부 승인 실패를 확정하지 않는다").
-- 멱등성 범위(`client_scope`)는 인증이 생기기 전까지 `channel` 값을 쓴다.
+- 멱등성 범위(`client_scope`)는 인증이 생기기 전까지 `channel` 값을 쓴다. (5a에서 해소: 회원은 `ONLINE:{memberId}`, POS는 `POS`.)
 - 멱등성 payload 해시에는 `authToken`을 넣지 않는다. 같은 결제 의도를 토큰만 바꿔 재시도해도 같은 요청으로 본다.
 - 결제 준비(TX1)와 결과 반영(TX2) 트랜잭션은 `READ_COMMITTED` 격리 수준을 쓴다. 주문 행 잠금 뒤에 다른 트랜잭션이 커밋한 멱등성 행을 바로 보기 위해서다.
 - 주문 Stub 테이블 이름은 `orders`다 (`order`는 MySQL 예약어).
@@ -201,7 +204,7 @@
 - **PARKED 작업에 늦게 도착한 TX2(5.3, 리뷰 H-2)**: 확정 결과(금액 일치한 성공·거절)는 도메인 전이와 원장을 기록하고 같은 트랜잭션에서 작업을 DONE으로 바꾼다. `apply_failure_count`는 0으로 돌리고 `parked_at`·`last_failure`는 이력으로 남긴다. Unknown·금액 불일치는 작업을 PARKED로 두고 `next_run_at`·`retry_count`를 바꾸지 않으며 자동 재예약하지 않는다. DONE 작업에 도달한 TX2는 아무것도 바꾸지 않는다.
 - **작업 유형과 operation 일치 검사(5.5, 리뷰 M-2)**: `INQUIRE_AUTHORIZATION`은 AUTHORIZE, `INQUIRE_CANCELLATION`은 CANCEL Attempt에만 쓸 수 있다. 어긋나면 조회 전에 `TASK_OPERATION_MISMATCH`로 버리고 반영 실패로 센다(승인 조회가 취소 Attempt를 확정하는 일을 막는다). 알 수 없는 작업 유형도 반영 실패다.
 - **동시 취소의 보장 범위(5.3, 리뷰 M-1)**: 진행 중(SENDING/UNKNOWN)인 취소 Attempt는 결제당 최대 1개다. 키가 다른 두 요청은 Payment 잠금으로 직렬화되고 응답은 경로에 따라 정해진다. 직접 시작한 요청은 자기 TX2 결과, 새 키가 이미 CANCELING·CANCELED를 만나면 잠금을 얻은 시점의 상태(202·200), 같은 키 재요청은 현재 상태다. 첫 요청이 거절·미처리로 PAID에 돌아간 뒤라면 두 번째는 새 취소로 진행한다.
-- **취소 API의 scope와 소유자 확인 부재(5.3)**: 멱등 행의 `client_scope`는 대상 결제의 channel, payload 해시는 paymentId다(본문이 없다). 지금은 `GET /v1/payments/{id}`에도 소유자 확인이 없어 취소도 같은 수준이며, paymentId만 알면 취소할 수 있다. 인증을 도입할 때 조회와 취소를 함께 막는다.
+- **취소 API의 scope와 소유자 확인 부재(5.3)**: 멱등 행의 `client_scope`는 대상 결제의 channel, payload 해시는 paymentId다(본문이 없다). 지금은 `GET /v1/payments/{id}`에도 소유자 확인이 없어 취소도 같은 수준이며, paymentId만 알면 취소할 수 있다. 인증을 도입할 때 조회와 취소를 함께 막는다. (5a에서 해소: 조회·취소·생성이 호출자의 소유권을 검사하고, 범위는 호출자별이다.)
 - **조회 예외를 반영 실패로 세는 이유(5.6)**: 어댑터는 timeout·연결 실패·4xx/5xx·검증 실패를 모두 `Failed`로 바꿔 돌려주므로, 조회가 예외를 던지면 결제사 상태가 아니라 앱 쪽 결함이다. 그래서 `INQUIRY_EXCEPTION`으로 센다.
 - **반영 실패의 범위와 격리(5.6)**: 반영 트랜잭션 롤백(`APPLY_ROLLBACK`), 불변식 폐기(`TASK_ATTEMPT_MISMATCH`, `TASK_OPERATION_MISMATCH`, `REQUEST_MISMATCH`, `MEMBERSHIP_MISMATCH`, `ATTEMPT_RESOLVED`, `PAYMENT_OR_LEG_NOT_OPEN`, 알 수 없는 유형), 조회 예외가 반영 실패다. `VERSION_CHANGED`·`OWNER_CHANGED`·`TASK_NOT_PENDING` 같은 정상 경합과 결제사 미해결(NOT_FOUND, PENDING, Failed, CONFLICT, AMOUNT_MISMATCH)은 세지 않고 격리하지 않는다. `RecoveryFailureRecorder`가 별도 짧은 트랜잭션에서 횟수와 사유를 기록하고 5초 → 15초 백오프로 재예약하며 3회(`max-apply-failures`)에 PARKED로 격리한다. 격리는 작업 행만 바꿔 Payment·Leg·Attempt는 격리 시점 상태 그대로 남는다. 반영 트랜잭션이 커밋되면(확정이든 재예약이든) 횟수는 0이 된다.
 - **Attempt `next_check_at`의 변경 규칙(5.6, 5.7)**: 반영 실패 재예약과 운영자 재시도에서는 Attempt의 `next_check_at`을 바꾸지 않는다. Attempt를 잠그면 락 순서(Payment → Leg → Attempt → 작업)를 지켜야 하고 반영이 실패하는 원인이 그 잠금일 수 있기 때문이다. 결제사 미확정 결과를 정상 반영해 재예약할 때는(금액 불일치와 취소 충돌 포함) `next_check_at`을 작업의 `next_run_at`과 같은 시각으로 갱신한다(`CancellationRecoveryApplier.reschedule`, `RecoveryApplier.reschedule`). 실제 선점 기준은 작업의 `next_run_at`이다.
@@ -1085,3 +1088,84 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 구현의 Codex 리뷰 2회차: FAIL(중간 3·낮음 2). 1회차의 높음(늦게 커밋된 원장)은 문서 처리를 조건부로 수용. 중간 둘(조정만 있는 날의 마감 실패, 다른 스케줄 주기가 준비한 회차의 귀속)은 고쳤고, 중간 하나(소유를 잃은 실행이 자기 이유로 실패했을 때의 응답)는 문서만 고치고 코드 변경은 기각했다(이유: 4a부터의 동작이고 설계 5.8이 정한 것은 `RunLostException`의 대응이다. 응답이 사실과 다르지 않다(그 실패는 실제로 났다). 예외를 바꾸면 재검증에서 거부가 커밋된 뒤 소유를 잃은 경우의 감사 로그가 빠지거나 원인을 `ops`까지 나르는 구조가 더 필요하다).
 - 구현의 Codex 리뷰 3회차(마지막): FAIL(중간 2·낮음 1). 2회차의 중간 둘은 해결, 기각한 하나는 수용됐다. 새 중간 둘 가운데 하나(완료 쓰기의 조건)는 고쳤고, 하나(일광절약시간 시간대의 만료 경계)는 알려진 한계로 적었다. 낮음 하나(기각 근거의 문장)는 고쳤다. 리뷰 상한(3회)이라 이 수정은 다시 검증하지 않았다.
 - 구현 계획서는 Codex 리뷰 3회에서 모두 FAIL이었다(1회차 높음 4·중간 9·낮음 2, 2회차 높음 1·중간 6·낮음 3, 3회차 중간 3·낮음 2). 기각은 없다. 3회차 지적 5건의 수정은 다시 검증하지 않았다.
+
+### Phase 5a 소유권 결정 (2026-12-26)
+
+설계: `docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md`. 계획: `docs/superpowers/plans/2026-12-26-phase5a-ownership.md`. 새 의존성은 없고 Mock은 바꾸지 않았다. PDF p.6의 "서버가 주문 원천의 금액과 소유자를 검증한다"·조회의 "권한 확인"과 p.17의 "고객별 거래 소유권 검사"를 채운다. 그 전에는 `paymentId`만 알면 남의 결제를 조회·취소할 수 있었고, `orderRef`만 알면 남의 주문을 결제해 주인의 포인트를 쓸 수 있었다.
+
+#### Phase 5를 나눈 것 (사용자 결정, 2026-12-26)
+
+5a 호출자 신원·소유권 검사, 5b 지표, 5c 배치 10만 건 측정과 개선, 5d 결제 부하와 복구 시간 측정, 5e 테스트 리포트·ADR·시연 README. 5a가 먼저인 이유는 API 계약이 바뀌어 뒤의 부하 스크립트와 시연 문서가 여기에 기대기 때문이다.
+
+#### 사용자 결정 (2026-12-26)
+
+| 정한 것 | 선택 | 배제한 것과 이유 |
+|---|---|---|
+| POS 결제의 호출자 | 매장 단말. 회원은 자기 ONLINE 거래만, 단말은 POS 거래 전부를 다룬다 | 회원 본인: 회원 ID만 비교해 단순하지만 매장 직원의 취소를 표현할 수 없다 |
+| 신원을 받는 방식 | 앞단이 확인한 신원을 헤더(`X-Member-Id`·`X-Terminal-Id`)로 받고, 앞단인지는 채널별 비밀값(`X-Client-Token`)으로 확인한다. 운영 API와 같은 방식이고 새 의존성이 없다. 비용은 ONLINE 비밀값이 새면 모든 회원을 사칭할 수 있다는 것이다 | 서명된 토큰(JWT): 회원 ID를 위조할 수 없지만 Spring Security·키 관리·모의 발급 서버가 필요해 소유권보다 인증에 드는 일이 커진다. "남의 거래를 다룰 수 없다"의 판정은 두 안에서 같고, 판정 코드는 `Caller`만 보므로 뒤에 바꿀 때 인터셉터만 바뀐다 |
+
+#### 검사 순서
+
+- 결제 생성: 신원(401) → 본문·`Idempotency-Key` 형식(400) → 호출자가 다루는 채널인지(주문을 조회하지 않는다) → 주문 ID·회원 ID를 잠금 없이 읽어 소유권 확인 → **그 주문 ID로** 행 잠금 → 멱등 재생·금액 검증·활성 결제 검사·라우팅·저장.
+- 취소: 결제의 채널·회원 ID를 잠금 없이 읽어 소유권 확인 → 멱등 재생 → 잠금·상태 판정·저장. 멱등 충돌 뒤의 재조회도 소유권을 다시 거친다.
+- 조회: 결제와 Leg를 JOIN 하나로 읽은 뒤 소유권을 확인한다.
+
+소유권을 잠금보다 먼저 보는 까닭은, 잠근 뒤에 검사하면 주인의 결제가 주문을 잠근 동안 남의 요청도 기다려 대기 시간 초과가 없는 주문과 구분되고, 남의 요청이 주인의 주문을 잠그게 되기 때문이다. `orderRef`가 아니라 검사한 주문 ID로 잠그는 까닭은, 그사이 주문이 지워지고 같은 참조로 다른 회원의 주문이 들어오면 검사하지 않은 주문을 결제하기 때문이다. 회원과 채널은 바뀌지 않아 잠근 뒤에 다시 검사하지 않는다. 잠금 전에 엔티티를 읽지 않는다는 기존 규칙은 그대로다. 멱등 재생·금액 검증(422)·활성 결제 검사(409)·상태 판정(409)보다 앞이라, 남의 결제 결과, 주문 금액, 결제의 유무와 상태가 새지 않는다.
+
+#### 404로 통일한 이유
+
+남의 거래는 없는 거래와 같은 404다. 403은 대상이 있다는 것을 알려 주므로 쓰지 않는다. 상태 코드, `code`, `title`, `detail`이 같다. 운영자가 구분할 수 있도록 대상이 있는데 거부한 경우(와 채널이 달라 거부한 경우)에만 WARN을 남긴다.
+
+#### V13
+
+`idempotency_request.client_scope`가 `ONLINE`인 행(결제 생성·취소)을 결제의 회원으로 `ONLINE:{memberId}`로 옮긴다. 옮기기는 범위를 나누기만 하므로 `(client_scope, operation, idem_key)`는 계속 유일하고, `payment_id`의 FK(V6) 때문에 짝이 없는 행은 없다. 옮기지 않으면 배포 전에 받은 키의 재요청이 새 요청이 된다. 같은 이유로 **V13을 적용하기 전에 옛 버전 앱을 모두 내린다**(README "배포 순서"의 안내).
+
+#### 고친 기존 테스트
+
+기대값(상태 코드, 오류 코드, 상태, 금액, 건수)은 바꾸지 않았다.
+
+| 테스트 | 고친 것 | 이유 |
+|---|---|---|
+| 결제 API를 HTTP·MockMvc로 부르는 테스트(`CancelAcceptanceTest`, `PaymentApiTest` 등) | 신원 헤더 추가와 줄바꿈 | 신원이 없으면 401 |
+| `PayCommand`·`CancelCommand`를 직접 만드는 테스트(acceptance, ops, payment, recovery, settlement, gateway) | 호출자 인자(`TestCallers`) 추가와 줄바꿈 | 두 명령이 `Caller`를 필수로 가진다 |
+| `CancelServiceIntegrationTest` | 훅 이름 `afterChannelRead` → `afterOwnerRead`, 주석 | TX1이 잠금 전에 읽는 것이 채널에서 소유자로 바뀌었다 |
+| `SchemaConstraintTest` | 잠금 조회를 `findForUpdateById`로, 대소문자 확인 도우미 `lockedOrderRef` → `storedOrderRef`(잠그지 않는 `findOwner` + `findById`), 주석 | `(channel, orderRef)` 잠금 조회를 지웠다 |
+| `PaymentServiceIntegrationTest` | 직접 넣는 멱등 행의 범위 `'ONLINE'` → `'ONLINE:1'` | 범위가 회원별이다 |
+| `CancelCircuitTest` | 회로가 열렸을 때의 재조회 2건 추가 | 다른 회원의 같은 키 행이 함께 있는 경우 |
+| `IntegrationTest`, `TestOrders`, `RecoveryScenarios` | 테스트 비밀값, 회원을 받는 주문 생성, 호출자 | 공용 도우미 |
+
+#### 설계서에 없던 것을 구현하며 정한 것
+
+- `Caller`는 `payment.application`의 sealed interface이고 `Member`·`Terminal` 두 record다. `handles`(대상을 조회하기 전의 채널 판정), `owns`, `idempotencyScope`, `logLabel`을 답한다.
+- 인터셉터가 `Caller`를 요청 속성에 담고 컨트롤러가 필수 `@RequestAttribute`로 받는다.
+- 오류 본문은 `PaymentProblems`로 빼서 컨트롤러 예외 처리기와 인터셉터가 함께 쓴다. 운영 API 인터셉터의 코드는 함께 쓰지 않았다.
+- 소유권 확인과 주문 잠금 사이를 재현하는 훅 `PayHooks.afterOwnershipCheck`를 두었다. `(channel, orderRef)`로 잠그던 `findForUpdate`는 지우고 `findOwner`·`findForUpdateById`로 나눴다.
+- 조회는 검사하는 `viewOwnedBy`(공개)와 검사하지 않는 `view`(패키지 전용, 서비스의 응답용)로 나눴다.
+- 로그 형식은 `소유권 거부: operation=PAY|GET|CANCEL, caller=MEMBER:{id}|TERMINAL:{id}, targetId=`와 `POS 요청: operation=PAY|CANCEL, paymentId=, terminalId=, started=`다. `started`는 이 요청이 결제나 취소를 새로 시작했는지다(포인트 단독은 true, 재생과 이미 진행·완료된 취소는 false).
+
+#### 알려진 한계(5a에서 고치지 않음)
+
+- ONLINE 비밀값이 새면 모든 회원을 사칭할 수 있다. 실제 서비스라면 서명된 토큰이나 상호 TLS가 필요하다. 앱은 앞단이 보낸 회원·단말 ID가 맞는지 확인하지 못하고, 앞단은 이 프로젝트에 없다.
+- 비밀값의 무중단 교체를 지원하지 않는다(채널마다 값이 하나다).
+- POS 단말은 다른 매장의 거래도 다룰 수 있고, POS에서 회원 포인트를 쓸 때 회원 동의를 확인하지 않는다.
+- 누가 POS 취소를 했는지는 로그에만 있다. TX1 커밋과 로그 사이에 프로세스가 죽으면 남지 않는다.
+- `member_id`가 0 이하인 주문은 회원이 다룰 수 없다.
+- 요청 횟수 제한과, 응답 시간 차이로 거래의 존재를 추측하는 것의 방어는 없다.
+- 결제 API의 계약이 바뀌었다. 신원 헤더가 없는 기존 호출은 모두 401이며 옛 방식을 함께 받는 기간은 두지 않는다.
+- 취소 재조회(`findExisting`)의 소유권 검사는 검사를 통과한 TX1 뒤에만 지나는 이중 방어라, 이것을 빼도 실패하는 테스트가 없다.
+- 테스트 JVM 힙이 기본값(512MB)이면 전체 실행이 11분대이고 Full GC가 반복됐다. 2GB로는 약 6분이며, 저장소 설정은 바꾸지 않았다.
+- 5a와 무관한 간헐 실패: 5a 이전 커밋에서 `OpsPointApiTest.concurrentSameEarnRefDifferentNewMembersIs201And409`가 데드락으로 한 번 실패한 것을 관찰했다. 재현과 원인 조사는 하지 않았다.
+
+#### 이월
+
+- 운영 API의 역할 기반 권한(PDF p.17). 지금의 공용 토큰 그대로다.
+- 로그인, 회원 관리, 단말 등록, 토큰 발급.
+
+#### 전체 확인
+
+`./gradlew --offline --init-script <힙 2GB 초기화 스크립트> :mock-gateway:test --rerun :test --rerun`(2026-12-26): 앱 1572건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0. README의 "로컬 실행"과 결제 API 명령은 별도 compose 프로젝트의 빈 볼륨에서 실제로 실행해 확인했다. 실제 Tomcat에서 헤더 없이 보낸 경로 변형(퍼센트 인코딩, `;` 파라미터, 이중 슬래시, `..`, 대문자, HEAD)은 401·404·400이었고 결제 내용을 돌려주지 않았다.
+
+#### 설계·계획 리뷰
+
+- 설계서 Codex 리뷰: 1회차 FAIL(중간 3·낮음 2: 주문 잠금 뒤의 소유권 검사, POS 단말 ID의 신뢰 경계, 취소 멱등성 격리의 완료 조건, 검증 순서 서술, 생성 404 본문 비교), 2회차 FAIL(중간 1·낮음 1: 검사한 주문과 잠근 주문이 같다는 보장, 회로 재조회 시나리오 분리), 3회차 PASS(2회차 수정 부분만). 기각은 없다. 이와 별도로 구현자 관점 점검에서 2건(운영자의 결제 상태 확인, POS 로그의 시점과 구분)을 반영했다.
+- 구현 계획서 Codex 리뷰: 1회차 FAIL(중간 4·낮음 2), 2회차 FAIL(중간 1·낮음 1), 3회차 PASS(2회차 수정 부분만). 기각은 없다.

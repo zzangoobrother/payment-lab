@@ -33,6 +33,7 @@ final class OpsProblems {
                     SETTLEMENT_RUN_LOST, SOURCE_FILE_ALREADY_LOADED -> HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
             case SETTLEMENT_SOURCE_UNAVAILABLE, SETTLEMENT_PROVIDER_UNRESPONSIVE -> HttpStatus.BAD_GATEWAY;
+            case SETTLEMENT_ASYNC_BUSY -> HttpStatus.SERVICE_UNAVAILABLE;
         };
     }
 
@@ -47,6 +48,7 @@ final class OpsProblems {
             case EARN_REF_CONFLICT -> "같은 earnRef가 다른 내용으로 이미 적립되었습니다";
             case POINT_BALANCE_LIMIT_EXCEEDED -> "포인트 잔액 한도를 넘는 적립입니다";
             case SETTLEMENT_JOB_RUNNING -> "배타 관계인 정산 작업이 실행 중입니다";
+            case SETTLEMENT_ASYNC_BUSY -> "비동기 실행의 여유가 없습니다. 잠시 뒤 다시 요청하세요";
             case SETTLEMENT_JOB_RUN_NOT_FOUND -> "정산 작업 실행 기록을 찾을 수 없습니다";
             case SETTLEMENT_RUN_LOST -> "실행이 중단 처리돼 작업을 끝내지 못했습니다. 실행 기록을 확인하고 다시 실행하세요";
             case SETTLEMENT_PROVIDER_UNRESPONSIVE -> "결제사가 연속으로 응답하지 않아 매입 청구를 멈췄습니다";

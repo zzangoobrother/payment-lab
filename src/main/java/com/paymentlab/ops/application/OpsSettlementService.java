@@ -3,6 +3,7 @@ package com.paymentlab.ops.application;
 import com.paymentlab.ops.domain.OpsAuditLog;
 import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
 import com.paymentlab.settlement.application.DepositRules;
+import com.paymentlab.settlement.application.JobMode;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupDetail;
 import com.paymentlab.settlement.application.PayoutGroupKey;
@@ -61,8 +62,8 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 정산 작업 실행과 이슈·실행 기록·지급 그룹 조회(설계 5.9). 작업은 요청 스레드에서 동기로 돌며, 요청 검증은
- * 실행 기록을 만들기 전에 끝낸다.
+ * 정산 작업 실행과 이슈·실행 기록·지급 그룹 조회(설계 5.9). 작업은 기본이 요청 스레드의 동기 실행이고
+ * 요청이 고르면 본문만 비동기 실행기에서 돈다. 요청 검증은 실행 기록을 만들기 전에 끝낸다.
  */
 @Service
 public class OpsSettlementService {
@@ -132,7 +133,8 @@ public class OpsSettlementService {
     }
 
     public JobRunSummary runJob(String jobType, String businessDate, String provider, String reason,
-            String operatorId) {
+            String operatorId, boolean async) {
+        JobMode mode = async ? JobMode.ASYNC : JobMode.SYNC;
         JobType type = parseName(JobType.class, jobType);
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
@@ -146,7 +148,7 @@ public class OpsSettlementService {
             if (provider != null) {
                 throw invalid();
             }
-            return reconcileJob.run(date, operatorId, reason);
+            return reconcileJob.run(date, operatorId, reason, mode);
         }
         requireFinished(date);
         if (type == JobType.CLOSE_SETTLEMENT) {
@@ -154,12 +156,12 @@ public class OpsSettlementService {
             if (provider != null) {
                 throw invalid();
             }
-            return closeSettlementJob.run(date, operatorId, reason);
+            return closeSettlementJob.run(date, operatorId, reason, mode);
         }
         requireProvider(provider);
         return type == JobType.SUBMIT_ACQUISITION
-                ? submitAcquisitionJob.run(date, provider, operatorId, reason)
-                : importSourceFileJob.run(type, date, provider, operatorId, reason);
+                ? submitAcquisitionJob.run(date, provider, operatorId, reason, mode)
+                : importSourceFileJob.run(type, date, provider, operatorId, reason, mode);
     }
 
     /**

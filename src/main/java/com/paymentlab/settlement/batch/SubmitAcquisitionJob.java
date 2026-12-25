@@ -3,6 +3,7 @@ package com.paymentlab.settlement.batch;
 import com.paymentlab.settlement.application.AcquisitionRequestCreator;
 import com.paymentlab.settlement.application.AcquisitionSubmitHaltedException;
 import com.paymentlab.settlement.application.AcquisitionSubmitter;
+import com.paymentlab.settlement.application.JobMode;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RunContext;
@@ -38,15 +39,20 @@ public class SubmitAcquisitionJob {
     }
 
     public JobRunSummary run(LocalDate businessDate, String provider, String triggeredBy, String reason) {
+        return run(businessDate, provider, triggeredBy, reason, JobMode.SYNC);
+    }
+
+    public JobRunSummary run(LocalDate businessDate, String provider, String triggeredBy, String reason,
+            JobMode mode) {
         JobRequest request = new JobRequest(JobType.SUBMIT_ACQUISITION, businessDate, provider, triggeredBy, reason);
-        return runner.run(request, run -> {
+        return runner.run(request, mode, () -> { }, run -> {
             creator.create(provider, businessDate, run);
             // 해당 건이 없어도 요약에 0으로 남긴다
             for (String key : List.of("accepted", "rejected", "unknown")) {
                 run.counters().add(key, 0);
             }
             submitAll(provider, businessDate, run);
-        });
+        }, run -> { });
     }
 
     /** 건마다 결과와 건수가 커밋되므로 중간에 멈춰도 그때까지의 처리는 남는다. */

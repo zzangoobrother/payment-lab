@@ -8,6 +8,7 @@ import com.paymentlab.settlement.application.AdjustmentRefConflictException;
 import com.paymentlab.settlement.application.IssueNotFoundException;
 import com.paymentlab.settlement.application.IssueNotOpenException;
 import com.paymentlab.settlement.application.RunLostException;
+import com.paymentlab.settlement.application.SettlementAsyncBusyException;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementCloseNotAbortableException;
 import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
@@ -46,6 +47,11 @@ public class OpsErrorHandler {
     @ExceptionHandler(SettlementJobRunningException.class)
     ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    @ExceptionHandler(SettlementAsyncBusyException.class)
+    ResponseEntity<ProblemDetail> handleAsyncBusy(SettlementAsyncBusyException e) {
+        return problem(OpsErrorCode.SETTLEMENT_ASYNC_BUSY);
     }
 
     /** 운영자가 실행 기록을 확인할 수 있게 실행 ID를 알려 준다. */

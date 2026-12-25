@@ -35,12 +35,14 @@ public class SettlementJobRunner {
     private final SettlementRunRepository settlementRuns;
     private final SettlementProperties properties;
     private final Clock clock;
+    private final SettlementAsyncExecutor asyncExecutor;
     private final TransactionTemplate startTx;
     private final TransactionTemplate finishTx;
 
     public SettlementJobRunner(SettlementJobRunRepository repository, RunGuard guard, JobStartLock jobStartLock,
             SettlementRunRepository settlementRuns, SettlementProperties properties, Clock clock,
-            PlatformTransactionManager transactionManager) {
+            PlatformTransactionManager transactionManager, SettlementAsyncExecutor asyncExecutor) {
+        this.asyncExecutor = asyncExecutor;
         this.repository = repository;
         this.guard = guard;
         this.jobStartLock = jobStartLock;
@@ -64,31 +66,82 @@ public class SettlementJobRunner {
         return run(request, () -> { }, body, onSuccessInFinishTx);
     }
 
+    @Transactional(propagation = Propagation.NEVER)
+    public JobRunSummary run(JobRequest request, Runnable startCheck, Consumer<RunContext> body,
+            Consumer<RunContext> onSuccessInFinishTx) {
+        return run(request, JobMode.SYNC, startCheck, body, onSuccessInFinishTx);
+    }
+
     /**
+     * 시작 트랜잭션은 어느 방식이든 호출한 스레드에서 돈다. {@link JobMode#ASYNC}면 본문과 종료·실패 기록을 비동기
+     * 실행기에 넘기고 곧바로 RUNNING 요약(빈 건수)을 돌려준다. 본문의 실패는 실행 기록에만 남는다.
+     *
      * @param startCheck          시작 트랜잭션 안에서 배타 검사와 미완료 회차 검사 뒤, 실행 행을 넣기 전에 돈다. 던지면
      *                            실행 행도 만료 실행의 중단 처리도 남지 않는다
      * @param body                본문. 처리 건수는 run.counters()에 쌓는다
      * @param onSuccessInFinishTx 성공 표시와 같은 트랜잭션에서 할 일
+     * @throws SettlementAsyncBusyException 비동기 실행기에 여유가 없을 때. 실행 행을 만들지 않는다
      * @throws SettlementJobRunningException 배타 관계인 작업이 실행 중일 때
      * @throws SettlementCloseInProgressException 끝나지 않은 마감 회차가 있어 시작할 수 없을 때
-     * @throws RunLostException              실행이 중단 처리돼 종료를 기록하지 못했을 때
+     * @throws RunLostException              동기 실행이 중단 처리돼 종료를 기록하지 못했을 때
      */
     @Transactional(propagation = Propagation.NEVER)
-    public JobRunSummary run(JobRequest request, Runnable startCheck, Consumer<RunContext> body,
+    public JobRunSummary run(JobRequest request, JobMode mode, Runnable startCheck, Consumer<RunContext> body,
             Consumer<RunContext> onSuccessInFinishTx) {
+        if (mode == JobMode.SYNC) {
+            return complete(begin(request, startCheck), body, onSuccessInFinishTx);
+        }
+        // 여유는 시작 트랜잭션 전에 잡는다. 실행 행을 만든 뒤에 거절하면 돌지 않을 행이 RUNNING으로 남는다
+        if (!asyncExecutor.tryReserve()) {
+            throw new SettlementAsyncBusyException();
+        }
+        RunContext context;
+        try {
+            context = begin(request, startCheck);
+        } catch (RuntimeException | Error e) {
+            asyncExecutor.release();
+            throw e;
+        }
+        // 여기부터 여유는 실행기가 놓는다
+        asyncExecutor.execute(() -> completeInBackground(context, body, onSuccessInFinishTx));
+        return summary(context, JobRunStatus.RUNNING, Map.of());
+    }
+
+    private RunContext begin(JobRequest request, Runnable startCheck) {
         long runId = startTx.execute(status -> start(request, startCheck));
-        RunContext context = new RunContext(runId, request, new RunCounters());
+        return new RunContext(runId, request, new RunCounters());
+    }
+
+    private JobRunSummary complete(RunContext context, Consumer<RunContext> body,
+            Consumer<RunContext> onSuccessInFinishTx) {
         try {
             body.accept(context);
             Map<String, Long> counts = finishTx.execute(status -> succeed(context, onSuccessInFinishTx));
-            return new JobRunSummary(runId, request.type(), request.businessDate(), request.scope(),
-                    JobRunStatus.SUCCEEDED, counts);
+            return summary(context, JobRunStatus.SUCCEEDED, counts);
         } catch (RunLostException e) {
             throw e;
         } catch (RuntimeException | Error e) {
             markFailed(context, e);
             throw e;
         }
+    }
+
+    /** 응답을 받을 곳이 없으므로 예외를 밖으로 내보내지 않는다. */
+    private void completeInBackground(RunContext context, Consumer<RunContext> body,
+            Consumer<RunContext> onSuccessInFinishTx) {
+        try {
+            complete(context, body, onSuccessInFinishTx);
+        } catch (RunLostException e) {
+            log.warn("비동기 정산 실행의 소유를 잃었습니다: runId={}", context.runId());
+        } catch (RuntimeException | Error e) {
+            // markFailed가 로그와 실행 기록을 남겼다
+        }
+    }
+
+    private static JobRunSummary summary(RunContext context, JobRunStatus status, Map<String, Long> counts) {
+        JobRequest request = context.request();
+        return new JobRunSummary(context.runId(), request.type(), request.businessDate(), request.scope(), status,
+                counts);
     }
 
     private long start(JobRequest request, Runnable startCheck) {

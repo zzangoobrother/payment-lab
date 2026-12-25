@@ -30,6 +30,7 @@ class SettlementPropertiesTest {
             assertThat(properties.importFile().chunkSize()).isEqualTo(500);
             assertThat(properties.importFile().maxFileBytes()).isEqualTo(DataSize.ofMegabytes(20));
             assertThat(properties.job().lease()).isEqualTo(Duration.ofMinutes(10));
+            assertThat(properties.job().asyncThreads()).isEqualTo(2);
         });
     }
 
@@ -114,6 +115,22 @@ class SettlementPropertiesTest {
                             .rootCause()
                             .isInstanceOf(IllegalArgumentException.class)
                             .hasMessage("settlement.submit.halt-after-unresponsive: 1 이상이어야 합니다"));
+        }
+    }
+
+    @Test
+    void asyncThreadsMustBePositive() {
+        assertThat(new SettlementProperties.Job(Duration.ofMinutes(1)).asyncThreads()).isEqualTo(2);
+        runner.withPropertyValues("settlement.job.async-threads=1")
+                .run(context -> assertThat(context.getBean(SettlementProperties.class).job().asyncThreads())
+                        .isEqualTo(1));
+        for (String invalid : new String[] {"0", "-1"}) {
+            runner.withPropertyValues("settlement.job.async-threads=" + invalid)
+                    .run(context -> assertThat(context.getStartupFailure())
+                            .as(invalid)
+                            .rootCause()
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("settlement.job.async-threads: 1 이상이어야 합니다"));
         }
     }
 

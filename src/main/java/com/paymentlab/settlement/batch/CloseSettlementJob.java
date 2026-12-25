@@ -3,6 +3,7 @@ package com.paymentlab.settlement.batch;
 import com.paymentlab.settlement.application.CloseChunkWriter;
 import com.paymentlab.settlement.application.CloseFinisher;
 import com.paymentlab.settlement.application.ClosePreparer;
+import com.paymentlab.settlement.application.JobMode;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RunContext;
@@ -58,10 +59,14 @@ public class CloseSettlementJob {
     }
 
     public JobRunSummary run(LocalDate businessDate, String triggeredBy, String reason) {
+        return run(businessDate, triggeredBy, reason, JobMode.SYNC);
+    }
+
+    public JobRunSummary run(LocalDate businessDate, String triggeredBy, String reason, JobMode mode) {
         JobRequest request = new JobRequest(JobType.CLOSE_SETTLEMENT, businessDate, SCOPE, triggeredBy, reason);
         // 확정할 것이 없으면 null로 남는다
         AtomicReference<Long> settlementRunId = new AtomicReference<>();
-        return runner.run(request, run -> {
+        return runner.run(request, mode, () -> { }, run -> {
             // 시작 트랜잭션이 끝나지 않은 회차의 영업일이 같음을 보장했다
             Long id = settlementRuns.findPrepared()
                     .map(prepared -> resume(run, prepared))

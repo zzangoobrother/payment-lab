@@ -78,13 +78,28 @@ public record SettlementProperties(
         }
     }
 
-    /** @param lease 작업 실행 lease */
-    public record Job(@DefaultValue("10m") Duration lease) {
+    /**
+     * @param lease        작업 실행 lease
+     * @param asyncThreads 비동기 실행기의 스레드 수. 동시에 받는 비동기 작업의 상한이다
+     */
+    public record Job(@DefaultValue("10m") Duration lease, @DefaultValue("2") int asyncThreads) {
 
+        private static final int DEFAULT_ASYNC_THREADS = 2;
+
+        /** 설정 바인딩은 이 생성자를 쓴다. */
+        @ConstructorBinding
         public Job {
             if (lease.isZero() || lease.isNegative()) {
                 throw new IllegalArgumentException("settlement.job.lease: 양수여야 합니다");
             }
+            if (asyncThreads < 1) {
+                throw new IllegalArgumentException("settlement.job.async-threads: 1 이상이어야 합니다");
+            }
+        }
+
+        /** 비동기 스레드 수를 기본값으로 둔다. */
+        public Job(Duration lease) {
+            this(lease, DEFAULT_ASYNC_THREADS);
         }
     }
 

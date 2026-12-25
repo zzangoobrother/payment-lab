@@ -15,21 +15,24 @@ import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.ops.application.OpsSettlementService;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PaymentService;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
-import com.paymentlab.ops.application.OpsSettlementService;
 import com.paymentlab.settlement.application.RejectReason;
+import com.paymentlab.settlement.application.SettlementAsyncExecutor;
 import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.application.SettlementProperties;
 import com.paymentlab.settlement.application.SourceFileParser;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
@@ -37,6 +40,7 @@ import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.AsyncRuns;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
@@ -58,10 +62,13 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -71,6 +78,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -106,6 +114,19 @@ class OpsSettlementApiTest extends IntegrationTest {
     PaymentService paymentService;
     @Autowired
     CancelService cancelService;
+    @Autowired
+    SettlementAsyncExecutor asyncExecutor;
+    @Autowired
+    SettlementProperties properties;
+
+    /** 비동기 실행을 붙잡는 래치. 테스트가 끝나면 모두 풀고 실행기가 빌 때까지 기다린다. */
+    private final List<CountDownLatch> releases = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void finishAsyncRuns() throws InterruptedException {
+        releases.forEach(CountDownLatch::countDown);
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+    }
 
     private static MockHttpServletRequestBuilder authed(MockHttpServletRequestBuilder request) {
         return request.header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", OPERATOR);
@@ -1238,6 +1259,249 @@ class OpsSettlementApiTest extends IntegrationTest {
                 + " triggered_by, reason, started_at) VALUES ('IMPORT_TRANSACTIONS', ?, 'A', ?, ?, ?, '테스트', ?)",
                 DAY, status, leaseUntil, triggeredBy, utc(testTime.now()));
         return jdbcTemplate.queryForObject("SELECT MAX(id) FROM settlement_job_run", Long.class);
+    }
+
+    private ResultActions runAsync(String jobType, LocalDate businessDate, String provider) throws Exception {
+        Map<String, Object> body = jobBody(jobType, businessDate, provider, "비동기 실행");
+        body.put("async", true);
+        return postJob(body);
+    }
+
+    /** 202 응답의 모양과 Location을 확인하고 실행 ID를 돌려준다. */
+    private long accepted(ResultActions result) throws Exception {
+        String content = result.andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("RUNNING"))
+                .andExpect(jsonPath("$.counts").isEmpty())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        long runId = jsonMapper.readTree(content).get("runId").asLong();
+        result.andExpect(header().string("Location", BASE + "/job-runs/" + runId));
+        return runId;
+    }
+
+    /** 실행이 그 상태가 될 때까지 조회 API를 다시 읽는다(상한 5초). */
+    private JsonNode awaitRun(long runId, String expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            JsonNode run = json(query("/job-runs/" + runId));
+            if (expected.equals(run.get("status").asString())) {
+                return run;
+            }
+            assertThat(System.nanoTime()).as("실행 %s의 상태 %s 대기: %s", runId, expected, run).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    private CountDownLatch newRelease() {
+        CountDownLatch release = new CountDownLatch(1);
+        releases.add(release);
+        return release;
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("재개 신호 대기 시간 초과");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private Map<String, Long> counts(JsonNode node) {
+        return jsonMapper.convertValue(node, new TypeReference<Map<String, Long>>() { });
+    }
+
+    @Test
+    void asyncReconcileIs202ThenSucceeds() throws Exception {
+        byte[] file = transactionFileOfDay();
+        upload("TRANSACTIONS", "A", DAY, "원본", file).andExpect(status().isOk());
+        Map<String, Long> synchronous = counts(json(runJob("RECONCILE", DAY, null)).get("counts"));
+        assertThat(synchronous).containsEntry("authKeys", 1L).containsEntry("files", 1L);
+        // 같은 준비를 다시 만든다
+        for (String table : List.of("reconciliation_issue", "provider_transaction_record", "import_file",
+                "settlement_job_run")) {
+            jdbcTemplate.execute("DELETE FROM " + table);
+        }
+        feePolicies.restoreSeed();
+        upload("TRANSACTIONS", "A", DAY, "원본", file).andExpect(status().isOk());
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = newRelease();
+        doAnswer(invocation -> {
+            entered.countDown();
+            await(release);
+            return null;
+        }).when(hooks).beforeIssueWrite(anyLong());
+
+        long runId = accepted(runAsync("RECONCILE", DAY, null));
+
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(json(query("/job-runs/" + runId)).get("status").asString()).isEqualTo("RUNNING");
+        release.countDown();
+        assertThat(counts(awaitRun(runId, "SUCCEEDED").get("summary"))).isEqualTo(synchronous);
+    }
+
+    @Test
+    void asyncStartConflictsAnswerImmediately() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        long running = insertRun("RUNNING", "ops", utc(testTime.now().plus(Duration.ofMinutes(10))));
+
+        // 여유보다 많이 거부돼도 여유가 새지 않는다
+        for (int i = 0; i <= properties.job().asyncThreads(); i++) {
+            runAsync("RECONCILE", DAY, null)
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("SETTLEMENT_JOB_RUNNING"));
+        }
+        assertThat(runCount()).isEqualTo(1);
+
+        jdbcTemplate.update("DELETE FROM settlement_job_run WHERE id = ?", running);
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, item_count, prepared_by,"
+                + " prepare_reason, prepared_at) VALUES (?, 1, 'PREPARED', 0, 'ops', '테스트', ?)", DAY,
+                utc(testTime.now()));
+        for (int i = 0; i <= properties.job().asyncThreads(); i++) {
+            runAsync("IMPORT_TRANSACTIONS", DAY, "A")
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_IN_PROGRESS"))
+                    .andExpect(jsonPath("$.businessDate").value(DAY.toString()));
+        }
+        assertThat(runCount()).isZero();
+    }
+
+    @Test
+    void asyncImportFailureIsVisibleOnTheRun() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        doReturn(new SettlementFileResult.Unavailable("HTTP_STATUS")).when(settlementGateway)
+                .download(anyString(), anyString(), any(), anyLong());
+
+        long runId = accepted(runAsync("IMPORT_TRANSACTIONS", DAY, "A"));
+
+        assertThat(awaitRun(runId, "FAILED").get("failureCode").asString())
+                .isEqualTo("SETTLEMENT_SOURCE_UNAVAILABLE");
+    }
+
+    @Test
+    void asyncCloseNotReadyIsAFailedRun() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+
+        long runId = accepted(runAsync("CLOSE_SETTLEMENT", DAY, null));
+
+        assertThat(awaitRun(runId, "FAILED").get("failureCode").asString())
+                .isEqualTo("SETTLEMENT_CLOSE_NOT_READY");
+        assertThat(count("SELECT COUNT(*) FROM settlement_run")).isZero();
+    }
+
+    @Test
+    void asyncBusyIs503() throws Exception {
+        authorize("R-1");
+        assertThat(mockGatewayB.authorizeStatus("R-2", 10_000, "mock-approve", testTime.now())).isEqualTo(200);
+        testTime.advance(Duration.ofDays(1));
+        List<CountDownLatch> held = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            CountDownLatch release = newRelease();
+            held.add(release);
+            await(release);
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        long first = accepted(runAsync("IMPORT_TRANSACTIONS", DAY, "A"));
+        awaitSize(held, 1);
+        long second = accepted(runAsync("IMPORT_TRANSACTIONS", DAY, "B"));
+        awaitSize(held, 2);
+        long before = runCount();
+
+        runAsync("IMPORT_ACQUISITIONS", DAY, "A")
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_ASYNC_BUSY"));
+        assertThat(runCount()).isEqualTo(before);
+
+        held.get(0).countDown();
+        awaitRun(first, "SUCCEEDED");
+        // 실행이 끝난 직후에는 아직 여유를 놓기 전일 수 있어 503이 아닐 때까지 다시 낸다
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        ResultActions result = runAsync("IMPORT_ACQUISITIONS", DAY, "A");
+        while (result.andReturn().getResponse().getStatus() == 503 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+            result = runAsync("IMPORT_ACQUISITIONS", DAY, "A");
+        }
+        long third = accepted(result);
+        assertThat(runCount()).isEqualTo(before + 1);
+        // 셋째(청구한 적이 없어 매입 파일이 비어 있다)는 청크가 없어 훅에 걸리지 않는다
+        held.get(1).countDown();
+        awaitRun(second, "SUCCEEDED");
+        awaitRun(third, "SUCCEEDED");
+    }
+
+    private static void awaitSize(List<?> list, int size) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (list.size() < size) {
+            assertThat(System.nanoTime()).as("훅 진입 %s건 대기", size).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    @Test
+    void syncIsUnchangedWhenAsyncIsAbsentOrFalse() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        Map<String, Object> absent = jobBody("IMPORT_TRANSACTIONS", DAY, "A", "동기");
+        Map<String, Object> no = jobBody("IMPORT_TRANSACTIONS", DAY, "A", "동기");
+        no.put("async", false);
+
+        for (Map<String, Object> body : List.of(absent, no)) {
+            postJob(body)
+                    .andExpect(status().isOk())
+                    .andExpect(header().doesNotExist("Location"))
+                    .andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                    .andExpect(jsonPath("$.counts.files").value(2));
+        }
+    }
+
+    @Test
+    void asyncRunThatLostItsLeaseCannotWrite() throws Exception {
+        // 두 영업일의 파일에 한 건씩 담아, 첫 파일의 청크 뒤에도 적재할 행이 남게 한다
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        authorize("R-2");
+        testTime.advance(Duration.ofDays(1));
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = newRelease();
+        AtomicBoolean paused = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (paused.compareAndSet(false, true)) {
+                entered.countDown();
+                await(release);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        long runId = accepted(runAsync("IMPORT_TRANSACTIONS", NEXT_DAY, "A"));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        testTime.advance(Duration.ofMinutes(11));
+        runOk("RECONCILE", DAY, null);
+        assertThat(json(query("/job-runs/" + runId)).get("status").asString()).isEqualTo("ABANDONED");
+        long records = count("SELECT COUNT(*) FROM provider_transaction_record");
+        long files = count("SELECT COUNT(*) FROM import_file");
+        release.countDown();
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+
+        assertThat(records).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM provider_transaction_record")).isEqualTo(records);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(files);
+        assertThat(json(query("/job-runs/" + runId)).get("status").asString()).isEqualTo("ABANDONED");
+    }
+
+    @Test
+    void asyncFlagMustBeBooleanOrAbsent() throws Exception {
+        for (Object value : List.of("true", "false", "yes", "", 1, 0, 1.5, Map.of(), List.of(), List.of(true))) {
+            Map<String, Object> body = jobBody("RECONCILE", DAY, null, "사유");
+            body.put("async", value);
+            expectInvalid(postJob(body));
+        }
+        assertThat(runCount()).isZero();
+
+        // null은 생략과 같이 동기다
+        Map<String, Object> body = jobBody("RECONCILE", DAY, null, "사유");
+        body.put("async", null);
+        postJob(body).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SUCCEEDED"));
     }
 
     private static LocalDateTime utc(Instant instant) {

@@ -8,8 +8,11 @@ import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.ClosePreconditionReader.Unmet;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
+import com.paymentlab.support.AsyncRuns;
 import com.paymentlab.support.IntegrationTest;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -27,6 +30,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -58,6 +62,14 @@ class SettlementJobRunnerTest extends IntegrationTest {
     SettlementProperties properties;
     @Autowired
     PlatformTransactionManager transactionManager;
+    @Autowired
+    SettlementAsyncExecutor asyncExecutor;
+    @Autowired
+    JobStartLock jobStartLock;
+    @Autowired
+    SettlementRunRepository settlementRuns;
+    @Autowired
+    Clock clock;
 
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final List<CountDownLatch> releases = new ArrayList<>();
@@ -67,6 +79,7 @@ class SettlementJobRunnerTest extends IntegrationTest {
         releases.forEach(CountDownLatch::countDown);
         pool.shutdown();
         assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
     }
 
     @Test
@@ -594,6 +607,150 @@ class SettlementJobRunnerTest extends IntegrationTest {
         // 앞에서 하나를 버렸으면 뒤의 짧은 노트도 싣지 않는다
         overflows.add(shortest);
         assertThat(overflows.detail()).isEqualTo(seven);
+    }
+
+    @Test
+    void asyncReturnsRunningAndFinishesOnTheExecutor() throws Exception {
+        CountDownLatch release = newRelease();
+        AtomicBoolean daemon = new AtomicBoolean();
+        Thread caller = Thread.currentThread();
+        AtomicBoolean onCaller = new AtomicBoolean(true);
+
+        JobRunSummary summary = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            daemon.set(Thread.currentThread().isDaemon());
+            onCaller.set(Thread.currentThread() == caller);
+            await(release);
+            run.counters().add("processed", 3);
+        });
+
+        assertThat(summary.status()).isEqualTo(JobRunStatus.RUNNING);
+        assertThat(summary.jobType()).isEqualTo(JobType.IMPORT_TRANSACTIONS);
+        assertThat(summary.businessDate()).isEqualTo(DAY);
+        assertThat(summary.scope()).isEqualTo("A");
+        assertThat(summary.counts()).isEmpty();
+        assertThat(column(summary.runId(), "status")).isEqualTo("RUNNING");
+
+        release.countDown();
+        awaitStatus(summary.runId(), "SUCCEEDED");
+        assertThat(column(summary.runId(), "summary")).isEqualTo("{\"processed\":3}");
+        assertThat(daemon).isTrue();
+        assertThat(onCaller).isFalse();
+    }
+
+    @Test
+    void asyncBusyCreatesNoRunRow() throws Exception {
+        SettlementAsyncExecutor single = new SettlementAsyncExecutor(1);
+        SettlementJobRunner small = new SettlementJobRunner(repository, guard, jobStartLock, settlementRuns,
+                properties, clock, transactionManager, single);
+        CountDownLatch release = newRelease();
+        JobRunSummary first = runAsync(small, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> await(release));
+        AtomicBoolean entered = new AtomicBoolean();
+
+        assertThatThrownBy(() -> runAsync(small, request(JobType.IMPORT_TRANSACTIONS, "B"), run -> entered.set(true)))
+                .isInstanceOf(SettlementAsyncBusyException.class);
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(entered).isFalse();
+
+        release.countDown();
+        awaitStatus(first.runId(), "SUCCEEDED");
+        // 실행 행이 끝난 직후에는 아직 여유를 놓기 전일 수 있어 받아들여질 때까지 다시 낸다
+        AtomicLong second = new AtomicLong();
+        poll(() -> {
+            try {
+                second.set(runAsync(small, request(JobType.IMPORT_TRANSACTIONS, "B"), run -> { }).runId());
+                return true;
+            } catch (SettlementAsyncBusyException e) {
+                return false;
+            }
+        }, "앞의 실행이 끝난 뒤의 수락");
+        awaitStatus(second.get(), "SUCCEEDED");
+        assertThat(runCount()).isEqualTo(2);
+        AsyncRuns.awaitIdle(single, 1);
+    }
+
+    @Test
+    void asyncReleasesItsSlotWhenStartFails() throws Exception {
+        HeldRun held = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+
+        for (int i = 0; i < properties.job().asyncThreads(); i++) {
+            assertThatThrownBy(() -> runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }))
+                    .isInstanceOf(SettlementJobRunningException.class);
+            // 시작 확인이 Error를 던져도 같다
+            assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "B"), JobMode.ASYNC, () -> {
+                throw new AssertionError("시작 확인 실패");
+            }, run -> { }, run -> { })).hasMessage("시작 확인 실패");
+        }
+        assertThat(runCount()).isEqualTo(1);
+
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+        JobRunSummary accepted = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "B"), run -> { });
+        awaitStatus(accepted.runId(), "SUCCEEDED");
+        held.finish();
+    }
+
+    @Test
+    void asyncBodyFailureIsRecordedAndReleasesTheSlot(CapturedOutput output) throws Exception {
+        List<Long> failed = new ArrayList<>();
+        for (Throwable failure : List.of(new SettlementCloseNotReadyException(Set.of(Unmet.values()[0])),
+                new AssertionError("secret-value"))) {
+            JobRunSummary summary = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                throw (RuntimeException) failure;
+            });
+            assertThat(summary.status()).isEqualTo(JobRunStatus.RUNNING);
+            awaitStatus(summary.runId(), "FAILED");
+            failed.add(summary.runId());
+            AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+        }
+
+        assertThat(column(failed.get(0), "failure_code")).isEqualTo("SETTLEMENT_CLOSE_NOT_READY");
+        assertThat(column(failed.get(1), "failure_code")).isEqualTo("INTERNAL_ERROR");
+        // 실행기 밖으로 나간 예외는 스레드의 기본 처리기가 메시지와 스택을 찍는다
+        assertThat(output.getAll()).doesNotContain("secret-value", "Exception in thread");
+    }
+
+    @Test
+    void asyncRunThatLostOwnershipOnlyWarns(CapturedOutput output) throws Exception {
+        CountDownLatch release = newRelease();
+        JobRunSummary lost = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            await(release);
+            tx().executeWithoutResult(status -> {
+                guard.requireOwned(run);
+                insertImportFile("late");
+            });
+        });
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+
+        release.countDown();
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+
+        assertThat(column(lost.runId(), "status")).isEqualTo("ABANDONED");
+        assertThat(importFileCount()).isZero();
+        assertThat(output.getAll().lines().filter(line -> line.contains("runId=" + lost.runId())))
+                .singleElement().asString()
+                .contains("WARN", "비동기 정산 실행의 소유를 잃었습니다");
+    }
+
+    @Test
+    void executorReturnsTheSlotWhenItRejectsTheTask() {
+        SettlementAsyncExecutor single = new SettlementAsyncExecutor(1);
+        single.shutdown();
+        assertThat(single.tryReserve()).isTrue();
+
+        assertThatThrownBy(() -> single.execute(() -> { })).isInstanceOf(RejectedExecutionException.class);
+
+        assertThat(single.tryReserve()).isTrue();
+    }
+
+    private static JobRunSummary runAsync(SettlementJobRunner target, JobRequest request, Consumer<RunContext> body) {
+        return target.run(request, JobMode.ASYNC, () -> { }, body, run -> { });
+    }
+
+    private void awaitStatus(long runId, String status) {
+        poll(() -> status.equals(column(runId, "status")), "실행 " + runId + "의 상태 " + status);
     }
 
     private long failWith(FailureNote note, RuntimeException failure) {

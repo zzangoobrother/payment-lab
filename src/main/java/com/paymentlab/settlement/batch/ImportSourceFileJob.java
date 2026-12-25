@@ -4,6 +4,7 @@ import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.settlement.application.FailureNote;
 import com.paymentlab.settlement.application.ImportSummary;
+import com.paymentlab.settlement.application.JobMode;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RejectReason;
@@ -66,9 +67,14 @@ public class ImportSourceFileJob {
      */
     public JobRunSummary run(JobType type, LocalDate businessDate, String provider, String triggeredBy,
             String reason) {
+        return run(type, businessDate, provider, triggeredBy, reason, JobMode.SYNC);
+    }
+
+    public JobRunSummary run(JobType type, LocalDate businessDate, String provider, String triggeredBy,
+            String reason, JobMode mode) {
         SourceType sourceType = sourceTypeOf(type);
         JobRequest request = new JobRequest(type, businessDate, provider, triggeredBy, reason);
-        return runner.run(request, run -> {
+        return runner.run(request, mode, () -> { }, run -> {
             initCounts(run);
             RuntimeException failure = null;
             // 두 영업일이 같은 중단 파일의 선완료에서 막히면 노트가 같으므로 한 번만 남긴다
@@ -85,7 +91,7 @@ public class ImportSourceFileJob {
             if (failure != null) {
                 throw failure;
             }
-        });
+        }, run -> { });
     }
 
     /** 업로드한 파일 하나를 적재한다. 크기 상한을 넘으면 실행 기록을 만들지 않는다. */

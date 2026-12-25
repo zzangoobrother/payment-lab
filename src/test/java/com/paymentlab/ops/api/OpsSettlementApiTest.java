@@ -525,17 +525,6 @@ class OpsSettlementApiTest extends IntegrationTest {
     }
 
     @Test
-    void closeSettlementJobIs400UntilConnected() throws Exception {
-        testTime.advance(Duration.ofDays(1));
-
-        for (String provider : new String[] {null, "A"}) {
-            expectInvalid(runJob("CLOSE_SETTLEMENT", DAY, provider));
-        }
-
-        assertThat(runCount()).isZero();
-    }
-
-    @Test
     void depositUploadAcceptsTodayAndRejectsFuture() throws Exception {
         expectInvalid(upload("DEPOSITS", "BANK-001", NEXT_DAY, "입금",
                 DepositFile.of("BANK-001", NEXT_DAY).row("BT-1", "A:G-1", 100).build()));

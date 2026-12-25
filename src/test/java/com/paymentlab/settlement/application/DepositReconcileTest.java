@@ -31,6 +31,7 @@ import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestRoutePolicies;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -728,6 +729,25 @@ class DepositReconcileTest extends RecoveryScenarios {
             assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
             assertThat(issue.lastSeenAt()).isEqualTo(gross.lastSeenAt());
         });
+    }
+
+    @Test
+    void policyOfPayoutBusinessDateIsUsedWhenAcquisitionDateIsEarlier() {
+        paidAndSubmitted(1);
+        byte[] payouts = payoutFile(DAY);
+        String groupId = groupIdOf(payouts);
+        byte[] file = acquisitionFile(DAY);
+        uploadAcquisitions(DAY, file);
+        // 같은 그룹의 지급 예정이 다음 영업일로 적재되고, 그날부터 정책 버전 2가 적용된다
+        upload(SourceType.PAYOUTS, "A", NEXT_DAY,
+                CsvTamper.of(payouts).header(set(HEADER_DATE, NEXT_DAY.toString())).build());
+        feePolicies.register("2", NEXT_DAY, Map.of("A", "0.020000"));
+
+        PayoutGroupDetail detail = detail(groupId);
+
+        assertThat(detail.acquisitionDates()).containsExactly(DAY, NEXT_DAY);
+        assertThat(detail.facts().policyVersion()).isEqualTo("2");
+        assertThat(detail.facts().feeRate()).isEqualTo(new BigDecimal("0.020000"));
     }
 
     @Test

@@ -5,6 +5,7 @@ import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupDetail;
 import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.SettlementProperties;
+import com.paymentlab.settlement.batch.CloseSettlementJob;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
@@ -70,6 +71,7 @@ public class OpsSettlementService {
     private final SubmitAcquisitionJob submitAcquisitionJob;
     private final ImportSourceFileJob importSourceFileJob;
     private final ReconcileJob reconcileJob;
+    private final CloseSettlementJob closeSettlementJob;
     private final SettlementJobRunRepository runs;
     private final ReconciliationIssueRepository issues;
     private final IssueClosureRepository closures;
@@ -84,7 +86,8 @@ public class OpsSettlementService {
     private final JsonMapper jsonMapper;
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
-            ReconcileJob reconcileJob, SettlementJobRunRepository runs, ReconciliationIssueRepository issues,
+            ReconcileJob reconcileJob, CloseSettlementJob closeSettlementJob, SettlementJobRunRepository runs,
+            ReconciliationIssueRepository issues,
             IssueClosureRepository closures, SettlementAdjustmentRepository adjustments,
             PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
             PayoutGroupFactsReader payoutGroupFacts, Set<String> settlementProviders,
@@ -92,6 +95,7 @@ public class OpsSettlementService {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
         this.reconcileJob = reconcileJob;
+        this.closeSettlementJob = closeSettlementJob;
         this.runs = runs;
         this.issues = issues;
         this.closures = closures;
@@ -112,8 +116,8 @@ public class OpsSettlementService {
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
         requireNotFuture(date);
-        // 입금은 업로드뿐이다. 마감은 아직 이 API로 실행하지 않는다
-        if (type == JobType.IMPORT_DEPOSITS || type == JobType.CLOSE_SETTLEMENT) {
+        // 입금은 업로드뿐이다
+        if (type == JobType.IMPORT_DEPOSITS) {
             throw invalid();
         }
         if (type == JobType.RECONCILE) {
@@ -124,6 +128,13 @@ public class OpsSettlementService {
             return reconcileJob.run(date, operatorId, reason);
         }
         requireFinished(date);
+        if (type == JobType.CLOSE_SETTLEMENT) {
+            // 마감도 전체가 대상이다
+            if (provider != null) {
+                throw invalid();
+            }
+            return closeSettlementJob.run(date, operatorId, reason);
+        }
         requireProvider(provider);
         return type == JobType.SUBMIT_ACQUISITION
                 ? submitAcquisitionJob.run(date, provider, operatorId, reason)
@@ -289,7 +300,7 @@ public class OpsSettlementService {
         }
     }
 
-    /** 청구와 파일 적재는 영업일이 끝나야 한다. */
+    /** 청구, 파일 적재, 마감은 영업일이 끝나야 한다. */
     private void requireFinished(LocalDate date) {
         if (!date.isBefore(calendar.today(clock))) {
             throw invalid();

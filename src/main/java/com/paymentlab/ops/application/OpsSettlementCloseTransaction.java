@@ -4,8 +4,11 @@ import com.paymentlab.ops.domain.OpsAuditLog;
 import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.IssueCloseService;
+import com.paymentlab.settlement.application.SettlementCloseAborter;
 import com.paymentlab.settlement.domain.IssueClosure;
 import com.paymentlab.settlement.domain.IssueStatus;
+import com.paymentlab.settlement.domain.SettlementRun;
+import com.paymentlab.settlement.domain.SettlementRunStatus;
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
 import org.springframework.stereotype.Component;
@@ -21,13 +24,15 @@ public class OpsSettlementCloseTransaction {
 
     private final FeePolicyRegistrar feePolicyRegistrar;
     private final IssueCloseService issueCloseService;
+    private final SettlementCloseAborter closeAborter;
     private final OpsAuditLogRepository auditLogs;
     private final Clock clock;
 
     public OpsSettlementCloseTransaction(FeePolicyRegistrar feePolicyRegistrar, IssueCloseService issueCloseService,
-            OpsAuditLogRepository auditLogs, Clock clock) {
+            SettlementCloseAborter closeAborter, OpsAuditLogRepository auditLogs, Clock clock) {
         this.feePolicyRegistrar = feePolicyRegistrar;
         this.issueCloseService = issueCloseService;
+        this.closeAborter = closeAborter;
         this.auditLogs = auditLogs;
         this.clock = clock;
     }
@@ -51,5 +56,15 @@ public class OpsSettlementCloseTransaction {
         IssueClosure closure = issueCloseService.close(issueId, reason, adjustmentRef, operatorId);
         auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.CLOSE_ISSUE, OpsAuditLog.RECONCILIATION_ISSUE, issueId,
                 IssueStatus.OPEN.name(), IssueStatus.CLOSED.name(), closure.closedAt()));
+    }
+
+    /** 포기의 첫 문장도 작업 시작 잠금이어야 하므로 그 앞에서 DB를 읽지 않는다. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public SettlementRun abortClose(long settlementRunId, String reason, String operatorId) {
+        SettlementRun run = closeAborter.abort(settlementRunId, reason, operatorId);
+        auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.ABORT_SETTLEMENT_CLOSE, OpsAuditLog.SETTLEMENT_RUN,
+                settlementRunId, SettlementRunStatus.PREPARED.name(), SettlementRunStatus.ABORTED.name(),
+                run.abortedAt()));
+        return run;
     }
 }

@@ -20,6 +20,7 @@ import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -289,5 +290,126 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
         JsonNode items = query("/payout-groups?provider=A&businessDate=" + DAY).get("items");
         assertThat(items.size()).isEqualTo(1);
         return items.get(0).get("unresolvedIssues").asLong();
+    }
+
+    private ResultActions runJob(String jobType, LocalDate date, String provider) throws Exception {
+        Map<String, String> body = new HashMap<>();
+        body.put("jobType", jobType);
+        body.put("businessDate", date.toString());
+        body.put("provider", provider);
+        body.put("reason", "마감");
+        return mockMvc.perform(authed(post(BASE + "/jobs")).contentType(MediaType.APPLICATION_JSON)
+                .content(jsonMapper.writeValueAsString(body)));
+    }
+
+    private ResultActions uploadDeposits(LocalDate date) throws Exception {
+        return mockMvc.perform(authed(post(BASE + "/source-files")).param("type", "DEPOSITS")
+                .param("source", "BANK-001").param("businessDate", date.toString()).param("reason", "입금")
+                .contentType("text/csv").content(DepositFile.of("BANK-001", date).row("BT-1", "A:G-1", 100).build()));
+    }
+
+    private ResultActions abort(String id, String reason) throws Exception {
+        Map<String, String> body = new HashMap<>();
+        body.put("reason", reason);
+        return mockMvc.perform(authed(post(BASE + "/closes/" + id + "/abort")).contentType(MediaType.APPLICATION_JSON)
+                .content(jsonMapper.writeValueAsString(body)));
+    }
+
+    private static void expectCode(ResultActions result, int status, String code) throws Exception {
+        result.andExpect(status().is(status)).andExpect(jsonPath("$.code").value(code));
+    }
+
+    private long count(String table) {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM " + table, Long.class);
+    }
+
+    /** 회차 행 하나를 SQL로 넣는다. */
+    private long insertRun(int revision, String status) {
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, snapshot_hash, item_count,"
+                + " prepared_by, prepare_reason, prepared_at) VALUES (?, ?, ?, ?, 0, 'test', '테스트',"
+                + " UTC_TIMESTAMP(6))", DAY, revision, status, "CLOSED".equals(status) ? "0".repeat(64) : null);
+        return jdbcTemplate.queryForObject("SELECT id FROM settlement_run WHERE revision = ?", Long.class, revision);
+    }
+
+    private List<Map<String, Object>> runRows() {
+        return jdbcTemplate.queryForList("SELECT * FROM settlement_run ORDER BY id");
+    }
+
+    @Test
+    void closeSettlementJobValidation() throws Exception {
+        expectCode(runJob("CLOSE_SETTLEMENT", DAY, null), 400, "INVALID_REQUEST");
+        expectCode(runJob("CLOSE_SETTLEMENT", DAY.plusDays(1), null), 400, "INVALID_REQUEST");
+        testTime.advance(Duration.ofDays(1));
+        expectCode(runJob("CLOSE_SETTLEMENT", DAY, "A"), 400, "INVALID_REQUEST");
+
+        assertThat(count("settlement_job_run")).isZero();
+    }
+
+    @Test
+    void closeNotReadyAndInProgressCodes() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+
+        ResultActions notReady = runJob("CLOSE_SETTLEMENT", DAY, null);
+
+        expectCode(notReady, 409, "SETTLEMENT_CLOSE_NOT_READY");
+        assertThat(json(notReady).get("unmet").valueStream().map(JsonNode::asString))
+                .containsExactly("NO_RECONCILE_OF_DATE");
+        assertThat(count("settlement_run")).isZero();
+
+        // 채우지 못한 조건이 여럿이면 정해진 순서로 싣는다
+        uploadDeposits(DAY).andExpect(status().isOk());
+        assertThat(json(runJob("CLOSE_SETTLEMENT", DAY, null)).get("unmet").valueStream().map(JsonNode::asString))
+                .containsExactly("NO_RECONCILE_OF_DATE", "UNRECONCILED_FILE");
+
+        insertRun(1, "PREPARED");
+        List<Long> before = List.of(count("settlement_job_run"), count("import_file"), count("acquisition_request"),
+                count("reconciliation_issue"));
+
+        expectCode(runJob("SUBMIT_ACQUISITION", DAY, "A"), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+        expectCode(runJob("IMPORT_PAYOUTS", DAY, "A"), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+        expectCode(uploadDeposits(DAY), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+        expectCode(runJob("RECONCILE", DAY, null), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+        expectCode(runJob("CLOSE_SETTLEMENT", DAY.minusDays(1), null), 409, "SETTLEMENT_CLOSE_IN_PROGRESS");
+
+        assertThat(List.of(count("settlement_job_run"), count("import_file"), count("acquisition_request"),
+                count("reconciliation_issue"))).isEqualTo(before);
+    }
+
+    @Test
+    void abortOfUnknownOrFinishedRunIsNotServerError() throws Exception {
+        long closed = insertRun(1, "CLOSED");
+        long aborted = insertRun(2, "ABORTED");
+        long prepared = insertRun(3, "PREPARED");
+        List<Map<String, Object>> before = runRows();
+
+        for (String unknown : new String[] {"0", "999999"}) {
+            expectCode(abort(unknown, "사유"), 404, "SETTLEMENT_CLOSE_NOT_FOUND");
+        }
+        expectCode(abort(Long.toString(closed), "사유"), 409, "SETTLEMENT_CLOSE_NOT_ABORTABLE");
+        expectCode(abort(Long.toString(aborted), "사유"), 409, "SETTLEMENT_CLOSE_NOT_ABORTABLE");
+        assertBadRequest(abort("abc", "사유"));
+        for (String reason : new String[] {"", "  ", "사".repeat(201), null}) {
+            assertBadRequest(abort(Long.toString(prepared), reason));
+        }
+        // 그 영업일의 마감이 도는 동안에는 포기할 수 없다
+        runner.run(new JobRequest(JobType.CLOSE_SETTLEMENT, DAY, "*", "ops", "테스트"), run -> {
+            try {
+                expectCode(abort(Long.toString(prepared), "사유"), 409, "SETTLEMENT_JOB_RUNNING");
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertThat(runRows()).isEqualTo(before);
+        assertThat(auditLogs()).isEmpty();
+
+        JsonNode response = json(abort(Long.toString(prepared), "다시 준비").andExpect(status().isOk()));
+
+        assertThat(response).isEqualTo(jsonMapper.readTree("{\"id\":" + prepared + ",\"businessDate\":\"" + DAY
+                + "\",\"revision\":3,\"status\":\"ABORTED\"}"));
+        assertThat(jdbcTemplate.queryForMap("SELECT status, aborted_by, abort_reason FROM settlement_run WHERE id = ?",
+                prepared)).isEqualTo(Map.of("status", "ABORTED", "aborted_by", OPERATOR, "abort_reason", "다시 준비"));
+        assertThat(auditLogs()).containsExactly(Map.of("operator_id", OPERATOR, "action", "ABORT_SETTLEMENT_CLOSE",
+                "target_type", "SETTLEMENT_RUN", "target_id", prepared,
+                "before_state", "PREPARED", "after_state", "ABORTED"));
     }
 }

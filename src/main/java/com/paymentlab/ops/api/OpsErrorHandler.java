@@ -5,6 +5,10 @@ import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.settlement.application.AdjustmentNotFoundException;
 import com.paymentlab.settlement.application.IssueNotFoundException;
 import com.paymentlab.settlement.application.IssueNotOpenException;
+import com.paymentlab.settlement.application.SettlementCloseInProgressException;
+import com.paymentlab.settlement.application.SettlementCloseNotAbortableException;
+import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
+import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
@@ -36,6 +40,29 @@ public class OpsErrorHandler {
     @ExceptionHandler(SettlementJobRunningException.class)
     ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    @ExceptionHandler(SettlementCloseInProgressException.class)
+    ResponseEntity<ProblemDetail> handleCloseInProgress(SettlementCloseInProgressException e) {
+        return problem(OpsErrorCode.SETTLEMENT_CLOSE_IN_PROGRESS);
+    }
+
+    /** 채우지 못한 조건은 정해진 이름이라 요청 값이 섞이지 않는다. */
+    @ExceptionHandler(SettlementCloseNotReadyException.class)
+    ResponseEntity<ProblemDetail> handleCloseNotReady(SettlementCloseNotReadyException e) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SETTLEMENT_CLOSE_NOT_READY);
+        body.setProperty("unmet", e.unmet().stream().map(Enum::name).toList());
+        return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    @ExceptionHandler(SettlementCloseNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleCloseNotFound(SettlementCloseNotFoundException e) {
+        return problem(OpsErrorCode.SETTLEMENT_CLOSE_NOT_FOUND);
+    }
+
+    @ExceptionHandler(SettlementCloseNotAbortableException.class)
+    ResponseEntity<ProblemDetail> handleCloseNotAbortable(SettlementCloseNotAbortableException e) {
+        return problem(OpsErrorCode.SETTLEMENT_CLOSE_NOT_ABORTABLE);
     }
 
     @ExceptionHandler(IssueNotFoundException.class)

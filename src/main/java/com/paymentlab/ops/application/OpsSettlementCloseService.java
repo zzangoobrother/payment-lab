@@ -2,6 +2,7 @@ package com.paymentlab.ops.application;
 
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.FeePolicyVersionConflictException;
+import com.paymentlab.settlement.domain.SettlementRun;
 import com.paymentlab.settlement.infrastructure.FeePolicyReader;
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -76,6 +77,16 @@ public class OpsSettlementCloseService {
         }
         transaction.closeIssue(issueId, reason, adjustmentRef, operatorId);
         return settlementService.issue(issueId);
+    }
+
+    /** 포기한 회차. */
+    public record AbortedClose(long id, LocalDate businessDate, int revision, String status) {
+    }
+
+    public AbortedClose abortClose(long settlementRunId, String reason, String operatorId) {
+        OpsSettlementService.requireReason(reason);
+        SettlementRun run = transaction.abortClose(settlementRunId, reason, operatorId);
+        return new AbortedClose(run.id(), run.businessDate(), run.revision(), run.status().name());
     }
 
     /** 길이는 DB 컬럼처럼 글자(코드 포인트) 수로 잰다. */

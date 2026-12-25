@@ -23,9 +23,11 @@ final class OpsProblems {
         return switch (code) {
             case OPS_UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
             case INVALID_REQUEST, SOURCE_FILE_REJECTED -> HttpStatus.BAD_REQUEST;
-            case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND, ADJUSTMENT_NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND, ADJUSTMENT_NOT_FOUND,
+                    SETTLEMENT_CLOSE_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING,
-                    FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN -> HttpStatus.CONFLICT;
+                    FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN, SETTLEMENT_CLOSE_IN_PROGRESS,
+                    SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE -> HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
             case SETTLEMENT_SOURCE_UNAVAILABLE -> HttpStatus.BAD_GATEWAY;
         };
@@ -42,6 +44,10 @@ final class OpsProblems {
             case EARN_REF_CONFLICT -> "같은 earnRef가 다른 내용으로 이미 적립되었습니다";
             case POINT_BALANCE_LIMIT_EXCEEDED -> "포인트 잔액 한도를 넘는 적립입니다";
             case SETTLEMENT_JOB_RUNNING -> "배타 관계인 정산 작업이 실행 중입니다";
+            case SETTLEMENT_CLOSE_IN_PROGRESS -> "끝나지 않은 마감 회차가 있습니다";
+            case SETTLEMENT_CLOSE_NOT_READY -> "마감의 선행 조건을 채우지 못했습니다";
+            case SETTLEMENT_CLOSE_NOT_FOUND -> "마감 회차를 찾을 수 없습니다";
+            case SETTLEMENT_CLOSE_NOT_ABORTABLE -> "PREPARED 회차만 포기할 수 있습니다";
             case SETTLEMENT_SOURCE_UNAVAILABLE -> "결제사에서 원천 파일을 받지 못했습니다";
             case SOURCE_FILE_REJECTED -> "원천 파일이 검증을 통과하지 못했습니다";
             case ISSUE_NOT_FOUND -> "대사 이슈를 찾을 수 없습니다";

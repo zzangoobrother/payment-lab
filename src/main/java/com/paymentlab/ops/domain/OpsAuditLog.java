@@ -21,6 +21,8 @@ public class OpsAuditLog {
     public static final String FEE_POLICY_VERSION = "FEE_POLICY_VERSION";
     public static final String CLOSE_ISSUE = "CLOSE_ISSUE";
     public static final String RECONCILIATION_ISSUE = "RECONCILIATION_ISSUE";
+    public static final String ABORT_SETTLEMENT_CLOSE = "ABORT_SETTLEMENT_CLOSE";
+    public static final String SETTLEMENT_RUN = "SETTLEMENT_RUN";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

@@ -40,6 +40,13 @@ public class OpsSettlementCloseController {
         return service.closeIssue(id, body.reason(), body.adjustmentRef(), operatorId);
     }
 
+    @PostMapping("/closes/{id}/abort")
+    public OpsSettlementCloseService.AbortedClose abortClose(@PathVariable long id,
+            @RequestBody CloseAbortRequest body,
+            @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
+        return service.abortClose(id, body.reason(), operatorId);
+    }
+
     @GetMapping("/fee-policies")
     public FeePolicyView.Listing feePolicies() {
         return service.feePolicies();

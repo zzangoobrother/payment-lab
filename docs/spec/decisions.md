@@ -1076,7 +1076,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 #### 전체 확인
 
-`./gradlew --offline :mock-gateway:test --rerun :test --rerun`(2026-12-25): 앱 1495건, mock-gateway 152건, 실패 0, 오류 0. 최종 리뷰와 구현의 Codex 리뷰 1~3회차를 반영한 뒤에는 `./gradlew --offline :test`(2026-12-25)로 앱 1524건, 실패 0, 오류 0을 확인했다(mock-gateway는 바꾸지 않았다).
+`./gradlew --offline :mock-gateway:test --rerun :test --rerun`(2026-12-25): 앱 1495건, mock-gateway 152건, 실패 0, 오류 0. 최종 리뷰와 구현의 Codex 리뷰 1~3회차를 반영한 뒤에는 `./gradlew --offline :test`(2026-12-26)로 앱 1524건, 실패 0, 오류 0을 확인했다(mock-gateway는 바꾸지 않았다).
 
 #### 설계·계획 리뷰
 

@@ -205,7 +205,8 @@ public class ReconcileTargetReader {
                 from);
     }
 
-    private List<AuthKey> findAuthKeys(Set<Long> entryIds) {
+    /** 원장들의 승인 키. 마감의 딸린 이슈({@link GroupIssueReader})도 같은 키를 봐야 하므로 함께 쓴다. */
+    List<AuthKey> findAuthKeys(Set<Long> entryIds) {
         if (entryIds.isEmpty()) {
             return List.of();
         }
@@ -221,7 +222,7 @@ public class ReconcileTargetReader {
                 new ArrayList<Object>(entryIds).toArray());
     }
 
-    static String kindOf(String action) {
+    private static String kindOf(String action) {
         return switch (action) {
             case "AUTHORIZE" -> "AUTH";
             case "CANCEL" -> "CANCEL";

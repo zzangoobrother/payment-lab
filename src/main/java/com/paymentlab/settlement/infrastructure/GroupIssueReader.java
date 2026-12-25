@@ -1,5 +1,6 @@
 package com.paymentlab.settlement.infrastructure;
 
+import com.paymentlab.settlement.application.AuthKey;
 import com.paymentlab.settlement.application.CloseRules;
 import com.paymentlab.settlement.application.CloseRules.AttachedIssue;
 import com.paymentlab.settlement.application.PayoutGroupDetail;
@@ -35,10 +36,13 @@ public class GroupIssueReader {
 
     private final JdbcTemplate jdbcTemplate;
     private final ProviderTransactionRecordRepository transactions;
+    private final ReconcileTargetReader targetReader;
 
-    public GroupIssueReader(JdbcTemplate jdbcTemplate, ProviderTransactionRecordRepository transactions) {
+    public GroupIssueReader(JdbcTemplate jdbcTemplate, ProviderTransactionRecordRepository transactions,
+            ReconcileTargetReader targetReader) {
         this.jdbcTemplate = jdbcTemplate;
         this.transactions = transactions;
+        this.targetReader = targetReader;
     }
 
     /** @return ID 순이며 중복이 없다 */
@@ -68,12 +72,12 @@ public class GroupIssueReader {
             bySourceRef(IssueStage.ACQUISITION, SourceRef.of("ENTRY", entryId))
                     .forEach(issue -> found.put(issue.id(), issue));
         }
-        for (AuthKeyRow authKey : authKeys(entryIds)) {
+        for (AuthKey authKey : targetReader.findAuthKeys(entryIds)) {
             bySourceRef(IssueStage.AUTHORIZATION,
-                    SourceRef.of(authKey.kind(), authKey.provider(), authKey.merchantRequestId()))
+                    SourceRef.of(authKey.kind(), authKey.provider(), authKey.requestId()))
                     .forEach(issue -> found.put(issue.id(), issue));
             for (ProviderTransactionRecord record : transactions.findLoadedByKey(authKey.provider(), authKey.kind(),
-                    authKey.merchantRequestId())) {
+                    authKey.requestId())) {
                 conflictPrefixes.add(conflictPrefix(SourceType.TRANSACTIONS, record.provider(), record.kind(),
                         record.extTxId()));
             }
@@ -99,26 +103,6 @@ public class GroupIssueReader {
     private List<AttachedIssue> conflicts(String prefix) {
         return jdbcTemplate.query(SELECT + " WHERE issue_type = ? AND LEFT(source_ref, CHAR_LENGTH(?)) = ?",
                 GroupIssueReader::read, IssueType.SOURCE_CONFLICT.name(), prefix, prefix);
-    }
-
-    private record AuthKeyRow(String provider, String kind, String merchantRequestId) {
-    }
-
-    /** 원장의 승인 키. {@link ReconcileTargetReader}의 대응과 같다. */
-    private List<AuthKeyRow> authKeys(Set<Long> entryIds) {
-        if (entryIds.isEmpty()) {
-            return List.of();
-        }
-        String placeholders = String.join(",", Collections.nCopies(entryIds.size(), "?"));
-        return jdbcTemplate.query("""
-                SELECT e.action, a.provider, a.merchant_request_id
-                FROM payment_entry e
-                JOIN payment_attempt a ON a.id = e.attempt_id
-                WHERE e.id IN (%s)
-                ORDER BY e.id""".formatted(placeholders),
-                (rs, rowNum) -> new AuthKeyRow(rs.getString("provider"),
-                        ReconcileTargetReader.kindOf(rs.getString("action")), rs.getString("merchant_request_id")),
-                new ArrayList<Object>(entryIds).toArray());
     }
 
     private static AttachedIssue read(ResultSet rs, int rowNum) throws SQLException {

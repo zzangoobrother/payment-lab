@@ -141,11 +141,19 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     @AfterEach
     void commonChecks() {
         ExpectedSnapshot.assertStoredHashesMatch(jdbcTemplate);
-        if (ledger != null) {
-            LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(ledger);
-        }
+        assertThat(ledger).as("마지막 결제 뒤의 스냅샷(takeLedger)").isNotNull();
+        assertLedgerUnchanged();
         watch.assertNoViolation();
         routePolicies.restoreSeed();
+    }
+
+    /** 마지막 결제 뒤에 부른다. 부르지 않은 테스트는 공통 검사에서 실패한다. */
+    private void takeLedger() {
+        ledger = LedgerSnapshot.take(jdbcTemplate);
+    }
+
+    private void assertLedgerUnchanged() {
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(ledger);
     }
 
     // ---- 훅 ----
@@ -237,7 +245,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     private void paidDay() {
         paid();
         nextDay();
-        ledger = LedgerSnapshot.take(jdbcTemplate);
+        takeLedger();
     }
 
     private void nextDay() {
@@ -467,7 +475,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     @Test
     void dayRowOpensExactlyAtEndPlusStartDelay() {
         paid();
-        ledger = LedgerSnapshot.take(jdbcTemplate);
+        takeLedger();
         Instant opensAt = calendar.endOf(DAY).plus(properties.schedule().startDelay());
 
         for (Instant before : List.of(calendar.endOf(DAY).minus(1, ChronoUnit.MICROS),
@@ -638,6 +646,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     @Test
     void providerWithoutLedgerEntriesStillSubmitsOnceAndLoadsEmptyFiles() {
         payB("");
+        takeLedger();
         nextDay();
 
         tick();
@@ -663,6 +672,8 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             submit(dates.get(i));
         }
 
+        takeLedger();
+
         DailyChainWorker.TickResult result = tick();
 
         assertThat(result.daysAttempted()).isEqualTo(3);
@@ -682,6 +693,8 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             payB("-" + i);
             nextDay();
         }
+
+        takeLedger();
 
         tick();
 
@@ -739,6 +752,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         nextDay();
         payA("-next");
         payB("-next");
+        takeLedger();
         settle(DAY);
         manualClose(DAY);
         nextDay();
@@ -771,6 +785,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         paid();
         nextDay();
         payA("-next");
+        takeLedger();
         settle(DAY);
         Hold hold = new Hold();
         doAnswer(invocation -> {
@@ -910,8 +925,72 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     }
 
     @Test
+    void preparedRunReplacedByOtherDayRunIsNotCountedAsAResumeFailure() {
+        paid();
+        nextDay();
+        submit(DAY);
+        payA("-next");
+        takeLedger();
+        nextDay();
+        download(DAY);
+        settle(NEXT_DAY);
+        reconcile(DAY);
+        long first = interruptedClose(DAY);
+        doAnswer(invocation -> {
+            aborter.abort(first, "다른 날", "op");
+            doThrow(new IllegalStateException("중단")).doCallRealMethod()
+                    .when(hooks).afterClosePrepared(anyLong());
+            assertThatThrownBy(() -> manualClose(NEXT_DAY)).hasMessage("중단");
+            return null;
+        }).when(hooks).afterPreparedRunRead(first);
+
+        DailyChainWorker.TickResult result = tick();
+
+        assertThat(result.jobsStarted()).isZero();
+        assertThat(runs.findById(first).orElseThrow().status()).isEqualTo(SettlementRunStatus.ABORTED);
+        assertThat(runs.findPrepared()).get().extracting(SettlementRun::businessDate).isEqualTo(NEXT_DAY);
+        assertThat(scheduleStateRow().get("resume_attempts")).isEqualTo(0);
+        assertThat(scheduleStateRow().get("resume_settlement_run_id")).isNull();
+        assertThat(scheduled(DAY)).isEmpty();
+        assertThat(scheduled(NEXT_DAY)).isEmpty();
+
+        healHooks();
+        tick();
+
+        assertClosedDay(NEXT_DAY);
+    }
+
+    @Test
+    void failureOfCloseThatLeftNoRunIsWrittenToDetail() {
+        paidDay();
+        doThrow(new IllegalStateException("준비 실패")).when(hooks).beforeClosePrepareCommit(DAY);
+
+        tick();
+
+        assertThat(runs.findAll()).isEmpty();
+        assertThat(day(DAY).status()).isEqualTo(ScheduleDayStatus.OPEN);
+        assertThat(day(DAY).attempts()).isEqualTo(1);
+        assertThat(day(DAY).lastDetail()).isEqualTo("failed=CLOSE_SETTLEMENT!INTERNAL_ERROR");
+        healHooks();
+    }
+
+    @Test
+    void failureOfReconcileIsWrittenAfterUnmetConditions() {
+        paidDay();
+        doThrow(new IllegalStateException("대사 실패")).when(hooks).beforeIssueWrite(anyLong());
+
+        tick();
+
+        assertThat(day(DAY).lastDetail())
+                .startsWith("unmet=NO_RECONCILE_OF_DATE")
+                .endsWith(";failed=RECONCILE!INTERNAL_ERROR");
+        healHooks();
+    }
+
+    @Test
     void closeLeavingPreparedRunEndsTheTickWithoutChargingLaterDays() {
         paid();
+        takeLedger();
         nextDay();
         submit(DAY);
         nextDay();
@@ -924,7 +1003,8 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         assertThat(day(NEXT_DAY).attempts()).isZero();
         assertThat(day(DAY).attempts()).isEqualTo(1);
         assertThat(day(DAY).nextAttemptAt()).isEqualTo(testTime.now().plus(Duration.ofMinutes(1)));
-        assertThat(day(DAY).lastDetail()).contains("prepared=" + runId);
+        assertThat(day(DAY).lastDetail())
+                .endsWith("prepared=" + runId + ";failed=CLOSE_SETTLEMENT!INTERNAL_ERROR");
         assertThat(scheduleStateRow().get("resume_attempts")).isEqualTo(1);
         assertThat(scheduleState.resumeNextAt(runId)).contains(testTime.now().plus(Duration.ofMinutes(1)));
         long before = closeRuns();
@@ -991,11 +1071,12 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         assertClosedDay(DAY);
 
         // 주기 도중에 생긴 경우: D+1의 첫 단계 직전에 사람이 D+2의 마감을 준비해 중단한다
+        assertLedgerUnchanged();
         payA("-next");
         nextDay();
         submit(NEXT_DAY);
         payB("-third");
-        ledger = LedgerSnapshot.take(jdbcTemplate);
+        takeLedger();
         nextDay();
         settle(THIRD_DAY);
         AtomicBoolean once = new AtomicBoolean(true);
@@ -1033,7 +1114,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         payA("-next");
         nextDay();
         settle(NEXT_DAY);
-        ledger = LedgerSnapshot.take(jdbcTemplate);
+        takeLedger();
         AtomicInteger reads = new AtomicInteger();
         doAnswer(invocation -> {
             if (invocation.getArgument(0).equals(DAY) && reads.incrementAndGet() == 3) {
@@ -1163,11 +1244,12 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     void uploadedDepositTriggersReconcileForAnOpenDay() {
         paidDay();
         tick();
+        assertLedgerUnchanged();
         payA("-next");
         payB("-next");
+        takeLedger();
         inflatePayoutOfB(NEXT_DAY);
         nextDay();
-        ledger = null;
         tick();
         assertThat(day(NEXT_DAY).status()).isEqualTo(ScheduleDayStatus.OPEN);
         testTime.set(day(NEXT_DAY).nextAttemptAt());
@@ -1197,9 +1279,10 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         String groupOfA = groupId("A");
         adjustmentService.record(new AdjustmentService.Command("ADJ-1", "A", groupOfA, null, -1_000, "수기 조정"),
                 "op");
+        assertLedgerUnchanged();
         payA("-next");
+        takeLedger();
         nextDay();
-        ledger = null;
 
         tick();
 
@@ -1493,6 +1576,27 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     }
 
     @Test
+    void uploadedEarlierDayPayoutDoesNotLetTheNextDayDownload() {
+        // CH-26: submit-wait 48h, D의 ①B 미완, D의 지급 예정은 업로드만 있다
+        watch = watchWaiting(Duration.ofHours(48));
+        DailyChainWorker patient = withSchedule(DAY, Duration.ofHours(48), 7);
+        paidDay();
+        unreachable("B");
+        uploadEmptyPayoutsOfB();
+        nextDay();
+
+        patient.runOnce("patient");
+
+        assertThat(jdbcTemplate.queryForList("SELECT status FROM import_file WHERE source_type = 'PAYOUTS'"
+                + " AND source = 'B' AND business_date = ?", String.class, DAY)).containsExactly("LOADED");
+        assertThat(days.existsById(NEXT_DAY)).isTrue();
+        assertThat(scheduledCount(NEXT_DAY, JobType.IMPORT_TRANSACTIONS, "B")).isEqualTo(1);
+        assertThat(scheduledCount(NEXT_DAY, JobType.IMPORT_PAYOUTS, "B")).isZero();
+        assertThat(day(NEXT_DAY).lastDetail()).contains("B:PAYOUTS=WAITING(EARLIER_DAY_SUBMIT_PENDING)");
+        assertThat(mockGatewayB.stats().closedThrough()).isNull();
+    }
+
+    @Test
     void operatorNamedSchedulerIsDistinguishedFromTheSchedule() {
         paidDay();
         submitJob.run(DAY, "A", "scheduler", "사람의 실행");
@@ -1524,6 +1628,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     @Test
     void dayWithLedgerOnOnlyOneProviderStillReconcilesAndFinishes() {
         payB("");
+        takeLedger();
         nextDay();
 
         tick();

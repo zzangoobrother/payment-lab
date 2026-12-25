@@ -37,6 +37,8 @@ class SettlementSchedulerIntegrationTest extends IntegrationTest {
 
     @Autowired
     BusinessCalendar calendar;
+    @Autowired
+    SettlementScheduler scheduler;
     @MockitoSpyBean
     SettlementHooks hooks;
     @MockitoSpyBean
@@ -48,7 +50,9 @@ class SettlementSchedulerIntegrationTest extends IntegrationTest {
 
     @AfterEach
     void stopTheHeldTick() throws InterruptedException {
-        // 풀린 주기와 그 뒤의 주기가 어떤 단계도 실행하지 못하게 한 뒤 lease가 비기를 기다린다
+        // 다음 주기를 먼저 막는다. 스파이는 테스트 메서드 뒤에 초기화되므로 그때 도는 주기가 없어야 한다.
+        // 붙잡힌 주기는 단계를 실행하지 않고 끝내게 하고 lease가 비기를 기다린다
+        scheduler.stop();
         refuse.set(true);
         release.countDown();
         await(() -> jdbcTemplate.queryForObject(

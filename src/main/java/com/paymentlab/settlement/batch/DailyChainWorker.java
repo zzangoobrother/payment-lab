@@ -140,15 +140,10 @@ public class DailyChainWorker {
             return false;
         }
         extendLease(tick);
+        Optional<JobRunSummary> resumed;
         try {
-            Optional<JobRunSummary> resumed = closeJob.resume(id, prepared.get().businessDate(),
-                    JobRequest.SCHEDULER, "일별 체인: 미완료 회차 " + id + " 이어 가기");
-            // 비었으면 그 회차가 사라진 것이다. 실행도 없었고 지울 상태도 없다
-            if (resumed.isPresent()) {
-                tick.jobsStarted++;
-                state.clearResumeFailures(id);
-            }
-            return true;
+            resumed = closeJob.resume(id, prepared.get().businessDate(), JobRequest.SCHEDULER,
+                    "일별 체인: 미완료 회차 " + id + " 이어 가기");
         } catch (SettlementJobRunningException e) {
             return false;
         } catch (RuntimeException e) {
@@ -157,6 +152,12 @@ public class DailyChainWorker {
             state.recordResumeFailure(id, now(), schedule.retryMin(), schedule.retryMax());
             return false;
         }
+        // 비었으면 그 회차가 사라진 것이다. 실행도 없었고 지울 상태도 없다
+        if (resumed.isPresent()) {
+            tick.jobsStarted++;
+            state.clearResumeFailures(id);
+        }
+        return true;
     }
 
     // ---- 영업일 행 ----
@@ -232,6 +233,7 @@ public class DailyChainWorker {
 
     private Next reconcileAndClose(Tick tick, LocalDate date, int seen,
             Map<String, Map<ChainStep, RunFailureCode>> failures) {
+        Map<JobType, RunFailureCode> dayFailures = new EnumMap<>(JobType.class);
         DayPlan plan = readPlan(date);
         if (plan.prepared() != null) {
             return lookAgain(date, seen, Next.END_TICK);
@@ -244,6 +246,9 @@ public class DailyChainWorker {
             }
             if (call.outcome() == Outcome.CLOSE_IN_PROGRESS) {
                 return lookAgain(date, seen, Next.END_TICK);
+            }
+            if (call.outcome() == Outcome.FAILED) {
+                dayFailures.put(JobType.RECONCILE, call.failure());
             }
             plan = readPlan(date);
             if (plan.prepared() != null) {
@@ -261,11 +266,14 @@ public class DailyChainWorker {
             if (call.outcome() == Outcome.CLOSE_IN_PROGRESS) {
                 return lookAgain(date, seen, Next.END_TICK);
             }
+            if (call.outcome() == Outcome.FAILED) {
+                dayFailures.put(JobType.CLOSE_SETTLEMENT, call.failure());
+            }
             Optional<SettlementRun> left = settlementRuns.findPrepared();
             if (left.isPresent()) {
                 // 마감은 모든 작업과 배타라, 실패한 마감 뒤에 남은 그 영업일의 회차는 이 실행이 준비한 것이다
                 if (call.outcome() == Outcome.FAILED && left.get().businessDate().equals(date)) {
-                    retryLater(date, seen, ChainDetail.of(plan, failures, left.get().id()));
+                    retryLater(date, seen, ChainDetail.of(plan, failures, left.get().id(), dayFailures));
                     state.recordResumeFailure(left.get().id(), now(), schedule.retryMin(), schedule.retryMax());
                     return Next.END_TICK;
                 }
@@ -279,7 +287,7 @@ public class DailyChainWorker {
         if (plan.done()) {
             days.finish(date, now());
         } else {
-            retryLater(date, seen, ChainDetail.of(plan, failures, null));
+            retryLater(date, seen, ChainDetail.of(plan, failures, null, dayFailures));
         }
         return Next.NEXT_DAY;
     }

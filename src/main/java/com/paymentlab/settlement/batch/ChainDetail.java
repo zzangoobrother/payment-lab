@@ -4,6 +4,7 @@ import com.paymentlab.settlement.application.ChainRules.StepView;
 import com.paymentlab.settlement.application.DayPlan;
 import com.paymentlab.settlement.application.RunFailureCode;
 import com.paymentlab.settlement.domain.ChainStep;
+import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.StepState;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,8 +26,10 @@ final class ChainDetail {
     /**
      * @param failures      결제사별로 이번 시도에서 실패한 단계의 코드
      * @param preparedRunId 이번 시도가 남긴 미완료 회차. 없으면 null
+     * @param dayFailures   이번 시도에서 실패한 영업일 단위 작업(대사, 마감)의 코드. 실행 순이다
      */
-    static String of(DayPlan plan, Map<String, Map<ChainStep, RunFailureCode>> failures, Long preparedRunId) {
+    static String of(DayPlan plan, Map<String, Map<ChainStep, RunFailureCode>> failures, Long preparedRunId,
+            Map<JobType, RunFailureCode> dayFailures) {
         List<String> parts = new ArrayList<>();
         plan.providers().forEach((provider, steps) -> {
             String unfinished = steps.stream()
@@ -46,6 +49,11 @@ final class ChainDetail {
         }
         if (preparedRunId != null) {
             parts.add("prepared=" + preparedRunId);
+        }
+        if (!dayFailures.isEmpty()) {
+            parts.add("failed=" + dayFailures.entrySet().stream()
+                    .map(failure -> failure.getKey() + "!" + failure.getValue())
+                    .collect(Collectors.joining(",")));
         }
         return truncate(String.join(";", parts));
     }

@@ -43,6 +43,7 @@ class SettlementSchedulerTest {
             return null;
         }).when(worker).runOnce(anyString());
         SettlementScheduler scheduler = new SettlementScheduler(worker, INTERVAL);
+        scheduler.start();
         try {
             assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
             // 간격의 세 배가 지나도록 붙잡아도 겹쳐 시작하지 않는다
@@ -56,7 +57,7 @@ class SettlementSchedulerTest {
             assertThat(owners.get(1)).isEqualTo(owners.get(0)).hasSize(36);
         } finally {
             release.countDown();
-            scheduler.destroy();
+            scheduler.stop();
         }
     }
 
@@ -76,10 +77,11 @@ class SettlementSchedulerTest {
             return null;
         }).when(worker).runOnce(anyString());
         SettlementScheduler scheduler = new SettlementScheduler(worker, Duration.ofMillis(20));
+        scheduler.start();
         try {
             assertThat(third.await(10, TimeUnit.SECONDS)).isTrue();
         } finally {
-            scheduler.destroy();
+            scheduler.stop();
         }
     }
 
@@ -101,13 +103,15 @@ class SettlementSchedulerTest {
             return null;
         }).when(worker).runOnce(anyString());
         SettlementScheduler scheduler = new SettlementScheduler(worker, Duration.ofMillis(20));
+        scheduler.start();
         try {
             assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
 
             long before = System.nanoTime();
-            scheduler.destroy();
+            scheduler.stop();
 
             assertThat(System.nanoTime() - before).isLessThan(Duration.ofSeconds(5).toNanos());
+            assertThat(scheduler.isRunning()).isFalse();
             assertThat(finished.getCount()).isEqualTo(1);
             release.countDown();
             assertThat(finished.await(10, TimeUnit.SECONDS)).isTrue();
@@ -117,7 +121,39 @@ class SettlementSchedulerTest {
             assertThat(mockingDetails(worker).getInvocations()).hasSize(1);
         } finally {
             release.countDown();
-            scheduler.destroy();
+            scheduler.stop();
+        }
+    }
+
+    @Test
+    void ticksOnlyBetweenStartAndStop() throws Exception {
+        CountDownLatch called = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            called.countDown();
+            return null;
+        }).when(worker).runOnce(anyString());
+        SettlementScheduler scheduler = new SettlementScheduler(worker, Duration.ofMillis(20));
+        try {
+            // 간격의 열 배를 기다려도 start() 전에는 돌지 않는다
+            assertThat(called.await(200, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(scheduler.isRunning()).isFalse();
+
+            scheduler.start();
+
+            assertThat(scheduler.isRunning()).isTrue();
+            assertThat(called.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // 컨텍스트가 멈췄다 다시 시작해도 주기가 돈다
+            scheduler.stop();
+            CountDownLatch again = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                again.countDown();
+                return null;
+            }).when(worker).runOnce(anyString());
+            scheduler.start();
+            assertThat(again.await(10, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            scheduler.stop();
         }
     }
 

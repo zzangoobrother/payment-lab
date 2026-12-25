@@ -8,6 +8,7 @@ import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.idempotency.IdempotencyRequestRepository;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -175,6 +176,7 @@ class PaymentConcurrencyAcceptanceTest extends IntegrationTest {
 
     private Reply post(String key, String json) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/payments"))
+                .headers(TestCallers.headers(TestCallers.MEMBER))
                 .timeout(Duration.ofSeconds(TIMEOUT_SECONDS))
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", key)

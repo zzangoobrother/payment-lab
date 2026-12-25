@@ -12,6 +12,7 @@ import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -47,7 +48,7 @@ class PaymentRoutingTest extends IntegrationTest {
         String body = "{\"orderRef\":\"" + ORDER_REF + "\",\"channel\":\"ONLINE\","
                 + "\"legs\":[{\"method\":\"CARD\",\"amount\":80000}],\"authToken\":\"mock-approve\""
                 + (cardGroupJson == null ? "" : ",\"cardGroup\":" + cardGroupJson) + "}";
-        MockHttpServletRequestBuilder request = post("/v1/payments")
+        MockHttpServletRequestBuilder request = post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
                 .contentType(MediaType.APPLICATION_JSON).content(body).header("Idempotency-Key", key);
         return mockMvc.perform(request);
     }
@@ -131,13 +132,15 @@ class PaymentRoutingTest extends IntegrationTest {
         pay("k-2", null).andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("ORDER_ALREADY_HAS_ACTIVE_PAYMENT"));
         // 없는 주문은 404
-        mockMvc.perform(post("/v1/payments").contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "k-3")
+        mockMvc.perform(post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
+                .contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "k-3")
                 .content("{\"orderRef\":\"NOPE\",\"channel\":\"ONLINE\","
                         + "\"legs\":[{\"method\":\"CARD\",\"amount\":80000}],\"authToken\":\"mock-approve\"}"))
                 .andExpect(status().isNotFound());
         // 금액 불일치는 422
         testOrders.create("O-RT2", Channel.ONLINE, 50000);
-        mockMvc.perform(post("/v1/payments").contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "k-4")
+        mockMvc.perform(post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
+                .contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "k-4")
                 .content("{\"orderRef\":\"O-RT2\",\"channel\":\"ONLINE\","
                         + "\"legs\":[{\"method\":\"CARD\",\"amount\":80000}],\"authToken\":\"mock-approve\"}"))
                 .andExpect(status().isUnprocessableContent());

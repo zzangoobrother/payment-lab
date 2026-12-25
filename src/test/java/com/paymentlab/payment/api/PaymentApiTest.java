@@ -17,6 +17,7 @@ import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -59,7 +60,7 @@ class PaymentApiTest extends IntegrationTest {
     }
 
     private ResultActions pay(String key, String json) throws Exception {
-        MockHttpServletRequestBuilder request = post("/v1/payments")
+        MockHttpServletRequestBuilder request = post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
                 .contentType(MediaType.APPLICATION_JSON).content(json);
         if (key != null) {
             request.header("Idempotency-Key", key);
@@ -439,7 +440,7 @@ class PaymentApiTest extends IntegrationTest {
     @Test
     void malformedPaymentIdReturns400() throws Exception {
         for (String id : List.of("abc", "9223372036854775808")) {
-            mockMvc.perform(get("/v1/payments/{id}", id))
+            mockMvc.perform(get("/v1/payments/{id}", id).with(TestCallers.as(TestCallers.MEMBER)))
                     .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
         }
     }
@@ -449,14 +450,16 @@ class PaymentApiTest extends IntegrationTest {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
         long id = idOf(pay("k-1", cardBody("mock-approve")).andExpect(status().isCreated()));
 
-        mockMvc.perform(get("/v1/payments/{id}", id)).andExpect(status().isOk())
+        mockMvc.perform(get("/v1/payments/{id}", id).with(TestCallers.as(TestCallers.MEMBER)))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.paymentId").value(id))
                 .andExpect(jsonPath("$.status").value("PAID"));
     }
 
     @Test
     void getUnknownPaymentReturns404() throws Exception {
-        mockMvc.perform(get("/v1/payments/{id}", 999999)).andExpect(problem(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND"));
+        mockMvc.perform(get("/v1/payments/{id}", 999999).with(TestCallers.as(TestCallers.MEMBER)))
+                .andExpect(problem(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND"));
     }
 
     @Test
@@ -501,7 +504,8 @@ class PaymentApiTest extends IntegrationTest {
     // ---------- 취소 API ----------
 
     private ResultActions cancel(String key, String id) throws Exception {
-        MockHttpServletRequestBuilder request = post("/v1/payments/" + id + "/cancel");
+        MockHttpServletRequestBuilder request = post("/v1/payments/" + id + "/cancel")
+                .with(TestCallers.as(TestCallers.MEMBER));
         if (key != null) {
             request.header("Idempotency-Key", key);
         }
@@ -565,7 +569,8 @@ class PaymentApiTest extends IntegrationTest {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80000);
 
         for (String[] keys : new String[][] {{"dup-k", "dup-k"}, {"dup-a", "dup-b"}}) {
-            mockMvc.perform(post("/v1/payments").contentType(MediaType.APPLICATION_JSON)
+            mockMvc.perform(post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
+                    .contentType(MediaType.APPLICATION_JSON)
                     .content(cardBody("mock-approve")).header("Idempotency-Key", keys[0])
                     .header("Idempotency-Key", keys[1]))
                     .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
@@ -582,7 +587,8 @@ class PaymentApiTest extends IntegrationTest {
         long attempts = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payment_attempt", Long.class);
 
         for (String[] keys : new String[][] {{"dup-k", "dup-k"}, {"dup-a", "dup-b"}}) {
-            mockMvc.perform(post("/v1/payments/" + paymentId + "/cancel").header("Idempotency-Key", keys[0])
+            mockMvc.perform(post("/v1/payments/" + paymentId + "/cancel").with(TestCallers.as(TestCallers.MEMBER))
+                    .header("Idempotency-Key", keys[0])
                     .header("Idempotency-Key", keys[1]))
                     .andExpect(problem(HttpStatus.BAD_REQUEST, "INVALID_REQUEST"));
         }
@@ -615,13 +621,15 @@ class PaymentApiTest extends IntegrationTest {
         long canceling = paidPaymentId("O-7006");
         mockGateway.armCancellationFault(authorizationExtTxId(canceling), "DELAY_AFTER_SAVE", 3000);
         cancel("c-1", String.valueOf(canceling)).andExpect(status().isAccepted());
-        mockMvc.perform(get("/v1/payments/" + canceling)).andExpect(status().isOk())
+        mockMvc.perform(get("/v1/payments/" + canceling).with(TestCallers.as(TestCallers.MEMBER)))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CANCELING"))
                 .andExpect(jsonPath("$.legs[0].status").value("CANCELING"));
 
         long canceled = paidPaymentId("O-7007");
         cancel("c-2", String.valueOf(canceled)).andExpect(status().isOk());
-        mockMvc.perform(get("/v1/payments/" + canceled)).andExpect(status().isOk())
+        mockMvc.perform(get("/v1/payments/" + canceled).with(TestCallers.as(TestCallers.MEMBER)))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CANCELED"))
                 .andExpect(jsonPath("$.legs[0].status").value("CANCELED"));
     }

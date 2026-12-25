@@ -11,6 +11,7 @@ import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.PointInvariants;
+import com.paymentlab.support.TestCallers;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -89,7 +90,8 @@ class PointAcceptanceTest extends IntegrationTest {
         testOrders.create(orderRef, Channel.ONLINE, amount);
         String json = "{\"orderRef\":\"" + orderRef + "\",\"channel\":\"ONLINE\",\"legs\":[" + legs + "]" + extra
                 + "}";
-        Reply reply = send(request("/v1/payments").header("Content-Type", "application/json")
+        Reply reply = send(request("/v1/payments").headers(TestCallers.headers(TestCallers.MEMBER))
+                .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "pay-" + orderRef).POST(HttpRequest.BodyPublishers.ofString(json)));
         assertThat(reply.status()).isEqualTo(201);
         assertThat(reply.paymentStatus()).isEqualTo("PAID");
@@ -97,7 +99,8 @@ class PointAcceptanceTest extends IntegrationTest {
     }
 
     private Reply cancel(long paymentId, String key) throws Exception {
-        return send(request("/v1/payments/" + paymentId + "/cancel").header("Idempotency-Key", key)
+        return send(request("/v1/payments/" + paymentId + "/cancel").headers(TestCallers.headers(TestCallers.MEMBER))
+                .header("Idempotency-Key", key)
                 .POST(HttpRequest.BodyPublishers.noBody()));
     }
 
@@ -116,7 +119,7 @@ class PointAcceptanceTest extends IntegrationTest {
     private Reply payViaMockMvc(String orderRef, String legs, String extra) throws Exception {
         String json = "{\"orderRef\":\"" + orderRef + "\",\"channel\":\"ONLINE\",\"legs\":[" + legs + "]" + extra
                 + "}";
-        MockHttpServletResponse response = mockMvc.perform(post("/v1/payments")
+        MockHttpServletResponse response = mockMvc.perform(post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
                 .header("Idempotency-Key", "pay-" + orderRef)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json))

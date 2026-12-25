@@ -597,8 +597,8 @@
 #### 알려진 한계(4b에서 고치지 않음)
 
 - V10 이전에 적재된 `acquisition_record`는 원승인 비교와 지급 그룹 계산에서 빠진다. 그런 영업일의 파일을 새 형식으로 다시 받으면 새 컬럼 때문에 "내용 다름"(`SOURCE_CONFLICT`)으로 잡힌다. `DepositReconcileTest.recordsLoadedBeforeV10ConflictAndLeaveGroupUnmatched`가 이 동작을 고정한다.
-  - 4a로 적재한 영업일이 있으면 올린 뒤 첫 일별 실행의 D−1 재수집에서 저절로 일어난다. 운영자가 따로 다시 받지 않아도 된다.
-  - 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`(`originalExtTxId, payoutGroupId`, 파일은 `LOADED`), 그 지급 그룹에 `PAYOUT_GROSS_MISMATCH` `OPEN`이 남는다(테스트처럼 그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부).
+  - 올린 뒤 첫 일별 실행의 D−1이 4a로 적재한 영업일이면, 운영자가 따로 다시 받지 않아도 그 D−1 재수집에서 일어난다.
+  - 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`이 남는다(파일은 `LOADED`). `detail`은 `ACQUIRED` 행이면 `originalExtTxId, payoutGroupId`, `REJECTED` 행이면 새 형식에서도 그룹 ID가 비어 있어 `originalExtTxId`뿐이다. 이전 적재분은 N에서 빠지므로, 그 지급 그룹의 지급 대상액이 N과 다르면 `PAYOUT_GROSS_MISMATCH` `OPEN`이 남는다(테스트처럼 그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부). 매입과 환불이 상쇄되어 지급 대상액이 0인 그룹은 N도 0이라 이 이슈가 생기지 않는다.
   - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결 전에는 닫을 수단이 없다.
 - 파서가 `settlement.merchant-id`에 의존한다. 지급 예정 파일이 `LOADING`으로 남은 채 이 설정을 바꾸면 선완료(재파싱)가 `MERCHANT_MISMATCH`로 실패해 그 결제사의 지급 예정 적재가 막힌다. `LOADING`이 아니라 파일이 `MERCHANT_MISMATCH`로 `REJECTED`가 된 경우도 막힌다. 같은 바이트는 저장된 사유로 다시 거부되고 닫힌 영업일의 지급 예정 파일은 늘 같은 바이트라, `IMPORT_PAYOUTS`를 다시 실행해도 풀리지 않고 그 영업일의 `PAYOUT_MISSING`이 남는다.
 - 지급 그룹 하나를 읽을 때 구성 거래마다 사실을 다시 읽어 조회 수가 거래 수에 비례한다. 읽는 동안에는 쓰기가 없어 실행 lease가 연장되지 않는다. 큰 그룹의 성능은 Phase 5에서 본다.
@@ -619,3 +619,4 @@
 #### 설계 리뷰
 
 - 설계서는 Codex 리뷰 3회에서 모두 FAIL이었고, 지적 1건은 기각했다. 3회차의 중간 심각도 2건은 고쳤으나 다시 검증하지 않았다.
+- 구현은 Codex 리뷰를 2회 받았다. 1회차는 FAIL(중간 1건: 내려받기 전에 실행 소유를 확인하지 않아 lease를 잃은 실행이 결제사의 영업일을 닫을 수 있음, 낮음 3건)이었고 네 건을 모두 고쳤다. 2회차는 PASS(낮음 3건: 실행 요약의 그룹 수가 평가 대상으로 모은 수라는 점, 255자 `payoutRef`의 적재·대사 통합 테스트, 전환 한계 문구의 조건)였고 세 건을 고쳤다. 2회차 뒤의 수정은 Codex가 다시 보지 않았다.

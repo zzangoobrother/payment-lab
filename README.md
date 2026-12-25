@@ -409,8 +409,8 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
   행이 있으면 4a 버전에서 같은 파일을 다시 적재해 끝낸 뒤 올린다.
 - 이미 V10을 올려 실패했다면 Flyway 이력에 실패 행이 남는다. 파일을 끝낸 다음, 다시 올리기 전에 Flyway `repair`를 실행해야 한다(이 저장소에는 `repair`용 Gradle 작업이 없어 Flyway CLI나 API를 쓴다). 마이그레이션 테스트가 확인한 순서는 "파일 상태를 끝냄 → `repair` → `migrate`"이고 파일 상태는 SQL로 만들었다. 실패 행이 있는 DB에서 4a 버전이 기동하는지는 확인하지 않았다.
 - V10 이전에 적재한 매입 결과에는 원승인 ID와 지급 그룹 ID가 없어 원승인 비교와 지급 계산에서 빠진다. 그 영업일의 파일을 새 형식으로 다시 받으면 `SOURCE_CONFLICT`가 된다.
-  - **4a로 적재한 영업일이 있으면 운영자가 따로 다시 받지 않아도 일어난다.** `IMPORT_*`는 D−1도 받으므로, 올린 뒤 첫 일별 실행의 D−1 재수집에서 4a가 적재한 영업일의 파일을 새 형식으로 다시 받는다.
-  - 남는 이슈: 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`(`detail`은 `originalExtTxId, payoutGroupId`, 파일은 `LOADED`가 된다), 그 지급 그룹에 `PAYOUT_GROSS_MISMATCH` `OPEN`(그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부)이다.
+  - **올린 뒤 첫 일별 실행의 D−1이 4a로 적재한 영업일이면 운영자가 따로 다시 받지 않아도 일어난다.** `IMPORT_*`는 D−1도 받으므로, 그 D−1 재수집에서 4a가 적재한 영업일의 파일을 새 형식으로 다시 받는다.
+  - 남는 이슈: 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`(파일은 `LOADED`가 된다. `detail`은 `ACQUIRED` 행이면 `originalExtTxId, payoutGroupId`, `REJECTED` 행이면 `originalExtTxId`), 그리고 그 지급 그룹의 지급 대상액이 우리 순매입액과 다르면 `PAYOUT_GROSS_MISMATCH` `OPEN`(그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부. 매입과 환불이 상쇄되어 지급 대상액이 0인 그룹에는 생기지 않는다)이다.
   - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결이 생기기 전에는 닫을 수단이 없다.
 
 ### 일별 실행 순서
@@ -494,7 +494,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 - 상세의 이슈 목록은 그 그룹 참조(`PAYOUT:…`)의 이슈만이다. 지급 예정 행에서 난 `SOURCE_CONFLICT`는 `GET /issues?stage=DEPOSIT`로 본다.
 - 목록의 `unresolvedIssues`는 `RESOLVED`가 아닌 이슈 수(`WAITING` 포함)다.
 
-작업·업로드의 200 응답은 `runId`, `jobType`, `businessDate`, `scope`(결제사 ID, `IMPORT_DEPOSITS` 입금 업로드는 은행 계좌 참조, 대사는 `*`), `status`, `counts`(처리 건수)다. 실패한 실행의 마지막 커밋 건수는 실행 기록의 `summary`에 남는다. 페이지는 `page`(0부터)와 `size`(1~100, 기본 20)다.
+작업·업로드의 200 응답은 `runId`, `jobType`, `businessDate`, `scope`(결제사 ID, `IMPORT_DEPOSITS` 입금 업로드는 은행 계좌 참조, 대사는 `*`), `status`, `counts`(처리 건수)다. 대사의 `counts`(`authKeys`, `entries`, `orphans`, `payoutGroups`, `deposits`, `files`)는 판정한 수가 아니라 평가 대상으로 모은 수다. 그래서 `payoutGroups`에는 입금의 `payoutRef`가 가리키지만 지급 예정도 매입 결과도 없는 그룹이 들어갈 수 있다(그런 그룹은 판정하지 않고, 입금은 `UNMATCHED_DEPOSIT`으로 남는다). 실패한 실행의 마지막 커밋 건수는 실행 기록의 `summary`에 남는다. 페이지는 `page`(0부터)와 `size`(1~100, 기본 20)다.
 
 | 응답 | 의미 |
 |---|---|

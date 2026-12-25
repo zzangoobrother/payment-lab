@@ -542,7 +542,9 @@ class DepositReconcileTest extends RecoveryScenarios {
 
     @Test
     void malformedPayoutRefIsUnmatchedNotFailure() {
-        List<String> refs = List.of("garbage", "A:NO-SUCH-GROUP", "A:%zz", "a:b:c", "X".repeat(200) + ":G");
+        // 마지막은 컬럼 길이 경계(255자)다
+        List<String> refs = List.of("garbage", "A:NO-SUCH-GROUP", "A:%zz", "a:b:c", "X".repeat(200) + ":G",
+                "A:" + "x".repeat(253));
         DepositFile file = DepositFile.of(BANK, DAY);
         for (int i = 0; i < refs.size(); i++) {
             file.row("BT-" + i, refs.get(i), 100);

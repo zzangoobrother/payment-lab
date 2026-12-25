@@ -124,11 +124,18 @@ public class OpsErrorHandler {
         return problem(OpsErrorCode.SETTLEMENT_SOURCE_UNAVAILABLE);
     }
 
-    /** 거부 사유는 정해진 이름이라 요청 값이 섞이지 않는다. */
+    /**
+     * 거부 사유와 단계는 정해진 이름이고 파일은 ID라 요청 값이 섞이지 않는다. 남아 있던 다른 중단 파일 때문에 거부된
+     * 것을 올린 파일의 거부와 가릴 수 있게 단계와 파일을 싣는다.
+     */
     @ExceptionHandler(SourceFileRejectedException.class)
     ResponseEntity<ProblemDetail> handleSourceFileRejected(SourceFileRejectedException e) {
         ProblemDetail body = OpsProblems.body(OpsErrorCode.SOURCE_FILE_REJECTED);
         body.setProperty("reason", e.reason().name());
+        body.setProperty("phase", e.phase().name());
+        if (e.importFileId() != null) {
+            body.setProperty("importFileId", e.importFileId());
+        }
         return ResponseEntity.status(body.getStatus()).body(body);
     }
 

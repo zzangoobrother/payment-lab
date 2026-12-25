@@ -10,7 +10,7 @@ import org.springframework.stereotype.Component;
 /**
  * 정산 작업의 비동기 실행기(4d 설계 5.6). 여유(slot)가 스레드 수만큼 있고, 일을 맡기기 전에 먼저 잡아야 한다.
  * 여유 없이는 맡길 수 없으므로 일이 앞의 일 뒤에서 기다리지 않는다. 스레드는 데몬이고 앱이 내려갈 때 돌던 작업을
- * 기다리지 않는다. 그 실행은 RUNNING으로 남고 lease가 지나면 중단 처리된다.
+ * 기다리지 않는다. 그 실행은 RUNNING으로 남거나(lease가 지나면 중단 처리된다) 본문이 예외를 만나 FAILED로 기록된다.
  *
  * <p>Spring의 TaskExecutor 자동 구성이 물러나지 않게 {@code java.util.concurrent.Executor}를 구현하지 않는다.
  */

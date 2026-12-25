@@ -7,6 +7,7 @@ import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RetryIntervals;
 import com.paymentlab.settlement.application.RunFailureCode;
+import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
@@ -40,14 +41,16 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 일별 체인의 주기 한 번(4d 설계 5.3, 5.4). 미완료 회차를 먼저 이어 가고, 영업일 행을 열고 만료시킨 뒤, 차례가 된
  * 영업일마다 단계를 작업 클래스로 실행한다. 단계가 끝났는지는 작업의 반환값이나 예외가 아니라 다음 판정이 정하며,
- * 예외는 바쁨과 주기를 끝낼지를 가리는 데만 쓴다. 이 클래스는 트랜잭션을 열지 않고, 영업일 행과 lease를 쓰는 짧은
- * 트랜잭션은 리포지토리가 연다.
+ * 예외는 바쁨과 주기를 끝낼지를 가리는 데만 쓴다(실패한 단계가 있었는지는 행의 시도 횟수와 요약에만 반영한다).
+ * 이 클래스는 트랜잭션을 열지 않고, 영업일 행과 lease를 쓰는 짧은 트랜잭션은 리포지토리가 연다.
  */
 @Component
 public class DailyChainWorker {
 
     private static final Logger log = LoggerFactory.getLogger(DailyChainWorker.class);
     private static final String ALL_PROVIDERS = "*";
+    /** 소유를 잃은 실행은 실패 코드 없이 ABANDONED로 남는다. 요약과 로그에만 쓰는 표시다. */
+    private static final String RUN_LOST = "RUN_LOST";
 
     /**
      * @param leased        주기 lease를 잡았다. 거짓이면 아무것도 하지 않았다
@@ -204,7 +207,7 @@ public class DailyChainWorker {
      * @param seen 행에서 읽은 시도 횟수. 행 쓰기는 모두 조건부라, 그 사이 다른 주기가 처리했으면 아무것도 바꾸지 않는다
      */
     private Next attempt(Tick tick, LocalDate date, int seen) {
-        Map<String, Map<ChainStep, RunFailureCode>> failures = new HashMap<>();
+        Map<String, Map<ChainStep, String>> failures = new HashMap<>();
         for (String provider : settlementProviders) {
             for (ChainStep step : ChainStep.values()) {
                 List<StepView> views = planner.steps(date).get(provider);
@@ -216,10 +219,10 @@ public class DailyChainWorker {
                 Call call = call(tick, () -> run(date, provider, step, reason));
                 switch (call.outcome()) {
                     case BUSY -> {
-                        return lookAgain(date, seen, Next.NEXT_DAY);
+                        return stopBusy(date, seen, Next.NEXT_DAY, failures, Map.of());
                     }
                     case CLOSE_IN_PROGRESS -> {
-                        return lookAgain(date, seen, Next.END_TICK);
+                        return stopBusy(date, seen, Next.END_TICK, failures, Map.of());
                     }
                     case FAILED -> failures.computeIfAbsent(provider, key -> new EnumMap<>(ChainStep.class))
                             .put(step, call.failure());
@@ -232,8 +235,8 @@ public class DailyChainWorker {
     }
 
     private Next reconcileAndClose(Tick tick, LocalDate date, int seen,
-            Map<String, Map<ChainStep, RunFailureCode>> failures) {
-        Map<JobType, RunFailureCode> dayFailures = new EnumMap<>(JobType.class);
+            Map<String, Map<ChainStep, String>> failures) {
+        Map<JobType, String> dayFailures = new EnumMap<>(JobType.class);
         DayPlan plan = readPlan(date);
         if (plan.prepared() != null) {
             return lookAgain(date, seen, Next.END_TICK);
@@ -242,10 +245,10 @@ public class DailyChainWorker {
             hooks.beforeChainStep(date, ALL_PROVIDERS, JobType.RECONCILE);
             Call call = call(tick, () -> reconcileJob.run(date, JobRequest.SCHEDULER, reason(date)));
             if (call.outcome() == Outcome.BUSY) {
-                return lookAgain(date, seen, Next.NEXT_DAY);
+                return stopBusy(date, seen, Next.NEXT_DAY, failures, dayFailures);
             }
             if (call.outcome() == Outcome.CLOSE_IN_PROGRESS) {
-                return lookAgain(date, seen, Next.END_TICK);
+                return stopBusy(date, seen, Next.END_TICK, failures, dayFailures);
             }
             if (call.outcome() == Outcome.FAILED) {
                 dayFailures.put(JobType.RECONCILE, call.failure());
@@ -261,10 +264,10 @@ public class DailyChainWorker {
             Call call = call(tick, () -> closeJob.run(date, JobRequest.SCHEDULER, reason(date)));
             // 시작하지 못했으면 그 뒤에 회차가 생겼더라도 이 마감의 실패가 아니다
             if (call.outcome() == Outcome.BUSY) {
-                return lookAgain(date, seen, Next.NEXT_DAY);
+                return stopBusy(date, seen, Next.NEXT_DAY, failures, dayFailures);
             }
             if (call.outcome() == Outcome.CLOSE_IN_PROGRESS) {
-                return lookAgain(date, seen, Next.END_TICK);
+                return stopBusy(date, seen, Next.END_TICK, failures, dayFailures);
             }
             if (call.outcome() == Outcome.FAILED) {
                 dayFailures.put(JobType.CLOSE_SETTLEMENT, call.failure());
@@ -304,6 +307,19 @@ public class DailyChainWorker {
         return next;
     }
 
+    /**
+     * 배타나 미완료 회차 때문에 시도를 멈춘다. 이번 시도에서 이미 예외로 끝난 단계가 있으면 실제 시도로 세고 간격을
+     * 늘린다. 세지 않으면 막은 작업이 끝날 때까지 앞 단계의 실패 실행이 주기마다 쌓인다.
+     */
+    private Next stopBusy(LocalDate date, int seen, Next next, Map<String, Map<ChainStep, String>> failures,
+            Map<JobType, String> dayFailures) {
+        if (failures.isEmpty() && dayFailures.isEmpty()) {
+            return lookAgain(date, seen, next);
+        }
+        retryLater(date, seen, ChainDetail.of(readPlan(date), failures, null, dayFailures));
+        return next;
+    }
+
     private void retryLater(LocalDate date, int seen, String detail) {
         Instant now = now();
         Instant nextAt = now.plus(RetryIntervals.of(seen + 1, schedule.retryMin(), schedule.retryMax()))
@@ -338,8 +354,8 @@ public class DailyChainWorker {
         OK, FAILED, BUSY, CLOSE_IN_PROGRESS
     }
 
-    /** @param failure FAILED일 때의 코드 */
-    private record Call(Outcome outcome, RunFailureCode failure) {
+    /** @param failure FAILED일 때의 표시. 실패 코드 이름이거나 {@link #RUN_LOST} */
+    private record Call(Outcome outcome, String failure) {
     }
 
     private Call call(Tick tick, Runnable job) {
@@ -359,8 +375,8 @@ public class DailyChainWorker {
     }
 
     /** 예외 메시지에는 외부 ID나 금액이 섞일 수 있어 남기지 않는다. */
-    private static RunFailureCode warnFailure(RuntimeException e) {
-        RunFailureCode code = RunFailureCode.of(e);
+    private static String warnFailure(RuntimeException e) {
+        String code = e instanceof RunLostException ? RUN_LOST : RunFailureCode.of(e).name();
         log.warn("일별 체인의 작업이 실패했습니다: exception={} code={}", e.getClass().getSimpleName(), code);
         return code;
     }

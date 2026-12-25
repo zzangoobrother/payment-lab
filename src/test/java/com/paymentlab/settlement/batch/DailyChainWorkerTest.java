@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -23,6 +24,7 @@ import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementCloseAborter;
+import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementProperties;
 import com.paymentlab.settlement.application.SourceFileParser;
@@ -1293,6 +1295,24 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     }
 
     @Test
+    void adjustmentOnlyDayIsClosedBeforeItIsDone() {
+        paidDay();
+        tick();
+        adjustmentService.record(
+                new AdjustmentService.Command("ADJ-1", "A", groupId("A"), null, -1_000, "수기 조정"), "op");
+        nextDay();
+
+        tick();
+
+        // 포함될 그룹은 없고 대기 중인 조정만 있는 날이다
+        assertThat(scheduled(NEXT_DAY)).contains("CLOSE_SETTLEMENT *");
+        assertThat(jdbcTemplate.queryForList("SELECT i.adjustment_ref FROM settlement_item i"
+                + " JOIN settlement_run r ON r.id = i.run_id WHERE r.business_date = ? AND r.status = 'CLOSED'",
+                String.class, NEXT_DAY)).containsExactly("ADJ-1");
+        assertThat(day(NEXT_DAY).status()).isEqualTo(ScheduleDayStatus.DONE);
+    }
+
+    @Test
     void rejectedPayoutFileBlocksInsteadOfRetrying() {
         tamperPayouts("B", DAY, PAYOUT_MERCHANT_COLUMN, value -> "M999");
         paidDay();
@@ -1432,6 +1452,77 @@ class DailyChainWorkerTest extends RecoveryScenarios {
             hold.release();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void busyAfterAFailedStepIsCountedSoFailedRunsBackOff() throws Exception {
+        paidDay();
+        doThrow(new IllegalStateException("전송 실패")).when(settlementGateway)
+                .submit(argThat(submission -> submission != null && submission.provider().equals("B")));
+        Hold hold = new Hold();
+        doAnswer(invocation -> {
+            hold.pause();
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            // 사람의 긴 적재가 B의 뒤 단계를 배타로 막는다
+            Future<?> human = executor.submit(
+                    () -> importJob.run(JobType.IMPORT_TRANSACTIONS, DAY, "B", "ops", "테스트"));
+            hold.awaitHeld();
+
+            tick();
+            tick();
+            tick();
+
+            assertThat(scheduledCount(DAY, JobType.SUBMIT_ACQUISITION, "B")).isEqualTo(1);
+            assertThat(scheduledCount(DAY, JobType.IMPORT_TRANSACTIONS, "B")).isZero();
+            assertThat(day(DAY).attempts()).isEqualTo(1);
+            assertThat(day(DAY).nextAttemptAt()).isAfter(testTime.now());
+            assertThat(day(DAY).lastDetail()).contains("B:SUBMIT=RUN!INTERNAL_ERROR", "B:TRANSACTIONS=RUN");
+
+            hold.release();
+            result(human);
+        } finally {
+            hold.release();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void closeInProgressAfterAFailedStepIsCountedAndStillEndsTheTick() {
+        paidDay();
+        doReturn(new SettlementFileResult.Unavailable("원천 장애")).when(settlementGateway)
+                .download(eq("A"), eq("transactions"), eq(DAY), anyLong());
+        doThrow(new SettlementCloseInProgressException(1, DAY)).when(settlementGateway)
+                .download(eq("B"), eq("transactions"), eq(DAY), anyLong());
+
+        tick();
+
+        assertThat(day(DAY).attempts()).isEqualTo(1);
+        assertThat(day(DAY).lastDetail()).contains("A:TRANSACTIONS=RUN!SETTLEMENT_SOURCE_UNAVAILABLE");
+        assertThat(scheduledCount(DAY, JobType.IMPORT_PAYOUTS, "B")).isZero();
+        assertThat(scheduled(DAY)).doesNotContain("RECONCILE *");
+    }
+
+    @Test
+    void lostRunIsMarkedAsRunLostInTheDetail() {
+        paidDay();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (interrupted.compareAndSet(false, true)) {
+                testTime.advance(Duration.ofMinutes(11));
+                reconcile(DAY);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        tick();
+
+        assertThat(interrupted).isTrue();
+        assertThat(day(DAY).lastDetail())
+                .contains("A:TRANSACTIONS=RUN!RUN_LOST")
+                .doesNotContain("INTERNAL_ERROR");
     }
 
     @Test

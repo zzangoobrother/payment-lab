@@ -1021,6 +1021,86 @@ class OpsSettlementApiTest extends IntegrationTest {
     }
 
     @Test
+    void lostRevalidationRunDoesNotPurgeTheStuckFile() throws Exception {
+        byte[] content = depositsOfDay("BT-1", "BT-2");
+        long id = stuckDeposits(content);
+        Map<String, Object> fileBefore = SourceFileFixtures.row(jdbcTemplate, id);
+        long recordsBefore = SourceFileFixtures.recordCount(jdbcTemplate, id);
+        assertThat(recordsBefore).isPositive();
+        AtomicBoolean lost = new AtomicBoolean();
+        doAnswer(invocation -> {
+            loseOwnership(lost);
+            throw new SourceFileRejectedException(RejectReason.MALFORMED_ROW);
+        }).when(parser).parse(any(), any(), any(), any());
+
+        assertLostRevalidation(id, lost);
+
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id)).isEqualTo(fileBefore);
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isEqualTo(recordsBefore);
+    }
+
+    @Test
+    void lostRevalidationRunDoesNotReopenTheRejectedFile() throws Exception {
+        long id = rejectedDeposits(depositsOfDay("BT-1"));
+        Map<String, Object> fileBefore = SourceFileFixtures.row(jdbcTemplate, id);
+        AtomicBoolean lost = new AtomicBoolean();
+        doAnswer(invocation -> {
+            loseOwnership(lost);
+            return invocation.callRealMethod();
+        }).when(parser).parse(any(), any(), any(), any());
+
+        assertLostRevalidation(id, lost);
+
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id)).isEqualTo(fileBefore);
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isZero();
+    }
+
+    /** lease를 넘기고 다른 작업을 시작해 돌던 실행을 ABANDONED로 만든다. */
+    private void loseOwnership(AtomicBoolean lost) throws Exception {
+        if (lost.compareAndSet(false, true)) {
+            testTime.advance(Duration.ofMinutes(11));
+            runOk("RECONCILE", DAY, null);
+        }
+    }
+
+    private void assertLostRevalidation(long importFileId, AtomicBoolean lost) throws Exception {
+        long lastRunId = count("SELECT COALESCE(MAX(id), 0) FROM settlement_job_run");
+
+        ResultActions result = revalidate(importFileId, "재검증");
+
+        assertThat(lost).isTrue();
+        long lostRunId = count("SELECT MIN(id) FROM settlement_job_run WHERE id > " + lastRunId);
+        result.andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_RUN_LOST"))
+                .andExpect(jsonPath("$.runId").value(lostRunId));
+        assertThat(revalidationAudits()).isEmpty();
+    }
+
+    @Test
+    void rejectionBodyTellsWhichFileAndPhaseWasRejected() throws Exception {
+        byte[] stuck = depositsOfDay("BT-1");
+        long stuckId = stuckDeposits(stuck);
+        SourceFileFixtures.rejectContent(parser, stuck, RejectReason.MALFORMED_ROW);
+
+        upload("DEPOSITS", "BANK-001", DAY, "고친 파일", depositsOfDay("BT-2")).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_REJECTED"))
+                .andExpect(jsonPath("$.reason").value("MALFORMED_ROW"))
+                .andExpect(jsonPath("$.phase").value("PRECOMPLETION"))
+                .andExpect(jsonPath("$.importFileId").value(stuckId));
+
+        revalidate(stuckId, "재검증").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.phase").value("REVALIDATION"))
+                .andExpect(jsonPath("$.importFileId").value(stuckId));
+
+        byte[] own = depositsOfDay("BT-3");
+        SourceFileFixtures.rejectContent(parser, own, RejectReason.MALFORMED_ROW);
+        ResultActions rejected = upload("DEPOSITS", "BANK-001", DAY, "깨진 파일", own)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.phase").value("LOAD"));
+        rejected.andExpect(jsonPath("$.importFileId").value(count("SELECT MAX(id) FROM import_file")));
+    }
+
+    @Test
     void sourceFilesAreListedByFilterWithoutContent() throws Exception {
         byte[] file = transactionFileOfDay();
         upload("TRANSACTIONS", "A", DAY, "직접 적재", file).andExpect(status().isOk());
@@ -1517,6 +1597,11 @@ class OpsSettlementApiTest extends IntegrationTest {
                         .contentType("text/csv").content("x"),
                 get(BASE + "/job-runs"),
                 get(BASE + "/job-runs/1"),
+                post(BASE + "/source-files/1/revalidate").contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonMapper.writeValueAsString(Map.of("reason", "사유"))),
+                get(BASE + "/source-files"),
+                get(BASE + "/schedule/days"),
+                get(BASE + "/schedule/days/2026-12-15"),
                 get(BASE + "/issues"),
                 get(BASE + "/issues/1"),
                 get(BASE + "/payout-groups?provider=A&businessDate=2026-12-15"),

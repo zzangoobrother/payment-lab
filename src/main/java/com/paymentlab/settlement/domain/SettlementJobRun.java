@@ -124,7 +124,7 @@ public class SettlementJobRun {
     /**
      * 요약은 마지막으로 커밋된 값을 그대로 둔다.
      *
-     * @param failureCode 실패 코드 이름. FAILED 행에는 늘 코드가 있다
+     * @param failureCode 실패 코드 이름. 이 메서드로 실패시킨 실행에는 코드가 있다. V12 이전의 FAILED 행은 비어 있다
      * @param detail      실패 상세. 없으면 null
      */
     public void fail(Instant now, String failureCode, String detail) {

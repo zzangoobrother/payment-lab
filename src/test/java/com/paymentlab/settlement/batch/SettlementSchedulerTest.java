@@ -90,8 +90,14 @@ class SettlementSchedulerTest {
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch finished = new CountDownLatch(1);
+        // 둘째 주기가 시작하면 풀린다
+        CountDownLatch again = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
         List<Boolean> interrupted = new CopyOnWriteArrayList<>();
         doAnswer(invocation -> {
+            if (calls.incrementAndGet() > 1) {
+                again.countDown();
+            }
             started.countDown();
             try {
                 assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
@@ -117,7 +123,7 @@ class SettlementSchedulerTest {
             assertThat(finished.await(10, TimeUnit.SECONDS)).isTrue();
             // 돌던 주기를 끊지 않고, 다음 주기는 시작하지 않는다
             assertThat(interrupted).containsExactly(false);
-            assertThat(new CountDownLatch(1).await(200, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(again.await(200, TimeUnit.MILLISECONDS)).isFalse();
             assertThat(mockingDetails(worker).getInvocations()).hasSize(1);
         } finally {
             release.countDown();

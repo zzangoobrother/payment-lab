@@ -103,7 +103,13 @@ public class SettlementJobRunner {
             throw e;
         }
         // 여기부터 여유는 실행기가 놓는다
-        asyncExecutor.execute(() -> completeInBackground(context, body, onSuccessInFinishTx));
+        try {
+            asyncExecutor.execute(() -> completeInBackground(context, body, onSuccessInFinishTx));
+        } catch (RuntimeException | Error e) {
+            // 맡기지 못한 실행이 RUNNING으로 남지 않게 한다. 여유는 실행기가 이미 놓았다
+            markFailed(context, e);
+            throw e;
+        }
         return summary(context, JobRunStatus.RUNNING, Map.of());
     }
 

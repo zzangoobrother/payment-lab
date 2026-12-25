@@ -743,6 +743,19 @@ class SettlementJobRunnerTest extends IntegrationTest {
         assertThatThrownBy(() -> single.execute(() -> { })).isInstanceOf(RejectedExecutionException.class);
 
         assertThat(single.tryReserve()).isTrue();
+        single.release();
+
+        // 실행 행을 만든 뒤에 거부되면 그 행은 RUNNING으로 남지 않는다
+        SettlementJobRunner rejected = new SettlementJobRunner(repository, guard, jobStartLock, settlementRuns,
+                properties, clock, transactionManager, single);
+        assertThatThrownBy(() -> runAsync(rejected, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }))
+                .isInstanceOf(RejectedExecutionException.class);
+        assertThat(jdbcTemplate.queryForMap("SELECT status, failure_code FROM settlement_job_run"))
+                .containsEntry("status", "FAILED")
+                .containsEntry("failure_code", "INTERNAL_ERROR");
+        // 여유는 한 번만 돌아온다
+        assertThat(single.tryReserve()).isTrue();
+        assertThat(single.tryReserve()).isFalse();
     }
 
     private static JobRunSummary runAsync(SettlementJobRunner target, JobRequest request, Consumer<RunContext> body) {

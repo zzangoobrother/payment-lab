@@ -2,7 +2,6 @@ package com.paymentlab.settlement.batch;
 
 import com.paymentlab.settlement.application.ChainRules.StepView;
 import com.paymentlab.settlement.application.DayPlan;
-import com.paymentlab.settlement.application.RunFailureCode;
 import com.paymentlab.settlement.domain.ChainStep;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.StepState;
@@ -24,12 +23,12 @@ final class ChainDetail {
     }
 
     /**
-     * @param failures      결제사별로 이번 시도에서 실패한 단계의 코드
+     * @param failures      결제사별로 이번 시도에서 실패한 단계의 표시(실패 코드 이름이나 RUN_LOST)
      * @param preparedRunId 이번 시도가 남긴 미완료 회차. 없으면 null
-     * @param dayFailures   이번 시도에서 실패한 영업일 단위 작업(대사, 마감)의 코드. 실행 순이다
+     * @param dayFailures   이번 시도에서 실패한 영업일 단위 작업(대사, 마감)의 표시. 실행 순이다
      */
-    static String of(DayPlan plan, Map<String, Map<ChainStep, RunFailureCode>> failures, Long preparedRunId,
-            Map<JobType, RunFailureCode> dayFailures) {
+    static String of(DayPlan plan, Map<String, Map<ChainStep, String>> failures, Long preparedRunId,
+            Map<JobType, String> dayFailures) {
         List<String> parts = new ArrayList<>();
         plan.providers().forEach((provider, steps) -> {
             String unfinished = steps.stream()
@@ -63,7 +62,7 @@ final class ChainDetail {
         return detail.length() <= MAX_LENGTH ? detail : detail.substring(0, MAX_LENGTH);
     }
 
-    private static String step(String provider, StepView view, RunFailureCode failure) {
+    private static String step(String provider, StepView view, String failure) {
         StringBuilder text = new StringBuilder(provider).append(':').append(view.step())
                 .append('=').append(view.state());
         if (view.cause() != null) {

@@ -934,14 +934,14 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - **⑥ 마감**은 4c의 후보 평가를 읽어 선행 조건이 비었고, 미완료 회차가 없고, 포함될 그룹이나 대기 중인 조정이 있으면 실행한다.
 - **영업일이 끝났다(`DONE`)**: 결제사마다 ①이 끝났거나 넘어감이고 ②③④가 끝났다. 선행 조건이 비었고, 미완료 회차가 없고, 후보가 하나도 없다.
 - 끝나지 않았으면 시도 횟수를 올리고 `지금 + min(retry-min × 2^(횟수−1), retry-max)`에 다시 본다. 이슈를 기다리는 날은 단계가 모두 끝나 있어 읽기만 한다.
-- 시작이 배타에 걸리면(바쁨) 그 영업일의 시도를 멈추고 횟수를 올리지 않는다. 그 밖의 단계 실패는 잡아서 로그를 남기고 다음 단계로 간다.
+- 시작이 배타에 걸리면(바쁨) 그 영업일의 시도를 멈춘다. 그 시도에서 예외로 끝난 단계가 없으면 횟수를 올리지 않고, 있으면 실제 시도로 보고 횟수를 올려 간격을 둔다. 그 밖의 단계 실패는 잡아서 로그를 남기고 다음 단계로 간다.
 
 #### 미완료 회차
 
 - 주기의 첫 단계다. `PREPARED` 회차가 있으면 다른 일을 하기 전에 그 회차를 이어 간다. 그 영업일의 행이 없거나 `DONE`·`EXPIRED`여도 실행한다(회차가 남으면 청구·적재·대사가 모두 409다). 실패하면 그 주기를 끝내고 같은 간격 규칙으로 다시 시도하며, 다음 시도 시각 전의 주기는 아무것도 하지 않는다. 재시도 상태는 회차 ID에 묶여 있고, 지우는 것은 스케줄의 이어 가기가 그 회차를 확정했을 때뿐이다. 사람이 확정했거나 포기해 없어진 회차의 값은 행에 남지만 다른 회차에는 적용되지 않는다. 포기는 하지 않는다.
 - 이어 가기는 읽은 회차만 이어 간다. 마감 실행의 시작 트랜잭션(작업 시작 잠금 아래, 배타 검사 뒤)에서 그 ID의 회차가 여전히 `PREPARED`인지 확인하고, 아니면 실행 기록을 만들지 않고 돌아온다. 확인을 통과하면 그 실행이 끝날 때까지 회차가 포기되지 않는다.
 - ⑥을 실행한 뒤에 `PREPARED`가 남았으면 주기를 거기서 끝낸다. 실패한 그 영업일의 마감이 남긴 것이면 그 영업일의 횟수를 올리고 이어 가기의 첫 실패로 적는다. 그 밖(다른 사람의 마감, 시작하지 못함)은 횟수를 올리지 않는다.
-- 단계의 시작이 `SETTLEMENT_CLOSE_IN_PROGRESS`에 걸리면 횟수를 올리지 않고 주기를 끝낸다.
+- 단계의 시작이 `SETTLEMENT_CLOSE_IN_PROGRESS`에 걸리면 주기를 끝낸다. 횟수는 바쁨과 같은 규칙이다(앞서 예외로 끝난 단계가 있을 때만 올린다).
 - 후보 평가와 미완료 회차 확인은 한 읽기 트랜잭션(REPEATABLE READ)에서 한다. 항목은 회차가 `PREPARED`인 동안에도 청크마다 커밋되어 "후보가 없다"가 확정을 뜻하지 않는다.
 
 #### 주기와 lease
@@ -963,6 +963,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 - `POST /jobs`의 `async`는 JSON의 `true`·`false`만 받는다(생략과 `null`은 동기). 참이면 검증과 시작 트랜잭션까지 요청 스레드에서 하고 본문은 비동기 실행기에서 돈다. 202, `Location`은 `/v1/ops/settlement/job-runs/{runId}`, `status`는 `RUNNING`, `counts`는 비어 있다. 400과 시작의 409는 바로 답하고, 본문의 실패는 실행 기록에만 남는다.
 - 실행기의 여유(`settlement.job.async-threads`, 기본 2, 대기열 없음)는 **시작 트랜잭션 전에** 잡는다. 실행 행을 만든 뒤에 거절하면 돌지 않을 행이 `RUNNING`으로 남는다. 여유가 없으면 503 `SETTLEMENT_ASYNC_BUSY`다.
+- 실행 행을 만든 뒤 실행기가 작업을 거부하면(앱이 내려가는 중) 그 실행을 `FAILED`·`INTERNAL_ERROR`로 적고 예외를 다시 던진다.
 - 실행이 `FAILED`가 되면 동기·비동기·스케줄 모두 `failure_code`를 적는다. `SUCCEEDED`·`ABANDONED`에는 적지 않는다.
 
   | `failure_code` | 때 |
@@ -998,6 +999,9 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 도메인은 application을 import하지 않는다. 계획의 시그니처 넷(`SettlementJobRun.fail`, `ImportFile.noteStuck`, `ImportFile.reject`, `ImportFile.changeRejectReason`)은 `RunFailureCode`·`RejectReason` 대신 이름 문자열을 받는다.
 - 스케줄러는 빈이 만들어질 때가 아니라 컨텍스트가 다 뜬 뒤에 시작한다(`SmartLifecycle`). 빈 생성과 겹치면 기동이 간격보다 길 때 컨텍스트가 뜨기 전에 주기가 돈다.
 - 영업일 행 요약(`last_detail`)에 `;failed={JobType}!{실패 코드}`를 더했다(⑤⑥이 그 시도에서 예외로 끝난 경우. 둘이면 `,`). 없으면 단계가 모두 끝났고 선행 조건이 빈 채 ⑥이 준비에서 실패할 때 요약이 비어 버린다.
+- 바쁨은 횟수를 올리지 않는다는 규칙에 예외를 뒀다. 그 시도에서 이미 예외로 끝난 단계가 있으면 횟수를 올리고 요약을 적는다(`CLOSE_IN_PROGRESS`도 같고 주기를 끝내는 것은 그대로). 세지 않으면 막은 작업이 끝날 때까지 앞 단계의 실패 실행이 주기마다 쌓여, 설계 2장의 "실패가 이어지는 동안 실행 기록이 간격 없이 쌓이는 것"에 닿는다. 단계의 끝남 판정은 바꾸지 않았다.
+- 400 `SOURCE_FILE_REJECTED` 본문에 `reason` 말고 `phase`와 `importFileId`(파일 행이 있을 때)를 싣는다. 다른 중단 파일 때문의 거부를 올린 파일의 거부와 가리기 위해서다.
+- 소유를 잃어 끝난 단계는 요약에 `!RUN_LOST`로 적는다. 요약 전용 표시이고 실패 코드(`RunFailureCode`)에는 더하지 않았다(실행 기록은 코드 없는 `ABANDONED`다).
 - 계획에 없던 파일 둘: `settlement/application/RetryIntervals`(재시도 간격 계산), `settlement/batch/ChainDetail`(요약 문자열).
 
 #### 설계서에 없던 것을 구현하며 정한 것
@@ -1010,7 +1014,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - `async`는 필드 전용 역직렬화기로 엄격하게 받는다. 전역 설정을 바꾸면 기존 API의 동작이 달라진다.
 - `chk_settlement_job_run_failure`: `FAILED`가 아닌 실행에는 실패 코드·상세를 둘 수 없다.
 - 판정의 상태는 `DONE`·`RUN`·`WAITING`·`WAIVED`·`BLOCKED`이고 까닭은 `SUBMIT_DEADLINE_PASSED`, `REJECTED_FILE`, `STUCK_LOADING_FILE`, `SUBMIT_PENDING`, `EARLIER_DAY_SUBMIT_PENDING`, `PAYOUTS_PENDING`이다.
-- `last_detail`은 끝나지 않은 단계를 `결제사:단계=상태(까닭)!실패코드`로 적고(같은 결제사 안은 `,`), 결제사 사이와 `unmet=`, `excluded=`, `prepared=`, `failed=`는 `;`로 잇는다. 1000자를 넘으면 뒤를 버린다. `DONE`이 되면 비우고 `EXPIRED`에는 남긴다. 바쁨은 적지 않는다.
+- `last_detail`은 끝나지 않은 단계를 `결제사:단계=상태(까닭)!실패코드`(소유 상실은 `!RUN_LOST`)로 적고(같은 결제사 안은 `,`), 결제사 사이와 `unmet=`, `excluded=`, `prepared=`, `failed=`는 `;`로 잇는다. 1000자를 넘으면 뒤를 버린다. `DONE`이 되면 비우고 `EXPIRED`에는 남긴다. 앞서 실패한 단계가 없는 바쁨은 적지 않는다.
 - 바쁨이면 `next_attempt_at`을 지금으로 둔다. ⑥ 뒤에 남은 회차의 첫 재시도 간격은 `retry-min`이다.
 - 비동기 실행기는 종료 때 돌던 작업을 기다리지 않는다.
 - `start-date`가 없으면(스케줄이 꺼진 경우만 가능) `runOnce`는 영업일 행을 열지 않는다.
@@ -1025,6 +1029,9 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 | `SettlementPropertiesTest.defaultsMatchDesign` | `async-threads` 기본값 단언 추가 | 새 설정 |
 | `ImportSourceFileJobTest`(클래스 설정) | `settlement.import.chunk-size=1` | 재검증 시나리오. 기대값은 바꾸지 않았다 |
 | `OpsSettlementApiTest.settlementApiRequiresOpsToken` | 새 경로의 인증 확인 | 경로 추가 |
+| `CloseSettlementJobTest`, `SourceFileImporterTest`(클래스 설정) | `SourceFileParser` 스파이 빈 추가 | 재검증 시나리오. 기대값은 바꾸지 않았다 |
+| `OpsSettlementApiTest`(클래스 설정) | `SourceFileParser`·`ImportSourceFileJob` 스파이 빈, `@AfterEach`의 비동기 실행 대기 추가 | 재검증·비동기 시나리오. 기대값은 바꾸지 않았다 |
+| `SettlementJobRunnerTest`(클래스 설정) | `@AfterEach`에 비동기 실행 대기 추가 | 테스트 격리 |
 | `IntegrationTest`, `TestTime` | 새 테이블 정리와 주기 상태 초기화, `clock()` 추가 | 테스트 격리와 도우미 |
 
 #### 알려진 한계(4d에서 고치지 않음)
@@ -1040,7 +1047,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 막힘은 내려받은 거부 파일의 행을 본다. 결제사가 같은 영업일의 파일을 다른 바이트로 고쳐 내놓아도(닫히기 전에 받은 `PARTIAL` 매입 결과의 거부 포함) 스케줄은 다시 받지 않는다. 재검증하거나 `IMPORT_*`를 직접 실행하면 풀린다.
 - V12 이전에 적재한 파일은 `downloaded_at`이 없다. `start-date` 이후 영업일에 그런 지급 예정 파일이 있으면 스케줄이 ③을 한 번 더 실행한다.
 - 닫힘의 근거는 앱이 내려받은 기록뿐이다. 앱 밖에서 결제사의 영업일을 닫은 것은 알지 못한다.
-- 응답하지 않는 청구가 `halt-after-unresponsive`건 이상 남으면 ①은 매번 `FAILED`로 끝난다(다른 청구는 그 전에 보내진다).
+- 응답하지 않는 청구가 `halt-after-unresponsive`건 이상 남으면 ①은 매번 `FAILED`로 끝난다(다른 청구는 그 전에 보내진다). 성공한 ①이 생기지 않아 그 결제사의 ③이 날마다 기한(`submit-wait`)까지 밀린다. 그 건수보다 값을 크게 올려 다시 띄우면 풀린다.
 - 재검증으로 `REJECTED`가 된 중단 파일이 적재 도중에 만든 `SOURCE_CONFLICT` 이슈는 남는다. 그 이슈가 가리키는 그룹은 운영자가 수동 종결할 때까지 마감에서 제외된다.
 - 재검증의 감사 로그는 실행이 끝난 뒤에 써서 빠지는 경우가 있다. 다시 연 파일이 적재 도중 실패하면 `REJECTED` → `LOADING`이, `LOADED` 커밋 뒤 종료 트랜잭션이 실패하면 그 전이가 남지 않는다. 다시 연 파일을 뒤의 적재가 선완료로 끝내면 `REJECTED` → `LOADED` 전체가 감사 로그에 없고 실행 기록의 `importFileId`로만 추적한다. 프로세스가 적재 도중 죽는 경우도 남길 수 없다. 거부가 커밋된 뒤 실행 소유를 잃은 경우에는 남는다.
 - 비동기 실행 행이 `SUCCEEDED`가 된 직후 여유를 놓기 전의 틈에는 새 `async` 요청이 503을 받을 수 있다. 실행 행이 없으므로 다시 내면 된다.
@@ -1059,7 +1066,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 #### 전체 확인
 
-`./gradlew --offline :mock-gateway:test --rerun :test --rerun`(2026-12-25): 앱 1495건, mock-gateway 152건, 실패 0, 오류 0.
+`./gradlew --offline :mock-gateway:test --rerun :test --rerun`(2026-12-25): 앱 1495건, mock-gateway 152건, 실패 0, 오류 0. 최종 리뷰를 반영한 뒤에는 `./gradlew --offline :test`(2026-12-25)로 앱 1515건, 실패 0, 오류 0을 확인했다(mock-gateway는 바꾸지 않았다).
 
 #### 설계·계획 리뷰
 

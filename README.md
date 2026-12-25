@@ -407,6 +407,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 - V12는 컬럼(`settlement_job_run.failure_code`·`failure_detail`, `import_file.downloaded_at`)과 테이블(`settlement_schedule_day`, `settlement_schedule_state`)을 더한다. 기존 행은 새 컬럼이 비어 있다.
 - 스케줄을 끈 채(기본)여도 달라지는 동작: ①은 결제사가 연속 5건 응답하지 않으면 실패로 끝나고(502), 미확정 청구의 전송 순서가 바뀌고, 실행 소유를 잃은 작업은 500 대신 409 `SETTLEMENT_RUN_LOST`다.
+- V12 이전에 적재한 지급 예정 파일은 내려받은 시각이 없다. 그런 파일이 `start-date` 이후 영업일에 있으면 스케줄이 그날의 ③을 한 번 더 실행한다.
 
 ### 4b에서 올리기 (V11)
 
@@ -460,7 +461,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 - **영업일마다 ⑤를 실행한다.** 파일 미도착(`SOURCE_FILE_MISSING`)은 대사를 실행한 영업일에 대해서만 생긴다. 입금 파일은 기대하지 않는다(입금이 없는 날이 정상일 수 있다).
 - 다시 실행해도 청구·원천 레코드·이슈는 중복되지 않는다. 순서를 어기면 대기 이슈가 생길 수 있고 빠진 작업을 실행한 뒤의 대사에서 풀린다(위 ①·③의 순서는 예외다). 매입 영업일이 원장 영업일보다 늦으면 `ACQUISITION_LATE`가 남는다(①을 거른 날의 건도 지연으로 남는다).
 - 결과를 확정하지 못한 청구(`UNKNOWN`)는 다음 ① 실행이 같은 `requestId`로 다시 보낸다.
-- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다(스케줄을 켰으면 `OPEN`인 영업일에서 그날의 파일이 적재되지 않은 단계는 주기가 다시 실행한다). 파일이 거부된 것(`SOURCE_FILE_REJECTED`)이고 결제사가 같은 바이트를 주면 다시 실행해도 같으므로 원인을 고치고 재검증하거나 고친 파일을 업로드한다(아래 "원천 파일 조회와 재검증"). D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
+- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다(스케줄을 켰으면 `OPEN`인 영업일의 끝나지 않은 단계는 주기가 다시 실행한다. `BLOCKED`인 단계는 빼고다. 결제사가 고친 파일을 내놓아도 그 단계는 주기가 받아 오지 않는다. 아래 "멈춘 까닭 보기"). 파일이 거부된 것(`SOURCE_FILE_REJECTED`)이고 결제사가 같은 바이트를 주면 다시 실행해도 같으므로 원인을 고치고 재검증하거나 고친 파일을 업로드한다(아래 "원천 파일 조회와 재검증"). D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
 
 **지급 예정 내려받기가 여러 날 실패했을 때**
 
@@ -535,6 +536,8 @@ curl -s http://localhost:8080/v1/ops/settlement/schedule/days/2026-12-23 \
 `lastDetail`은 마지막 시도에서 끝나지 않은 것의 요약이다. 예: `B:SUBMIT=RUN,B:PAYOUTS=WAITING(SUBMIT_PENDING),B:ACQUISITIONS=WAITING(PAYOUTS_PENDING)`
 
 - 끝나지 않은 단계는 `결제사:단계=상태(까닭)`이고, 그 시도에서 실패했으면 `!실패코드`가 붙는다. 결제사 사이는 `;`다.
+- 실행이 중단 처리돼(소유 상실) 끝난 단계는 `!RUN_LOST`다. 실행 기록은 `ABANDONED`이고 `failureCode`가 없다.
+- 배타나 미완료 회차 때문에 시도가 멈추면, 그 시도에서 실패한 단계가 없을 때는 횟수를 올리지 않고 요약도 바꾸지 않는다. 실패한 단계가 있었으면 횟수를 올리고 요약을 적으며 재시도 간격을 늘린다.
 - 뒤에 `unmet=`(채우지 못한 마감 선행 조건), `excluded=`(제외된 후보 수), `prepared=`(남은 회차 ID), `failed=`(실패한 ⑤⑥, 예: `failed=CLOSE_SETTLEMENT!INTERNAL_ERROR`)가 `;`로 이어진다.
 - `DONE`이면 비어 있고, `EXPIRED`에는 마지막 요약이 남는다.
 
@@ -609,7 +612,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 |---|---|
 | 200 | 작업 성공. 결과를 확정하지 못한 청구가 남아도 성공이다(`counts.unknown`) |
 | 400 `INVALID_REQUEST` | 형식 오류. 오늘 이후의 영업일, 끝나지 않은 영업일의 청구·적재, 설정에 없는 결제사, 빈 업로드 본문, `IMPORT_DEPOSITS` 작업(입금은 업로드뿐), 입금 업로드의 `source`가 계좌 참조와 다름이나 미래 날짜 등. 대사와 입금 업로드는 오늘 영업일도 받는다 |
-| 400 `SOURCE_FILE_REJECTED` | 파일 검증 실패. 본문 `reason`에 사유. 파일 전체를 거부하며 레코드는 0건이다 |
+| 400 `SOURCE_FILE_REJECTED` | 파일 검증 실패. 본문 `reason`에 사유, `phase`에 거부한 단계(`LOAD`·`PRECOMPLETION`·`REVALIDATION`), 파일 행이 있으면 `importFileId`에 거부된 파일. 파일 전체를 거부하며 레코드는 0건이다. `PRECOMPLETION`은 올린 파일이 아니라 남아 있던 `LOADING` 파일의 거부이고, 그 파일이 넣어 둔 행은 재검증할 때까지 남는다(대사에는 보이지 않는다) |
 | 401 | 운영 API 인증 실패 |
 | 404 `ISSUE_NOT_FOUND` | 없는 이슈 |
 | 404 `PAYOUT_GROUP_NOT_FOUND` | 없는 지급 그룹 |
@@ -640,6 +643,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 
 - `POST /jobs`는 기본이 동기라 입력이 크면 응답이 늦다. `async`로 피할 수 있지만 업로드와 재검증은 동기로만 돈다.
 - 상한(`settlement.import.max-file-bytes`, 기본 20MB)을 크게 넘는 업로드는 서버가 본문을 다 읽지 않고 400을 쓰므로, Tomcat `max-swallow-size`(기본 2MB) 때문에 클라이언트가 400 대신 연결 끊김을 볼 수 있다(실제 서버로 확인하지는 않았다).
+
 ### 비동기 실행
 
 `POST /jobs`에 `"async": true`를 더하면 시작만 하고 202를 답한다. `true`·`false`만 받고(문자열이나 숫자는 400) 생략과 `null`은 동기다.
@@ -685,8 +689,8 @@ curl -s -X POST http://localhost:8080/v1/ops/settlement/source-files/12/revalida
 ```
 
 - 대상은 `LOADING`과 `REJECTED` 파일이다. 통과하면 `LOADED`가 되고 다음 대사가 평가한다(그 전에는 마감할 수 없다). 응답은 작업 응답과 같고 `counts.importFileId`가 대상이다.
-- 거부되면 400 `SOURCE_FILE_REJECTED`(`reason`)다. 중단 파일(`LOADING`)은 그 파일이 넣은 행을 지우고 `REJECTED`가 된다. 그러면 그 출처의 다른 파일이 다시 적재된다.
-- `REJECTED` 파일을 재검증할 때 같은 종류·출처에 끝낼 수 없는 `LOADING` 파일이 있으면 그것 때문에 400이 난다. 실패 상세의 `phase=PRECOMPLETION` 파일을 먼저 재검증한다.
+- 거부되면 400 `SOURCE_FILE_REJECTED`(`reason`, `phase`, `importFileId`)다. 중단 파일(`LOADING`)은 그 파일이 넣은 행을 지우고 `REJECTED`가 된다. 그러면 그 출처의 다른 파일이 다시 적재된다.
+- `REJECTED` 파일을 재검증할 때 같은 종류·출처에 끝낼 수 없는 `LOADING` 파일이 있으면 그것 때문에 400이 난다. 본문의 `phase`가 `PRECOMPLETION`이면 `importFileId`의 파일을 먼저 재검증한다.
 - 설정(`business-zone`, `merchant-id`)을 잘못 둬서 거부된 파일은 설정을 고쳐 다시 띄운 뒤 재검증한다. 규칙상 받을 수 없는 파일은 고친 파일을 업로드한다.
 - 같은 출처의 적재나 대사·마감이 실행 중이면 409 `SETTLEMENT_JOB_RUNNING`, 미완료 마감 회차가 있으면 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다.
 
@@ -967,7 +971,7 @@ TRAILER,1,206750
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |
 | `settlement.job.lease` | `10m` | 실행 lease |
 | `settlement.job.async-threads` | `2` | 비동기 실행기의 스레드 수. 1 이상 |
-| `settlement.submit.halt-after-unresponsive` | `5` | ①을 멈추는 연속 무응답 건수. 1 이상 |
+| `settlement.submit.halt-after-unresponsive` | `5` | ①을 멈추는 연속 무응답 건수. 1 이상. 응답 없는 청구가 이 건수 이상 계속 남으면 ①이 매번 `FAILED`라 그 결제사의 ③이 날마다 기한(`settlement.schedule.submit-wait`)까지 밀린다. 그 건수보다 이 값을 크게 올려 다시 띄우면 ①이 성공으로 끝난다 |
 | `settlement.schedule.enabled` | `false` | 일별 체인 스케줄 사용 여부 |
 | `settlement.schedule.start-date` | 없음 | 스케줄이 여는 첫 영업일. 켜면 필수다 |
 | `settlement.schedule.poll-interval` | `1m` | 주기의 간격(앞 주기가 끝난 뒤부터). 양수 |

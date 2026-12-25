@@ -170,6 +170,19 @@ class CallerLogTest extends IntegrationTest {
     }
 
     @Test
+    void replayedPosPayIsLoggedAsNotStarted(CapturedOutput output) {
+        long paymentId = paid(T1, "O-LOG", Channel.POS);
+
+        // 다른 단말이 같은 키로 같은 결제를 다시 보낸다
+        PayOutcome replayed = paymentService.pay(payCommand(T2, "K-O-LOG", "O-LOG", Channel.POS));
+
+        assertThat(replayed.view().paymentId()).isEqualTo(paymentId);
+        assertThat(posRequests(output)).containsExactly(
+                posLog("PAY", paymentId, "T-01", true),
+                posLog("PAY", paymentId, "T-02", false));
+    }
+
+    @Test
     void posPayIsLoggedBeforeProviderCall(CapturedOutput output) {
         testOrders.create("O-LOG", Channel.POS, AMOUNT);
         AtomicReference<String> atCall = new AtomicReference<>();

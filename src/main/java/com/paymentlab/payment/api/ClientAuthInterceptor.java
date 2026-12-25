@@ -12,6 +12,7 @@ import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.servlet.HandlerInterceptor;
@@ -42,6 +43,9 @@ public class ClientAuthInterceptor implements HandlerInterceptor {
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        // 신원을 표준 Authorization이 아닌 자체 헤더로 받아 공유 캐시는 호출자를 구분하지 못한다.
+        // 한 호출자의 응답(남에게 준 404 포함)이 다른 호출자에게 가지 않도록 401을 포함한 모든 응답을 저장 금지한다
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         Caller caller = callerOf(request);
         if (caller == null) {
             // 매칭 컨트롤러가 없는 경로에서는 컨트롤러 예외 처리기가 동작하지 않으므로 직접 401을 쓴다

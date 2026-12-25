@@ -38,8 +38,19 @@ class ClientPropertiesTest {
 
     @Test
     void sameTokensFailStartup() {
-        runner.withPropertyValues("payment.client.online-token=same", "payment.client.pos-token=same")
-                .run(context -> assertThat(context).hasFailed());
+        String secret = "shared-secret-7f3a9c2e";
+        runner.withPropertyValues("payment.client.online-token=" + secret, "payment.client.pos-token=" + secret)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    Throwable failure = context.getStartupFailure();
+                    assertThat(failure).rootCause()
+                            .isExactlyInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("payment.client.online-token과 payment.client.pos-token은 서로 달라야 합니다");
+                    // 감싼 예외의 메시지에도 비밀값이 없어야 한다
+                    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                        assertThat(String.valueOf(cause.getMessage())).doesNotContain(secret);
+                    }
+                });
     }
 
     @Test

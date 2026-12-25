@@ -313,6 +313,30 @@ class PaymentOwnershipTest extends IntegrationTest {
     }
 
     @Test
+    void everyPaymentResponseIsNotStored() throws Exception {
+        testOrders.create(ORDER_REF, Channel.ONLINE, AMOUNT);
+
+        MockHttpServletResponse created = mockMvc.perform(post("/v1/payments").with(TestCallers.as(A))
+                .header("Idempotency-Key", "k-1").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"orderRef\":\"" + ORDER_REF + "\",\"channel\":\"ONLINE\",\"legs\":" + CARD
+                        + ",\"authToken\":\"mock-approve\"}")).andReturn().getResponse();
+        assertNotStored(created, 201);
+        long paymentId = responseOf(created).paymentId();
+        String path = "/v1/payments/" + paymentId;
+
+        assertNotStored(mockMvc.perform(get(path).with(TestCallers.as(A))).andReturn().getResponse(), 200);
+        assertNotStored(mockMvc.perform(get(path).with(TestCallers.as(B))).andReturn().getResponse(), 404);
+        assertNotStored(mockMvc.perform(get(path)).andReturn().getResponse(), 401);
+        assertNotStored(mockMvc.perform(post(path + "/cancel").with(TestCallers.as(A))
+                .header("Idempotency-Key", "c-1")).andReturn().getResponse(), 200);
+    }
+
+    private static void assertNotStored(MockHttpServletResponse response, int status) {
+        assertThat(response.getStatus()).isEqualTo(status);
+        assertThat(response.getHeaders("Cache-Control")).as("status %d", status).containsExactly("no-store");
+    }
+
+    @Test
     void terminalHandlesPosOnly() throws Exception {
         testOrders.create("O-OWN-UNPAID", Channel.ONLINE, AMOUNT);
         long paymentId = paidByA(ORDER_REF, "k-1");

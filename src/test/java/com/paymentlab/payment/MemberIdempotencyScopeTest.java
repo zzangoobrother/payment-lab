@@ -1,10 +1,13 @@
 package com.paymentlab.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 import com.jayway.jsonpath.JsonPath;
 import com.paymentlab.payment.application.Caller;
+import com.paymentlab.payment.application.CancelHooks;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.TestCallers;
@@ -23,6 +26,7 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 /** 멱등 키의 범위가 호출자별로 나뉘는지 검증한다(설계 6의 O-7, O-8c, O-13). */
@@ -41,6 +45,9 @@ class MemberIdempotencyScopeTest extends IntegrationTest {
 
     @Autowired
     DataSource dataSource;
+
+    @MockitoSpyBean
+    CancelHooks cancelHooks;
 
     /** 응답의 상태 코드와 본문. */
     private record Response(int status, String body) {
@@ -88,19 +95,20 @@ class MemberIdempotencyScopeTest extends IntegrationTest {
         return new Response(response.getStatus(), response.getContentAsString(StandardCharsets.UTF_8));
     }
 
-    /** 두 요청을 각자의 스레드에서 래치로 동시에 출발시킨다. */
+    /** 두 요청을 각자의 스레드에서, 둘 다 준비된 뒤 래치로 동시에 출발시킨다. */
     private List<Response> together(Request first, Request second) throws Exception {
+        CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch start = new CountDownLatch(1);
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             List<Future<Response>> futures = List.of(first, second).stream()
                     .map(request -> executor.submit(() -> {
-                        if (!start.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
-                            throw new IllegalStateException("출발 대기 시간 초과");
-                        }
+                        ready.countDown();
+                        await(start);
                         return request.send();
                     }))
                     .toList();
+            await(ready);
             start.countDown();
             return List.of(futures.get(0).get(WAIT_SECONDS, TimeUnit.SECONDS),
                     futures.get(1).get(WAIT_SECONDS, TimeUnit.SECONDS));
@@ -108,6 +116,12 @@ class MemberIdempotencyScopeTest extends IntegrationTest {
             start.countDown();
             executor.shutdownNow();
             executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void await(CountDownLatch latch) throws InterruptedException {
+        if (!latch.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("래치 대기 시간 초과");
         }
     }
 
@@ -159,6 +173,13 @@ class MemberIdempotencyScopeTest extends IntegrationTest {
         testOrders.create("O-MS-2", Channel.ONLINE, 2, AMOUNT);
         long first = payOnline(A, "K-A", "O-MS-1").paymentId();
         long second = payOnline(B, "K-B", "O-MS-2").paymentId();
+        // 두 취소가 모두 멱등 행이 없음을 확인한 뒤에야 잠금으로 나아가게 해 처리 구간을 겹친다
+        CountDownLatch bothMissed = new CountDownLatch(2);
+        doAnswer(invocation -> {
+            bothMissed.countDown();
+            await(bothMissed);
+            return null;
+        }).when(cancelHooks).afterIdempotencyMiss(anyLong());
 
         List<Response> canceled = together(() -> cancel(A, "C-1", first), () -> cancel(B, "C-1", second));
         List<Response> replayed = together(() -> cancel(A, "C-1", first), () -> cancel(B, "C-1", second));
@@ -224,6 +245,11 @@ class MemberIdempotencyScopeTest extends IntegrationTest {
         assertThat(paidAgain.status()).as(paidAgain.body()).isEqualTo(200);
         assertThat(paidAgain.paymentId()).isEqualTo(paid.paymentId());
         assertCanceled(canceledAgain, paid.paymentId());
+        // 옮기지 못한 취소 행은 같은 200을 돌려주며 새 행을 남기므로, 행 수와 범위로 재생임을 확인한다
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM idempotency_request", Long.class))
+                .isEqualTo(3);
+        assertThat(scopeRows("CANCEL_PAYMENT"))
+                .containsExactly(new ScopeRow("ONLINE:1", paid.paymentId()));
         assertThat(paymentCount()).isEqualTo(payments);
         assertThat(mockGateway.stats().authorizeCalls()).isEqualTo(calls.authorizeCalls());
         assertThat(mockGateway.stats().cancelCalls()).isEqualTo(calls.cancelCalls());

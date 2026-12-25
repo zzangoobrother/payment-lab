@@ -88,6 +88,7 @@ settlement:
     # 영업일이 끝난 시각부터 청구를 기다리는 기한. start-delay보다 길고 lookback-days일 이하여야 한다
     submit-wait: 24h
     # 따라잡기 상한. 이보다 오래 끝나지 않은 영업일은 EXPIRED가 된다
+    # 일광절약시간이 있는 business-zone에서는 submit-wait를 lookback-days일보다 1시간 넘게 짧게 둔다
     lookback-days: 7
     # 끝나지 않은 영업일을 다시 보는 간격의 하한과 상한
     retry-min: 1m

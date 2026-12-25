@@ -977,7 +977,7 @@ TRAILER,1,206750
 | `settlement.schedule.poll-interval` | `1m` | 주기의 간격(앞 주기가 끝난 뒤부터). 양수 |
 | `settlement.schedule.start-delay` | `10m` | 영업일이 끝난 뒤 그 영업일의 행을 열기까지. 0 이상. 결제 트랜잭션이 커밋되는 데 걸리는 최대 시간보다 길게 둔다. 인스턴스가 여럿이면 결제 인스턴스와 스케줄 인스턴스 사이의 시계 차이도 여기에 포함해야 한다. 0이나 아주 짧은 값은 자정을 걸친 결제의 원장을 ①이 놓쳐 늦은 매입을 만들 수 있다 |
 | `settlement.schedule.submit-wait` | `24h` | ①을 기다리는 기한. `start-delay`보다 길고 `lookback-days`일 이하 |
-| `settlement.schedule.lookback-days` | `7` | 따라잡기 상한. 1 이상 |
+| `settlement.schedule.lookback-days` | `7` | 따라잡기 상한. 1 이상. 일광절약시간이 있는 `business-zone`에서는 `submit-wait`를 `lookback-days`일보다 1시간 넘게 짧게 둔다 |
 | `settlement.schedule.retry-min` / `retry-max` | `1m` / `1h` | 다시 보는 간격. 양수이고 `retry-min ≤ retry-max` |
 | `settlement.schedule.lease` | `10m` | 주기 lease. 양수 |
 | `settlement.close.chunk-size` | `20` | 마감 청크 트랜잭션 하나가 처리하는 대상 수. 1 이상이고 아니면 기동에 실패한다. 결과(해시)에는 영향이 없다 |

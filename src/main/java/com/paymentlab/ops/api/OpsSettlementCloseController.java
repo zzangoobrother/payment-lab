@@ -1,8 +1,11 @@
 package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.AdjustmentView;
+import com.paymentlab.ops.application.CloseCandidatesView;
 import com.paymentlab.ops.application.FeePolicyView;
 import com.paymentlab.ops.application.OpsSettlementCloseService;
+import com.paymentlab.ops.application.SettlementCloseItemView;
+import com.paymentlab.ops.application.SettlementCloseView;
 import com.paymentlab.ops.application.SettlementIssueView;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -68,6 +71,42 @@ public class OpsSettlementCloseController {
             @RequestParam(name = "size", defaultValue = "20") int size) {
         OpsSettlementController.requirePage(page, size);
         return service.adjustments(provider, payoutGroupId, page, size);
+    }
+
+    @GetMapping("/closes")
+    public SettlementCloseView.Listing closes(
+            @RequestParam(name = "businessDate", required = false) String businessDate,
+            @RequestParam(name = "status", required = false) String status,
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @RequestParam(name = "size", defaultValue = "20") int size) {
+        OpsSettlementController.requirePage(page, size);
+        return service.closes(businessDate, status, page, size);
+    }
+
+    @GetMapping("/closes/candidates")
+    public CloseCandidatesView candidates(@RequestParam("businessDate") String businessDate) {
+        return service.candidates(businessDate);
+    }
+
+    /** 그룹 ID에는 '/' 같은 문자가 들어갈 수 있어 경로가 아니라 질의 파라미터로 받는다. */
+    @GetMapping("/closes/items/detail")
+    public SettlementCloseItemView.Detail itemDetail(
+            @RequestParam(name = "provider", required = false) String provider,
+            @RequestParam(name = "payoutGroupId", required = false) String payoutGroupId) {
+        return service.itemDetail(provider, payoutGroupId);
+    }
+
+    @GetMapping("/closes/{id}")
+    public SettlementCloseView close(@PathVariable long id) {
+        return service.close(id);
+    }
+
+    @GetMapping("/closes/{id}/items")
+    public SettlementCloseItemView.Listing closeItems(@PathVariable long id,
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @RequestParam(name = "size", defaultValue = "20") int size) {
+        OpsSettlementController.requirePage(page, size);
+        return service.closeItems(id, page, size);
     }
 
     @GetMapping("/fee-policies")

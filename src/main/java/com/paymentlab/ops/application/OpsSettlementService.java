@@ -28,7 +28,9 @@ import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementAdjustmentRepository;
+import com.paymentlab.settlement.infrastructure.SettlementItemRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -79,6 +81,8 @@ public class OpsSettlementService {
     private final PayoutRecordRepository payouts;
     private final AcquisitionRecordRepository acquisitions;
     private final PayoutGroupFactsReader payoutGroupFacts;
+    private final SettlementItemRepository settlementItems;
+    private final SettlementRunRepository settlementRuns;
     private final Set<String> settlementProviders;
     private final SettlementProperties properties;
     private final BusinessCalendar calendar;
@@ -90,7 +94,8 @@ public class OpsSettlementService {
             ReconciliationIssueRepository issues,
             IssueClosureRepository closures, SettlementAdjustmentRepository adjustments,
             PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
-            PayoutGroupFactsReader payoutGroupFacts, Set<String> settlementProviders,
+            PayoutGroupFactsReader payoutGroupFacts, SettlementItemRepository settlementItems,
+            SettlementRunRepository settlementRuns, Set<String> settlementProviders,
             SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper) {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
@@ -103,6 +108,8 @@ public class OpsSettlementService {
         this.payouts = payouts;
         this.acquisitions = acquisitions;
         this.payoutGroupFacts = payoutGroupFacts;
+        this.settlementItems = settlementItems;
+        this.settlementRuns = settlementRuns;
         this.settlementProviders = settlementProviders;
         this.properties = properties;
         this.calendar = calendar;
@@ -235,7 +242,15 @@ public class OpsSettlementService {
                 detail.deposits().stream()
                         .map(deposit -> new PayoutGroupView.Deposit(deposit.bankTransactionId(),
                                 deposit.actualDate(), deposit.amount().value()))
-                        .toList());
+                        .toList(),
+                closeOf(provider, payoutGroupId));
+    }
+
+    private PayoutGroupView.Close closeOf(String provider, String payoutGroupId) {
+        return settlementItems.findClosedGroupItem(provider, payoutGroupId)
+                .map(item -> settlementRuns.findById(item.runId()).orElseThrow())
+                .map(run -> new PayoutGroupView.Close(run.id(), run.businessDate(), run.revision()))
+                .orElse(null);
     }
 
     /** onDate는 조회한 영업일의 지급 예정이다. 없으면 다른 영업일로 적재된 지급 예정이 있는지 본다. */
@@ -280,7 +295,7 @@ public class OpsSettlementService {
         }
     }
 
-    private static <E extends Enum<E>> E parseName(Class<E> type, String name) {
+    static <E extends Enum<E>> E parseName(Class<E> type, String name) {
         return Arrays.stream(type.getEnumConstants())
                 .filter(constant -> constant.name().equals(name))
                 .findFirst()

@@ -1,9 +1,12 @@
 package com.paymentlab.settlement.infrastructure;
 
 import com.paymentlab.settlement.domain.SettlementRun;
+import com.paymentlab.settlement.domain.SettlementRunStatus;
 import jakarta.persistence.LockModeType;
 import java.time.LocalDate;
 import java.util.Optional;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
@@ -15,6 +18,14 @@ public interface SettlementRunRepository extends JpaRepository<SettlementRun, Lo
     @Query("select r from SettlementRun r"
             + " where r.status = com.paymentlab.settlement.domain.SettlementRunStatus.PREPARED")
     Optional<SettlementRun> findPrepared();
+
+    /** 조회용. null인 조건은 적용하지 않으며 id 내림차순이다. */
+    @Query("select r from SettlementRun r"
+            + " where (:businessDate is null or r.businessDate = :businessDate)"
+            + " and (:status is null or r.status = :status)"
+            + " order by r.id desc")
+    Page<SettlementRun> search(@Param("businessDate") LocalDate businessDate,
+            @Param("status") SettlementRunStatus status, Pageable pageable);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select r from SettlementRun r where r.id = :id")

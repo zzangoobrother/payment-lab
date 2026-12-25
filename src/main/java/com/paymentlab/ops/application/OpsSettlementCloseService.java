@@ -1,18 +1,28 @@
 package com.paymentlab.ops.application;
 
 import com.paymentlab.settlement.application.AdjustmentService;
+import com.paymentlab.settlement.application.CloseEvaluation;
+import com.paymentlab.settlement.application.CloseEvaluator;
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.FeePolicyVersionConflictException;
+import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
+import com.paymentlab.settlement.application.SettlementItemNotFoundException;
+import com.paymentlab.settlement.domain.BusinessCalendar;
 import com.paymentlab.settlement.domain.SettlementAdjustment;
 import com.paymentlab.settlement.domain.SettlementItem;
 import com.paymentlab.settlement.domain.SettlementItemLine;
 import com.paymentlab.settlement.domain.SettlementRun;
+import com.paymentlab.settlement.domain.SettlementRunStatus;
+import com.paymentlab.settlement.domain.SettlementRunTarget;
+import com.paymentlab.settlement.domain.TargetDisposition;
 import com.paymentlab.settlement.infrastructure.FeePolicyReader;
 import com.paymentlab.settlement.infrastructure.SettlementAdjustmentRepository;
 import com.paymentlab.settlement.infrastructure.SettlementItemLineRepository;
 import com.paymentlab.settlement.infrastructure.SettlementItemRepository;
 import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
+import com.paymentlab.settlement.infrastructure.SettlementRunTargetRepository;
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +33,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -47,11 +58,16 @@ public class OpsSettlementCloseService {
     private final SettlementItemRepository items;
     private final SettlementItemLineRepository lines;
     private final SettlementRunRepository runs;
+    private final SettlementRunTargetRepository targets;
+    private final CloseEvaluator evaluator;
+    private final BusinessCalendar calendar;
+    private final Clock clock;
 
     public OpsSettlementCloseService(OpsSettlementCloseTransaction transaction, FeePolicyReader feePolicies,
             OpsSettlementService settlementService, Set<String> settlementProviders,
             SettlementAdjustmentRepository adjustments, SettlementItemRepository items,
-            SettlementItemLineRepository lines, SettlementRunRepository runs) {
+            SettlementItemLineRepository lines, SettlementRunRepository runs, SettlementRunTargetRepository targets,
+            CloseEvaluator evaluator, BusinessCalendar calendar, Clock clock) {
         this.transaction = transaction;
         this.feePolicies = feePolicies;
         this.settlementService = settlementService;
@@ -60,6 +76,10 @@ public class OpsSettlementCloseService {
         this.items = items;
         this.lines = lines;
         this.runs = runs;
+        this.targets = targets;
+        this.evaluator = evaluator;
+        this.calendar = calendar;
+        this.clock = clock;
     }
 
     /** @param created 이번에 만들었으면 true. 같은 내용의 재전송이면 false */
@@ -153,6 +173,117 @@ public class OpsSettlementCloseService {
         }
         return new AdjustmentView.Listing(toAdjustmentViews(found.getContent()), page, size,
                 found.getTotalElements());
+    }
+
+    @Transactional(readOnly = true)
+    public SettlementCloseView.Listing closes(String businessDate, String status, int page, int size) {
+        Page<SettlementRun> found = runs.search(
+                businessDate == null ? null : OpsSettlementService.parseDate(businessDate),
+                status == null ? null : OpsSettlementService.parseName(SettlementRunStatus.class, status),
+                PageRequest.of(page, size));
+        return new SettlementCloseView.Listing(
+                found.getContent().stream().map(OpsSettlementCloseService::toSummary).toList(), page, size,
+                found.getTotalElements());
+    }
+
+    @Transactional(readOnly = true)
+    public SettlementCloseView close(long settlementRunId) {
+        SettlementRun run = requireRun(settlementRunId);
+        return new SettlementCloseView(toSummary(run), targets.findByRunIdOrderById(settlementRunId).stream()
+                .map(OpsSettlementCloseService::toTarget)
+                .toList());
+    }
+
+    @Transactional(readOnly = true)
+    public SettlementCloseItemView.Listing closeItems(long settlementRunId, int page, int size) {
+        requireRun(settlementRunId);
+        Page<SettlementItem> found = items.findByRunIdOrderById(settlementRunId, PageRequest.of(page, size));
+        return new SettlementCloseItemView.Listing(
+                found.getContent().stream().map(OpsSettlementCloseService::toItemView).toList(), page, size,
+                found.getTotalElements());
+    }
+
+    /** 확정(CLOSED)한 회차의 그룹 항목만 대상이다. */
+    @Transactional(readOnly = true)
+    public SettlementCloseItemView.Detail itemDetail(String provider, String payoutGroupId) {
+        requireGroupKey(provider, payoutGroupId);
+        SettlementItem item = items.findClosedGroupItem(provider, payoutGroupId)
+                .orElseThrow(() -> new SettlementItemNotFoundException(provider, payoutGroupId));
+        return new SettlementCloseItemView.Detail(
+                toSummary(runs.findById(item.runId()).orElseThrow()),
+                toItemView(item),
+                lines.findByItemIdInOrderById(List.of(item.id())).stream()
+                        .map(OpsSettlementCloseService::toLine)
+                        .toList(),
+                toAdjustmentViews(adjustments.findByTargetItemIdOrderByIdDesc(item.id(), Pageable.unpaged())
+                        .getContent()));
+    }
+
+    /**
+     * 준비 단계와 같은 코드로 평가한다. 아무것도 쓰지 않는다. 회차 확인과 평가가 한 트랜잭션(REPEATABLE READ)의
+     * 같은 읽기를 써야, 그 사이에 다른 요청이 회차를 준비하고 항목을 써도 후보가 일부 빠진 응답이 나오지 않는다.
+     */
+    @Transactional(readOnly = true)
+    public CloseCandidatesView candidates(String businessDate) {
+        LocalDate date = OpsSettlementService.parseDate(businessDate);
+        // 마감처럼 영업일이 끝나야 한다
+        if (!date.isBefore(calendar.today(clock))) {
+            throw invalid();
+        }
+        SettlementRun prepared = runs.findPrepared().orElse(null);
+        if (prepared != null) {
+            // 다음 마감은 새로 판정하지 않고 이 회차를 이어 가므로 후보를 싣지 않는다
+            return new CloseCandidatesView(date,
+                    new CloseCandidatesView.PreparedRun(prepared.id(), prepared.businessDate(), prepared.revision()),
+                    List.of(), null, List.of(), 0);
+        }
+        CloseEvaluation evaluation = evaluator.evaluate(date);
+        return new CloseCandidatesView(date, null,
+                evaluation.unmet().stream().map(Enum::name).toList(),
+                evaluation.policyVersion(),
+                evaluation.candidates().stream().map(OpsSettlementCloseService::toCandidate).toList(),
+                evaluation.pendingAdjustments().size());
+    }
+
+    private SettlementRun requireRun(long settlementRunId) {
+        return runs.findById(settlementRunId)
+                .orElseThrow(() -> new SettlementCloseNotFoundException(settlementRunId));
+    }
+
+    private static SettlementCloseView.Summary toSummary(SettlementRun run) {
+        return new SettlementCloseView.Summary(run.id(), run.businessDate(), run.revision(), run.status().name(),
+                run.policyVersion(), run.snapshotHash(), run.itemCount(), run.preparedBy(), run.prepareReason(),
+                run.preparedAt(), run.closedAt(), run.abortedBy(), run.abortReason(), run.abortedAt());
+    }
+
+    private static SettlementCloseView.Target toTarget(SettlementRunTarget target) {
+        return new SettlementCloseView.Target(target.kind().name(), target.sourceRef(), target.provider(),
+                target.payoutGroupId(), target.disposition().name(),
+                target.exclusionReason() == null ? null : target.exclusionReason().name(), target.openIssueCount(),
+                target.closedIssueCount(), target.processed());
+    }
+
+    private static SettlementCloseItemView toItemView(SettlementItem item) {
+        return new SettlementCloseItemView(item.id(), item.runId(), item.kind().name(), item.sourceRef(),
+                item.provider(), item.payoutGroupId(), item.expectedDate(), item.payoutStatus(), item.purchaseSum(),
+                item.refundSum(), item.ourNet(), item.policyVersion(), item.feeRate(), item.ourFee(),
+                item.payoutNet(), item.payoutFee(), item.payoutGross(), item.expectedDeposit(),
+                item.closedIssueCount(), item.adjustmentId(), item.adjustmentRef(), item.externalAcquisitionId(),
+                item.amount(), item.reason(), item.createdAt());
+    }
+
+    private static SettlementCloseItemView.Line toLine(SettlementItemLine line) {
+        return new SettlementCloseItemView.Line(line.externalAcquisitionId(), line.requestId(), line.kind(),
+                line.resultAmount(), line.requestAmount(), line.paymentEntryId(), line.paymentId(), line.counted(),
+                line.exclusion(), line.acquisitionRecordId());
+    }
+
+    private static CloseCandidatesView.Candidate toCandidate(CloseEvaluation.Candidate candidate) {
+        var decision = candidate.decision();
+        return new CloseCandidatesView.Candidate(candidate.key().provider(), candidate.key().payoutGroupId(),
+                decision.disposition() == TargetDisposition.INCLUDED,
+                decision.reason() == null ? null : decision.reason().name(), decision.openIssueIds(),
+                decision.closedIssueCount());
     }
 
     /** 대상 항목과 행은 한 번에 읽고, 조정이 들어간 회차는 조정마다 찾는다. */

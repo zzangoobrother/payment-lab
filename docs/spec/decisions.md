@@ -64,6 +64,17 @@
 | 원천 파일 검증 실패, 업로드·내려받기 모두. 본문 `reason`에 거부 사유(Phase 4a) | 400 `SOURCE_FILE_REJECTED` |
 | 이슈 조회, 없는 이슈 ID(Phase 4a) | 404 `ISSUE_NOT_FOUND` |
 | 지급 그룹 상세 조회, 없는 그룹(Phase 4b) | 404 `PAYOUT_GROUP_NOT_FOUND` |
+| 정산 작업·업로드, 끝나지 않은(`PREPARED`) 마감 회차가 있음. 그 영업일의 마감만 시작할 수 있다(Phase 4c) | 409 `SETTLEMENT_CLOSE_IN_PROGRESS` |
+| 마감, 선행 조건을 채우지 못함. 본문 `unmet`에 채우지 못한 조건의 이름(Phase 4c) | 409 `SETTLEMENT_CLOSE_NOT_READY` |
+| 마감 회차 조회·포기, 없는 회차(Phase 4c) | 404 `SETTLEMENT_CLOSE_NOT_FOUND` |
+| 마감 회차 포기, `PREPARED`가 아닌 회차(Phase 4c) | 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE` |
+| 확정 항목 조회·조정 기록, 확정한 그룹 항목이나 그 구성 거래가 없음(Phase 4c) | 404 `SETTLEMENT_ITEM_NOT_FOUND` |
+| 조정 기록, 신규 / 같은 `adjustmentRef` 같은 내용의 재전송(Phase 4c) | 201 / 200 |
+| 조정 기록, 같은 `adjustmentRef` 다른 내용(Phase 4c) | 409 `ADJUSTMENT_REF_CONFLICT` |
+| 이슈 수동 종결에 적은 조정 참조가 없음(Phase 4c) | 404 `ADJUSTMENT_NOT_FOUND` |
+| 이슈 수동 종결, `OPEN`이 아닌 이슈(Phase 4c) | 409 `ISSUE_NOT_OPEN` |
+| 수수료 정책 등록, 신규 / 같은 버전 같은 내용의 재전송(Phase 4c) | 201 / 200 |
+| 수수료 정책 등록, 같은 버전 다른 적용 시작일이나 요율(Phase 4c) | 409 `FEE_POLICY_VERSION_CONFLICT` |
 
 ### 테스트 시나리오 T08 분할 (PDF p.19 보완)
 - T08a 카드 단독 결제의 취소 응답 유실 → CANCELING, 조회 후 CANCELED. Phase 2.
@@ -461,21 +472,22 @@
 
 #### 알려진 한계(4a에서 고치지 않음)
 
-- 중단된 파일(`LOADING`)의 선완료가 재파싱에서 거부되면(파서 규칙·영업일 시간대가 바뀐 경우) 그 출처의 적재가 계속 실패한다. 해제 수단은 4c의 운영 명령과 함께 본다.
+- 중단된 파일(`LOADING`)의 선완료가 재파싱에서 거부되면(파서 규칙·영업일 시간대가 바뀐 경우) 그 출처의 적재가 계속 실패한다. 해제 수단은 4d에서 본다.
 - 청구가 없는 매입 결과 행을 적재하는 트랜잭션과 같은 결제사의 청구 생성이 동시에 돌면 교착이 날 수 있다(한쪽 실행이 `FAILED`, 다시 실행하면 복구). 코드 추론이며 재현하지는 않았다.
 - 기존 Mock의 승인·취소 시각은 저장 전에 마이크로초로 자르지 않는다. 파일은 저장된 값으로 거르고 그 값을 내보내므로 행의 영업일과 파일의 영업일은 항상 같다.
 - 설계 §7의 "평가가 전체 테이블을 훑지 않게 인덱스를 둔다"를 지키지 못했다. 대사의 대상 수집과 청구 생성이 `payment_entry` 전체를 훑는다(조건이 `OR`와 anti-join이라 인덱스 하나로 풀리지 않는다). Phase 5에서 측정·개선한다.
-- 거부된 파일(`REJECTED`)은 원인을 고쳐도 같은 바이트면 다시 적재되지 않는다(저장된 거부 사유를 다시 검증하지 않고 돌려준다). 예를 들면 앱의 `business-zone`을 잘못 둬서 거부된 파일이다. 그 결제사·영업일·종류에 적재된 파일이 하나도 없으면 대사의 `SOURCE_FILE_MISSING`이 남아 숨지는 않는다. 해제 수단은 4c다.
-- 결제사가 응답하지 않아도 청구 작업은 건마다 timeout까지 기다리며 끝까지 보낸다. 그동안 `RECONCILE`은 409다. 연속 실패에서 멈추는 것은 4c의 비동기 실행과 함께 본다.
+- 거부된 파일(`REJECTED`)은 원인을 고쳐도 같은 바이트면 다시 적재되지 않는다(저장된 거부 사유를 다시 검증하지 않고 돌려준다). 예를 들면 앱의 `business-zone`을 잘못 둬서 거부된 파일이다. 그 결제사·영업일·종류에 적재된 파일이 하나도 없으면 대사의 `SOURCE_FILE_MISSING`이 남아 숨지는 않는다. 해제 수단은 4d다.
+- 결제사가 응답하지 않아도 청구 작업은 건마다 timeout까지 기다리며 끝까지 보낸다. 그동안 `RECONCILE`은 409다. 연속 실패에서 멈추는 것은 4d의 비동기 실행과 함께 본다.
 - (4b에서 해소) Mock의 매입 접수가 자정에 걸쳐 커밋되면 닫힌 영업일 파일에 행이 늦게 생길 수 있던 한계. 4b는 지급 예정 파일을 내보낼 때 영업일을 닫고 닫기와 접수를 직렬화하므로, 닫힌 영업일의 매입 결과 파일은 바뀌지 않는다. 거래 내역 파일의 자정 전제(4a 설계 5.3)는 그대로 남는다.
 - 기존 데이터가 있는 DB에 처음 도입할 때의 절차(도입 이전 원장을 청구·대사 대상에서 빼는 기준)는 정하지 않았다. 지금은 첫 실행이 과거 카드 원장 전부를 대상으로 삼는다.
-- 실행 소유를 잃은 작업(`RunLostException`)은 운영 API에서 500이다. 응답 코드는 4c에서 정한다.
+- 실행 소유를 잃은 작업(`RunLostException`)은 운영 API에서 500이다. 응답 코드는 4d에서 정한다.
 - (4b에서 해소) 매입 결과 파일에 원승인 ID가 없어 결과를 청구 내용과 묶을 수 없던 한계. 4b의 매입 결과 파일은 원승인 ID를 싣고, 원승인이 다른 결과는 `ACQUISITION_ORIGINAL_MISMATCH`로 드러나며 지급 계산에 넣지 않는다.
 
 #### 이월
 
 - 4b: Mock의 지급 그룹·지급 예정 파일, 은행 입금 파일, 수수료 정책과 계산, 입금 대사, T09의 입금 부분(100원 차이, 예정일 이전 대기).
-- 4c: 영업일 마감·스냅샷·재실행 해시·조정 이력(T10, T11), 수수료 정책 버전의 교체와 고정, 이슈 수동 종결과 사유, 스케줄·비동기 실행.
+- 4c: 영업일 마감·스냅샷·재실행 해시·조정 이력(T10, T11), 수수료 정책 버전의 교체와 고정, 이슈 수동 종결과 사유. 4c에서 구현했다.
+- 4d: 스케줄·비동기 실행과 아래 "알려진 한계"의 해제 수단·응답 코드. 처음에는 4c로 넘겼으나 4c를 다시 나눴다(아래 "Phase 4c 영업일 마감 결정").
 - 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API는 그 뒤의 별도 단계다(사용자 결정).
 
 ### Phase 4b 지급·입금 대사 결정 (2026-12-25)
@@ -599,7 +611,7 @@
 - V10 이전에 적재된 `acquisition_record`는 원승인 비교와 지급 그룹 계산에서 빠진다. 그런 영업일의 파일을 새 형식으로 다시 받으면 새 컬럼 때문에 "내용 다름"(`SOURCE_CONFLICT`)으로 잡힌다. `DepositReconcileTest.recordsLoadedBeforeV10ConflictAndLeaveGroupUnmatched`가 이 동작을 고정한다.
   - 올린 뒤 첫 일별 실행의 D−1이 4a로 적재한 영업일이면, 운영자가 따로 다시 받지 않아도 그 D−1 재수집에서 일어난다.
   - 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`이 남는다(파일은 `LOADED`). `detail`은 `ACQUIRED` 행이면 `originalExtTxId, payoutGroupId`, `REJECTED` 행이면 새 형식에서도 그룹 ID가 비어 있어 `originalExtTxId`뿐이다. 이전 적재분은 N에서 빠지므로, 그 지급 그룹의 지급 대상액이 N과 다르면 `PAYOUT_GROSS_MISMATCH` `OPEN`이 남는다(테스트처럼 그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부). 매입과 환불이 상쇄되어 지급 대상액이 0인 그룹은 N도 0이라 이 이슈가 생기지 않는다.
-  - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결 전에는 닫을 수단이 없다.
+  - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결 전에는 닫을 수단이 없었다. 4c부터는 `POST /v1/ops/settlement/issues/{id}/close`로 두 유형의 이슈를 사유와 함께 종결하고 ⑥ 마감을 실행한다. `SOURCE_CONFLICT`는 대사가 다시 평가하지 않아 닫힌 채고, `PAYOUT_GROSS_MISMATCH`는 금액이 달라지지 않는 한 닫힌 채다. 확정되는 항목에는 이전 적재분이 빠진 순매입액이 그대로 적힌다.
 - 파서가 `settlement.merchant-id`에 의존한다. 지급 예정 파일이 `LOADING`으로 남은 채 이 설정을 바꾸면 선완료(재파싱)가 `MERCHANT_MISMATCH`로 실패해 그 결제사의 지급 예정 적재가 막힌다. `LOADING`이 아니라 파일이 `MERCHANT_MISMATCH`로 `REJECTED`가 된 경우도 막힌다. 같은 바이트는 저장된 사유로 다시 거부되고 닫힌 영업일의 지급 예정 파일은 늘 같은 바이트라, `IMPORT_PAYOUTS`를 다시 실행해도 풀리지 않고 그 영업일의 `PAYOUT_MISSING`이 남는다.
 - 지급 그룹 하나를 읽을 때 구성 거래마다 사실을 다시 읽어 조회 수가 거래 수에 비례한다. 읽는 동안에는 쓰기가 없어 실행 lease가 연장되지 않는다. 큰 그룹의 성능은 Phase 5에서 본다.
 - Mock의 그룹 합산이 `long`을 넘으면 지급 예정 내려받기가 500으로 실패하고 영업일이 닫히지 않는다.
@@ -607,7 +619,8 @@
 
 #### 이월
 
-- **Phase 4c**: 영업일 마감·스냅샷·재실행 해시·조정 이력(T10, T11), 수수료 정책 버전의 교체와 고정, 이슈 수동 종결과 사유, 스케줄·비동기 실행, 4a가 4c로 넘긴 해제 수단들.
+- **Phase 4c**(구현함): 영업일 마감·스냅샷·재실행 해시·조정 이력(T10, T11), 수수료 정책 버전의 교체와 고정, 이슈 수동 종결과 사유.
+- **Phase 4d**: 스케줄·비동기 실행, 4a가 넘긴 해제 수단들.
 - 지급 보류의 해제. 같은 그룹의 상태가 바뀐 행은 지금 규칙으로는 `SOURCE_CONFLICT`다.
 - 음수 지급의 상계, 은행의 입금 반환(음수 입금), 예정일보다 늦은 입금의 분류.
 - 주말·공휴일 영업일 달력(지급 예정일은 달력일이다), 다중 가맹점·통화·계좌, 부분 취소.
@@ -620,3 +633,197 @@
 
 - 설계서는 Codex 리뷰 3회에서 모두 FAIL이었고, 지적 1건은 기각했다. 3회차의 중간 심각도 2건은 고쳤으나 다시 검증하지 않았다.
 - 구현은 Codex 리뷰를 2회 받았다. 1회차는 FAIL(중간 1건: 내려받기 전에 실행 소유를 확인하지 않아 lease를 잃은 실행이 결제사의 영업일을 닫을 수 있음, 낮음 3건)이었고 네 건을 모두 고쳤다. 2회차는 PASS(낮음 3건: 실행 요약의 그룹 수가 평가 대상으로 모은 수라는 점, 255자 `payoutRef`의 적재·대사 통합 테스트, 전환 한계 문구의 조건)였고 세 건을 고쳤다. 2회차 뒤의 수정은 Codex가 다시 보지 않았다.
+
+### Phase 4c 영업일 마감 결정 (2026-12-25)
+
+설계: `docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md`.
+
+#### Phase 4를 다시 나눈 것 (사용자 결정, 2026-12-25)
+
+Phase 4의 남은 이월을 4c(영업일 마감, 스냅샷과 해시, 중단 후 재실행, 조정 이력, 수수료 정책의 적용 시작일, 이슈 수동 종결. T10·T11)와 4d(스케줄·비동기 실행, `LOADING`·`REJECTED` 원천 파일의 해제 수단, 실행 소유를 잃은 작업의 응답 코드)로 나눴다. 4d의 항목은 마감과 독립이고, T10은 지금의 동기 실행과 테스트 훅으로 검증할 수 있다.
+
+#### 사용자 결정 (2026-12-25)
+
+- **미해결 이슈가 있는 건은 건별로 제외한다.** 검증된 그룹만 확정하고, 남은 그룹은 이슈가 풀리거나 수동 종결된 뒤 같은 영업일의 다음 회차가 확정한다. 배제: 하나라도 미해결이면 거부(이슈 하나가 정상 그룹까지 막고 수동 종결이 마감 통과용이 된다), 운영 승인으로 포함(틀렸을 수 있는 금액이 확정된다).
+- **조정은 운영자가 기록한다.** 조정은 다음 마감 회차의 항목이 되고, 열린 이슈는 그 조정을 근거로 수동 종결한다. 배제(이월): 조정을 대사의 예상 금액에 더하는 방식. 배제: 정책을 바꾸면 차액을 자동으로 만드는 방식(T11이 요구하는 범위를 넘는다).
+- **정책 교체는 적용 시작 영업일이다.** 배제: 활성 버전을 즉시 전환하는 방식(교체 시점에 미마감인 과거 그룹에 거짓 `FEE_MISMATCH`가 뜬다).
+- **마감 항목의 단위는 지급 그룹 항목과 구성 거래 행이다.** 배제(이월): 매입 전에 상쇄된 쌍과 거절된 청구를 항목으로 넣는 방식. 배제: 카드 원장 한 건이 항목인 방식(수수료를 그룹마다 절사한 값을 담을 곳이 없다).
+- **마감 기준은 지급 예정까지의 검증이다.** 입금은 조건이 아니다. 입금 차이는 마감 뒤에 이슈로 드러나고 조정과 수동 종결로 닫는다.
+- **수동 종결은 `OPEN`만 닫고 새 상태 `CLOSED`를 둔다.** 사유는 필수이고 조정을 근거로 달 수 있다.
+
+#### 작성자가 정한 것
+
+| 항목 | 정한 것 | 이유 |
+|---|---|---|
+| 재실행 구조 | 준비 트랜잭션에서 회차와 대상을 고정 → 대상 단위 청크로 계산·커밋 → 종료 트랜잭션에서 해시와 확정 | PDF p.15의 배치 경계다. 한 트랜잭션에 통째로 하면 재시작이 자명해져 T10이 검증하는 것이 없다 |
+| 미완료 회차의 보호 | `PREPARED` 회차가 있으면 청구·적재·대사 작업을 409로 막는다 | 중단과 재실행 사이에 입력이 바뀌면 "같은 입력, 같은 해시"가 성립하지 않는다 |
+| 미완료 회차의 포기 | 운영 명령으로 `PREPARED` 회차를 포기할 수 있다 | 위 보호가 풀 수단 없는 차단이 되지 않게 한다 |
+| 대상과 스냅샷의 분리 | 준비 단계의 결정은 대상 테이블에, 확정 내용은 삽입만 하는 항목·행 테이블에 둔다 | 항목·행에 갱신이 없어야 I-06을 코드 구조로 지킬 수 있다 |
+| 해시의 범위 | 업무 내용만 정해진 순서로 넣는다. 자동 증가 ID와 시각은 넣지 않는다 | 처리 순서와 중단 여부가 해시에 영향을 주지 않는다 |
+| 마감의 선행 조건 | 마지막으로 성공한 대사 뒤에 청구·적재 작업도 정책 등록도 없어야 한다 | "평가하지 않은 것은 해소가 아니다"를 마감에 적용한다 |
+| 대사의 평가 대상 확대 | 수동 종결한 이슈의 단위와, 새로 등록한 정책이 적용되는 미마감 그룹을 다시 평가한다 | 마감은 저장된 이슈를 믿으므로 조건이 바뀐 단위를 대사가 빠짐없이 다시 봐야 한다 |
+| 준비 단계의 재확인 | 지급 묶음의 판정을 그때의 값으로 다시 구해 저장된 이슈와 맞지 않으면 제외한다 | 대사의 평가 대상에 빈틈이 있어도 검증되지 않은 금액이 확정되지 않게 하는 안전망이다 |
+| 같은 시작일의 정책 버전 | 허용하고 나중에 등록한 것이 이긴다 | 버전과 요율이 불변이라 잘못 넣은 요율을 바로잡을 길이 이것뿐이다 |
+| 넘침·요율 없음 | 금액을 구할 수 없는 그룹은 수동 종결해도 제외한다 | 구하지 못한 값을 스냅샷에 확정할 수 없다 |
+| 조정 명령의 재전송 | 호출자가 주는 `adjustmentRef`로 구분한다 | 포인트 적립의 `earnRef`와 같은 방식이다 |
+
+#### 마감의 선행 조건
+
+새 회차를 준비할 때만 본다. 하나라도 채우지 못하면 409 `SETTLEMENT_CLOSE_NOT_READY`이고 회차를 만들지 않는다.
+
+| `unmet` | 조건 | 이유 |
+|---|---|---|
+| `NO_RECONCILE_OF_DATE` | 영업일 D의 `RECONCILE`이 한 번은 성공했다 | D의 기대하는 파일이 한 번은 평가돼야 한다 |
+| `JOB_AFTER_RECONCILE` | 마지막으로 성공한 대사 뒤에 시작한 `SUBMIT_ACQUISITION`·`IMPORT_*` 실행이 없다(상태를 가리지 않는다) | 실패한 실행도 청구 상태나 레코드를 일부 커밋했을 수 있다. 선후는 실행 행의 ID로 가린다. ID는 작업 시작 잠금 아래에서 매겨져 시작 순서와 같고, 시각은 같은 값이 나올 수 있다 |
+| `UNRECONCILED_FILE` | `LOADED`인데 대사에 반영되지 않은 파일이 없다 | 적재한 원천을 아직 평가하지 않았다 |
+| `UNRECONCILED_POLICY` | 대사에 반영되지 않은 정책 버전이 없다 | 등록하면 미마감 그룹을 새 정책으로 다시 평가해야 한다 |
+
+#### 포함·제외 판정
+
+후보는 매입 영업일이 D이고 아직 어느 항목에도 없는 지급 그룹이다(지급 예정이 D인 그룹과, 지급 예정 없이 D의 `ACQUIRED` 결과만 가리키는 그룹). 위에서부터 처음 맞는 사유로 제외하고 하나도 맞지 않으면 포함한다.
+
+| 순서 | 조건 | `exclusion_reason` |
+|---|---|---|
+| 1 | 지급 예정이 없다 | `NO_PAYOUT` |
+| 2 | 최종본이 적재되지 않았다 | `NOT_FINAL` |
+| 3 | 준비한 정책 버전에 그 결제사의 요율이 없다(버전이 없는 경우 포함) | `NO_FEE_RULE` |
+| 4 | 종류별 청구 금액 합, 우리 순매입액, 지급 대상액 가운데 하나라도 `long`을 넘는다 | `AMOUNT_OVERFLOW` |
+| 5 | 딸린 이슈에 `WAITING`·`OPEN`이 있다 | `OPEN_ISSUE` |
+| 6 | 재확인에서 저장된 이슈와 맞지 않는 발견이 있다 | `VERDICT_CHANGED` |
+
+- 재확인은 고정할 정책과 지금의 값으로 `DepositRules.judgeGroup`을 다시 구해, 지급 묶음의 발견마다 같은 유형의 이슈가 `CLOSED`이고 예상·실제 금액이 같은지 본다. 정상 흐름에서는 생기지 않는다. 생겼다면 대사를 다시 실행하고, 그래도 남으면 대사의 평가 대상에 빈틈이 있는 결함이다.
+- 대기 중인(어느 항목에도 없는) 조정은 영업일을 가리지 않고 전부 대상에 넣는다.
+- 포함한 그룹과 조정이 하나도 없으면 회차를 만들지 않고 작업은 성공으로 끝난다.
+
+**딸린 이슈**는 포함·제외 판단과 `closed_issue_count`에 함께 쓴다.
+
+| 묶음 | 이슈 |
+|---|---|
+| 지급 | 그 그룹 참조의 `DEPOSIT` 단계 이슈 가운데 `PAYOUT_MISSING`·`PAYOUT_UNVERIFIED`·`PAYOUT_GROSS_MISMATCH`·`FEE_MISMATCH`·`NEGATIVE_PAYOUT`·`PAYOUT_HELD` |
+| 매입 | 구성 거래(그 그룹을 가리키는 `ACQUIRED` 결과)마다. 대응 청구가 있으면 그 원장 단위 이슈, 없으면 그 결과 단위 이슈 |
+| 승인 | 대응 청구가 있는 구성 거래 원장의 승인 키 단위 이슈 |
+| 원천 상충 | 그 그룹의 지급 예정 행, 구성 거래의 매입 결과 행, 그 원장의 승인·취소 거래 내역 행을 가리키는 `SOURCE_CONFLICT` |
+
+- 입금 층(`NOT_DEPOSITED`, `DEPOSIT_SHORT`, `DEPOSIT_OVER`)과 `UNMATCHED_DEPOSIT`을 뺀 이유는 마감 기준이 지급 예정까지의 검증이기 때문이다. `SOURCE_FILE_MISSING`의 영향은 `NOT_FINAL`·`NO_PAYOUT`과 원장 단위의 대기 이슈로 잡힌다.
+- 지급 보류와 음수 지급은 딸린 이슈다. 운영자가 확인하고 수동 종결해야 그 그룹이 확정된다.
+
+#### 중단, 재실행, 포기
+
+- `PREPARED` 회차는 전체에서 하나뿐이다(DB 제약). 있는 동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. 조정 기록, 이슈 수동 종결, 정책 등록, 조회는 막지 않는다. 준비 단계가 대상과 정책을 이미 고정했다.
+- 다음 `CLOSE_SETTLEMENT(D)`는 선행 조건과 준비를 건너뛰고 `processed`가 거짓인 대상부터 이어 간다. 항목의 삽입과 대상의 처리 표시는 한 트랜잭션이고, `settlement_item.source_ref` 유일 키가 중복을 한 번 더 막는다.
+- 포기는 `PREPARED` 회차의 항목과 행을 지우고 회차를 `ABORTED`로 남긴다. 대상 행은 남기고 회차 번호는 다시 쓰지 않는다. 그룹과 조정은 다음 회차의 후보로 돌아간다. `CLOSED` 회차는 포기할 수 없다.
+- 포기 명령은 lease가 지난 `RUNNING` 실행을 직접 `ABANDONED`로 바꾼다. `PREPARED` 회차가 있는 동안 다른 작업의 시작 트랜잭션은 거부되며 롤백되어 중단 처리가 남지 않기 때문이다. lease가 남은 마감 실행이 있으면 409 `SETTLEMENT_JOB_RUNNING`이다.
+
+#### 스냅샷의 내용
+
+- 그룹 항목은 예정일·지급 상태, 종류별 합(`purchase_sum`, `refund_sum`)과 우리 순매입액, 고정한 정책 버전과 요율, 우리 수수료, 지급 예정의 순액·수수료·합, 예상 입금액, 수동 종결한 딸린 이슈 수를 담는다.
+- N ≠ G이거나 F ≠ 결제사 수수료인 그룹도 그 이슈가 수동 종결됐으면 확정한다. 두 값을 있는 그대로 적고 맞춘 값을 만들지 않는다.
+- 입금 합계는 적지 않는다. 마감 조건이 아니고 마감 뒤에 바뀐다.
+- 순매입액에 들어가지 않은 구성 거래도 행으로 넣고 빠진 사유를 적는다. N과 G가 다른 그룹을 확정했을 때 무엇이 빠졌는지 남아야 한다.
+
+#### 수수료 정책의 적용 시작일과 고정
+
+- 영업일 X에 적용할 버전은 `effective_from ≤ X`인 버전 가운데 시작일이 가장 늦은 것이고, 같으면 나중에 등록한 것이다.
+- 그룹 하나의 정책은 `CLOSED` 회차의 항목에 있으면 항목에 적힌 버전과 요율이고, 아니면 그룹의 매입 영업일에 적용할 버전이다. 대사와 지급 그룹 조회가 같다.
+- 버전과 요율은 등록 뒤 바꾸거나 지우지 않는다. `effective_from`은 과거여도 된다. 소급 등록은 마감된 그룹을 바꾸지 않고 미마감 그룹에 적용된다.
+- 대사는 반영되지 않은 버전이 있으면 그 가장 이른 시작일 이후가 매입 영업일인 미마감 지급 그룹을 전부 다시 평가하고, 수집 때 본 버전들의 `reconciled_at`을 성공 표시와 같은 트랜잭션에서 채운다. 수집 뒤에 커밋된 등록은 다음 대사가 다시 본다.
+- 준비 단계가 D에 적용할 버전을 회차에 적고 그 회차의 그룹 항목은 모두 그 버전과 요율을 쓴다.
+
+#### 수동 종결(`CLOSED`)
+
+| 이슈 상태 | 대사의 판정 | 결과 |
+|---|---|---|
+| `CLOSED` | 해소 | `CLOSED` 그대로. 사람이 닫은 기록을 `RESOLVED`로 덮지 않는다 |
+| `CLOSED` | 발견, 예상·실제 금액이 이슈의 값과 같다(둘 다 비어 있는 것 포함) | `CLOSED` 그대로. `last_seen_at`만 바꾼다 |
+| `CLOSED` | 발견, 금액이 다르다 | 다시 연다. 종결 기록은 남는다 |
+
+- 비교하는 것은 예상·실제 금액뿐이다.
+- 종결은 `RECONCILE`과 배타다. 작업 시작 잠금 아래에서 확인과 종결을 한 트랜잭션으로 한다.
+- 대사의 "열린 이슈" 묶음에 `CLOSED`를 더했다(`SOURCE_CONFLICT`는 그대로 뺀다). 4b는 파일 도착에 따른 재평가를 열린 대기 이슈에 맡겼는데(4b 설계 5.8), 사람이 그 이슈를 닫으면 재평가가 끊긴다. 예를 들어 `PAYOUT_UNVERIFIED`를 닫은 뒤 그 그룹의 새 행이 없는 최종본이 오면, 지급 대상액과 수수료를 한 번도 비교하지 않은 채 최종본 적재 조건만 채워진다.
+
+#### 해시
+
+회차의 해시는 아래 텍스트의 UTF-8 바이트에 대한 SHA-256(소문자 16진수 64자)이다. 모든 줄은 LF로 끝난다.
+
+```
+PAYMENTLAB-SETTLEMENT-SNAPSHOT/1
+RUN|{businessDate}|{revision}|{policyVersion}
+G|{provider}|{payoutGroupId}|{expectedDate}|{payoutStatus}|{purchaseSum}|{refundSum}|{ourNet}|{feeRate}|{ourFee}|{payoutNet}|{payoutFee}|{payoutGross}|{expectedDeposit}|{closedIssueCount}
+L|{externalAcquisitionId}|{requestId}|{kind}|{resultAmount}|{requestAmount}|{counted}|{exclusion}
+A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{reason}
+```
+
+- 순서: `G` 줄은 (`provider`, `payoutGroupId`)의 UTF-8 바이트 순이다. 각 `G` 줄 바로 뒤에 그 그룹의 `L` 줄이 `externalAcquisitionId`의 바이트 순으로 온다. `A` 줄은 그 뒤에 `adjustmentRef`의 바이트 순으로 온다.
+- 값: 날짜는 `YYYY-MM-DD`, 정수는 구분 기호 없는 10진수(음수는 `-`), `feeRate`는 소수 여섯 자리(`0.015000`), `counted`는 `1`·`0`, 비어 있는 값은 빈 문자열이다.
+- 문자열 값 안의 `\`, `|`, LF, CR은 `\\`, `\|`, `\n`, `\r`로 바꾼다.
+- 자동 증가 ID, 시각, 실행자, 대상 테이블의 내용(제외 기록 포함)은 넣지 않는다.
+- 형식을 바꾸면 첫 줄의 번호를 올린다. 저장한 해시는 다시 계산하지 않는다.
+
+#### 조정
+
+- 대상 그룹은 `CLOSED` 회차의 그룹 항목이어야 한다. 마감되지 않은 그룹의 차이는 조정이 아니라 이슈로 다룬다.
+- 조정은 대사 판정, 이슈 상태, 결제·포인트 상태를 바꾸지 않는다. 대상 항목과 그 회차의 해시도 바꾸지 않는다.
+- 조정은 바꾸거나 지우지 않는다. 잘못 넣은 조정은 반대 부호의 조정을 하나 더 기록해 상쇄한다.
+
+#### 설계서에 없던 것을 구현하며 정한 것
+
+- 운영 명령(정책 등록, 조정 기록, 수동 종결, 포기)과 마감의 준비 트랜잭션은 첫 문장으로 작업 시작 잠금(`JobStartLock`)을 잡고 `READ_COMMITTED`로 돈다. 시각은 잠금을 잡은 뒤에 구한다. 실행기의 작업 시작도 같은 잠금을 쓰도록 옮겼다.
+- 선행 조건을 채우지 못한 마감의 실행 기록은 `FAILED`로 남는다. 409 응답의 `unmet`은 `ClosePreconditionReader.Unmet`의 선언 순서다.
+- 정책 버전의 "같은 내용" 판정에 사유와 실행자를 넣지 않는다. 적용 시작일과 요율만 비교한다.
+- 요율의 자릿수는 적힌 자릿수로 센다(`0.0150000`은 일곱 자리라 400, `1e-2`는 받는다).
+- 정책은 설정된 결제사(`payment.gateway.providers`)만 받는다.
+- `settlement_item.adjustment_id`에는 외래키를 두지 않았다. `settlement_adjustment.target_item_id`와 순환한다.
+- 감사 로그의 `action` / `target_type`은 `REGISTER_FEE_POLICY` / `FEE_POLICY_VERSION`(대상 ID는 등록 순서 `seq`), `CLOSE_ISSUE` / `RECONCILIATION_ISSUE`, `ABORT_SETTLEMENT_CLOSE` / `SETTLEMENT_RUN`, `RECORD_ADJUSTMENT` / `SETTLEMENT_ADJUSTMENT`다. 상태를 바꾸지 않은 재전송은 남기지 않는다.
+- 마감 실행 요약의 키는 `settlementRunId`, `revision`, `candidates`, `included`, `excluded`, `adjustments`, `lines`다. 회차를 만들지 않으면 `settlementRunId`와 `revision`이 없다. 이어 간 실행도 첫 청크 전에 같은 키를 저장한다.
+- 정책 버전 컬럼(`settlement_policy_version.version`, `settlement_fee_rule.version`)의 정렬을 `utf8mb4_0900_bin`으로 바꿨다. 대소문자만 다른 버전은 다른 버전이다.
+- `SqlFailureSummary`의 제약 이름 표에 `uk_settlement_policy_version_active`를 남겼다. `SqlFailureSummaryTest.allowListMatchesConstraintsDefinedInMigrations`가 모든 마이그레이션의 CONSTRAINT 정의를 표와 정확히 비교하고 DROP을 보지 않기 때문이다(V11이 그 제약을 지웠다).
+- `settlement.domain`의 새 엔티티는 `settlement.application` 타입을 인자로 받지 않는다. 문자열과 도메인 안의 값 레코드(`SettlementItem.GroupValues`, `SettlementItemLine.Values`)를 받는다.
+- 마감의 승인 키 조회는 대사의 `ReconcileTargetReader.findAuthKeys`를 그대로 부른다. "대사가 원장과 함께 평가하는 키"가 한 곳에만 있어야 마감이 승인 단계의 미해결 이슈를 놓치지 않는다.
+- 후보 조회(`GET /closes/candidates`)는 오늘 영업일도 400이다(마감과 같은 조건).
+- `GET /adjustments`의 `provider`·`payoutGroupId`도 POST와 같은 규칙으로 검증한다. 마감되지 않은 그룹은 빈 목록이다.
+
+#### 고친 테스트
+
+4a·4b 테스트에서 고친 것은 다음과 같다. 이슈 유형·상태·건수의 기대는 바꾸지 않았다.
+
+| 테스트 | 고친 것 | 이유 |
+|---|---|---|
+| `SettlementMigrationTest`의 `v10FailsAndChangesNothingWhenLoadingFileExists`, `v10FillsCompletenessOfExistingFiles`, `v10SeedsOneActivePolicyWithBothProviders` | 마이그레이션 대상 버전을 10으로 고정 | V11이 활성 표시를 지운다 |
+| `SettlementSchemaTest.onlyOnePolicyVersionCanBeActive` | 삭제 | 활성 표시가 없어졌다 |
+| `FeePolicyReaderTest`의 `readsSeededActiveVersion`(`seedAppliesToEveryDate`로 대체), `missingProviderHasNoRate`, `noActiveVersionMeansNoRuleForEveryProvider`(`dateBeforeEveryVersionHasNoPolicy`로 대체) | 적용 시작일 기준 | 정책을 읽는 방식이 바뀌었다 |
+| `DepositReconcileTest.noActivePolicyRaisesFeeMismatchNotFailure` → `noApplicablePolicyRaisesFeeMismatchNotFailure` | 준비를 적용 시작일 기준으로 | 위와 같다 |
+| `DepositReconcileTest`(`unresolved` 도우미, `repeatedReconcileKeepsRowsAndFirstSeen`, `recordsLoadedBeforeV10ConflictAndLeaveGroupUnmatched`), `AcquisitionReconcileTest.rejectedThenAcquiredAndReverseOrderEndTheSame`, `OpsSettlementApiTest`의 `unresolvedIssues` 단언 | 미해결을 `WAITING`·`OPEN`으로 판별 | `CLOSED`가 생겨 "`RESOLVED`가 아님"이 미해결이 아니게 됐다 |
+| `IssueRecorderTest.absentTypeIsLeftUntouched` | 리포지토리 메서드 이름 | `CLOSED`를 함께 모으는 메서드가 됐다 |
+| `ReconcileTargetsTest`의 `issue` 도우미 | `CLOSED` 준비 추가 | 새 상태 |
+| `IntegrationTest` | 새 테이블을 비우고 수수료 정책을 시드로 되돌린다 | 테스트 격리 |
+| `SettlementAcceptanceTest` | 클래스에 청크 크기 1과 `SettlementHooks` 스파이 | 4c 시나리오. 기존 시나리오의 기대는 그대로다 |
+
+4c 안에서 앞 작업이 더했다가 뒤 작업이 고친 테스트는 다음과 같다. `ReconcileJobTest.onlyClosedRunItemsExcludeGroupFromReevaluation`(`PREPARED` 회차에서는 대사를 시작할 수 없어 앞 절반을 평가 대상 수집으로 확인), `ReconcileJobTest.unresolvedOf`(미해결 판별식), `OpsSettlementApiTest.closeSettlementJobIs400UntilConnected`(삭제하고 `OpsSettlementCloseApiTest.closeSettlementJobValidation`으로 대체).
+
+#### 알려진 한계(4c에서 고치지 않음)
+
+- 확정 내용의 불변을 DB 트리거로 강제하지 않는다. 코드 구조(삽입만 하는 엔티티)와 테스트로 지킨다.
+- 조정을 대사의 예상 금액에 반영하지 않는다.
+- 그룹 밖 청구(상쇄 쌍, 거절)는 스냅샷에 나오지 않는다.
+- 금액이 없는 유형의 이슈는 수동 종결 뒤 `detail`만 달라져서는 다시 열리지 않는다.
+- 합산이 넘친 그룹과 요율이 없는 그룹은 마감할 수단이 없다. 요율은 버전을 등록하면 풀린다.
+- 조정의 대상과 수동 종결하는 이슈의 관계를 검증하지 않는다.
+- 수동 종결한 이슈의 단위는 그 뒤의 모든 대사에서 다시 평가되므로 종결이 쌓일수록 대사가 보는 단위가 는다. Phase 5에서 측정한다.
+- 정책 버전을 등록하면 다음 대사가 그 시작일 이후의 미마감 그룹 전부를 다시 평가한다. 오래된 시작일로 소급하면 그만큼 많다.
+- 4a의 "마지막 대사 뒤에 바뀐 청구" 수집은 지금처럼 마지막으로 성공한 대사의 시작 시각을 쓴다.
+- 준비 트랜잭션이 그 영업일의 후보 전부와 딸린 이슈를 한 번에 읽는다. 후보 조회도 같은 코드이고 페이지가 없다. 큰 영업일의 성능은 Phase 5에서 측정한다.
+- 조정 목록은 조정마다 들어간 회차를 따로 읽고, 확정 항목 상세의 조정 수에는 상한이 없다.
+- 미완료 회차가 있는 동안 청구·적재·대사가 멈춘다. 이어 가거나 포기해야 풀린다. 자동으로 이어 가는 것은 4d의 스케줄 실행과 함께 본다.
+- 4b의 이월(지급 보류의 해제, 음수 지급의 상계, 입금 반환, 달력, 다중 가맹점·통화·계좌, 부분 취소, 최종본이 빠뜨린 행)은 그대로다.
+- 4c와 별개인 Phase 3의 미해결 관찰: `OpsPointApiTest.concurrentSameEarnRefDifferentNewMembersIs201And409`가 4c 작업 중 전체 실행에서 두 번, 그 클래스만 세 번 돌렸을 때 한 번 `point_lot` 삽입 교착으로 실패했다. 4c는 적립 경로를 바꾸지 않았고 원인은 조사하지 않았다.
+
+#### 이월
+
+- **Phase 4d**: 스케줄·비동기 실행, 결제사가 응답하지 않을 때 청구 작업을 멈추는 것, `LOADING`·`REJECTED` 파일의 해제 수단, `RunLostException`의 응답 코드.
+- 지표와 10만 건 배치 측정 → Phase 5.
+- 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API → 그 뒤의 별도 단계(사용자 결정).
+
+#### 설계·계획 리뷰
+
+- 설계서는 Codex 리뷰 3회에서 모두 FAIL이었고, 지적 12건(높음 2·중간 6·낮음 4)을 전부 반영했다. 기각은 없다. 3회차의 수정 2건은 다시 검증하지 않았다.
+- 구현 계획서는 Codex 리뷰 3회에서 모두 FAIL이었다(1회차 높음 4·중간 6·낮음 2, 2회차 중간 3·낮음 3, 3회차 중간 1·낮음 2). 전부 반영했고 기각은 없다. 3회차의 수정 3건은 다시 검증하지 않았다.

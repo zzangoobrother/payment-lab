@@ -8,7 +8,9 @@ Phase 3에서 포인트 원장(적립·예약·사용·복원), 카드+포인트
 
 Phase 4a에서 Mock 결제사의 매입 접수와 원천 파일, 매입 청구 전송, 거래 내역·매입 결과 적재, 승인·매입 대사와 정산 운영 API를 구현했다(아래 "정산 대사").
 
-Phase 4b에서 Mock의 영업일 닫기와 지급 그룹, 지급 예정·은행 입금 적재, 수수료 정책, 입금 대사와 지급 그룹 조회를 구현했다. 영업일 마감(4c)은 아직 없다.
+Phase 4b에서 Mock의 영업일 닫기와 지급 그룹, 지급 예정·은행 입금 적재, 수수료 정책, 입금 대사와 지급 그룹 조회를 구현했다.
+
+Phase 4c에서 영업일 마감과 스냅샷 해시, 중단 후 재실행과 포기, 조정 기록, 수수료 정책의 적용 시작일, 이슈 수동 종결을 구현했다. 스케줄·비동기 실행(4d)은 아직 없다.
 
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
@@ -16,6 +18,7 @@ Phase 4b에서 Mock의 영업일 닫기와 지급 그룹, 지급 예정·은행 
 - Phase 3 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-22-phase3-point-design.md), [계획](docs/superpowers/plans/2026-12-23-phase3-point.md)
 - Phase 4a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md), [계획](docs/superpowers/plans/2026-12-24-phase4a-reconciliation.md)
 - Phase 4b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4b-payout-deposit.md)
+- Phase 4c 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4c-settlement-close.md)
 
 ## 사전 요구사항
 
@@ -391,11 +394,22 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 503은 "새 결제나 새 취소를 만들려 했으나 보낼 곳이 없다"는 경우에만 나간다. 멱등 재생, 입력 검증, 활성 결제 검사, 취소 상태 판정이 503보다 먼저라서 장애 중에도 같은 키 재요청은 저장된 결과로, 없는 주문은 404로 응답한다. 취소 결제사는 활성 시도가 아니라 승인 원장에 연결된 시도로 정한다.
 
-## 정산 대사 (Phase 4a·4b)
+## 정산 대사 (Phase 4a·4b·4c)
 
-설계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(매입까지), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(지급·입금). 결정 요약은 `docs/spec/decisions.md`의 "Phase 4a 정산 대사 결정"과 "Phase 4b 지급·입금 대사 결정"이다.
+설계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(매입까지), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(지급·입금), `docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md`(영업일 마감). 결정 요약은 `docs/spec/decisions.md`의 "Phase 4a 정산 대사 결정", "Phase 4b 지급·입금 대사 결정", "Phase 4c 영업일 마감 결정"이다.
 
-정산 작업은 결제·포인트 데이터를 읽기만 한다. 불일치는 `reconciliation_issue`에 거래·지급 그룹·입금 단위로 남기고 고치지 않는다.
+정산 작업은 결제·포인트 데이터를 읽기만 한다. 불일치는 `reconciliation_issue`에 거래·지급 그룹·입금 단위로 남기고 고치지 않는다. 검증이 끝난 지급 그룹은 영업일 마감이 스냅샷으로 확정한다.
+
+### 4b에서 올리기 (V11)
+
+- **활성이 아닌 수수료 정책 버전이 없어야 한다.** 있으면 V11은 첫 문장(`chk_settlement_policy_version_v11_all_active`)에서 실패하고 스키마는 바뀌지 않는다. 비활성 버전은 언제부터 적용할지 정할 수 없기 때문이다. 올리기 전에 확인한다.
+
+  ```sql
+  SELECT version FROM settlement_policy_version WHERE active = FALSE;
+  ```
+
+  V10이 넣는 것은 활성 버전 `1` 하나라, 손으로 행을 더하지 않았으면 결과가 비어 있다. 실패한 뒤에는 비활성 행을 정리하고 Flyway `repair`를 실행한 다음 다시 올린다(마이그레이션 테스트가 이 순서를 확인한다).
+- 기존 버전은 적용 시작일 `1970-01-01`, 대사에 반영된 것으로 채워진다.
 
 ### 4a에서 올리기 (V10)
 
@@ -411,7 +425,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 - V10 이전에 적재한 매입 결과에는 원승인 ID와 지급 그룹 ID가 없어 원승인 비교와 지급 계산에서 빠진다. 그 영업일의 파일을 새 형식으로 다시 받으면 `SOURCE_CONFLICT`가 된다.
   - **올린 뒤 첫 일별 실행의 D−1이 4a로 적재한 영업일이면 운영자가 따로 다시 받지 않아도 일어난다.** `IMPORT_*`는 D−1도 받으므로, 그 D−1 재수집에서 4a가 적재한 영업일의 파일을 새 형식으로 다시 받는다.
   - 남는 이슈: 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`(파일은 `LOADED`가 된다. `detail`은 `ACQUIRED` 행이면 `originalExtTxId, payoutGroupId`, `REJECTED` 행이면 `originalExtTxId`), 그리고 그 지급 그룹의 지급 대상액이 우리 순매입액과 다르면 `PAYOUT_GROSS_MISMATCH` `OPEN`(그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부. 매입과 환불이 상쇄되어 지급 대상액이 0인 그룹에는 생기지 않는다)이다.
-  - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결이 생기기 전에는 닫을 수단이 없다.
+  - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4b까지는 닫을 수단이 없었다. 4c부터는 수동 종결로 닫는다(아래 "조정과 수동 종결").
 
 ### 일별 실행 순서
 
@@ -424,7 +438,9 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | ③ | `IMPORT_PAYOUTS` | 결제사마다 | D와 D−1의 지급 예정 파일을 받아 적재한다. **Mock은 D 이하의 영업일을 닫는다** |
 | ④ | `IMPORT_ACQUISITIONS` | 결제사마다 | D와 D−1의 매입 결과 파일을 받아 적재한다. 닫힌 뒤라 최종본(`FINAL`)이다 |
 | ⑤ | `RECONCILE` | 생략 | 승인 → 매입 → 입금 → 파일 도착 → 내부 점검 |
+| ⑥ | `CLOSE_SETTLEMENT` | 보내면 400 | 검증된 지급 그룹을 D의 다음 회차로 확정한다. 대기 중인 조정도 들어간다. 오늘 영업일은 400이다 |
 
+- ⑥은 ⑤ 뒤에 실행한다. 확정할 것이 없으면 회차를 만들지 않고 성공한다. 몇 번이든 실행할 수 있다.
 그 뒤 입금일마다 은행 입금 파일을 업로드하고, 이후 영업일의 `RECONCILE`이 새 원천과 열린 이슈를 다시 평가한다.
 
 > **③을 ①보다 먼저 실행하지 않는다.** D가 닫힌 뒤에 접수되는 D의 청구는 전부 D+1의 매입이 되어 `ACQUISITION_LATE`로 남는다. 데이터가 망가지지는 않지만 되돌릴 수 없다.
@@ -492,7 +508,8 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 지급 그룹 상세는 지급 예정, 매입 영업일, 최종본 적재 여부, 우리 순매입액·수수료, 지급 대상액, 예상 입금액, 입금 합계, 적용한 정책 버전과 요율, 구성 거래(지급 계산에서 빠졌다면 사유), 입금, 이슈를 보여 준다. 값은 대사와 같은 코드로 **조회 시점**에 계산하므로 대사가 본 값과 다를 수 있다. 아무것도 쓰지 않는다.
 
 - 상세의 이슈 목록은 그 그룹 참조(`PAYOUT:…`)의 이슈만이다. 지급 예정 행에서 난 `SOURCE_CONFLICT`는 `GET /issues?stage=DEPOSIT`로 본다.
-- 목록의 `unresolvedIssues`는 `RESOLVED`가 아닌 이슈 수(`WAITING` 포함)다.
+- 상세의 정책 버전과 요율은 마감된 그룹이면 확정 항목에 적힌 값이고, 아니면 매입 영업일에 적용하는 버전이다. 마감된 그룹은 `close`에 회차 ID·영업일·회차 번호가 실린다.
+- 목록의 `unresolvedIssues`는 `WAITING`·`OPEN` 이슈 수다.
 
 작업·업로드의 200 응답은 `runId`, `jobType`, `businessDate`, `scope`(결제사 ID, `IMPORT_DEPOSITS` 입금 업로드는 은행 계좌 참조, 대사는 `*`), `status`, `counts`(처리 건수)다. 대사의 `counts`(`authKeys`, `entries`, `orphans`, `payoutGroups`, `deposits`, `files`)는 판정한 수가 아니라 평가 대상으로 모은 수다. 그래서 `payoutGroups`에는 입금의 `payoutRef`가 가리키지만 지급 예정도 매입 결과도 없는 그룹이 들어갈 수 있다(그런 그룹은 판정하지 않고, 입금은 `UNMATCHED_DEPOSIT`으로 남는다). 실패한 실행의 마지막 커밋 건수는 실행 기록의 `summary`에 남는다. 페이지는 `page`(0부터)와 `size`(1~100, 기본 20)다.
 
@@ -504,7 +521,16 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 | 401 | 운영 API 인증 실패 |
 | 404 `ISSUE_NOT_FOUND` | 없는 이슈 |
 | 404 `PAYOUT_GROUP_NOT_FOUND` | 없는 지급 그룹 |
-| 409 `SETTLEMENT_JOB_RUNNING` | 배타 관계인 작업이 실행 중이다. 대사는 다른 모든 정산 작업과, 그 밖의 작업은 같은 (작업 종류, 출처)끼리 배타다. 출처는 결제사 ID이고 입금 업로드는 계좌 참조다 |
+| 404 `SETTLEMENT_CLOSE_NOT_FOUND` | 없는 마감 회차 |
+| 404 `SETTLEMENT_ITEM_NOT_FOUND` | 확정한 그룹 항목이나 그 구성 거래가 없다(항목 상세, 조정 기록) |
+| 404 `ADJUSTMENT_NOT_FOUND` | 수동 종결에 적은 조정 참조가 없다 |
+| 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE` | `PREPARED`가 아닌 회차의 포기 |
+| 409 `ADJUSTMENT_REF_CONFLICT` | 같은 `adjustmentRef`가 다른 내용으로 있다 |
+| 409 `FEE_POLICY_VERSION_CONFLICT` | 같은 정책 버전이 다른 내용으로 있다 |
+| 409 `ISSUE_NOT_OPEN` | `OPEN`이 아닌 이슈의 수동 종결 |
+| 409 `SETTLEMENT_CLOSE_IN_PROGRESS` | 끝나지 않은 마감 회차가 있다. 아래 "중단된 마감" |
+| 409 `SETTLEMENT_CLOSE_NOT_READY` | 마감의 선행 조건을 채우지 못했다. 본문 `unmet`. 아래 "마감이 거부될 때" |
+| 409 `SETTLEMENT_JOB_RUNNING` | 배타 관계인 작업이 실행 중이다. 대사와 마감은 다른 모든 정산 작업과, 그 밖의 작업은 같은 (작업 종류, 출처)끼리 배타다. 출처는 결제사 ID이고 입금 업로드는 계좌 참조다 |
 | 415 | 업로드의 `Content-Type`이 `text/csv`가 아니다 |
 | 502 `SETTLEMENT_SOURCE_UNAVAILABLE` | 결제사에서 파일을 받지 못했다. 실행은 `FAILED`이고, D와 D−1 중 받은 파일의 적재는 유효하다. 다시 실행한다 |
 
@@ -512,13 +538,177 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 
 **한계**
 
-- 작업은 요청 스레드에서 동기로 실행된다. 입력이 크면 응답이 늦다. 비동기·스케줄 실행은 4c다.
+- 작업은 요청 스레드에서 동기로 실행된다. 입력이 크면 응답이 늦다. 비동기·스케줄 실행은 4d다.
 - 상한(`settlement.import.max-file-bytes`, 기본 20MB)을 크게 넘는 업로드는 서버가 본문을 다 읽지 않고 400을 쓰므로, Tomcat `max-swallow-size`(기본 2MB) 때문에 클라이언트가 400 대신 연결 끊김을 볼 수 있다(실제 서버로 확인하지는 않았다).
-- 이슈를 손으로 종결할 수 없다. 이슈 상태는 대사로만 바뀐다. 수동 종결은 4c다.
+### 영업일 마감
+
+⑥의 실행은 다른 작업과 같은 `POST /jobs`다. 응답의 `counts`는 `settlementRunId`, `revision`(회차를 만들었거나 이어 갔을 때), `candidates`, `included`, `excluded`, `adjustments`, `lines`다.
+
+```bash
+# ⑥ 영업일 마감. provider를 보내면 400이다
+curl -s -X POST http://localhost:8080/v1/ops/settlement/jobs \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"jobType":"CLOSE_SETTLEMENT","businessDate":"2026-12-23","reason":"일별 마감"}'
+
+# 마감하면 어떻게 되는지 미리 본다. 아무것도 쓰지 않는다
+curl -s 'http://localhost:8080/v1/ops/settlement/closes/candidates?businessDate=2026-12-23' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 회차 목록(businessDate, status=PREPARED·CLOSED·ABORTED, page, size), 회차 하나와 대상, 회차의 항목
+curl -s 'http://localhost:8080/v1/ops/settlement/closes?businessDate=2026-12-23' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+curl -s http://localhost:8080/v1/ops/settlement/closes/1 \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+curl -s http://localhost:8080/v1/ops/settlement/closes/1/items \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 확정한 그룹 하나의 항목, 구성 거래 행, 그 항목에 대한 조정
+curl -s -G http://localhost:8080/v1/ops/settlement/closes/items/detail \
+  --data-urlencode 'provider=A' --data-urlencode "payoutGroupId=$PAYOUT_GROUP_ID" \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+#### 마감이 거부될 때
+
+409 `SETTLEMENT_CLOSE_NOT_READY`의 `unmet`에 따라 대응한다. 실행 기록에는 `FAILED`로 남고 회차는 만들지 않는다.
+
+| `unmet` | 뜻 | 대응 |
+|---|---|---|
+| `NO_RECONCILE_OF_DATE` | 그 영업일의 성공한 대사가 없다 | ⑤를 실행한다 |
+| `JOB_AFTER_RECONCILE` | 마지막으로 성공한 대사 뒤에 청구·적재 작업(실패 포함, 업로드 포함)을 시작했다 | 대사를 다시 실행한다. 영업일은 가리지 않는다 |
+| `UNRECONCILED_FILE` | 대사에 반영되지 않은 적재 파일이 있다 | 대사를 실행한다 |
+| `UNRECONCILED_POLICY` | 대사에 반영되지 않은 정책 버전이 있다 | 대사를 실행한다 |
+
+마감은 성공했는데 어떤 그룹이 빠졌다면 `GET /closes/{id}`의 대상이나 후보 조회의 `exclusionReason`을 본다. 후보 조회는 미해결 이슈 ID(`openIssueIds`), 선행 조건(`unmet`), 적용할 정책 버전, 대기 중인 조정 수도 보여 준다. 조회 시점의 값이라 실제 마감 때와 다를 수 있다.
+
+| `exclusionReason` | 뜻 | 대응 |
+|---|---|---|
+| `NO_PAYOUT` | 지급 예정이 없다 | `IMPORT_PAYOUTS`를 실행하고 대사한다 |
+| `NOT_FINAL` | 매입 결과 최종본이 없다. 수동 종결로는 풀리지 않는다 | `IMPORT_PAYOUTS` 뒤에 `IMPORT_ACQUISITIONS`를 실행하고 대사한다 |
+| `NO_FEE_RULE` | 적용할 정책 버전에 그 결제사의 요율이 없다 | 요율이 있는 버전을 등록하고 대사한다. 수동 종결로는 풀리지 않는다 |
+| `AMOUNT_OVERFLOW` | 금액 합산이 `long`을 넘는다 | 마감할 수단이 없다 |
+| `OPEN_ISSUE` | 그 그룹에 딸린 이슈가 `WAITING`·`OPEN`이다 | 이슈를 해결해 대사하거나, 조사한 뒤 `OPEN` 이슈를 수동 종결한다 |
+| `VERDICT_CHANGED` | 지금 다시 판정한 결과가 저장된 이슈와 다르다 | 대사를 다시 실행한다. 그래도 남으면 결함이다 |
+
+#### 중단된 마감
+
+마감이 중간에 죽으면 `PREPARED` 회차가 남는다. 그동안 청구·적재(업로드 포함)·대사와 다른 영업일의 마감은 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다. `GET /closes?status=PREPARED`로 영업일을 확인한다. 후보 조회도 그 회차의 ID·영업일을 돌려준다.
+
+- **이어 가기(보통의 대응)**: 같은 영업일로 `CLOSE_SETTLEMENT`를 다시 실행한다. 준비 때 고정한 대상과 정책으로 남은 것부터 처리한다. 죽은 실행이 `RUNNING`으로 남아 있으면 lease(`settlement.job.lease`)가 지날 때까지 409 `SETTLEMENT_JOB_RUNNING`이다.
+- **포기**: 이어 갈 수 없거나 입력을 고쳐야 하면 포기한다. 그 회차의 항목과 행을 지우고 `ABORTED`로 남기며, 그룹과 조정은 다음 회차의 후보로 돌아간다. 마감 실행의 lease가 남아 있으면 409 `SETTLEMENT_JOB_RUNNING`, `PREPARED`가 아닌 회차는 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`이다. `CLOSED` 회차는 되돌리거나 다시 열 수 없다.
+
+```bash
+curl -s -X POST http://localhost:8080/v1/ops/settlement/closes/1/abort \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"reason":"매입 결과를 다시 받아야 함"}'
+```
+
+#### 조정과 수동 종결
+
+마감한 그룹의 차이는 조정으로 기록하고 그 조정을 근거로 이슈를 닫는다. 예: 예상 입금 206,850원으로 확정한 그룹에 206,750원만 들어와 `DEPOSIT_SHORT`(차이 −100)가 `OPEN`이 됐다.
+
+```bash
+# 조정 기록. amount는 0이 아닌 부호 있는 원 단위, externalAcquisitionId(구성 거래)는 선택이다
+curl -s -X POST http://localhost:8080/v1/ops/settlement/adjustments \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d "{\"adjustmentRef\":\"ADJ-2026-12-23-1\",\"provider\":\"A\",\"payoutGroupId\":\"$PAYOUT_GROUP_ID\",\"amount\":-100,\"reason\":\"입금 100원 부족 확인\"}"
+
+# 그 조정을 근거로 이슈를 종결한다. adjustmentRef는 생략할 수 있다
+curl -s -X POST http://localhost:8080/v1/ops/settlement/issues/1/close \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"reason":"조정으로 처리","adjustmentRef":"ADJ-2026-12-23-1"}'
+
+# 조정 목록. provider와 payoutGroupId는 함께 주거나 함께 생략한다. includedIn이 없으면 대기 중이다
+curl -s -G http://localhost:8080/v1/ops/settlement/adjustments \
+  --data-urlencode 'provider=A' --data-urlencode "payoutGroupId=$PAYOUT_GROUP_ID" \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+- 조정은 확정(`CLOSED`)한 그룹에만 기록한다. 처음이면 201, 같은 `adjustmentRef`를 같은 내용으로 다시 보내면 200, 내용이 다르면 409 `ADJUSTMENT_REF_CONFLICT`다. 바꾸거나 지울 수 없으므로 잘못 넣었으면 반대 부호의 조정을 더 기록한다.
+- 조정은 대사 판정과 이슈 상태를 바꾸지 않는다. 다음에 준비되는 마감 회차(영업일 무관)의 항목이 되고, 대상 항목과 그 회차의 해시는 그대로다.
+- 수동 종결은 `OPEN` 이슈만 된다(409 `ISSUE_NOT_OPEN`). 대사가 실행 중이면 409 `SETTLEMENT_JOB_RUNNING`이다. 사유는 1~200자다. 종결 기록(사유, 조정, 실행자, 시각)은 이슈 조회의 `closures`에 남고 `GET /issues?status=CLOSED`로 거른다.
+- 종결한 이슈는 조건이 사라져도 `CLOSED`로 남고, 다음 대사의 예상·실제 금액이 종결 때와 달라지면 다시 `OPEN`이 된다.
+
+#### 수수료 정책 버전
+
+```bash
+curl -s -X POST http://localhost:8080/v1/ops/settlement/fee-policies \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"version":"2","effectiveFrom":"2027-01-01","rates":[{"provider":"A","feeRate":0.02},{"provider":"B","feeRate":0.02}],"reason":"계약 요율 변경"}'
+
+curl -s http://localhost:8080/v1/ops/settlement/fee-policies \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+- 매입 영업일이 `effectiveFrom` 이후인 그룹에 적용한다. 시작일이 같으면 나중에 등록한 버전이 이긴다.
+- 버전 하나가 그 영업일의 요율 전부다. **설정된 결제사를 모두 넣는다.** 빠진 결제사의 그룹은 `NO_FEE_RULE`이 된다.
+- `version`은 1~32자(대소문자 구분), 요율은 0 이상 1 미만의 소수 여섯 자리까지다. 버전과 요율은 바꾸거나 지울 수 없고, 잘못 넣었으면 새 버전을 등록한다. 같은 내용의 재전송은 200, 다르면 409 `FEE_POLICY_VERSION_CONFLICT`다.
+- `effectiveFrom`은 과거여도 된다(소급). 마감된 그룹은 바뀌지 않고, 다음 대사가 그 시작일 이후의 미마감 그룹을 전부 다시 평가한다. 수수료가 달라지면 `FEE_MISMATCH`가 열린다. 그 대사 전에는 마감할 수 없다.
+- Mock의 `mockpg.fee-rate`를 함께 바꾸지 않으면 정상 지급 예정에도 `FEE_MISMATCH`가 생긴다.
+
+#### 해시 직접 검증
+
+`CLOSED` 회차의 `snapshotHash`는 아래 텍스트의 UTF-8 바이트의 SHA-256(소문자 16진수)이다. 모든 줄은 LF로 끝난다.
+
+```
+PAYMENTLAB-SETTLEMENT-SNAPSHOT/1
+RUN|{businessDate}|{revision}|{policyVersion}
+G|{provider}|{payoutGroupId}|{expectedDate}|{payoutStatus}|{purchaseSum}|{refundSum}|{ourNet}|{feeRate}|{ourFee}|{payoutNet}|{payoutFee}|{payoutGross}|{expectedDeposit}|{closedIssueCount}
+L|{externalAcquisitionId}|{requestId}|{kind}|{resultAmount}|{requestAmount}|{counted}|{exclusion}
+A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{reason}
+```
+
+`G` 줄은 (`provider`, `payoutGroupId`)의 바이트 순이고 각 `G` 뒤에 그 그룹의 `L`이 `externalAcquisitionId` 순, 그 뒤에 `A`가 `adjustmentRef` 순이다. `feeRate`는 소수 여섯 자리, `counted`는 `1`·`0`, 빈 값은 빈 문자열, 문자열 안의 `\`·`|`·LF·CR은 `\\`·`\|`·`\n`·`\r`이다.
+
+저장된 행에서 이 텍스트를 만드는 SQL이다. `snapshot.sql`로 저장하고 첫 줄의 회차 ID만 바꾼다.
+
+```sql
+SET @run = 1;
+SELECT line FROM (
+    SELECT 0 AS section, '' AS k1, '' AS k2, 0 AS sub, '' AS k3, 'PAYMENTLAB-SETTLEMENT-SNAPSHOT/1' AS line
+    UNION ALL
+    SELECT 1, '', '', 0, '', CONCAT_WS('|', 'RUN', business_date, revision,
+        REPLACE(REPLACE(REPLACE(REPLACE(IFNULL(policy_version, ''), '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'))
+    FROM settlement_run WHERE id = @run
+    UNION ALL
+    SELECT 2, provider, payout_group_id, 0, '', CONCAT_WS('|', 'G', provider,
+        REPLACE(REPLACE(REPLACE(REPLACE(payout_group_id, '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'),
+        expected_date, payout_status, purchase_sum, refund_sum, our_net, fee_rate, our_fee, payout_net, payout_fee,
+        payout_gross, expected_deposit, closed_issue_count)
+    FROM settlement_item WHERE run_id = @run AND kind = 'GROUP'
+    UNION ALL
+    SELECT 2, i.provider, i.payout_group_id, 1, l.external_acquisition_id, CONCAT_WS('|', 'L',
+        REPLACE(REPLACE(REPLACE(REPLACE(l.external_acquisition_id, '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'),
+        REPLACE(REPLACE(REPLACE(REPLACE(l.request_id, '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'),
+        l.kind, l.result_amount, IFNULL(l.request_amount, ''), l.counted, IFNULL(l.exclusion, ''))
+    FROM settlement_item i JOIN settlement_item_line l ON l.item_id = i.id WHERE i.run_id = @run
+    UNION ALL
+    SELECT 3, adjustment_ref, '', 0, '', CONCAT_WS('|', 'A',
+        REPLACE(REPLACE(REPLACE(REPLACE(adjustment_ref, '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'),
+        provider,
+        REPLACE(REPLACE(REPLACE(REPLACE(payout_group_id, '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'),
+        REPLACE(REPLACE(REPLACE(REPLACE(IFNULL(external_acquisition_id, ''), '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'),
+        amount,
+        REPLACE(REPLACE(REPLACE(REPLACE(reason, '\\', '\\\\'), '|', '\\|'), '\n', '\\n'), '\r', '\\r'))
+    FROM settlement_item WHERE run_id = @run AND kind = 'ADJUSTMENT'
+) AS snapshot
+ORDER BY section, k1, k2, sub, k3;
+```
+
+```bash
+# --raw가 없으면 mysql이 '\'를 한 번 더 바꿔 해시가 달라진다
+docker exec -i payment-lab-mysql mysql -upaymentlab -ppaymentlab --default-character-set=utf8mb4 -N --raw payment_lab \
+  < snapshot.sql | shasum -a 256
+```
 
 ### 이슈 유형과 대응
 
-상태는 `WAITING`(기한 전이라 아직 불일치가 아니다), `OPEN`(불일치), `RESOLVED`(다시 평가하니 조건이 사라졌다)다. 처리 구분 `AUTO`는 원천이 더 오거나 내부 상태가 확정되면 풀리는 것이 보통이고, `MANUAL`은 기다려도 풀리지 않는 것이 보통이라 조사해야 한다. 구분은 상태 전이에 영향을 주지 않는다.
+상태는 `WAITING`(기한 전이라 아직 불일치가 아니다), `OPEN`(불일치), `RESOLVED`(다시 평가하니 조건이 사라졌다), `CLOSED`(운영자가 수동으로 종결했다. 위 "조정과 수동 종결")다. 처리 구분 `AUTO`는 원천이 더 오거나 내부 상태가 확정되면 풀리는 것이 보통이고, `MANUAL`은 기다려도 풀리지 않는 것이 보통이라 조사해야 한다. 구분은 상태 전이에 영향을 주지 않는다.
 
 `sourceRef`는 `AUTH:{결제사}:{승인 요청 ID}`, `CANCEL:{결제사}:{취소 요청 ID}`, `ENTRY:{원장 ID}`, `ACQREC:{결제사}:{외부 매입 ID}`, `PAYOUT:{결제사}:{지급 그룹 ID}`, `DEPOSIT:{계좌 참조}:{은행 거래 ID}`, `FILE:{파일 종류}:{결제사}:{영업일}`, `RESERVATION:{예약 ID}`, `SRC:{파일 종류}:...:{import_file ID}:{줄 번호}` 형식이다(값 안의 `%`·`:`는 `%25`·`%3A`).
 
@@ -539,7 +729,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 | `ACQUISITION_LATE` | 매입 | `MANUAL` | 매입 영업일이 원장 영업일보다 늦다 | 지연 원인(청구 전송을 거름·전송 실패·결제사 지연)을 확인한다 |
 | `DUPLICATE_ACQUISITION` | 매입 | `MANUAL` | 청구 하나에 매입 결과가 둘 이상이다 | 결제사에 이중 매입 여부를 확인한다 |
 | `ORPHAN_POINT_RESERVATION` | 내부 | `MANUAL` | POINT Leg는 `FAILED`인데 예약이 `HELD`다 | 위 "포인트 이상 예약 대조"를 따른다 |
-| `SOURCE_CONFLICT` | 승인·매입·입금 | `MANUAL` | 같은 식별자의 원천 행이 다른 내용으로 다시 왔다. 처음 값은 그대로다 | `sourceRef`의 파일·줄 번호의 행을 처음 적재한 기록과 대조한다. 대사가 다시 평가하지 않아 4c의 수동 종결 전까지 `OPEN`이다 |
+| `SOURCE_CONFLICT` | 승인·매입·입금 | `MANUAL` | 같은 식별자의 원천 행이 다른 내용으로 다시 왔다. 처음 값은 그대로다 | `sourceRef`의 파일·줄 번호의 행을 처음 적재한 기록과 대조한다. 대사가 다시 평가하지 않아 수동 종결할 때까지 `OPEN`이고, 종결하면 닫힌 채다 |
 
 **`NOT_ACQUIRED` 재실행**: 매입 결과는 매입 영업일의 파일에 있다. 제때 보낸 청구의 매입 영업일은 원장 영업일이지만, 늦게 접수됐으면 청구의 `business_date`, "처음 접수한 날 − 1일", "Mock이 마지막으로 닫은 영업일 + 1일" 중 가장 늦은 날이다. 일별 날짜의 ④는 D와 D−1만 받으므로, 지난 건은 청구의 `business_date`부터 마지막으로 보낸 날(`submitted_at`, UTC이므로 한국 시간으로 환산)까지의 끝난 영업일을 `businessDate`로 지정해 ④를 다시 실행한 뒤 ⑤를 실행한다. 결제사가 매입 자체를 늦추면 매입 영업일이 이 범위보다 뒤일 수 있으므로, 그때는 그 뒤 날짜의 ④도 확인한다.
 
@@ -607,7 +797,7 @@ TRAILER,1,206750
 
 영업일 D는 한국 시간 `[D 00:00, D+1 00:00)`이다. **앱의 `settlement.business-zone`과 Mock의 `mockpg.business-zone`(환경 변수 `MOCKPG_BUSINESS_ZONE`)을 같게 두고, 앱과 Mock의 시계를 맞춘다.** 어긋나면 파일이 영업일 검증에서 거부되거나 승인 대사에 거짓 누락이 생긴다. Mock은 자기 시계로 끝나지 않은 영업일의 파일 요청을 409로 거절한다(앱에서는 502).
 
-**Mock의 `mockpg.fee-rate`와 앱의 수수료 정책 요율(`settlement_fee_rule`, 시드 `0.015000`)은 같아야 한다.** 다르면 정상 지급 예정에도 `FEE_MISMATCH`가 생긴다. 요율을 바꾸는 API는 없다(4c).
+**Mock의 `mockpg.fee-rate`와 앱의 수수료 정책 요율(`settlement_fee_rule`, 시드 `0.015000`)은 같아야 한다.** 다르면 정상 지급 예정에도 `FEE_MISMATCH`가 생긴다. 요율은 수수료 정책 버전을 등록해 바꾼다(위 "수수료 정책 버전").
 
 ### 정산 설정
 
@@ -621,6 +811,7 @@ TRAILER,1,206750
 | `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |
 | `settlement.job.lease` | `10m` | 실행 lease |
+| `settlement.close.chunk-size` | `20` | 마감 청크 트랜잭션 하나가 처리하는 대상 수. 1 이상이고 아니면 기동에 실패한다. 결과(해시)에는 영향이 없다 |
 | `settlement.gateway.connect-timeout` | `300ms` | 청구 전송·파일 내려받기 연결 timeout(기본은 승인용 기본값과 같다) |
 | `settlement.gateway.read-timeout` | `2s` | 응답 timeout. 파일 본문 읽기에도 걸리므로 큰 파일에서는 늘려야 할 수 있다 |
 

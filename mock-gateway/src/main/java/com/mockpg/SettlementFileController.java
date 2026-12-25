@@ -108,7 +108,11 @@ public class SettlementFileController {
     /** HEAD가 GET 경로로 들어가 영업일을 닫지 못하게 막는다. */
     @RequestMapping(value = "/{type}", method = RequestMethod.HEAD)
     public ResponseEntity<Void> rejectHead() {
-        return ResponseEntity.status(405).header(HttpHeaders.ALLOW, HttpMethod.GET.name()).build();
+        // 405는 기본 캐시 가능 상태 코드라 GET과 같이 캐시를 막는다
+        return ResponseEntity.status(405)
+                .header(HttpHeaders.ALLOW, HttpMethod.GET.name())
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .build();
     }
 
     /** 합계가 long을 넘는 파일은 만들 수 없다. */

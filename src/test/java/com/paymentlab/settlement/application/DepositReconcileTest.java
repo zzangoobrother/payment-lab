@@ -797,4 +797,61 @@ class DepositReconcileTest extends RecoveryScenarios {
         assertUnresolved(groupRef(groupId), waiting(IssueType.NOT_DEPOSITED));
         assertThat(issue(groupRef(groupId), IssueType.NOT_DEPOSITED).actualAmount()).isZero();
     }
+
+    @Test
+    void groupIsUnverifiedWhileFinalAcquisitionFileIsLoading() {
+        paidAndSubmitted(1);
+        byte[] payouts = payoutFile(DAY);
+        String groupId = groupIdOf(payouts);
+        uploadPayouts(DAY, payouts);
+        // 첫 청크를 커밋한 뒤 중단돼 LOADING으로 남는 FINAL 매입 결과 파일
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+        assertThatThrownBy(() -> uploadAcquisitions(DAY, acquisitionFile(DAY))).hasMessage("중단");
+        reset(hooks);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT CONCAT(status, ':', completeness) FROM import_file WHERE source_type = 'ACQUISITIONS'",
+                String.class)).isEqualTo("LOADING:FINAL");
+
+        reconcile(DAY);
+
+        assertUnresolved(groupRef(groupId),
+                waiting(IssueType.PAYOUT_UNVERIFIED), waiting(IssueType.NOT_DEPOSITED));
+        assertThat(hasIssue(groupRef(groupId), IssueType.PAYOUT_GROSS_MISMATCH)).isFalse();
+    }
+
+    /**
+     * 알려진 한계를 고정한다. V10 이전에 적재한 매입 결과는 원승인 ID와 지급 그룹 ID가 비어 있고, 새 형식의 파일을
+     * 다시 받아도 채워지지 않는다.
+     */
+    @Test
+    void recordsLoadedBeforeV10ConflictAndLeaveGroupUnmatched() {
+        paidAndSubmitted(2);
+        uploadAcquisitions(DAY, acquisitionFile(DAY));
+        jdbcTemplate.update("UPDATE acquisition_record SET original_ext_tx_id = NULL, payout_group_id = NULL");
+        byte[] payouts = payoutFile(DAY);
+        String groupId = groupIdOf(payouts);
+        uploadPayouts(DAY, payouts);
+        uploadAcquisitions(DAY, acquisitionFile(DAY));
+
+        reconcile(DAY);
+
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT status FROM import_file WHERE source_type = 'ACQUISITIONS'", String.class))
+                .containsExactly("LOADED", "LOADED");
+        assertThat(count("SELECT COUNT(*) FROM acquisition_record WHERE payout_group_id IS NULL")).isEqualTo(2);
+        // 거래 내역 파일을 적재하지 않아 생기는 승인 단계·파일 도착 이슈는 이 테스트의 관심 밖이다
+        assertThat(issues.findAll()).filteredOn(issue -> issue.status() != IssueStatus.RESOLVED
+                        && issue.stage() != IssueStage.AUTHORIZATION
+                        && issue.issueType() != IssueType.SOURCE_FILE_MISSING)
+                .extracting(ReconciliationIssue::stage, ReconciliationIssue::issueType,
+                        ReconciliationIssue::status, ReconciliationIssue::detail)
+                .containsExactlyInAnyOrder(
+                        tuple(IssueStage.ACQUISITION, IssueType.SOURCE_CONFLICT, IssueStatus.OPEN,
+                                "originalExtTxId, payoutGroupId"),
+                        tuple(IssueStage.ACQUISITION, IssueType.SOURCE_CONFLICT, IssueStatus.OPEN,
+                                "originalExtTxId, payoutGroupId"),
+                        tuple(IssueStage.DEPOSIT, IssueType.PAYOUT_GROSS_MISMATCH, IssueStatus.OPEN, null),
+                        tuple(IssueStage.DEPOSIT, IssueType.NOT_DEPOSITED, IssueStatus.WAITING, null));
+        assertGross(groupId, 0, 2 * AMOUNT);
+    }
 }

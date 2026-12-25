@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.jayway.jsonpath.JsonPath;
@@ -17,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -58,7 +60,7 @@ class PayoutCloseTest extends MockDatabaseTest {
     @Autowired
     MockClock clock;
 
-    @Autowired
+    @MockitoSpyBean
     PayoutStore payoutStore;
 
     @MockitoSpyBean
@@ -283,7 +285,11 @@ class PayoutCloseTest extends MockDatabaseTest {
         PayoutStore changed = new PayoutStore(jdbcTemplate, txManager, clock,
                 new PayoutPolicy(5, new BigDecimal("0.02")), "A");
         changed.close(D);
+        // 다음 영업일까지 닫아도 이미 닫힌 그룹은 다시 계산하지 않는다
+        clockAt(D.plusDays(2));
+        changed.close(D.plusDays(1));
 
+        assertThat(changed.closedThrough()).isEqualTo(D.plusDays(1));
         assertThat(before).containsExactly(new PayoutStore.PayoutGroup(groupId("M001", D), "M001",
                 D.plusDays(2), 98_500, 1_500));
         assertThat(changed.closedGroups(D)).isEqualTo(before);
@@ -294,8 +300,15 @@ class PayoutCloseTest extends MockDatabaseTest {
         String ext = approve("w1", 1_000);
         clockAt(D.plusDays(1));
         AtomicReference<Future<String>> closing = new AtomicReference<>();
+        CountDownLatch closeStarted = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            closeStarted.countDown();
+            return invocation.callRealMethod();
+        }).when(payoutStore).close(D);
         doAnswer(invocation -> {
             closing.set(executor.submit(() -> file("payouts", D)));
+            // 닫기가 시작한 것을 먼저 확인한다. 아니면 스레드 배정이 늦은 것도 시간 초과가 된다
+            assertThat(closeStarted.await(5, TimeUnit.SECONDS)).isTrue();
             // 접수가 닫힘 행을 잡고 있는 동안 닫기는 끝나지 못한다
             assertThatThrownBy(() -> closing.get().get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
             return null;
@@ -307,6 +320,31 @@ class PayoutCloseTest extends MockDatabaseTest {
         assertThat(acquisitionDate("ACQ-w")).isEqualTo(D);
         assertThat(payouts).isEqualTo(payoutsFile(D, 1, 985,
                 row(groupId("M001", D), "M001", "2026-12-20", 985, 15)));
+    }
+
+    @Test
+    void acquisitionsReadCloseStateBeforeRows() throws Exception {
+        String first = approve("p1", 1_000);
+        String second = approve("p2", 2_000);
+        clockAt(D.plusDays(1));
+        claim("ACQ-1", "PURCHASE", first, null, 1_000, "M001", D);
+        // 닫힘을 읽은 직후, 행을 읽기 전에 새 접수와 닫기가 끼어든다
+        doAnswer(invocation -> {
+            Object closedBefore = invocation.callRealMethod();
+            executor.submit(() -> {
+                claim("ACQ-2", "PURCHASE", second, null, 2_000, "M001", D);
+                payoutStore.close(D);
+                return null;
+            }).get(5, TimeUnit.SECONDS);
+            return closedBefore;
+        }).when(payoutStore).closedThrough();
+
+        String acquisitions = file("acquisitions", D);
+
+        // 닫힘을 먼저 읽었으므로 PARTIAL이고, 뒤에 읽은 행에는 끼어든 접수까지 들어 있다.
+        // 순서가 반대면 ACQ-2가 빠진다(닫힘이 앞서 끝났다면 그 행 집합에 FINAL이 붙는다)
+        assertThat(acquisitions).startsWith("HEADER,ACQUISITIONS,A,2026-12-18,PARTIAL\n")
+                .contains("ACQ-1", "ACQ-2");
     }
 
     @Test
@@ -333,7 +371,8 @@ class PayoutCloseTest extends MockDatabaseTest {
         clockAt(D.plusDays(1));
         for (String type : new String[] {"transactions", "acquisitions", "payouts"}) {
             mockMvc.perform(head("/v1/settlement-files/" + type).param("businessDate", D.toString()))
-                    .andExpect(status().isMethodNotAllowed());
+                    .andExpect(status().isMethodNotAllowed())
+                    .andExpect(header().string("Cache-Control", "no-store"));
         }
         assertThat(closedThrough()).isNull();
 

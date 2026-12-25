@@ -387,6 +387,41 @@ class AcquisitionRulesTest {
         assertThat(exclusion(accepted, 1, acquired(1))).isEmpty();
     }
 
+    @Test
+    void exclusionIsEmptyExactlyForRecognizedResult() {
+        ResultView preceded = result(1, "PURCHASE", AMOUNT, "ACQUIRED", DAY, true);
+        ResultView otherBoth = withOriginal(result(2, "REFUND", AMOUNT, "ACQUIRED", DAY, false), OTHER_ORIGINAL);
+        List<List<ResultView>> resultSets = List.of(
+                List.of(preceded, result(2, "PURCHASE", AMOUNT, "REJECTED", DAY, false), acquired(3), acquired(4)),
+                List.of(result(1, "PURCHASE", 90_000, "ACQUIRED", DAY.plusDays(1), false)),
+                List.of(result(1, "REFUND", AMOUNT, "ACQUIRED", DAY, false), acquired(2)),
+                List.of(withOriginal(acquired(1), OTHER_ORIGINAL), acquired(2)),
+                List.of(withOriginal(acquired(1), null), acquired(2)),
+                List.of(acquired(1)),
+                List.of(preceded),
+                List.of(preceded, acquired(2)),
+                List.of(acquired(1), otherBoth),
+                List.of(otherBoth));
+        List<RequestView> requests = List.of(request(AcquisitionRequestStatus.CREATED),
+                request(AcquisitionRequestStatus.ACCEPTED), request(AcquisitionRequestStatus.UNKNOWN),
+                request(AcquisitionRequestStatus.NETTED), rejected("TEST_REJECT"));
+
+        for (RequestView request : requests) {
+            for (List<ResultView> results : resultSets) {
+                AcquisitionFacts facts = facts(request, null, DAY, results.toArray(ResultView[]::new));
+                Optional<ResultView> recognized = AcquisitionRules.recognized(facts);
+                for (ResultView candidate : results) {
+                    if (!candidate.status().equals("ACQUIRED")) {
+                        continue;
+                    }
+                    assertThat(AcquisitionRules.exclusionOf(facts, candidate.recordId()).isEmpty())
+                            .as("%s %s recordId=%d", request.status(), results, candidate.recordId())
+                            .isEqualTo(recognized.filter(candidate::equals).isPresent());
+                }
+            }
+        }
+    }
+
     private static Optional<ResultView> recognized(RequestView request, ResultView... results) {
         return AcquisitionRules.recognized(facts(request, null, DAY, results));
     }

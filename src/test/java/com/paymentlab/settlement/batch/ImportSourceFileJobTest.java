@@ -8,12 +8,15 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.RejectReason;
+import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
@@ -285,6 +288,25 @@ class ImportSourceFileJobTest extends IntegrationTest {
 
         assertThat(jdbcTemplate.queryForList("SELECT business_date FROM payout_record", LocalDate.class))
                 .containsExactly(DAY);
+    }
+
+    @Test
+    void runThatLostOwnershipDoesNotDownloadNextDay() {
+        acquireOnDay();
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        // D−1 내려받기 도중 lease를 잃고, 그 내려받기는 실패해 반복문이 D로 넘어간다
+        doAnswer(invocation -> {
+            jdbcTemplate.update("UPDATE settlement_job_run SET status = 'ABANDONED' WHERE status = 'RUNNING'");
+            return new SettlementFileResult.Unavailable("HTTP_STATUS");
+        }).when(settlementGateway).download(anyString(), anyString(), eq(DAY), anyLong());
+
+        assertThatThrownBy(() -> run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "A")).isInstanceOf(RunLostException.class);
+
+        // 지급 예정 내려받기는 영업일을 닫는다. 소유를 잃은 실행은 D를 요청하지 않아야 한다
+        verify(settlementGateway, never()).download(anyString(), anyString(), eq(NEXT_DAY), anyLong());
+        assertThat(mockGateway.stats().closedThrough()).isNull();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
     }
 
     @Test

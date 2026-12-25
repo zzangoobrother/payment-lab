@@ -67,7 +67,7 @@ public class HttpSettlementGateway implements SettlementGateway {
         } catch (RestClientException e) {
             log.warn("매입 청구 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
                     submission.requestId(), HttpPaymentGateway.REASON_COMMUNICATION, e.getClass().getSimpleName());
-            return new AcquisitionSubmitResult.Unknown(HttpPaymentGateway.REASON_COMMUNICATION);
+            return new AcquisitionSubmitResult.Unknown(HttpPaymentGateway.REASON_COMMUNICATION, true);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     submission.requestId(), e.getClass().getSimpleName());

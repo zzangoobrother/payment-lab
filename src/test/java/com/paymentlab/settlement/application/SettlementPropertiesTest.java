@@ -101,6 +101,23 @@ class SettlementPropertiesTest {
     }
 
     @Test
+    void haltAfterUnresponsiveMustBePositive() {
+        runner.run(context -> assertThat(context.getBean(SettlementProperties.class).submit().haltAfterUnresponsive())
+                .isEqualTo(5));
+        runner.withPropertyValues("settlement.submit.halt-after-unresponsive=1")
+                .run(context -> assertThat(context.getBean(SettlementProperties.class).submit()
+                        .haltAfterUnresponsive()).isEqualTo(1));
+        for (String invalid : new String[] {"0", "-1"}) {
+            runner.withPropertyValues("settlement.submit.halt-after-unresponsive=" + invalid)
+                    .run(context -> assertThat(context.getStartupFailure())
+                            .as(invalid)
+                            .rootCause()
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("settlement.submit.halt-after-unresponsive: 1 이상이어야 합니다"));
+        }
+    }
+
+    @Test
     void closeChunkSizeDefaultsTo20AndRejectsZero() {
         runner.run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
                 .isEqualTo(20));

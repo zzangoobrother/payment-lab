@@ -7,11 +7,15 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 
+import com.paymentlab.gateway.port.AcquisitionSubmission;
+import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.settlement.application.AcquisitionSubmitter.Delivery;
+import com.paymentlab.settlement.application.AcquisitionSubmitter.Submission;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.AcquisitionRequest;
 import com.paymentlab.settlement.domain.AcquisitionRequestStatus;
@@ -21,6 +25,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestGatewayFaults;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -30,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -60,6 +66,8 @@ class AcquisitionSubmitterTest extends RecoveryScenarios {
     PlatformTransactionManager transactionManager;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SettlementGateway settlementGateway;
 
     private Map<String, Long> submit(String provider) {
         return job.run(DAY, provider, "ops", "테스트").counts();
@@ -282,10 +290,47 @@ class AcquisitionSubmitterTest extends RecoveryScenarios {
         // 최종 상태의 청구는 보내지 않고 그 상태를 돌려준다
         AtomicReference<AcquisitionRequestStatus> returned = new AtomicReference<>();
         runner.run(new JobRequest(JobType.SUBMIT_ACQUISITION, DAY, "A", "ops", "테스트"),
-                run -> returned.set(submitter.submitOne(request.id(), run)));
+                run -> returned.set(submitter.submitOne(request.id(), run).status()));
         assertThat(returned.get()).isEqualTo(AcquisitionRequestStatus.REJECTED);
         assertThat(mockGateway.stats().acquisitionCalls()).isEqualTo(1);
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void submitOneReportsDelivery() {
+        long confirmed = paidPayment("O-1");
+        long accepted = paidPayment("O-2");
+        long garbled = paidPayment("O-3");
+        long unreachable = paidPayment("O-4");
+        createRequests();
+        jdbcTemplate.update("UPDATE acquisition_request SET status = 'ACCEPTED' WHERE id = ?",
+                requestOf(confirmed, "AUTHORIZE").id());
+        TestGatewayFaults.garbles(settlementGateway, matches(requestOf(garbled, "AUTHORIZE")));
+        TestGatewayFaults.neverReaches(settlementGateway, matches(requestOf(unreachable, "AUTHORIZE")));
+
+        assertThat(submitOne(confirmed)).isEqualTo(
+                new Submission(AcquisitionRequestStatus.ACCEPTED, Delivery.NOT_SENT));
+        assertThat(submitOne(accepted)).isEqualTo(
+                new Submission(AcquisitionRequestStatus.ACCEPTED, Delivery.RESPONDED));
+        assertThat(submitOne(garbled)).isEqualTo(
+                new Submission(AcquisitionRequestStatus.UNKNOWN, Delivery.RESPONDED));
+        assertThat(submitOne(unreachable)).isEqualTo(
+                new Submission(AcquisitionRequestStatus.UNKNOWN, Delivery.NO_RESPONSE));
+        // 해석 불가는 실제로 보낸 것이고, 닿지 않은 것은 결제사에 없다
+        assertThat(mockGateway.stats().acquisitionAcceptedCount()).isEqualTo(2);
+    }
+
+    private static Predicate<AcquisitionSubmission> matches(AcquisitionRequest request) {
+        String requestId = request.requestId();
+        return submission -> submission.requestId().equals(requestId);
+    }
+
+    private Submission submitOne(long paymentId) {
+        long rowId = requestOf(paymentId, "AUTHORIZE").id();
+        AtomicReference<Submission> returned = new AtomicReference<>();
+        runner.run(new JobRequest(JobType.SUBMIT_ACQUISITION, DAY, "A", "ops", "테스트"),
+                run -> returned.set(submitter.submitOne(rowId, run)));
+        return returned.get();
     }
 
     @Test

@@ -24,6 +24,20 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 public class AcquisitionSubmitter {
 
+    /** 이번 호출이 결제사에 청구를 보냈는지와 응답을 받았는지. */
+    public enum Delivery {
+        /** 보내지 않았다(이미 확정, 상쇄). */
+        NOT_SENT,
+        /** 보냈고 응답을 받았다. 해석할 수 없는 응답도 포함한다. */
+        RESPONDED,
+        /** 보냈고 응답을 받지 못했다. */
+        NO_RESPONSE
+    }
+
+    /** @param status 처리한 뒤의 청구 상태 */
+    public record Submission(AcquisitionRequestStatus status, Delivery delivery) {
+    }
+
     /** TX-A의 결과. 보낼 것이 없으면 submission이 null이고 status가 청구의 상태다. */
     private record Prepared(AcquisitionRequestStatus status, AcquisitionSubmission submission) {
     }
@@ -49,19 +63,21 @@ public class AcquisitionSubmitter {
     }
 
     /**
-     * @return 처리한 뒤의 청구 상태
+     * @return 처리한 뒤의 청구 상태와 전송 결과
      * @throws RunLostException 실행이 중단 처리돼 쓸 수 없을 때
      */
     @Transactional(propagation = Propagation.NEVER)
-    public AcquisitionRequestStatus submitOne(long requestRowId, RunContext run) {
+    public Submission submitOne(long requestRowId, RunContext run) {
         Prepared prepared = tx.execute(status -> prepare(requestRowId, run));
         if (prepared.submission() == null) {
-            return prepared.status();
+            return new Submission(prepared.status(), Delivery.NOT_SENT);
         }
         hooks.afterSubmitCommitted(requestRowId);
         AcquisitionSubmitResult result = gateway.submit(prepared.submission());
         hooks.afterSubmitResponse(requestRowId);
-        return tx.execute(status -> apply(requestRowId, result, run));
+        Delivery delivery = result instanceof AcquisitionSubmitResult.Unknown unknown && unknown.noResponse()
+                ? Delivery.NO_RESPONSE : Delivery.RESPONDED;
+        return new Submission(tx.execute(status -> apply(requestRowId, result, run)), delivery);
     }
 
     private Prepared prepare(long requestRowId, RunContext run) {

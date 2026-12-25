@@ -20,6 +20,7 @@ import org.springframework.util.unit.DataSize;
  * @param importFile         파일 적재 설정(settlement.import.*)
  * @param job                작업 실행 설정(settlement.job.*)
  * @param close              영업일 마감 설정(settlement.close.*)
+ * @param submit             매입 청구 전송 설정(settlement.submit.*)
  */
 @ConfigurationProperties("settlement")
 public record SettlementProperties(
@@ -30,7 +31,8 @@ public record SettlementProperties(
         @DefaultValue("1") int pendingDueDays,
         @Name("import") @DefaultValue Import importFile,
         @DefaultValue Job job,
-        @DefaultValue Close close) {
+        @DefaultValue Close close,
+        @DefaultValue Submit submit) {
 
     private static final int MERCHANT_ID_MAX_LENGTH = 32;
     /** 입금 상충 이슈의 source_ref가 길이 제한을 넘지 않게 짧고 인코딩이 필요 없는 값만 받는다. */
@@ -53,11 +55,11 @@ public record SettlementProperties(
         }
     }
 
-    /** 마감 설정을 기본값으로 둔다. */
+    /** 마감과 청구 전송 설정을 기본값으로 둔다. */
     public SettlementProperties(ZoneId businessZone, String merchantId, String bankAccountRef,
             int acquisitionDueDays, int pendingDueDays, Import importFile, Job job) {
         this(businessZone, merchantId, bankAccountRef, acquisitionDueDays, pendingDueDays, importFile, job,
-                new Close(20));
+                new Close(20), new Submit(5));
     }
 
     /**
@@ -92,6 +94,16 @@ public record SettlementProperties(
         public Close {
             if (chunkSize < 1) {
                 throw new IllegalArgumentException("settlement.close.chunk-size: 1 이상이어야 합니다");
+            }
+        }
+    }
+
+    /** @param haltAfterUnresponsive 연속 무응답이 이 건수에 닿으면 청구 작업을 멈춘다 */
+    public record Submit(@DefaultValue("5") int haltAfterUnresponsive) {
+
+        public Submit {
+            if (haltAfterUnresponsive < 1) {
+                throw new IllegalArgumentException("settlement.submit.halt-after-unresponsive: 1 이상이어야 합니다");
             }
         }
     }

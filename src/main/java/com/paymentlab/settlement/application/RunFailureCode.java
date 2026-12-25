@@ -15,6 +15,7 @@ public enum RunFailureCode {
         return switch (cause) {
             case SettlementSourceUnavailableException e -> SETTLEMENT_SOURCE_UNAVAILABLE;
             case SourceFileRejectedException e -> SOURCE_FILE_REJECTED;
+            case AcquisitionSubmitHaltedException e -> SETTLEMENT_PROVIDER_UNRESPONSIVE;
             case SettlementCloseNotReadyException e -> SETTLEMENT_CLOSE_NOT_READY;
             default -> INTERNAL_ERROR;
         };

@@ -154,11 +154,36 @@ class HttpSettlementGatewayTest {
                     Duration.ofMillis(300), Duration.ofMillis(200)));
 
             assertThat(new HttpSettlementGateway(Map.of("A", client)).submit(PURCHASE))
-                    .isEqualTo(new Unknown("COMMUNICATION_ERROR"));
+                    .isEqualTo(new Unknown("COMMUNICATION_ERROR", true));
             assertThat(new HttpSettlementGateway(Map.of("A", client))
                     .download("A", "transactions", DAY, MAX_BYTES))
                     .isInstanceOf(SettlementFileResult.Unavailable.class);
         }
+    }
+
+    @Test
+    void connectionFailureIsUnknownWithNoResponseButUnparsableBodyIsNot() throws IOException {
+        int closedPort;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            closedPort = socket.getLocalPort();
+        }
+        // 연결 거부
+        assertThat(submitTo(closedPort)).isEqualTo(new Unknown("COMMUNICATION_ERROR", true));
+        // 연결은 받지만 응답하지 않는 서버
+        try (ServerSocket socket = new ServerSocket(0)) {
+            assertThat(submitTo(socket.getLocalPort())).isEqualTo(new Unknown("COMMUNICATION_ERROR", true));
+        }
+        for (AcquisitionSubmitResult responded : new AcquisitionSubmitResult[] {submitBody("not-json"),
+                submit(json(HttpStatus.INTERNAL_SERVER_ERROR, "{}"))}) {
+            assertThat(responded).isInstanceOfSatisfying(Unknown.class,
+                    unknown -> assertThat(unknown.noResponse()).isFalse());
+        }
+    }
+
+    private static AcquisitionSubmitResult submitTo(int port) {
+        RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
+                URI.create("http://localhost:" + port), Duration.ofMillis(300), Duration.ofMillis(200)));
+        return new HttpSettlementGateway(Map.of("A", client)).submit(PURCHASE);
     }
 
     @Test

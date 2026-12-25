@@ -12,7 +12,15 @@ public sealed interface AcquisitionSubmitResult {
     record Rejected(String rejectCode) implements AcquisitionSubmitResult {
     }
 
-    /** 결과를 확정하지 못함. 접수됐을 수도 있다. */
-    record Unknown(String reason) implements AcquisitionSubmitResult {
+    /**
+     * 결과를 확정하지 못함. 접수됐을 수도 있다.
+     *
+     * @param noResponse 응답을 받지 못했으면(연결 실패, timeout) true. 응답은 왔는데 해석할 수 없으면 false
+     */
+    record Unknown(String reason, boolean noResponse) implements AcquisitionSubmitResult {
+
+        public Unknown(String reason) {
+            this(reason, false);
+        }
     }
 }

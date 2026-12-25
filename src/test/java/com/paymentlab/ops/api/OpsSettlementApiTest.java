@@ -35,6 +35,7 @@ import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MutableClock;
+import com.paymentlab.support.TestGatewayFaults;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -45,6 +46,7 @@ import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -928,6 +930,60 @@ class OpsSettlementApiTest extends IntegrationTest {
         assertThat(abandoned.get("status").asString()).isEqualTo("ABANDONED");
         assertThat(abandoned.get("leaseExpired").asBoolean()).isFalse();
         assertThat(abandoned.get("failureCode").isNull()).isTrue();
+    }
+
+    @Test
+    void haltedSubmitIs502WithRunFailed() throws Exception {
+        // halt-after-unresponsive의 기본값이 5라 청구 5건이 필요하다
+        for (int i = 1; i <= 5; i++) {
+            pay("O-" + i, 1_000);
+        }
+        testTime.advance(Duration.ofDays(1));
+        TestGatewayFaults.neverReaches(settlementGateway, submission -> true);
+
+        runJob("SUBMIT_ACQUISITION", DAY, "A")
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_PROVIDER_UNRESPONSIVE"));
+
+        JsonNode failed = json(query("/job-runs")).get("items").get(0);
+        assertThat(failed.get("status").asString()).isEqualTo("FAILED");
+        assertThat(failed.get("failureCode").asString()).isEqualTo("SETTLEMENT_PROVIDER_UNRESPONSIVE");
+        assertThat(failed.get("failureDetail").isNull()).isTrue();
+    }
+
+    @Test
+    void lostRunIs409WithRunId() throws Exception {
+        byte[] file = transactionFileOfDay();
+
+        assertRunLost(() -> upload("TRANSACTIONS", "A", DAY, "파일 직접 적재", file));
+
+        // 내려받기 적재가 같은 행을 다시 넣도록 앞의 적재 흔적을 지운다
+        jdbcTemplate.update("DELETE FROM provider_transaction_record");
+        jdbcTemplate.update("DELETE FROM import_file");
+        assertRunLost(() -> runJob("IMPORT_TRANSACTIONS", DAY, "A"));
+    }
+
+    /** 적재가 청크 사이에 멈춘 동안 lease를 넘기고 다른 작업을 시작한 뒤 푼다. */
+    private void assertRunLost(Callable<ResultActions> loading) throws Exception {
+        AtomicBoolean interrupted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (interrupted.compareAndSet(false, true)) {
+                testTime.advance(Duration.ofMinutes(11));
+                runOk("RECONCILE", DAY, null);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        long lastRunId = count("SELECT COALESCE(MAX(id), 0) FROM settlement_job_run");
+
+        ResultActions result = loading.call();
+
+        assertThat(interrupted).isTrue();
+        long lostRunId = count("SELECT MIN(id) FROM settlement_job_run WHERE id > " + lastRunId);
+        result.andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_RUN_LOST"))
+                .andExpect(jsonPath("$.runId").value(lostRunId));
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM settlement_job_run WHERE id = ?",
+                String.class, lostRunId)).isEqualTo("ABANDONED");
     }
 
     @Test

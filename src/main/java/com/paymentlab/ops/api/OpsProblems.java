@@ -28,9 +28,10 @@ final class OpsProblems {
                     SETTLEMENT_JOB_RUN_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING,
                     FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN, SETTLEMENT_CLOSE_IN_PROGRESS,
-                    SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE, ADJUSTMENT_REF_CONFLICT -> HttpStatus.CONFLICT;
+                    SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE, ADJUSTMENT_REF_CONFLICT,
+                    SETTLEMENT_RUN_LOST -> HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
-            case SETTLEMENT_SOURCE_UNAVAILABLE -> HttpStatus.BAD_GATEWAY;
+            case SETTLEMENT_SOURCE_UNAVAILABLE, SETTLEMENT_PROVIDER_UNRESPONSIVE -> HttpStatus.BAD_GATEWAY;
         };
     }
 
@@ -46,6 +47,8 @@ final class OpsProblems {
             case POINT_BALANCE_LIMIT_EXCEEDED -> "포인트 잔액 한도를 넘는 적립입니다";
             case SETTLEMENT_JOB_RUNNING -> "배타 관계인 정산 작업이 실행 중입니다";
             case SETTLEMENT_JOB_RUN_NOT_FOUND -> "정산 작업 실행 기록을 찾을 수 없습니다";
+            case SETTLEMENT_RUN_LOST -> "실행이 중단 처리돼 작업을 끝내지 못했습니다. 실행 기록을 확인하고 다시 실행하세요";
+            case SETTLEMENT_PROVIDER_UNRESPONSIVE -> "결제사가 연속으로 응답하지 않아 매입 청구를 멈췄습니다";
             case SETTLEMENT_CLOSE_IN_PROGRESS -> "끝나지 않은 마감 회차가 있습니다";
             case SETTLEMENT_CLOSE_NOT_READY -> "마감의 선행 조건을 채우지 못했습니다";
             case SETTLEMENT_CLOSE_NOT_FOUND -> "마감 회차를 찾을 수 없습니다";

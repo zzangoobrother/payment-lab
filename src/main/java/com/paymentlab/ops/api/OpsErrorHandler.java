@@ -2,10 +2,12 @@ package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.settlement.application.AcquisitionSubmitHaltedException;
 import com.paymentlab.settlement.application.AdjustmentNotFoundException;
 import com.paymentlab.settlement.application.AdjustmentRefConflictException;
 import com.paymentlab.settlement.application.IssueNotFoundException;
 import com.paymentlab.settlement.application.IssueNotOpenException;
+import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementCloseNotAbortableException;
 import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
@@ -42,6 +44,19 @@ public class OpsErrorHandler {
     @ExceptionHandler(SettlementJobRunningException.class)
     ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    /** 운영자가 실행 기록을 확인할 수 있게 실행 ID를 알려 준다. */
+    @ExceptionHandler(RunLostException.class)
+    ResponseEntity<ProblemDetail> handleRunLost(RunLostException e) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SETTLEMENT_RUN_LOST);
+        body.setProperty("runId", e.runId());
+        return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    @ExceptionHandler(AcquisitionSubmitHaltedException.class)
+    ResponseEntity<ProblemDetail> handleSubmitHalted(AcquisitionSubmitHaltedException e) {
+        return problem(OpsErrorCode.SETTLEMENT_PROVIDER_UNRESPONSIVE);
     }
 
     /** 어느 회차 때문인지 알려 준다. 두 값은 서버가 정한 것이라 요청 값이 섞이지 않는다. */

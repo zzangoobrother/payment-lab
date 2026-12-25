@@ -129,7 +129,7 @@ public class SettlementJobRunner {
             String detail = code.hasDetail() ? context.failures().detail() : null;
             finishTx.executeWithoutResult(status -> repository.findForUpdateById(runId)
                     .filter(SettlementJobRun::isRunning)
-                    .ifPresent(run -> run.fail(now(), code, detail)));
+                    .ifPresent(run -> run.fail(now(), code.name(), detail)));
         } catch (RuntimeException e) {
             // 원래 예외를 가리지 않는다. 실행은 RUNNING으로 남고 lease가 지나면 ABANDONED가 된다
             log.warn("정산 실행의 실패 기록에 실패했습니다: runId={} exception={}{}",

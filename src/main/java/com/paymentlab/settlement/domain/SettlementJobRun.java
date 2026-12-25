@@ -1,6 +1,5 @@
 package com.paymentlab.settlement.domain;
 
-import com.paymentlab.settlement.application.RunFailureCode;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -122,10 +121,18 @@ public class SettlementJobRun {
         finish(JobRunStatus.SUCCEEDED, now);
     }
 
-    /** 요약은 마지막으로 커밋된 값을 그대로 둔다. */
-    public void fail(Instant now, RunFailureCode code, String detail) {
+    /**
+     * 요약은 마지막으로 커밋된 값을 그대로 둔다.
+     *
+     * @param failureCode 실패 코드 이름. FAILED 행에는 늘 코드가 있다
+     * @param detail      실패 상세. 없으면 null
+     */
+    public void fail(Instant now, String failureCode, String detail) {
+        if (failureCode == null || failureCode.isBlank()) {
+            throw new IllegalArgumentException("실패 코드가 없습니다: id=" + id);
+        }
         finish(JobRunStatus.FAILED, now);
-        this.failureCode = code.name();
+        this.failureCode = failureCode;
         this.failureDetail = detail;
     }
 

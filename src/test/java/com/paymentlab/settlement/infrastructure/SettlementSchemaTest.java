@@ -181,6 +181,37 @@ class SettlementSchemaTest extends IntegrationTest {
                 MYSQL_DUPLICATE_ENTRY, "uk_deposit_record_bank_transaction");
     }
 
+    @Test
+    void failureColumnsAreAllowedOnlyOnFailedRuns() {
+        for (String status : new String[] {"RUNNING", "SUCCEEDED", "ABANDONED"}) {
+            assertViolation(catchThrowable(() -> insertJobRun(status, "INTERNAL_ERROR", null)),
+                    MYSQL_CHECK_VIOLATED, "chk_settlement_job_run_failure");
+            assertViolation(catchThrowable(() -> insertJobRun(status, null, "date=2026-12-16 reason=TOO_LARGE")),
+                    MYSQL_CHECK_VIOLATED, "chk_settlement_job_run_failure");
+        }
+        insertJobRun("SUCCEEDED", null, null);
+        insertJobRun("FAILED", "SOURCE_FILE_REJECTED", "date=2026-12-16 reason=TOO_LARGE");
+        // V12 이전에 실패한 행처럼 둘 다 비어 있어도 된다
+        insertJobRun("FAILED", null, null);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM settlement_job_run", Long.class)).isEqualTo(3);
+    }
+
+    @Test
+    void scheduleStateAllowsOnlyTheSingleRow() {
+        assertThat(jdbcTemplate.queryForList("SELECT id FROM settlement_schedule_state", Integer.class))
+                .containsExactly(1);
+        assertViolation(catchThrowable(() -> jdbcTemplate.update(
+                "INSERT INTO settlement_schedule_state (id, resume_attempts) VALUES (2, 0)")),
+                MYSQL_CHECK_VIOLATED, "chk_settlement_schedule_state_id");
+    }
+
+    private void insertJobRun(String status, String failureCode, String failureDetail) {
+        jdbcTemplate.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at, failure_code, failure_detail)"
+                + " VALUES ('RECONCILE', ?, '*', ?, ?, 'op', '대사', ?, ?, ?)",
+                DATE, status, AT, AT, failureCode, failureDetail);
+    }
+
     private void insertFile(String status, String completeness) {
         jdbcTemplate.update("INSERT INTO import_file (source_type, source, business_date, content_hash, content,"
                 + " row_count, inserted_count, duplicate_count, conflict_count, status, completeness, imported_by,"

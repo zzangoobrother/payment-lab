@@ -15,6 +15,7 @@ import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupKey;
+import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementCloseAborter;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
@@ -22,6 +23,8 @@ import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SnapshotHash;
+import com.paymentlab.settlement.application.SourceFileParser;
+import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.domain.ExclusionReason;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.JobRunStatus;
@@ -49,6 +52,7 @@ import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MockGatewayClient;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.SourceFileFixtures;
 import com.paymentlab.support.TestRoutePolicies;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -123,6 +127,8 @@ class CloseSettlementJobTest extends RecoveryScenarios {
     JsonMapper jsonMapper;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SourceFileParser parser;
 
     /** 결제를 마친 뒤의 결제·포인트 행. 대사와 마감은 이를 바꾸지 않는다. */
     private LedgerSnapshot ledger;
@@ -359,6 +365,78 @@ class CloseSettlementJobTest extends RecoveryScenarios {
     }
 
     // ---- 시나리오 ----
+
+    @Test
+    void resumeContinuesOnlyTheGivenPreparedRun() {
+        settledDay();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long runId = onlyRun().id();
+
+        assertThat(job.resume(runId + 1, DAY, "closer", "이어 가기")).isEmpty();
+        assertThat(closeRunStatuses()).containsExactly("FAILED");
+
+        assertThat(job.resume(runId, DAY, "closer", "이어 가기"))
+                .get().extracting(JobRunSummary::status).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(onlyRun().status()).isEqualTo(SettlementRunStatus.CLOSED);
+        assertThat(onlyRun().snapshotHash()).isEqualTo(expectedHash());
+
+        // 확정한 회차는 더는 PREPARED가 아니다
+        assertThat(job.resume(runId, DAY, "closer", "이어 가기")).isEmpty();
+        assertThat(closeRunStatuses()).containsExactly("FAILED", "SUCCEEDED");
+        assertThat(runs.findAll()).hasSize(1);
+    }
+
+    @Test
+    void resumeOfRunReplacedBySameDayRunIsEmpty() {
+        settledDay();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long first = onlyRun().id();
+        aborter.abort(first, "다시 준비", "op");
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long jobRuns = count("SELECT COUNT(*) FROM settlement_job_run");
+
+        assertThat(job.resume(first, DAY, "closer", "이어 가기")).isEmpty();
+
+        assertThat(revision(2).status()).isEqualTo(SettlementRunStatus.PREPARED);
+        assertThat(revision(1).status()).isEqualTo(SettlementRunStatus.ABORTED);
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run")).isEqualTo(jobRuns);
+        assertThat(runs.findAll()).hasSize(2);
+    }
+
+    @Test
+    void resumeOfRunReplacedByOtherDayRunIsEmptyNotAFailure() {
+        settledDay();
+        interruptAfterFirstChunk();
+        assertThatThrownBy(this::close).hasMessage("중단");
+        long first = onlyRun().id();
+        aborter.abort(first, "다른 날", "op");
+        // 다음 영업일의 회차를 준비해 중단한다. 대기 중인 조정이 없으므로 그 날의 결제가 필요하다
+        LocalDate next = DAY.plusDays(1);
+        paidPayment("O-NEXT");
+        submitJob.run(next, "B", "ops", "테스트");
+        testTime.advance(Duration.ofDays(1));
+        ledger = LedgerSnapshot.take(jdbcTemplate);
+        for (JobType type : List.of(JobType.IMPORT_TRANSACTIONS, JobType.IMPORT_PAYOUTS,
+                JobType.IMPORT_ACQUISITIONS)) {
+            importJob.run(type, next, "B", "ops", "테스트");
+        }
+        reconcileJob.run(next, "ops", "테스트");
+        doThrow(new IllegalStateException("중단")).doCallRealMethod().when(hooks).afterClosePrepared(anyLong());
+        assertThatThrownBy(() -> job.run(next, "closer", "다음 날 마감")).hasMessage("중단");
+        long jobRuns = count("SELECT COUNT(*) FROM settlement_job_run");
+
+        assertThat(job.resume(first, DAY, "closer", "이어 가기")).isEmpty();
+
+        SettlementRun other = runs.findPrepared().orElseThrow();
+        assertThat(other.businessDate()).isEqualTo(next);
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run")).isEqualTo(jobRuns);
+        assertThat(runs.findAll()).hasSize(2);
+        // 뒤 검사(저장된 해시)를 위해 남은 회차를 확정한다
+        assertThat(job.resume(other.id(), next, "closer", "이어 가기")).isPresent();
+    }
 
     @Test
     void closesBothProvidersAndStoresExpectedHash() {
@@ -736,6 +814,29 @@ class CloseSettlementJobTest extends RecoveryScenarios {
         SettlementRun run = onlyRun();
         assertThat(target(run.id(), "A").exclusionReason()).isEqualTo(ExclusionReason.OPEN_ISSUE);
         assertThat(items.findByRunIdOrderById(run.id())).extracting(SettlementItem::provider).containsExactly("B");
+    }
+
+    @Test
+    void closeIsNotReadyRightAfterRevalidation() {
+        paidAndSubmitted();
+        importAll("A");
+        SourceFileFixtures.rejectWhen(parser, SourceType.TRANSACTIONS, "B", DAY, RejectReason.MERCHANT_MISMATCH);
+        byte[] payouts = mockGatewayB.settlementFile("payouts", DAY);
+        assertThatThrownBy(() -> upload(SourceType.TRANSACTIONS, "B",
+                mockGatewayB.settlementFile("transactions", DAY)))
+                .isInstanceOf(SourceFileRejectedException.class);
+        long rejectedId = count("SELECT MAX(id) FROM import_file");
+        upload(SourceType.ACQUISITIONS, "B", mockGatewayB.settlementFile("acquisitions", DAY));
+        upload(SourceType.PAYOUTS, "B", payouts);
+        reconcile();
+        SourceFileFixtures.acceptAgain(parser);
+
+        importJob.revalidate(rejectedId, "ops", "설정을 고쳤다");
+
+        assertThatThrownBy(this::close).isInstanceOfSatisfying(SettlementCloseNotReadyException.class,
+                e -> assertThat(e.unmet()).containsExactlyInAnyOrder(Unmet.JOB_AFTER_RECONCILE,
+                        Unmet.UNRECONCILED_FILE));
+        assertThat(count("SELECT COUNT(*) FROM settlement_run")).isZero();
     }
 
     @Test

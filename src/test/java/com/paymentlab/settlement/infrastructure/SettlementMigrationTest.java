@@ -18,7 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
-/** 공용 MySQL에 별도 스키마를 만들어, 이전 버전 데이터가 있는 상태에서 V10·V11을 올려 본다(4b 설계 5.3, 4c 설계 5.2). */
+/** 공용 MySQL에 별도 스키마를 만들어, 이전 버전 데이터가 있는 상태에서 V10·V11·V12를 올려 본다(4b 설계 5.3, 4c 설계 5.2, 4d 설계 5.2). */
 class SettlementMigrationTest {
 
     private static final String SCHEMA = "mig_v10";
@@ -138,6 +138,50 @@ class SettlementMigrationTest {
                 + " AND registered_by = 'migration' AND reason = 'V10 시드'", Long.class)).isEqualTo(1);
         assertThat(columnCount("settlement_policy_version", "active")).isZero();
         assertThat(columnCount("settlement_policy_version", "active_marker")).isZero();
+    }
+
+    @Test
+    void v12KeepsExistingRunsAndFilesAndSeedsScheduleState() {
+        flyway().target("11").load().migrate();
+        insertRun("FAILED");
+        insertRun("SUCCEEDED");
+        insertFile("TRANSACTIONS", "a", "LOADED", "FINAL");
+        insertFile("TRANSACTIONS", "b", "REJECTED", null);
+
+        flyway().target("12").load().migrate();
+
+        assertThat(jdbc.queryForList("SELECT status, failure_code, failure_detail FROM settlement_job_run"
+                + " ORDER BY id"))
+                .extracting(row -> row.get("status"), row -> row.get("failure_code"),
+                        row -> row.get("failure_detail"))
+                .containsExactly(tuple("FAILED", null, null), tuple("SUCCEEDED", null, null));
+        assertThat(jdbc.queryForList("SELECT status, downloaded_at FROM import_file ORDER BY id"))
+                .extracting(row -> row.get("status"), row -> row.get("downloaded_at"))
+                .containsExactly(tuple("LOADED", null), tuple("REJECTED", null));
+        assertThat(jdbc.queryForList("SELECT * FROM settlement_schedule_state")).singleElement()
+                .satisfies(row -> {
+                    assertThat(((Number) row.get("id")).intValue()).isEqualTo(1);
+                    assertThat(((Number) row.get("resume_attempts")).intValue()).isZero();
+                    assertThat(row.get("lease_owner")).isNull();
+                    assertThat(row.get("lease_until")).isNull();
+                    assertThat(row.get("resume_settlement_run_id")).isNull();
+                    assertThat(row.get("resume_next_at")).isNull();
+                });
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM settlement_schedule_day", Long.class)).isZero();
+    }
+
+    private void insertRun(String status) {
+        jdbc.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at, finished_at) VALUES ('RECONCILE', '2026-12-16', '*', ?,"
+                + " '2026-12-17 00:10:00', 'op', '대사', '2026-12-17 00:00:00', '2026-12-17 00:01:00')", status);
+    }
+
+    /** V10 뒤의 스키마용. REJECTED가 아닌 파일은 최종본 표시가 있어야 한다. */
+    private void insertFile(String type, String hash, String status, String completeness) {
+        jdbc.update("INSERT INTO import_file (source_type, source, business_date, content_hash, content,"
+                + " row_count, inserted_count, duplicate_count, conflict_count, status, completeness, imported_by,"
+                + " created_at) VALUES (?, 'A', '2026-12-16', ?, '', 0, 0, 0, 0, ?, ?, 'op',"
+                + " '2026-12-17 00:00:00')", type, hash.repeat(64), status, completeness);
     }
 
     private FluentConfiguration flyway() {

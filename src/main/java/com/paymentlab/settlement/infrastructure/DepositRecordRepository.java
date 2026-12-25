@@ -5,6 +5,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -37,4 +38,9 @@ public interface DepositRecordRepository extends JpaRepository<DepositRecord, Lo
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
             + " and r.payoutRef = :payoutRef order by r.id")
     List<DepositRecord> findLoadedByPayoutRef(@Param("payoutRef") String payoutRef);
+
+    /** 중단된 파일을 거부로 돌릴 때만 쓴다. 원천 레코드를 지우는 곳은 그 한 곳뿐이다. */
+    @Modifying
+    @Query("delete from DepositRecord r where r.importFileId = :importFileId")
+    int deleteByImportFileId(@Param("importFileId") long importFileId);
 }

@@ -1,6 +1,7 @@
 package com.paymentlab.settlement.batch;
 
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
+import com.paymentlab.settlement.application.JobMode;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.ReconcileScope;
@@ -57,10 +58,14 @@ public class ReconcileJob {
     }
 
     public JobRunSummary run(LocalDate businessDate, String triggeredBy, String reason) {
+        return run(businessDate, triggeredBy, reason, JobMode.SYNC);
+    }
+
+    public JobRunSummary run(LocalDate businessDate, String triggeredBy, String reason, JobMode mode) {
         JobRequest request = new JobRequest(JobType.RECONCILE, businessDate, SCOPE, triggeredBy, reason);
         List<Long> reflectedFileIds = new ArrayList<>();
         List<String> reflectedVersions = new ArrayList<>();
-        return runner.run(request, run -> {
+        return runner.run(request, mode, () -> { }, run -> {
             // 여기서 본 버전만 표시한다. 이 뒤에 등록한 버전은 다음 대사가 다시 본다
             List<PendingVersion> pending = feePolicies.unreconciled();
             pending.forEach(version -> reflectedVersions.add(version.version()));

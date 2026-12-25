@@ -6,46 +6,69 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.ops.application.OpsSettlementService;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PaymentService;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
-import com.paymentlab.ops.application.OpsSettlementService;
+import com.paymentlab.settlement.application.RejectReason;
+import com.paymentlab.settlement.application.SettlementAsyncExecutor;
 import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.application.SettlementProperties;
+import com.paymentlab.settlement.application.SourceFileParser;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
+import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.domain.PayoutRef;
+import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.AsyncRuns;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MutableClock;
+import com.paymentlab.support.SourceFileFixtures;
+import com.paymentlab.support.TestGatewayFaults;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -55,6 +78,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -82,10 +106,27 @@ class OpsSettlementApiTest extends IntegrationTest {
     SettlementGateway settlementGateway;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @MockitoSpyBean
+    SourceFileParser parser;
+    @MockitoSpyBean
+    ImportSourceFileJob importSourceFileJob;
     @Autowired
     PaymentService paymentService;
     @Autowired
     CancelService cancelService;
+    @Autowired
+    SettlementAsyncExecutor asyncExecutor;
+    @Autowired
+    SettlementProperties properties;
+
+    /** 비동기 실행을 붙잡는 래치. 테스트가 끝나면 모두 풀고 실행기가 빌 때까지 기다린다. */
+    private final List<CountDownLatch> releases = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void finishAsyncRuns() throws InterruptedException {
+        releases.forEach(CountDownLatch::countDown);
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+    }
 
     private static MockHttpServletRequestBuilder authed(MockHttpServletRequestBuilder request) {
         return request.header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", OPERATOR);
@@ -887,6 +928,667 @@ class OpsSettlementApiTest extends IntegrationTest {
     }
 
     @Test
+    void jobRunViewShowsFailureCodeDetailAndLeaseExpiry() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        doReturn(new SettlementFileResult.Unavailable("HTTP_STATUS")).when(settlementGateway)
+                .download(anyString(), anyString(), any(), anyLong());
+        runJob("IMPORT_TRANSACTIONS", DAY, "A").andExpect(status().isBadGateway());
+
+        JsonNode failed = json(query("/job-runs")).get("items").get(0);
+        assertThat(failed.get("failureCode").asString()).isEqualTo("SETTLEMENT_SOURCE_UNAVAILABLE");
+        assertThat(failed.get("failureDetail").asString())
+                .isEqualTo("date=2026-12-15 reason=HTTP_STATUS;date=2026-12-16 reason=HTTP_STATUS");
+        assertThat(failed.get("leaseExpired").asBoolean()).isFalse();
+        JsonNode one = json(query("/job-runs/" + failed.get("id").asLong()));
+        assertThat(one).isEqualTo(failed);
+
+        // 프로세스가 죽어 RUNNING으로 남은 실행
+        LocalDateTime leaseUntil = utc(testTime.now().plus(Duration.ofMinutes(10)));
+        long id = insertRun("RUNNING", "ops", leaseUntil);
+        assertThat(json(query("/job-runs/" + id)).get("leaseExpired").asBoolean()).isFalse();
+        // lease_until ≤ 지금 경계
+        testTime.advance(Duration.ofMinutes(10));
+
+        JsonNode expired = json(query("/job-runs/" + id));
+        assertThat(expired.get("status").asString()).isEqualTo("RUNNING");
+        assertThat(expired.get("leaseExpired").asBoolean()).isTrue();
+        assertThat(expired.get("failureCode").isNull()).isTrue();
+        assertThat(expired.get("failureDetail").isNull()).isTrue();
+        assertThat(jdbcTemplate.queryForMap("SELECT status, lease_until FROM settlement_job_run WHERE id = ?", id))
+                .containsEntry("status", "RUNNING")
+                .containsEntry("lease_until", leaseUntil);
+
+        runJob("RECONCILE", DAY, null).andExpect(status().isOk());
+
+        JsonNode abandoned = json(query("/job-runs/" + id));
+        assertThat(abandoned.get("status").asString()).isEqualTo("ABANDONED");
+        assertThat(abandoned.get("leaseExpired").asBoolean()).isFalse();
+        assertThat(abandoned.get("failureCode").isNull()).isTrue();
+    }
+
+    @Test
+    void haltedSubmitIs502WithRunFailed() throws Exception {
+        // halt-after-unresponsive의 기본값이 5라 청구 5건이 필요하다
+        for (int i = 1; i <= 5; i++) {
+            pay("O-" + i, 1_000);
+        }
+        testTime.advance(Duration.ofDays(1));
+        TestGatewayFaults.neverReaches(settlementGateway, submission -> true);
+
+        runJob("SUBMIT_ACQUISITION", DAY, "A")
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_PROVIDER_UNRESPONSIVE"));
+
+        JsonNode failed = json(query("/job-runs")).get("items").get(0);
+        assertThat(failed.get("status").asString()).isEqualTo("FAILED");
+        assertThat(failed.get("failureCode").asString()).isEqualTo("SETTLEMENT_PROVIDER_UNRESPONSIVE");
+        assertThat(failed.get("failureDetail").isNull()).isTrue();
+    }
+
+    @Test
+    void lostRunIs409WithRunId() throws Exception {
+        byte[] file = transactionFileOfDay();
+
+        assertRunLost(() -> upload("TRANSACTIONS", "A", DAY, "파일 직접 적재", file));
+
+        // 내려받기 적재가 같은 행을 다시 넣도록 앞의 적재 흔적을 지운다
+        jdbcTemplate.update("DELETE FROM provider_transaction_record");
+        jdbcTemplate.update("DELETE FROM import_file");
+        assertRunLost(() -> runJob("IMPORT_TRANSACTIONS", DAY, "A"));
+    }
+
+    /** 적재가 청크 사이에 멈춘 동안 lease를 넘기고 다른 작업을 시작한 뒤 푼다. */
+    private void assertRunLost(Callable<ResultActions> loading) throws Exception {
+        AtomicBoolean interrupted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (interrupted.compareAndSet(false, true)) {
+                testTime.advance(Duration.ofMinutes(11));
+                runOk("RECONCILE", DAY, null);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        long lastRunId = count("SELECT COALESCE(MAX(id), 0) FROM settlement_job_run");
+
+        ResultActions result = loading.call();
+
+        assertThat(interrupted).isTrue();
+        long lostRunId = count("SELECT MIN(id) FROM settlement_job_run WHERE id > " + lastRunId);
+        result.andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_RUN_LOST"))
+                .andExpect(jsonPath("$.runId").value(lostRunId));
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM settlement_job_run WHERE id = ?",
+                String.class, lostRunId)).isEqualTo("ABANDONED");
+    }
+
+    @Test
+    void lostRevalidationRunDoesNotPurgeTheStuckFile() throws Exception {
+        byte[] content = depositsOfDay("BT-1", "BT-2");
+        long id = stuckDeposits(content);
+        Map<String, Object> fileBefore = SourceFileFixtures.row(jdbcTemplate, id);
+        long recordsBefore = SourceFileFixtures.recordCount(jdbcTemplate, id);
+        assertThat(recordsBefore).isPositive();
+        AtomicBoolean lost = new AtomicBoolean();
+        doAnswer(invocation -> {
+            loseOwnership(lost);
+            throw new SourceFileRejectedException(RejectReason.MALFORMED_ROW);
+        }).when(parser).parse(any(), any(), any(), any());
+
+        assertLostRevalidation(id, lost);
+
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id)).isEqualTo(fileBefore);
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isEqualTo(recordsBefore);
+    }
+
+    @Test
+    void lostRevalidationRunDoesNotReopenTheRejectedFile() throws Exception {
+        long id = rejectedDeposits(depositsOfDay("BT-1"));
+        Map<String, Object> fileBefore = SourceFileFixtures.row(jdbcTemplate, id);
+        AtomicBoolean lost = new AtomicBoolean();
+        doAnswer(invocation -> {
+            loseOwnership(lost);
+            return invocation.callRealMethod();
+        }).when(parser).parse(any(), any(), any(), any());
+
+        assertLostRevalidation(id, lost);
+
+        assertThat(SourceFileFixtures.row(jdbcTemplate, id)).isEqualTo(fileBefore);
+        assertThat(SourceFileFixtures.recordCount(jdbcTemplate, id)).isZero();
+    }
+
+    /** lease를 넘기고 다른 작업을 시작해 돌던 실행을 ABANDONED로 만든다. */
+    private void loseOwnership(AtomicBoolean lost) throws Exception {
+        if (lost.compareAndSet(false, true)) {
+            testTime.advance(Duration.ofMinutes(11));
+            runOk("RECONCILE", DAY, null);
+        }
+    }
+
+    private void assertLostRevalidation(long importFileId, AtomicBoolean lost) throws Exception {
+        long lastRunId = count("SELECT COALESCE(MAX(id), 0) FROM settlement_job_run");
+
+        ResultActions result = revalidate(importFileId, "재검증");
+
+        assertThat(lost).isTrue();
+        long lostRunId = count("SELECT MIN(id) FROM settlement_job_run WHERE id > " + lastRunId);
+        result.andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_RUN_LOST"))
+                .andExpect(jsonPath("$.runId").value(lostRunId));
+        assertThat(revalidationAudits()).isEmpty();
+    }
+
+    @Test
+    void rejectionBodyTellsWhichFileAndPhaseWasRejected() throws Exception {
+        byte[] stuck = depositsOfDay("BT-1");
+        long stuckId = stuckDeposits(stuck);
+        SourceFileFixtures.rejectContent(parser, stuck, RejectReason.MALFORMED_ROW);
+
+        upload("DEPOSITS", "BANK-001", DAY, "고친 파일", depositsOfDay("BT-2")).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_REJECTED"))
+                .andExpect(jsonPath("$.reason").value("MALFORMED_ROW"))
+                .andExpect(jsonPath("$.phase").value("PRECOMPLETION"))
+                .andExpect(jsonPath("$.importFileId").value(stuckId));
+
+        revalidate(stuckId, "재검증").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.phase").value("REVALIDATION"))
+                .andExpect(jsonPath("$.importFileId").value(stuckId));
+
+        byte[] own = depositsOfDay("BT-3");
+        SourceFileFixtures.rejectContent(parser, own, RejectReason.MALFORMED_ROW);
+        ResultActions rejected = upload("DEPOSITS", "BANK-001", DAY, "깨진 파일", own)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.phase").value("LOAD"));
+        rejected.andExpect(jsonPath("$.importFileId").value(count("SELECT MAX(id) FROM import_file")));
+    }
+
+    @Test
+    void sourceFilesAreListedByFilterWithoutContent() throws Exception {
+        byte[] file = transactionFileOfDay();
+        upload("TRANSACTIONS", "A", DAY, "직접 적재", file).andExpect(status().isOk());
+        upload("TRANSACTIONS", "A", DAY, "깨진 파일", new byte[] {'x'}).andExpect(status().isBadRequest());
+        // 내려받기는 DAY와 전 영업일의 파일 두 개를 받는다
+        runJob("IMPORT_PAYOUTS", DAY, "B").andExpect(status().isOk());
+
+        JsonNode all = json(query("/source-files"));
+        assertThat(all.get("totalElements").asLong()).isEqualTo(4);
+        assertThat(all.get("page").asInt()).isZero();
+        assertThat(all.get("size").asInt()).isEqualTo(20);
+        List<Long> ids = all.get("items").valueStream().map(item -> item.get("id").asLong()).toList();
+        assertThat(ids).isSortedAccordingTo(Comparator.reverseOrder());
+        for (JsonNode item : all.get("items")) {
+            assertThat(item.propertyNames()).containsExactlyInAnyOrder("id", "type", "source", "businessDate",
+                    "status", "rejectReason", "completeness", "rowCount", "insertedCount", "duplicateCount",
+                    "conflictCount", "importedBy", "createdAt", "completedAt", "reconciledAt", "downloadedAt");
+            assertThat(item.get("downloadedAt").isNull()).isEqualTo(!item.get("source").asString().equals("B"));
+        }
+
+        JsonNode rejected = json(query("/source-files?status=REJECTED"));
+        assertThat(rejected.get("totalElements").asLong()).isEqualTo(1);
+        JsonNode row = rejected.get("items").get(0);
+        assertThat(row.get("rejectReason").asString()).isEqualTo("HEADER_MISMATCH");
+        assertThat(row.get("completeness").isNull()).isTrue();
+        assertThat(row.get("type").asString()).isEqualTo("TRANSACTIONS");
+        assertThat(row.get("source").asString()).isEqualTo("A");
+        assertThat(row.get("businessDate").asString()).isEqualTo(DAY.toString());
+        assertThat(row.get("importedBy").asString()).isEqualTo(OPERATOR);
+        assertThat(row.get("createdAt").asString()).isNotEmpty();
+
+        assertThat(json(query("/source-files?type=PAYOUTS")).get("totalElements").asLong()).isEqualTo(2);
+        assertThat(texts(json(query("/source-files?source=A")), "type")).containsExactly("TRANSACTIONS",
+                "TRANSACTIONS");
+        assertThat(texts(json(query("/source-files?businessDate=" + DAY.minusDays(1))), "type"))
+                .containsExactly("PAYOUTS");
+        assertThat(texts(json(query("/source-files?type=TRANSACTIONS&source=A&businessDate=" + DAY
+                + "&status=LOADED")), "status")).containsExactly("LOADED");
+        assertThat(json(query("/source-files?source=Z")).get("totalElements").asLong()).isZero();
+
+        JsonNode second = json(query("/source-files?page=1&size=3"));
+        assertThat(second.get("totalElements").asLong()).isEqualTo(4);
+        assertThat(second.get("items").size()).isEqualTo(1);
+        assertThat(second.get("items").get(0).get("id").asLong()).isEqualTo(ids.getLast());
+    }
+
+    @Test
+    void sourceFileQueriesRejectMalformedParameters() throws Exception {
+        for (String parameters : List.of("type=X", "status=X", "businessDate=2026-13-01", "size=0", "size=101",
+                "page=-1", "source=", "type=", "status=", "businessDate=")) {
+            expectInvalid(query("/source-files?" + parameters));
+        }
+    }
+
+    @Test
+    void jobRunLookupOfUnknownIdIs404() throws Exception {
+        for (String id : List.of("0", "-1", "999999")) {
+            query("/job-runs/" + id)
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("SETTLEMENT_JOB_RUN_NOT_FOUND"));
+        }
+        expectInvalid(query("/job-runs/abc"));
+    }
+
+    @Test
+    void jobRunFilterAcceptsSchedulerTriggerAndRejectsMalformed() throws Exception {
+        long scheduled = insertRun("SUCCEEDED", "system:scheduler", utc(testTime.now()));
+        insertRun("SUCCEEDED", "ops", utc(testTime.now()));
+
+        JsonNode page = json(query("/job-runs?triggeredBy=system:scheduler"));
+
+        assertThat(page.get("totalElements").asLong()).isEqualTo(1);
+        assertThat(page.get("items").get(0).get("id").asLong()).isEqualTo(scheduled);
+        assertThat(json(query("/job-runs?triggeredBy=" + "a".repeat(64))).get("totalElements").asLong()).isZero();
+        expectInvalid(query("/job-runs?triggeredBy="));
+        expectInvalid(query("/job-runs?triggeredBy=" + "a".repeat(65)));
+    }
+
+    @Test
+    void operatorCannotImpersonateScheduler() throws Exception {
+        mockMvc.perform(post(BASE + "/jobs").header("X-Ops-Token", OPS_TOKEN)
+                        .header("X-Operator-Id", "system:scheduler")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonMapper.writeValueAsString(jobBody("RECONCILE", DAY, null, "사유"))))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("OPS_UNAUTHORIZED"));
+
+        assertThat(runCount()).isZero();
+    }
+
+    private static byte[] depositsOfDay(String... bankTransactionIds) {
+        DepositFile file = DepositFile.of("BANK-001", DAY);
+        for (String id : bankTransactionIds) {
+            file.row(id, "A:G-1", 100);
+        }
+        return file.build();
+    }
+
+    private void uploadDeposits(byte[] content) {
+        importSourceFileJob.upload(SourceType.DEPOSITS, "BANK-001", DAY, content, "ops", "테스트");
+    }
+
+    private long rejectedDeposits(byte[] content) {
+        SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+        assertThatThrownBy(() -> uploadDeposits(content)).isInstanceOf(SourceFileRejectedException.class);
+        SourceFileFixtures.acceptAgain(parser);
+        return count("SELECT MAX(id) FROM import_file");
+    }
+
+    private long stuckDeposits(byte[] content) {
+        doThrow(new IllegalStateException("중단")).when(hooks).afterChunkCommitted(anyLong(), eq(0));
+        assertThatThrownBy(() -> uploadDeposits(content)).hasMessage("중단");
+        reset(hooks);
+        return count("SELECT MAX(id) FROM import_file");
+    }
+
+    private ResultActions revalidate(Object importFileId, String reason) throws Exception {
+        Map<String, Object> body = new HashMap<>();
+        body.put("reason", reason);
+        return mockMvc.perform(authed(post(BASE + "/source-files/" + importFileId + "/revalidate"))
+                .contentType(MediaType.APPLICATION_JSON).content(jsonMapper.writeValueAsString(body)));
+    }
+
+    /** "대상ID:전 상태>후 상태" 목록. 재검증의 감사 로그만 본다. */
+    private List<String> revalidationAudits() {
+        return jdbcTemplate.query("SELECT target_id, before_state, after_state, operator_id FROM ops_audit_log"
+                        + " WHERE action = 'REVALIDATE_SOURCE_FILE' AND target_type = 'IMPORT_FILE' ORDER BY id",
+                (rs, n) -> {
+                    assertThat(rs.getString("operator_id")).isEqualTo(OPERATOR);
+                    return rs.getLong("target_id") + ":" + rs.getString("before_state") + ">"
+                            + rs.getString("after_state");
+                });
+    }
+
+    @Test
+    void revalidateEndpointReturnsSummaryAndAuditsTheChange() throws Exception {
+        long id = rejectedDeposits(depositsOfDay("BT-1"));
+
+        JsonNode summary = json(revalidate(id, "설정을 고쳤다"));
+
+        assertThat(summary.get("jobType").asString()).isEqualTo("IMPORT_DEPOSITS");
+        assertThat(summary.get("status").asString()).isEqualTo("SUCCEEDED");
+        assertThat(summary.get("counts").get("importFileId").asLong()).isEqualTo(id);
+        assertThat(revalidationAudits()).containsExactly(id + ":REJECTED>LOADED");
+        assertThat(jdbcTemplate.queryForMap("SELECT triggered_by, reason FROM settlement_job_run"
+                + " ORDER BY id DESC LIMIT 1"))
+                .containsEntry("triggered_by", OPERATOR)
+                .containsEntry("reason", "설정을 고쳤다");
+    }
+
+    @Test
+    void revalidateRejectionIs400AndIsAuditedWithTheStatesThisRunSaw() throws Exception {
+        byte[] x = depositsOfDay("BT-1", "BT-2");
+        long targetId = rejectedDeposits(depositsOfDay("BT-3"));
+        byte[] target = SourceFileFixtures.content(jdbcTemplate, targetId);
+        long stuckId = stuckDeposits(x);
+        SourceFileFixtures.rejectContent(parser, x, RejectReason.MALFORMED_ROW);
+
+        // 선완료 거부는 대상을 건드리지 않았다
+        revalidate(targetId, "재검증").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_REJECTED"));
+        assertThat(revalidationAudits()).isEmpty();
+
+        revalidate(stuckId, "재검증").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_REJECTED"))
+                .andExpect(jsonPath("$.reason").value("MALFORMED_ROW"));
+        assertThat(revalidationAudits()).containsExactly(stuckId + ":LOADING>REJECTED");
+
+        SourceFileFixtures.rejectContent(parser, target, RejectReason.MALFORMED_ROW);
+        revalidate(targetId, "재검증").andExpect(status().isBadRequest());
+        assertThat(revalidationAudits()).containsExactly(stuckId + ":LOADING>REJECTED",
+                targetId + ":REJECTED>REJECTED");
+
+        // 404와 409는 남기지 않는다
+        revalidate(targetId + 999, "재검증").andExpect(status().isNotFound());
+        SourceFileFixtures.acceptAgain(parser);
+        uploadDeposits(depositsOfDay("BT-9"));
+        revalidate(count("SELECT MAX(id) FROM import_file"), "재검증").andExpect(status().isConflict());
+        assertThat(revalidationAudits()).hasSize(2);
+    }
+
+    @Test
+    void auditStatesComeFromTheRunNotFromALaterRead() throws Exception {
+        byte[] content = depositsOfDay("BT-1");
+        long id = stuckDeposits(content);
+        SourceFileFixtures.rejectContent(parser, content, RejectReason.MALFORMED_ROW);
+        revalidate(id, "첫 재검증").andExpect(status().isBadRequest());
+        SourceFileFixtures.acceptAgain(parser);
+        // 실행이 끝난 뒤 ops가 감사 로그를 쓰기 전에 다른 실행이 상태를 바꾼 것을 흉내 낸다
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            jdbcTemplate.update("UPDATE import_file SET status = 'REJECTED', completeness = NULL WHERE id = ?", id);
+            return result;
+        }).when(importSourceFileJob).revalidate(anyLong(), anyString(), anyString());
+
+        revalidate(id, "둘째 재검증").andExpect(status().isOk());
+
+        assertThat(revalidationAudits()).containsExactly(id + ":LOADING>REJECTED", id + ":REJECTED>LOADED");
+    }
+
+    @Test
+    void revalidateErrorCodes() throws Exception {
+        uploadDeposits(depositsOfDay("BT-1"));
+        long loaded = count("SELECT MAX(id) FROM import_file");
+        long runs = runCount();
+
+        revalidate(loaded, "재검증").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_ALREADY_LOADED"));
+        revalidate(loaded + 999, "재검증").andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("SOURCE_FILE_NOT_FOUND"));
+        expectInvalid(revalidate(loaded, null));
+        expectInvalid(revalidate(loaded, "  "));
+        expectInvalid(revalidate(loaded, "가".repeat(201)));
+        // 200자는 형식 오류가 아니다
+        revalidate(loaded, "가".repeat(200)).andExpect(status().isConflict());
+
+        assertThat(runCount()).isEqualTo(runs);
+        assertThat(revalidationAudits()).isEmpty();
+    }
+
+    @Test
+    void revalidateWithBadIdsIsClientError() throws Exception {
+        for (String id : List.of("0", "-1")) {
+            revalidate(id, "재검증").andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("SOURCE_FILE_NOT_FOUND"));
+        }
+        expectInvalid(revalidate("abc", "재검증"));
+        expectInvalid(revalidate("9223372036854775808", "재검증"));
+
+        assertThat(runCount()).isZero();
+        assertThat(revalidationAudits()).isEmpty();
+    }
+
+    private long insertRun(String status, String triggeredBy, LocalDateTime leaseUntil) {
+        jdbcTemplate.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at) VALUES ('IMPORT_TRANSACTIONS', ?, 'A', ?, ?, ?, '테스트', ?)",
+                DAY, status, leaseUntil, triggeredBy, utc(testTime.now()));
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM settlement_job_run", Long.class);
+    }
+
+    private ResultActions runAsync(String jobType, LocalDate businessDate, String provider) throws Exception {
+        Map<String, Object> body = jobBody(jobType, businessDate, provider, "비동기 실행");
+        body.put("async", true);
+        return postJob(body);
+    }
+
+    /** 202 응답의 모양과 Location을 확인하고 실행 ID를 돌려준다. */
+    private long accepted(ResultActions result) throws Exception {
+        String content = result.andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("RUNNING"))
+                .andExpect(jsonPath("$.counts").isEmpty())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        long runId = jsonMapper.readTree(content).get("runId").asLong();
+        result.andExpect(header().string("Location", BASE + "/job-runs/" + runId));
+        return runId;
+    }
+
+    /** 실행이 그 상태가 될 때까지 조회 API를 다시 읽는다(상한 5초). */
+    private JsonNode awaitRun(long runId, String expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            JsonNode run = json(query("/job-runs/" + runId));
+            if (expected.equals(run.get("status").asString())) {
+                return run;
+            }
+            assertThat(System.nanoTime()).as("실행 %s의 상태 %s 대기: %s", runId, expected, run).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    private CountDownLatch newRelease() {
+        CountDownLatch release = new CountDownLatch(1);
+        releases.add(release);
+        return release;
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("재개 신호 대기 시간 초과");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private Map<String, Long> counts(JsonNode node) {
+        return jsonMapper.convertValue(node, new TypeReference<Map<String, Long>>() { });
+    }
+
+    @Test
+    void asyncReconcileIs202ThenSucceeds() throws Exception {
+        byte[] file = transactionFileOfDay();
+        upload("TRANSACTIONS", "A", DAY, "원본", file).andExpect(status().isOk());
+        Map<String, Long> synchronous = counts(json(runJob("RECONCILE", DAY, null)).get("counts"));
+        assertThat(synchronous).containsEntry("authKeys", 1L).containsEntry("files", 1L);
+        // 같은 준비를 다시 만든다
+        for (String table : List.of("reconciliation_issue", "provider_transaction_record", "import_file",
+                "settlement_job_run")) {
+            jdbcTemplate.execute("DELETE FROM " + table);
+        }
+        feePolicies.restoreSeed();
+        upload("TRANSACTIONS", "A", DAY, "원본", file).andExpect(status().isOk());
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = newRelease();
+        doAnswer(invocation -> {
+            entered.countDown();
+            await(release);
+            return null;
+        }).when(hooks).beforeIssueWrite(anyLong());
+
+        long runId = accepted(runAsync("RECONCILE", DAY, null));
+
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(json(query("/job-runs/" + runId)).get("status").asString()).isEqualTo("RUNNING");
+        release.countDown();
+        assertThat(counts(awaitRun(runId, "SUCCEEDED").get("summary"))).isEqualTo(synchronous);
+    }
+
+    @Test
+    void asyncStartConflictsAnswerImmediately() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        long running = insertRun("RUNNING", "ops", utc(testTime.now().plus(Duration.ofMinutes(10))));
+
+        // 여유보다 많이 거부돼도 여유가 새지 않는다
+        for (int i = 0; i <= properties.job().asyncThreads(); i++) {
+            runAsync("RECONCILE", DAY, null)
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("SETTLEMENT_JOB_RUNNING"));
+        }
+        assertThat(runCount()).isEqualTo(1);
+
+        jdbcTemplate.update("DELETE FROM settlement_job_run WHERE id = ?", running);
+        jdbcTemplate.update("INSERT INTO settlement_run (business_date, revision, status, item_count, prepared_by,"
+                + " prepare_reason, prepared_at) VALUES (?, 1, 'PREPARED', 0, 'ops', '테스트', ?)", DAY,
+                utc(testTime.now()));
+        for (int i = 0; i <= properties.job().asyncThreads(); i++) {
+            runAsync("IMPORT_TRANSACTIONS", DAY, "A")
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("SETTLEMENT_CLOSE_IN_PROGRESS"))
+                    .andExpect(jsonPath("$.businessDate").value(DAY.toString()));
+        }
+        assertThat(runCount()).isZero();
+    }
+
+    @Test
+    void asyncImportFailureIsVisibleOnTheRun() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        doReturn(new SettlementFileResult.Unavailable("HTTP_STATUS")).when(settlementGateway)
+                .download(anyString(), anyString(), any(), anyLong());
+
+        long runId = accepted(runAsync("IMPORT_TRANSACTIONS", DAY, "A"));
+
+        assertThat(awaitRun(runId, "FAILED").get("failureCode").asString())
+                .isEqualTo("SETTLEMENT_SOURCE_UNAVAILABLE");
+    }
+
+    @Test
+    void asyncCloseNotReadyIsAFailedRun() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+
+        long runId = accepted(runAsync("CLOSE_SETTLEMENT", DAY, null));
+
+        assertThat(awaitRun(runId, "FAILED").get("failureCode").asString())
+                .isEqualTo("SETTLEMENT_CLOSE_NOT_READY");
+        assertThat(count("SELECT COUNT(*) FROM settlement_run")).isZero();
+    }
+
+    @Test
+    void asyncBusyIs503() throws Exception {
+        authorize("R-1");
+        assertThat(mockGatewayB.authorizeStatus("R-2", 10_000, "mock-approve", testTime.now())).isEqualTo(200);
+        testTime.advance(Duration.ofDays(1));
+        List<CountDownLatch> held = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            CountDownLatch release = newRelease();
+            held.add(release);
+            await(release);
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        long first = accepted(runAsync("IMPORT_TRANSACTIONS", DAY, "A"));
+        awaitSize(held, 1);
+        long second = accepted(runAsync("IMPORT_TRANSACTIONS", DAY, "B"));
+        awaitSize(held, 2);
+        long before = runCount();
+
+        runAsync("IMPORT_ACQUISITIONS", DAY, "A")
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_ASYNC_BUSY"));
+        assertThat(runCount()).isEqualTo(before);
+
+        held.get(0).countDown();
+        awaitRun(first, "SUCCEEDED");
+        // 실행이 끝난 직후에는 아직 여유를 놓기 전일 수 있어 503이 아닐 때까지 다시 낸다
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        ResultActions result = runAsync("IMPORT_ACQUISITIONS", DAY, "A");
+        while (result.andReturn().getResponse().getStatus() == 503 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+            result = runAsync("IMPORT_ACQUISITIONS", DAY, "A");
+        }
+        long third = accepted(result);
+        assertThat(runCount()).isEqualTo(before + 1);
+        // 셋째(청구한 적이 없어 매입 파일이 비어 있다)는 청크가 없어 훅에 걸리지 않는다
+        held.get(1).countDown();
+        awaitRun(second, "SUCCEEDED");
+        awaitRun(third, "SUCCEEDED");
+    }
+
+    private static void awaitSize(List<?> list, int size) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (list.size() < size) {
+            assertThat(System.nanoTime()).as("훅 진입 %s건 대기", size).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    @Test
+    void syncIsUnchangedWhenAsyncIsAbsentOrFalse() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        Map<String, Object> absent = jobBody("IMPORT_TRANSACTIONS", DAY, "A", "동기");
+        Map<String, Object> no = jobBody("IMPORT_TRANSACTIONS", DAY, "A", "동기");
+        no.put("async", false);
+
+        for (Map<String, Object> body : List.of(absent, no)) {
+            postJob(body)
+                    .andExpect(status().isOk())
+                    .andExpect(header().doesNotExist("Location"))
+                    .andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                    .andExpect(jsonPath("$.counts.files").value(2));
+        }
+    }
+
+    @Test
+    void asyncRunThatLostItsLeaseCannotWrite() throws Exception {
+        // 두 영업일의 파일에 한 건씩 담아, 첫 파일의 청크 뒤에도 적재할 행이 남게 한다
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        authorize("R-2");
+        testTime.advance(Duration.ofDays(1));
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = newRelease();
+        AtomicBoolean paused = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (paused.compareAndSet(false, true)) {
+                entered.countDown();
+                await(release);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+        long runId = accepted(runAsync("IMPORT_TRANSACTIONS", NEXT_DAY, "A"));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        testTime.advance(Duration.ofMinutes(11));
+        runOk("RECONCILE", DAY, null);
+        assertThat(json(query("/job-runs/" + runId)).get("status").asString()).isEqualTo("ABANDONED");
+        long records = count("SELECT COUNT(*) FROM provider_transaction_record");
+        long files = count("SELECT COUNT(*) FROM import_file");
+        release.countDown();
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+
+        assertThat(records).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM provider_transaction_record")).isEqualTo(records);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(files);
+        assertThat(json(query("/job-runs/" + runId)).get("status").asString()).isEqualTo("ABANDONED");
+    }
+
+    @Test
+    void asyncFlagMustBeBooleanOrAbsent() throws Exception {
+        for (Object value : List.of("true", "false", "yes", "", 1, 0, 1.5, Map.of(), List.of(), List.of(true))) {
+            Map<String, Object> body = jobBody("RECONCILE", DAY, null, "사유");
+            body.put("async", value);
+            expectInvalid(postJob(body));
+        }
+        assertThat(runCount()).isZero();
+
+        // null은 생략과 같이 동기다
+        Map<String, Object> body = jobBody("RECONCILE", DAY, null, "사유");
+        body.put("async", null);
+        postJob(body).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SUCCEEDED"));
+    }
+
+    private static LocalDateTime utc(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneOffset.UTC);
+    }
+
+    @Test
     void settlementApiRequiresOpsToken() throws Exception {
         List<MockHttpServletRequestBuilder> requests = List.of(
                 post(BASE + "/jobs").contentType(MediaType.APPLICATION_JSON)
@@ -894,6 +1596,12 @@ class OpsSettlementApiTest extends IntegrationTest {
                 post(BASE + "/source-files?type=TRANSACTIONS&source=A&businessDate=2026-12-15&reason=x")
                         .contentType("text/csv").content("x"),
                 get(BASE + "/job-runs"),
+                get(BASE + "/job-runs/1"),
+                post(BASE + "/source-files/1/revalidate").contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonMapper.writeValueAsString(Map.of("reason", "사유"))),
+                get(BASE + "/source-files"),
+                get(BASE + "/schedule/days"),
+                get(BASE + "/schedule/days/2026-12-15"),
                 get(BASE + "/issues"),
                 get(BASE + "/issues/1"),
                 get(BASE + "/payout-groups?provider=A&businessDate=2026-12-15"),

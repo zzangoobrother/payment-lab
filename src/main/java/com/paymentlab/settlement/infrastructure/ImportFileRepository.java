@@ -2,12 +2,15 @@ package com.paymentlab.settlement.infrastructure;
 
 import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.ImportFile;
+import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.SourceType;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -30,6 +33,16 @@ public interface ImportFileRepository extends JpaRepository<ImportFile, Long> {
             @Param("content") byte[] content, @Param("rowCount") int rowCount, @Param("status") String status,
             @Param("rejectReason") String rejectReason, @Param("completeness") String completeness,
             @Param("importedBy") String importedBy, @Param("createdAt") Instant createdAt);
+
+    /** 조회용. null인 조건은 적용하지 않으며 최근에 만든 순이다. */
+    @Query("select f from ImportFile f where (:sourceType is null or f.sourceType = :sourceType)"
+            + " and (:source is null or f.source = :source)"
+            + " and (:businessDate is null or f.businessDate = :businessDate)"
+            + " and (:status is null or f.status = :status)"
+            + " order by f.id desc")
+    Page<ImportFile> search(@Param("sourceType") SourceType type, @Param("source") String source,
+            @Param("businessDate") LocalDate businessDate, @Param("status") ImportFileStatus status,
+            Pageable pageable);
 
     @Query(value = "SELECT content FROM import_file WHERE id = :id", nativeQuery = true)
     byte[] findContentById(@Param("id") long id);

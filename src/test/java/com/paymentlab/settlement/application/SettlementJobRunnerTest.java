@@ -5,24 +5,34 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.settlement.infrastructure.ClosePreconditionReader.Unmet;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
+import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
+import com.paymentlab.support.AsyncRuns;
 import com.paymentlab.support.IntegrationTest;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
@@ -52,6 +62,14 @@ class SettlementJobRunnerTest extends IntegrationTest {
     SettlementProperties properties;
     @Autowired
     PlatformTransactionManager transactionManager;
+    @Autowired
+    SettlementAsyncExecutor asyncExecutor;
+    @Autowired
+    JobStartLock jobStartLock;
+    @Autowired
+    SettlementRunRepository settlementRuns;
+    @Autowired
+    Clock clock;
 
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final List<CountDownLatch> releases = new ArrayList<>();
@@ -61,6 +79,7 @@ class SettlementJobRunnerTest extends IntegrationTest {
         releases.forEach(CountDownLatch::countDown);
         pool.shutdown();
         assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
     }
 
     @Test
@@ -446,6 +465,315 @@ class SettlementJobRunnerTest extends IntegrationTest {
         assertThat(runCount()).isZero();
         assertThat(runner.run(request(JobType.CLOSE_SETTLEMENT, "*"), run -> { }).status())
                 .isEqualTo(JobRunStatus.SUCCEEDED);
+    }
+
+    @Test
+    void startCheckFailureLeavesNoRunRowAndNoAbandonment() {
+        // lease가 지난 실행. 시작이 거부되면 중단 처리도 남지 않는다
+        jdbcTemplate.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at) VALUES ('IMPORT_TRANSACTIONS', ?, 'A', 'RUNNING', ?, 'ops',"
+                + " '테스트', ?)", DAY, utc(testTime.now()), utc(testTime.now()));
+        AtomicBoolean entered = new AtomicBoolean();
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"),
+                () -> {
+                    throw new IllegalStateException("시작 확인 실패");
+                },
+                run -> entered.set(true), run -> { }))
+                .isInstanceOf(IllegalStateException.class).hasMessage("시작 확인 실패");
+
+        assertThat(entered).isFalse();
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(statusCount("RUNNING")).isEqualTo(1);
+    }
+
+    @Test
+    void startCheckRunsAfterExclusionChecks() throws Exception {
+        AtomicBoolean checked = new AtomicBoolean();
+        Runnable startCheck = () -> checked.set(true);
+        HeldRun held = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), startCheck,
+                run -> { }, run -> { }))
+                .isInstanceOf(SettlementJobRunningException.class);
+        assertThat(checked).isFalse();
+        held.finish();
+
+        // 미완료 회차 검사도 앞선다
+        insertPreparedRun(DAY);
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), startCheck,
+                run -> { }, run -> { }))
+                .isInstanceOf(SettlementCloseInProgressException.class);
+        assertThat(checked).isFalse();
+
+        jdbcTemplate.update("DELETE FROM settlement_run");
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), startCheck, run -> { }, run -> { });
+        assertThat(checked).isTrue();
+    }
+
+    @Test
+    void failedRunRecordsCodeByExceptionType() {
+        Map<RuntimeException, String> cases = new LinkedHashMap<>();
+        cases.put(new SettlementSourceUnavailableException("A", SourceType.TRANSACTIONS, DAY, "HTTP_STATUS"),
+                "SETTLEMENT_SOURCE_UNAVAILABLE");
+        cases.put(new SourceFileRejectedException(RejectReason.HEADER_MISMATCH), "SOURCE_FILE_REJECTED");
+        cases.put(new SettlementCloseNotReadyException(Set.of(Unmet.values()[0])), "SETTLEMENT_CLOSE_NOT_READY");
+        cases.put(new IllegalStateException("그 밖의 실패"), "INTERNAL_ERROR");
+
+        cases.forEach((failure, code) -> {
+            AtomicLong runId = new AtomicLong();
+            assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+                runId.set(run.runId());
+                throw failure;
+            })).isSameAs(failure);
+            assertThat(column(runId.get(), "status")).isEqualTo("FAILED");
+            assertThat(column(runId.get(), "failure_code")).as("%s", failure.getClass()).isEqualTo(code);
+        });
+    }
+
+    @Test
+    void succeededAndAbandonedRunsHaveNoFailureCode() throws Exception {
+        long succeeded = runner.run(request(JobType.IMPORT_TRANSACTIONS, "B"), run -> { }).runId();
+        HeldRun abandoned = hold(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }, run -> {
+            run.failures().add(new FailureNote(DAY, "TOO_LARGE", null, FailureNote.Phase.LOAD));
+            throw new SourceFileRejectedException(RejectReason.TOO_LARGE);
+        }, run -> { });
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+        abandoned.release();
+        assertThatThrownBy(abandoned::await).hasCauseInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(column(abandoned.runId(), "status")).isEqualTo("ABANDONED");
+        for (long id : List.of(succeeded, abandoned.runId())) {
+            assertThat(column(id, "failure_code")).isNull();
+            assertThat(column(id, "failure_detail")).isNull();
+        }
+    }
+
+    @Test
+    void failureDetailIsWrittenOnlyForFileCodesAndNeverHoldsTheExceptionMessage() {
+        FailureNote note = new FailureNote(DAY, "TOO_LARGE", null, FailureNote.Phase.LOAD);
+        String marker = "SECRET-MARKER";
+        long internal = failWith(note, new IllegalStateException(marker));
+        long notReady = failWith(note, new SettlementCloseNotReadyException(Set.of(Unmet.values()[0])));
+        long unavailable = failWith(note,
+                new SettlementSourceUnavailableException(marker, SourceType.TRANSACTIONS, DAY, marker));
+        long rejected = failWith(note, new SourceFileRejectedException(RejectReason.TOO_LARGE));
+
+        assertThat(column(internal, "failure_detail")).isNull();
+        assertThat(column(notReady, "failure_detail")).isNull();
+        assertThat(column(unavailable, "failure_detail")).isEqualTo(note.text());
+        assertThat(column(rejected, "failure_detail")).isEqualTo(note.text());
+        assertThat(jdbcTemplate.queryForList("SELECT * FROM settlement_job_run").toString())
+                .doesNotContain(marker);
+    }
+
+    @Test
+    void failureNoteTextOmitsAbsentFileAndLoadPhaseAndSanitizesReason() {
+        LocalDate date = LocalDate.of(2026, 12, 23);
+
+        assertThat(new FailureNote(date, "TOO_LARGE", null, FailureNote.Phase.LOAD).text())
+                .isEqualTo("date=2026-12-23 reason=TOO_LARGE");
+        assertThat(new FailureNote(date, "MERCHANT_MISMATCH", 12L, FailureNote.Phase.PRECOMPLETION).text())
+                .isEqualTo("date=2026-12-23 reason=MERCHANT_MISMATCH file=12 phase=PRECOMPLETION");
+        assertThat(new FailureNote(date, "A".repeat(40), 3L, FailureNote.Phase.REVALIDATION).text())
+                .isEqualTo("date=2026-12-23 reason=" + "A".repeat(40) + " file=3 phase=REVALIDATION");
+        for (String reason : new String[] {"x y", "lower", "", "A".repeat(41), null}) {
+            assertThat(new FailureNote(date, reason, null, FailureNote.Phase.LOAD).text())
+                    .as("%s", reason)
+                    .isEqualTo("date=2026-12-23 reason=OTHER");
+        }
+    }
+
+    @Test
+    void failureDetailDropsNotesThatWouldExceed255Chars() {
+        LocalDate date = LocalDate.of(2026, 12, 23);
+        // 32자 노트 일곱 개는 구분자를 더해 230자다
+        FailureNote note = new FailureNote(date, "TOO_LARGE", null, FailureNote.Phase.LOAD);
+        // 24자 노트는 구분자를 더해 정확히 255자가 된다
+        FailureNote shortest = new FailureNote(date, "A", null, FailureNote.Phase.LOAD);
+        String seven = String.join(";", Collections.nCopies(7, note.text()));
+
+        assertThat(new RunFailures().detail()).isNull();
+
+        RunFailures fits = new RunFailures();
+        Collections.nCopies(7, note).forEach(fits::add);
+        fits.add(shortest);
+        assertThat(fits.detail()).isEqualTo(seven + ";" + shortest.text()).hasSize(255);
+
+        RunFailures overflows = new RunFailures();
+        Collections.nCopies(7, note).forEach(overflows::add);
+        overflows.add(note);
+        // 앞에서 하나를 버렸으면 뒤의 짧은 노트도 싣지 않는다
+        overflows.add(shortest);
+        assertThat(overflows.detail()).isEqualTo(seven);
+    }
+
+    @Test
+    void asyncReturnsRunningAndFinishesOnTheExecutor() throws Exception {
+        CountDownLatch release = newRelease();
+        AtomicBoolean daemon = new AtomicBoolean();
+        Thread caller = Thread.currentThread();
+        AtomicBoolean onCaller = new AtomicBoolean(true);
+
+        JobRunSummary summary = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            daemon.set(Thread.currentThread().isDaemon());
+            onCaller.set(Thread.currentThread() == caller);
+            await(release);
+            run.counters().add("processed", 3);
+        });
+
+        assertThat(summary.status()).isEqualTo(JobRunStatus.RUNNING);
+        assertThat(summary.jobType()).isEqualTo(JobType.IMPORT_TRANSACTIONS);
+        assertThat(summary.businessDate()).isEqualTo(DAY);
+        assertThat(summary.scope()).isEqualTo("A");
+        assertThat(summary.counts()).isEmpty();
+        assertThat(column(summary.runId(), "status")).isEqualTo("RUNNING");
+
+        release.countDown();
+        awaitStatus(summary.runId(), "SUCCEEDED");
+        assertThat(column(summary.runId(), "summary")).isEqualTo("{\"processed\":3}");
+        assertThat(daemon).isTrue();
+        assertThat(onCaller).isFalse();
+    }
+
+    @Test
+    void asyncBusyCreatesNoRunRow() throws Exception {
+        SettlementAsyncExecutor single = new SettlementAsyncExecutor(1);
+        SettlementJobRunner small = new SettlementJobRunner(repository, guard, jobStartLock, settlementRuns,
+                properties, clock, transactionManager, single);
+        CountDownLatch release = newRelease();
+        JobRunSummary first = runAsync(small, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> await(release));
+        AtomicBoolean entered = new AtomicBoolean();
+
+        assertThatThrownBy(() -> runAsync(small, request(JobType.IMPORT_TRANSACTIONS, "B"), run -> entered.set(true)))
+                .isInstanceOf(SettlementAsyncBusyException.class);
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(entered).isFalse();
+
+        release.countDown();
+        awaitStatus(first.runId(), "SUCCEEDED");
+        // 실행 행이 끝난 직후에는 아직 여유를 놓기 전일 수 있어 받아들여질 때까지 다시 낸다
+        AtomicLong second = new AtomicLong();
+        poll(() -> {
+            try {
+                second.set(runAsync(small, request(JobType.IMPORT_TRANSACTIONS, "B"), run -> { }).runId());
+                return true;
+            } catch (SettlementAsyncBusyException e) {
+                return false;
+            }
+        }, "앞의 실행이 끝난 뒤의 수락");
+        awaitStatus(second.get(), "SUCCEEDED");
+        assertThat(runCount()).isEqualTo(2);
+        AsyncRuns.awaitIdle(single, 1);
+    }
+
+    @Test
+    void asyncReleasesItsSlotWhenStartFails() throws Exception {
+        HeldRun held = hold(request(JobType.IMPORT_TRANSACTIONS, "A"));
+
+        for (int i = 0; i < properties.job().asyncThreads(); i++) {
+            assertThatThrownBy(() -> runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }))
+                    .isInstanceOf(SettlementJobRunningException.class);
+            // 시작 확인이 Error를 던져도 같다
+            assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "B"), JobMode.ASYNC, () -> {
+                throw new AssertionError("시작 확인 실패");
+            }, run -> { }, run -> { })).hasMessage("시작 확인 실패");
+        }
+        assertThat(runCount()).isEqualTo(1);
+
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+        JobRunSummary accepted = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "B"), run -> { });
+        awaitStatus(accepted.runId(), "SUCCEEDED");
+        held.finish();
+    }
+
+    @Test
+    void asyncBodyFailureIsRecordedAndReleasesTheSlot(CapturedOutput output) throws Exception {
+        List<Long> failed = new ArrayList<>();
+        for (Throwable failure : List.of(new SettlementCloseNotReadyException(Set.of(Unmet.values()[0])),
+                new AssertionError("secret-value"))) {
+            JobRunSummary summary = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                throw (RuntimeException) failure;
+            });
+            assertThat(summary.status()).isEqualTo(JobRunStatus.RUNNING);
+            awaitStatus(summary.runId(), "FAILED");
+            failed.add(summary.runId());
+            AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+        }
+
+        assertThat(column(failed.get(0), "failure_code")).isEqualTo("SETTLEMENT_CLOSE_NOT_READY");
+        assertThat(column(failed.get(1), "failure_code")).isEqualTo("INTERNAL_ERROR");
+        // 실행기 밖으로 나간 예외는 스레드의 기본 처리기가 메시지와 스택을 찍는다
+        assertThat(output.getAll()).doesNotContain("secret-value", "Exception in thread");
+    }
+
+    @Test
+    void asyncRunThatLostOwnershipOnlyWarns(CapturedOutput output) throws Exception {
+        CountDownLatch release = newRelease();
+        JobRunSummary lost = runAsync(runner, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            await(release);
+            tx().executeWithoutResult(status -> {
+                guard.requireOwned(run);
+                insertImportFile("late");
+            });
+        });
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+
+        release.countDown();
+        AsyncRuns.awaitIdle(asyncExecutor, properties.job().asyncThreads());
+
+        assertThat(column(lost.runId(), "status")).isEqualTo("ABANDONED");
+        assertThat(importFileCount()).isZero();
+        assertThat(output.getAll().lines().filter(line -> line.contains("runId=" + lost.runId())))
+                .singleElement().asString()
+                .contains("WARN", "비동기 정산 실행의 소유를 잃었습니다");
+    }
+
+    @Test
+    void executorReturnsTheSlotWhenItRejectsTheTask() {
+        SettlementAsyncExecutor single = new SettlementAsyncExecutor(1);
+        single.shutdown();
+        assertThat(single.tryReserve()).isTrue();
+
+        assertThatThrownBy(() -> single.execute(() -> { })).isInstanceOf(RejectedExecutionException.class);
+
+        assertThat(single.tryReserve()).isTrue();
+        single.release();
+
+        // 실행 행을 만든 뒤에 거부되면 그 행은 RUNNING으로 남지 않는다
+        SettlementJobRunner rejected = new SettlementJobRunner(repository, guard, jobStartLock, settlementRuns,
+                properties, clock, transactionManager, single);
+        assertThatThrownBy(() -> runAsync(rejected, request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }))
+                .isInstanceOf(RejectedExecutionException.class);
+        assertThat(jdbcTemplate.queryForMap("SELECT status, failure_code FROM settlement_job_run"))
+                .containsEntry("status", "FAILED")
+                .containsEntry("failure_code", "INTERNAL_ERROR");
+        // 여유는 한 번만 돌아온다
+        assertThat(single.tryReserve()).isTrue();
+        assertThat(single.tryReserve()).isFalse();
+    }
+
+    private static JobRunSummary runAsync(SettlementJobRunner target, JobRequest request, Consumer<RunContext> body) {
+        return target.run(request, JobMode.ASYNC, () -> { }, body, run -> { });
+    }
+
+    private void awaitStatus(long runId, String status) {
+        poll(() -> status.equals(column(runId, "status")), "실행 " + runId + "의 상태 " + status);
+    }
+
+    private long failWith(FailureNote note, RuntimeException failure) {
+        AtomicLong runId = new AtomicLong();
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            runId.set(run.runId());
+            run.failures().add(note);
+            throw failure;
+        })).isSameAs(failure);
+        return runId.get();
     }
 
     private long insertPreparedRun(LocalDate businessDate) {

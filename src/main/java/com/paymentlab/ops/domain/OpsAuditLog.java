@@ -25,6 +25,8 @@ public class OpsAuditLog {
     public static final String SETTLEMENT_RUN = "SETTLEMENT_RUN";
     public static final String RECORD_ADJUSTMENT = "RECORD_ADJUSTMENT";
     public static final String SETTLEMENT_ADJUSTMENT = "SETTLEMENT_ADJUSTMENT";
+    public static final String REVALIDATE_SOURCE_FILE = "REVALIDATE_SOURCE_FILE";
+    public static final String IMPORT_FILE = "IMPORT_FILE";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

@@ -2,10 +2,13 @@ package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.settlement.application.AcquisitionSubmitHaltedException;
 import com.paymentlab.settlement.application.AdjustmentNotFoundException;
 import com.paymentlab.settlement.application.AdjustmentRefConflictException;
 import com.paymentlab.settlement.application.IssueNotFoundException;
 import com.paymentlab.settlement.application.IssueNotOpenException;
+import com.paymentlab.settlement.application.RunLostException;
+import com.paymentlab.settlement.application.SettlementAsyncBusyException;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementCloseNotAbortableException;
 import com.paymentlab.settlement.application.SettlementCloseNotFoundException;
@@ -13,6 +16,8 @@ import com.paymentlab.settlement.application.SettlementCloseNotReadyException;
 import com.paymentlab.settlement.application.SettlementItemNotFoundException;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
+import com.paymentlab.settlement.application.SourceFileAlreadyLoadedException;
+import com.paymentlab.settlement.application.SourceFileNotFoundException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -31,7 +36,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
  */
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes = {OpsRecoveryTaskController.class, OpsPointController.class,
-        OpsSettlementController.class, OpsSettlementCloseController.class})
+        OpsSettlementController.class, OpsSettlementCloseController.class, OpsSettlementScheduleController.class})
 public class OpsErrorHandler {
 
     @ExceptionHandler(OpsException.class)
@@ -42,6 +47,24 @@ public class OpsErrorHandler {
     @ExceptionHandler(SettlementJobRunningException.class)
     ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    @ExceptionHandler(SettlementAsyncBusyException.class)
+    ResponseEntity<ProblemDetail> handleAsyncBusy(SettlementAsyncBusyException e) {
+        return problem(OpsErrorCode.SETTLEMENT_ASYNC_BUSY);
+    }
+
+    /** 운영자가 실행 기록을 확인할 수 있게 실행 ID를 알려 준다. */
+    @ExceptionHandler(RunLostException.class)
+    ResponseEntity<ProblemDetail> handleRunLost(RunLostException e) {
+        ProblemDetail body = OpsProblems.body(OpsErrorCode.SETTLEMENT_RUN_LOST);
+        body.setProperty("runId", e.runId());
+        return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    @ExceptionHandler(AcquisitionSubmitHaltedException.class)
+    ResponseEntity<ProblemDetail> handleSubmitHalted(AcquisitionSubmitHaltedException e) {
+        return problem(OpsErrorCode.SETTLEMENT_PROVIDER_UNRESPONSIVE);
     }
 
     /** 어느 회차 때문인지 알려 준다. 두 값은 서버가 정한 것이라 요청 값이 섞이지 않는다. */
@@ -101,12 +124,29 @@ public class OpsErrorHandler {
         return problem(OpsErrorCode.SETTLEMENT_SOURCE_UNAVAILABLE);
     }
 
-    /** 거부 사유는 정해진 이름이라 요청 값이 섞이지 않는다. */
+    /**
+     * 거부 사유와 단계는 정해진 이름이고 파일은 ID라 요청 값이 섞이지 않는다. 남아 있던 다른 중단 파일 때문에 거부된
+     * 것을 올린 파일의 거부와 가릴 수 있게 단계와 파일을 싣는다.
+     */
     @ExceptionHandler(SourceFileRejectedException.class)
     ResponseEntity<ProblemDetail> handleSourceFileRejected(SourceFileRejectedException e) {
         ProblemDetail body = OpsProblems.body(OpsErrorCode.SOURCE_FILE_REJECTED);
         body.setProperty("reason", e.reason().name());
+        body.setProperty("phase", e.phase().name());
+        if (e.importFileId() != null) {
+            body.setProperty("importFileId", e.importFileId());
+        }
         return ResponseEntity.status(body.getStatus()).body(body);
+    }
+
+    @ExceptionHandler(SourceFileNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleSourceFileNotFound(SourceFileNotFoundException e) {
+        return problem(OpsErrorCode.SOURCE_FILE_NOT_FOUND);
+    }
+
+    @ExceptionHandler(SourceFileAlreadyLoadedException.class)
+    ResponseEntity<ProblemDetail> handleSourceFileAlreadyLoaded(SourceFileAlreadyLoadedException e) {
+        return problem(OpsErrorCode.SOURCE_FILE_ALREADY_LOADED);
     }
 
     @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class,

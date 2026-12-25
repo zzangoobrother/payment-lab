@@ -1,5 +1,6 @@
 package com.paymentlab.settlement.application;
 
+import com.paymentlab.settlement.domain.JobType;
 import java.time.LocalDate;
 import org.springframework.stereotype.Component;
 
@@ -40,5 +41,17 @@ public class SettlementHooks {
 
     /** 마감의 청크 트랜잭션이 커밋된 직후에 호출된다. */
     public void afterCloseChunkCommitted(long settlementRunId, int chunkIndex) {
+    }
+
+    /** 일별 체인의 주기가 미완료 회차를 읽은 직후에 호출된다. */
+    public void afterPreparedRunRead(long settlementRunId) {
+    }
+
+    /** 일별 체인의 주기가 단계의 작업을 부르기 직전에 호출된다. 대사와 마감의 scope는 "*"다. */
+    public void beforeChainStep(LocalDate businessDate, String scope, JobType type) {
+    }
+
+    /** 일별 체인의 주기가 영업일의 판정(DayPlanner.plan)을 읽기 직전에 호출된다. */
+    public void beforeChainDayPlan(LocalDate businessDate) {
     }
 }

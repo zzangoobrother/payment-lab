@@ -41,9 +41,10 @@ public interface SettlementJobRunRepository extends JpaRepository<SettlementJobR
             + " where (:jobType is null or r.jobType = :jobType)"
             + " and (:businessDate is null or r.businessDate = :businessDate)"
             + " and (:status is null or r.status = :status)"
+            + " and (:triggeredBy is null or r.triggeredBy = :triggeredBy)"
             + " order by r.startedAt desc, r.id desc")
     Page<SettlementJobRun> search(@Param("jobType") JobType jobType, @Param("businessDate") LocalDate businessDate,
-            @Param("status") JobRunStatus status, Pageable pageable);
+            @Param("status") JobRunStatus status, @Param("triggeredBy") String triggeredBy, Pageable pageable);
 
     /** 가장 최근에 성공한 실행의 시작 시각. */
     @Query("select max(r.startedAt) from SettlementJobRun r"

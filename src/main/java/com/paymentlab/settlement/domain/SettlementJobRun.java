@@ -54,6 +54,14 @@ public class SettlementJobRun {
     @Column(length = 1000)
     private String summary;
 
+    /** 실패한 실행의 코드. FAILED가 아니면 null. */
+    @Column(name = "failure_code", length = 64)
+    private String failureCode;
+
+    /** 실패한 파일들의 요약. 파일에 관한 실패 코드에만 있다. */
+    @Column(name = "failure_detail", length = 255)
+    private String failureDetail;
+
     @Column(name = "started_at", nullable = false)
     private Instant startedAt;
 
@@ -113,9 +121,19 @@ public class SettlementJobRun {
         finish(JobRunStatus.SUCCEEDED, now);
     }
 
-    /** 요약은 마지막으로 커밋된 값을 그대로 둔다. */
-    public void fail(Instant now) {
+    /**
+     * 요약은 마지막으로 커밋된 값을 그대로 둔다.
+     *
+     * @param failureCode 실패 코드 이름. 이 메서드로 실패시킨 실행에는 코드가 있다. V12 이전의 FAILED 행은 비어 있다
+     * @param detail      실패 상세. 없으면 null
+     */
+    public void fail(Instant now, String failureCode, String detail) {
+        if (failureCode == null || failureCode.isBlank()) {
+            throw new IllegalArgumentException("실패 코드가 없습니다: id=" + id);
+        }
         finish(JobRunStatus.FAILED, now);
+        this.failureCode = failureCode;
+        this.failureDetail = detail;
     }
 
     /** 요약은 마지막으로 커밋된 값을 그대로 둔다. */
@@ -153,6 +171,18 @@ public class SettlementJobRun {
 
     public JobRunStatus status() {
         return status;
+    }
+
+    public Instant leaseUntil() {
+        return leaseUntil;
+    }
+
+    public String failureCode() {
+        return failureCode;
+    }
+
+    public String failureDetail() {
+        return failureDetail;
     }
 
     public String triggeredBy() {

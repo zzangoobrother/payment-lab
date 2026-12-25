@@ -1,15 +1,21 @@
 package com.paymentlab.ops.application;
 
+import com.paymentlab.ops.domain.OpsAuditLog;
+import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
 import com.paymentlab.settlement.application.DepositRules;
+import com.paymentlab.settlement.application.JobMode;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupDetail;
 import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.SettlementProperties;
+import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.batch.CloseSettlementJob;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.ImportFile;
+import com.paymentlab.settlement.domain.ImportFileStatus;
 import com.paymentlab.settlement.domain.IssueClosure;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
@@ -23,6 +29,7 @@ import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.ImportFileRepository;
 import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
@@ -37,6 +44,7 @@ import java.io.UncheckedIOException;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -54,13 +62,15 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 정산 작업 실행과 이슈·실행 기록·지급 그룹 조회(설계 5.9). 작업은 요청 스레드에서 동기로 돌며, 요청 검증은
- * 실행 기록을 만들기 전에 끝낸다.
+ * 정산 작업 실행과 이슈·실행 기록·지급 그룹 조회(설계 5.9). 작업은 기본이 요청 스레드의 동기 실행이고
+ * 요청이 고르면 본문만 비동기 실행기에서 돈다. 요청 검증은 실행 기록을 만들기 전에 끝낸다.
  */
 @Service
 public class OpsSettlementService {
 
     private static final int MAX_REASON_LENGTH = 200;
+    /** settlement_job_run.triggered_by 컬럼 길이. */
+    private static final int MAX_TRIGGERED_BY_LENGTH = 64;
     /** payout_record.payout_group_id 컬럼 길이. */
     private static final int MAX_PAYOUT_GROUP_ID_LENGTH = 64;
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
@@ -88,6 +98,8 @@ public class OpsSettlementService {
     private final BusinessCalendar calendar;
     private final Clock clock;
     private final JsonMapper jsonMapper;
+    private final ImportFileRepository importFiles;
+    private final OpsAuditLogRepository auditLogs;
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
             ReconcileJob reconcileJob, CloseSettlementJob closeSettlementJob, SettlementJobRunRepository runs,
@@ -96,7 +108,8 @@ public class OpsSettlementService {
             PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
             PayoutGroupFactsReader payoutGroupFacts, SettlementItemRepository settlementItems,
             SettlementRunRepository settlementRuns, Set<String> settlementProviders,
-            SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper) {
+            SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper,
+            ImportFileRepository importFiles, OpsAuditLogRepository auditLogs) {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
         this.reconcileJob = reconcileJob;
@@ -115,10 +128,13 @@ public class OpsSettlementService {
         this.calendar = calendar;
         this.clock = clock;
         this.jsonMapper = jsonMapper;
+        this.importFiles = importFiles;
+        this.auditLogs = auditLogs;
     }
 
     public JobRunSummary runJob(String jobType, String businessDate, String provider, String reason,
-            String operatorId) {
+            String operatorId, boolean async) {
+        JobMode mode = async ? JobMode.ASYNC : JobMode.SYNC;
         JobType type = parseName(JobType.class, jobType);
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
@@ -132,7 +148,7 @@ public class OpsSettlementService {
             if (provider != null) {
                 throw invalid();
             }
-            return reconcileJob.run(date, operatorId, reason);
+            return reconcileJob.run(date, operatorId, reason, mode);
         }
         requireFinished(date);
         if (type == JobType.CLOSE_SETTLEMENT) {
@@ -140,12 +156,12 @@ public class OpsSettlementService {
             if (provider != null) {
                 throw invalid();
             }
-            return closeSettlementJob.run(date, operatorId, reason);
+            return closeSettlementJob.run(date, operatorId, reason, mode);
         }
         requireProvider(provider);
         return type == JobType.SUBMIT_ACQUISITION
-                ? submitAcquisitionJob.run(date, provider, operatorId, reason)
-                : importSourceFileJob.run(type, date, provider, operatorId, reason);
+                ? submitAcquisitionJob.run(date, provider, operatorId, reason, mode)
+                : importSourceFileJob.run(type, date, provider, operatorId, reason, mode);
     }
 
     /**
@@ -173,15 +189,68 @@ public class OpsSettlementService {
         return importSourceFileJob.upload(sourceType, source, date, content, operatorId, reason);
     }
 
+    /**
+     * 중단됐거나 거부된 원천 파일을 다시 판정한다. 대상 파일을 판정했으면 성공이든 거부든 감사 로그를 남긴다. 전후
+     * 상태는 실행이 돌려준 값이다. 실행이 끝난 뒤에 파일을 다시 읽으면 다른 실행이 바꾼 값을 적을 수 있다.
+     */
+    public JobRunSummary revalidate(long importFileId, String reason, String operatorId) {
+        requireReason(reason);
+        ImportSourceFileJob.Revalidated result;
+        try {
+            result = importSourceFileJob.revalidate(importFileId, operatorId, reason);
+        } catch (SourceFileRejectedException e) {
+            // 선완료 거부는 대상을 건드리지 않아 상태가 비어 있다
+            if (e.statusBefore() != null) {
+                auditRevalidation(operatorId, importFileId, e.statusBefore(), e.statusAfter());
+            }
+            throw e;
+        }
+        auditRevalidation(operatorId, importFileId, result.before(), result.after());
+        return result.summary();
+    }
+
+    private void auditRevalidation(String operatorId, long importFileId, ImportFileStatus before,
+            ImportFileStatus after) {
+        auditLogs.save(new OpsAuditLog(operatorId, OpsAuditLog.REVALIDATE_SOURCE_FILE, OpsAuditLog.IMPORT_FILE,
+                importFileId, before.name(), after.name(), clock.instant().truncatedTo(ChronoUnit.MICROS)));
+    }
+
     @Transactional(readOnly = true)
-    public SettlementJobRunPage jobRuns(String jobType, String businessDate, String status, int page, int size) {
+    public SettlementJobRunPage jobRuns(String jobType, String businessDate, String status, String triggeredBy,
+            int page, int size) {
+        if (triggeredBy != null) {
+            requireTriggeredBy(triggeredBy);
+        }
         Page<SettlementJobRun> result = runs.search(
                 jobType == null ? null : parseName(JobType.class, jobType),
                 businessDate == null ? null : parseDate(businessDate),
                 status == null ? null : parseName(JobRunStatus.class, status),
+                triggeredBy,
                 PageRequest.of(page, size));
         return new SettlementJobRunPage(result.getContent().stream().map(this::toView).toList(), page, size,
                 result.getTotalElements());
+    }
+
+    /** 조건은 모두 선택이다. 출처는 저장된 값과 그대로 비교한다. */
+    @Transactional(readOnly = true)
+    public SourceFilePage sourceFiles(String type, String source, String businessDate, String status, int page,
+            int size) {
+        Page<ImportFile> result = importFiles.search(
+                type == null ? null : parseName(SourceType.class, type),
+                source,
+                businessDate == null ? null : parseDate(businessDate),
+                status == null ? null : parseName(ImportFileStatus.class, status),
+                PageRequest.of(page, size));
+        return new SourceFilePage(result.getContent().stream().map(OpsSettlementService::toView).toList(), page,
+                size, result.getTotalElements());
+    }
+
+    /** 아무것도 쓰지 않는다. lease가 지난 실행도 그대로 둔다. */
+    @Transactional(readOnly = true)
+    public SettlementJobRunView jobRun(long id) {
+        return runs.findById(id)
+                .map(this::toView)
+                .orElseThrow(() -> new OpsException(OpsErrorCode.SETTLEMENT_JOB_RUN_NOT_FOUND));
     }
 
     @Transactional(readOnly = true)
@@ -337,6 +406,13 @@ public class OpsSettlementService {
         }
     }
 
+    private static void requireTriggeredBy(String triggeredBy) {
+        if (triggeredBy.isEmpty()
+                || triggeredBy.codePointCount(0, triggeredBy.length()) > MAX_TRIGGERED_BY_LENGTH) {
+            throw invalid();
+        }
+    }
+
     private void requireBankAccount(String source) {
         if (!properties.bankAccountRef().equals(source)) {
             throw invalid();
@@ -352,7 +428,9 @@ public class OpsSettlementService {
                 ? Map.of()
                 : jsonMapper.readValue(run.summary(), new TypeReference<Map<String, Long>>() { });
         return new SettlementJobRunView(run.id(), run.jobType().name(), run.businessDate(), run.scope(),
-                run.status().name(), run.triggeredBy(), run.reason(), summary, run.startedAt(), run.finishedAt());
+                run.status().name(), run.triggeredBy(), run.reason(), summary, run.startedAt(), run.finishedAt(),
+                run.failureCode(), run.failureDetail(),
+                run.isExpired(clock.instant().truncatedTo(ChronoUnit.MICROS)));
     }
 
     /** 종결 기록과 조정 참조는 이슈마다 조회하지 않고 한 번에 읽는다. */
@@ -372,6 +450,14 @@ public class OpsSettlementService {
         return found.stream()
                 .map(issue -> toView(issue, byIssue.getOrDefault(issue.id(), List.of())))
                 .toList();
+    }
+
+    private static SourceFileView toView(ImportFile file) {
+        return new SourceFileView(file.id(), file.sourceType().name(), file.source(), file.businessDate(),
+                file.status().name(), file.rejectReason(),
+                file.completeness() == null ? null : file.completeness().name(), file.rowCount(),
+                file.insertedCount(), file.duplicateCount(), file.conflictCount(), file.importedBy(),
+                file.createdAt(), file.completedAt(), file.reconciledAt(), file.downloadedAt());
     }
 
     private static SettlementIssueView toView(ReconciliationIssue issue,

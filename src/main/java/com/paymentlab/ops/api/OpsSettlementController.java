@@ -9,6 +9,8 @@ import com.paymentlab.ops.application.SettlementIssueFilter;
 import com.paymentlab.ops.application.SettlementIssuePage;
 import com.paymentlab.ops.application.SettlementIssueView;
 import com.paymentlab.ops.application.SettlementJobRunPage;
+import com.paymentlab.ops.application.SettlementJobRunView;
+import com.paymentlab.ops.application.SourceFilePage;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.domain.IssueHandling;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -16,7 +18,9 @@ import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.net.URI;
 import java.util.Collections;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -39,10 +43,18 @@ public class OpsSettlementController {
         this.service = service;
     }
 
+    /** async면 시작만 하고 202를 답한다. 결과는 Location의 실행 기록으로 본다. */
     @PostMapping("/jobs")
-    public JobRunSummary runJob(@RequestBody SettlementJobRequest body,
+    public ResponseEntity<JobRunSummary> runJob(@RequestBody SettlementJobRequest body,
             @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
-        return service.runJob(body.jobType(), body.businessDate(), body.provider(), body.reason(), operatorId);
+        boolean async = Boolean.TRUE.equals(body.async());
+        JobRunSummary summary = service.runJob(body.jobType(), body.businessDate(), body.provider(), body.reason(),
+                operatorId, async);
+        return async
+                ? ResponseEntity.accepted()
+                        .location(URI.create("/v1/ops/settlement/job-runs/" + summary.runId()))
+                        .body(summary)
+                : ResponseEntity.ok(summary);
     }
 
     /** 본문은 CSV 바이트 그대로다. 크기 상한까지만 읽으려고 요청 스트림을 직접 넘긴다. */
@@ -54,15 +66,41 @@ public class OpsSettlementController {
         return service.upload(type, source, businessDate, reason, request.getInputStream(), operatorId);
     }
 
+    @PostMapping("/source-files/{id}/revalidate")
+    public JobRunSummary revalidate(@PathVariable("id") long id, @RequestBody SourceFileRevalidateRequest body,
+            @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
+        return service.revalidate(id, body.reason(), operatorId);
+    }
+
+    @GetMapping("/source-files")
+    public SourceFilePage sourceFiles(
+            @RequestParam(name = "type", required = false) String type,
+            @RequestParam(name = "source", required = false) String source,
+            @RequestParam(name = "businessDate", required = false) String businessDate,
+            @RequestParam(name = "status", required = false) String status,
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @RequestParam(name = "size", defaultValue = "20") int size,
+            HttpServletRequest request) {
+        requirePage(page, size);
+        rejectBlankParameters(request);
+        return service.sourceFiles(type, source, businessDate, status, page, size);
+    }
+
     @GetMapping("/job-runs")
     public SettlementJobRunPage jobRuns(
             @RequestParam(name = "jobType", required = false) String jobType,
             @RequestParam(name = "businessDate", required = false) String businessDate,
             @RequestParam(name = "status", required = false) String status,
+            @RequestParam(name = "triggeredBy", required = false) String triggeredBy,
             @RequestParam(name = "page", defaultValue = "0") int page,
             @RequestParam(name = "size", defaultValue = "20") int size) {
         requirePage(page, size);
-        return service.jobRuns(jobType, businessDate, status, page, size);
+        return service.jobRuns(jobType, businessDate, status, triggeredBy, page, size);
+    }
+
+    @GetMapping("/job-runs/{id}")
+    public SettlementJobRunView jobRun(@PathVariable("id") long id) {
+        return service.jobRun(id);
     }
 
     @GetMapping("/issues")
@@ -114,7 +152,7 @@ public class OpsSettlementController {
         }
     }
 
-    private static void rejectBlankParameters(HttpServletRequest request) {
+    static void rejectBlankParameters(HttpServletRequest request) {
         for (String name : Collections.list(request.getParameterNames())) {
             for (String value : request.getParameterValues(name)) {
                 if (value.isBlank()) {

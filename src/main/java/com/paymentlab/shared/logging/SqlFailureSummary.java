@@ -107,7 +107,11 @@ public final class SqlFailureSummary {
             Map.entry("fk_settlement_adjustment_line", "settlement_adjustment"),
             Map.entry("chk_settlement_adjustment_amount", "settlement_adjustment"),
             Map.entry("fk_issue_closure_issue", "issue_closure"),
-            Map.entry("fk_issue_closure_adjustment", "issue_closure"));
+            Map.entry("fk_issue_closure_adjustment", "issue_closure"),
+            Map.entry("chk_settlement_job_run_failure", "settlement_job_run"),
+            Map.entry("chk_settlement_schedule_day_status", "settlement_schedule_day"),
+            Map.entry("chk_settlement_schedule_day_attempts", "settlement_schedule_day"),
+            Map.entry("chk_settlement_schedule_state_id", "settlement_schedule_state"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

@@ -10,7 +10,9 @@ Phase 4a에서 Mock 결제사의 매입 접수와 원천 파일, 매입 청구 �
 
 Phase 4b에서 Mock의 영업일 닫기와 지급 그룹, 지급 예정·은행 입금 적재, 수수료 정책, 입금 대사와 지급 그룹 조회를 구현했다.
 
-Phase 4c에서 영업일 마감과 스냅샷 해시, 중단 후 재실행과 포기, 조정 기록, 수수료 정책의 적용 시작일, 이슈 수동 종결을 구현했다. 스케줄·비동기 실행(4d)은 아직 없다.
+Phase 4c에서 영업일 마감과 스냅샷 해시, 중단 후 재실행과 포기, 조정 기록, 수수료 정책의 적용 시작일, 이슈 수동 종결을 구현했다.
+
+Phase 4d에서 일별 체인 스케줄과 따라잡기, 운영 API의 비동기 실행, 결제사 무응답 시 청구 작업 중단, 원천 파일 재검증을 구현했다.
 
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
@@ -19,6 +21,7 @@ Phase 4c에서 영업일 마감과 스냅샷 해시, 중단 후 재실행과 포
 - Phase 4a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md), [계획](docs/superpowers/plans/2026-12-24-phase4a-reconciliation.md)
 - Phase 4b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4b-payout-deposit.md)
 - Phase 4c 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4c-settlement-close.md)
+- Phase 4d 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4d-schedule-async.md)
 
 ## 사전 요구사항
 
@@ -394,11 +397,17 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 503은 "새 결제나 새 취소를 만들려 했으나 보낼 곳이 없다"는 경우에만 나간다. 멱등 재생, 입력 검증, 활성 결제 검사, 취소 상태 판정이 503보다 먼저라서 장애 중에도 같은 키 재요청은 저장된 결과로, 없는 주문은 404로 응답한다. 취소 결제사는 활성 시도가 아니라 승인 원장에 연결된 시도로 정한다.
 
-## 정산 대사 (Phase 4a·4b·4c)
+## 정산 대사 (Phase 4a·4b·4c·4d)
 
-설계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(매입까지), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(지급·입금), `docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md`(영업일 마감). 결정 요약은 `docs/spec/decisions.md`의 "Phase 4a 정산 대사 결정", "Phase 4b 지급·입금 대사 결정", "Phase 4c 영업일 마감 결정"이다.
+설계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(매입까지), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(지급·입금), `docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md`(영업일 마감), `docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md`(스케줄·비동기 실행). 결정 요약은 `docs/spec/decisions.md`의 "Phase 4a 정산 대사 결정", "Phase 4b 지급·입금 대사 결정", "Phase 4c 영업일 마감 결정", "Phase 4d 스케줄·비동기 실행 결정"이다.
 
 정산 작업은 결제·포인트 데이터를 읽기만 한다. 불일치는 `reconciliation_issue`에 거래·지급 그룹·입금 단위로 남기고 고치지 않는다. 검증이 끝난 지급 그룹은 영업일 마감이 스냅샷으로 확정한다.
+
+### 4c에서 올리기 (V12)
+
+- V12는 컬럼(`settlement_job_run.failure_code`·`failure_detail`, `import_file.downloaded_at`)과 테이블(`settlement_schedule_day`, `settlement_schedule_state`)을 더한다. 기존 행은 새 컬럼이 비어 있다.
+- 스케줄을 끈 채(기본)여도 달라지는 동작: ①은 결제사가 연속 5건 응답하지 않으면 실패로 끝나고(502), 미확정 청구의 전송 순서가 바뀌고, 실행 소유를 잃은 것을 쓰기가 알아챈 작업은 500 대신 409 `SETTLEMENT_RUN_LOST`다.
+- V12 이전에 적재한 지급 예정 파일은 내려받은 시각이 없다. 그런 파일이 `start-date` 이후 영업일에 있으면 스케줄이 그날의 ③을 한 번 더 실행한다.
 
 ### 4b에서 올리기 (V11)
 
@@ -431,7 +440,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 ### 일별 실행 순서
 
-영업일 D가 끝난 뒤(D+1에) 아래 순서로 실행한다. 스케줄 실행은 없고 운영 API로만 실행한다.
+영업일 D가 끝난 뒤(D+1에) 아래 순서로 실행한다. 스케줄을 켜면 이 순서를 앱이 실행하고(아래 "일별 체인 스케줄"), 끄면(기본) 운영 API로 실행한다.
 
 | 순서 | `jobType` | `provider` | 하는 일 |
 |---|---|---|---|
@@ -452,9 +461,89 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 - **영업일마다 ⑤를 실행한다.** 파일 미도착(`SOURCE_FILE_MISSING`)은 대사를 실행한 영업일에 대해서만 생긴다. 입금 파일은 기대하지 않는다(입금이 없는 날이 정상일 수 있다).
 - 다시 실행해도 청구·원천 레코드·이슈는 중복되지 않는다. 순서를 어기면 대기 이슈가 생길 수 있고 빠진 작업을 실행한 뒤의 대사에서 풀린다(위 ①·③의 순서는 예외다). 매입 영업일이 원장 영업일보다 늦으면 `ACQUISITION_LATE`가 남는다(①을 거른 날의 건도 지연으로 남는다).
 - 결과를 확정하지 못한 청구(`UNKNOWN`)는 다음 ① 실행이 같은 `requestId`로 다시 보낸다.
-- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다. D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
+- `FAILED`로 끝난 `IMPORT_*` 실행은 같은 영업일로 다시 실행한다(스케줄을 켰으면 `OPEN`인 영업일의 끝나지 않은 단계는 주기가 다시 실행한다. `BLOCKED`인 단계는 빼고다. 결제사가 고친 파일을 내놓아도 그 단계는 주기가 받아 오지 않는다. 아래 "멈춘 까닭 보기"). 파일이 거부된 것(`SOURCE_FILE_REJECTED`)이고 결제사가 같은 바이트를 주면 다시 실행해도 같으므로 원인을 고치고 재검증하거나 고친 파일을 업로드한다(아래 "원천 파일 조회와 재검증"). D−1의 재수신만 실패했고 D−1 파일이 전에 적재돼 있으면 `SOURCE_FILE_MISSING`은 생기지 않으므로 실행 기록에서 확인해야 한다.
 
-**지급 예정 내려받기가 여러 날 실패했을 때**: 일별 실행은 D와 D−1만 받으므로, 이틀 연속(D+1, D+2) 실패하면 D의 지급 예정은 저절로 들어오지 않는다(실패가 더 이어지면 그 사이 영업일도 같다). 기한이 지나면 그 영업일의 `SOURCE_FILE_MISSING`과 `PAYOUT_MISSING`이 `OPEN`으로 드러난다. 빠진 영업일 D마다 `IMPORT_PAYOUTS(D)`와 `IMPORT_ACQUISITIONS(D)`를 순서대로 실행한 뒤 `RECONCILE`을 실행한다(열린 이슈는 어느 영업일의 대사에서든 다시 평가된다). 그 사이 늦게 접수된 청구는 "처음 접수한 날 − 1일" 하한 때문에 접수한 날의 일별 실행 ④가 받는 범위 안에 기록된다.
+**지급 예정 내려받기가 여러 날 실패했을 때**
+
+- 스케줄을 켠 경우: `start-date` 이후이고 `lookback-days` 안인 영업일은 주기가 간격을 늘려 가며 ③을 다시 실행하고, 성공하면 ④⑤⑥을 이어서 실행한다. 사람이 할 일은 없다. `EXPIRED`가 됐거나 `start-date`보다 앞선 영업일은 아래 절차를 따른다. 파일이 거부돼 `BLOCKED`가 된 단계는 "멈춘 까닭 보기"를 따른다.
+- 스케줄을 끈 경우: 일별 실행은 D와 D−1만 받으므로, 이틀 연속(D+1, D+2) 실패하면 D의 지급 예정은 저절로 들어오지 않는다(실패가 더 이어지면 그 사이 영업일도 같다). 기한이 지나면 그 영업일의 `SOURCE_FILE_MISSING`과 `PAYOUT_MISSING`이 `OPEN`으로 드러난다. 빠진 영업일 D마다 `IMPORT_PAYOUTS(D)`와 `IMPORT_ACQUISITIONS(D)`를 순서대로 실행한 뒤 `RECONCILE`을 실행한다(열린 이슈는 어느 영업일의 대사에서든 다시 평가된다). 그 사이 늦게 접수된 청구는 "처음 접수한 날 − 1일" 하한 때문에 접수한 날의 일별 실행 ④가 받는 범위 안에 기록된다.
+
+### 일별 체인 스케줄
+
+`settlement.schedule.enabled`(기본 `false`)를 켜면 영업일이 끝나고 `start-delay`(기본 10분)가 지난 뒤 위 ①~⑥을 앱이 실행한다. 켤 때는 첫 영업일 `start-date`가 필수이고 없으면 기동에 실패한다.
+
+```bash
+./gradlew bootRun --args='--spring.profiles.active=local --settlement.schedule.enabled=true --settlement.schedule.start-date=2026-12-23'
+```
+
+- **`start-date`를 정할 때**: 스케줄은 그보다 앞선 영업일을 열지 않는다. 다만 `start-date`의 ①은 그 영업일까지의 청구 없는 카드 원장 전부로 청구를 만든다. 앞선 영업일의 마감은 사람이 처리한다.
+- 주기는 전용 스레드에서 `poll-interval`(기본 1분)마다 돈다. 켜고 끄는 API는 없다.
+- 영업일마다 결제사별로 ①~④ 가운데 끝나지 않은 것만 실행하고 ⑤⑥을 실행한다. 사람이 실행해 끝낸 단계는 다시 실행하지 않는다. 실행 기록의 실행자는 `system:scheduler`다(`GET /job-runs?triggeredBy=system:scheduler`).
+- 한 결제사가 실패해도 다른 결제사의 단계와 ⑤⑥은 진행한다. 빠진 그룹은 다음 회차가 확정한다.
+- ①이 끝나지 않은 결제사의 ③은 `D의 끝 + submit-wait`(기본 24시간)까지 미룬다. 지나면 ①을 그만두고 ③을 실행한다.
+- 끝나지 않은 영업일은 간격을 두 배씩 늘려(`retry-min` 1분 ~ `retry-max` 1시간) 다시 본다. `lookback-days`(기본 7)보다 오래되면 `EXPIRED`가 되어 더 실행하지 않는다.
+- 중단된 마감 회차(`PREPARED`)는 스케줄이 이어 간다. 포기는 하지 않는다.
+
+**켠 뒤에 사람이 할 일**
+
+| 할 일 | 방법 |
+|---|---|
+| 은행 입금 파일 업로드 | `POST /source-files?type=DEPOSITS`. 스케줄은 입금을 받아 오지 않는다 |
+| 이슈 조사와 수동 종결 | 아래 "조정과 수동 종결". 종결 뒤의 마감은 스케줄이 다음 시도에서 실행한다 |
+| 조정 기록 | 같은 곳. 다음에 준비되는 마감 회차에 들어간다 |
+| 막힌 파일의 재검증 | 아래 "원천 파일 조회와 재검증" |
+| `EXPIRED` 영업일 처리 | 아래 "`EXPIRED`가 된 영업일" |
+
+수동 종결과 조정은 그 영업일의 다음 시도에서 반영된다. `retry-max`는 다음 시도 시각을 정하는 간격의 상한이지 반영까지의 상한이 아니다. 주기 간격, 앞선 영업일의 처리, 미완료 회차, 배타로 더 늦어질 수 있고, `DONE` 뒤의 조정은 다음 영업일의 마감까지 기다린다. 급하면 `POST /jobs`로 ⑥을 직접 실행한다. `DONE`이 된 영업일은 다시 보지 않으므로, 그 뒤에 생긴 그 영업일의 후보(늦게 업로드한 지급 예정 등)도 ⑥을 직접 실행한다.
+
+**하루 넘게 밀린 청구**: 앱이 며칠 내려가 있었다면 오래된 영업일의 ①은 기한이 지나 실행하지 않고, 그 원장은 가장 최근 영업일의 ①이 청구한다. 그 건은 `ACQUISITION_LATE`로 드러나고, 든 그룹은 이슈를 수동 종결해야 확정된다.
+
+**마감 회차를 포기할 때**: 스케줄이 켜져 있고 그 영업일 행이 `OPEN`이면, 포기 뒤의 주기(그 영업일의 다음 시도 시각이 지난 첫 주기)가 같은 영업일을 새 회차로 다시 마감한다. 그 영업일의 마감을 막으려면 **포기하기 전에** 스케줄을 끄고 다시 띄운 뒤 포기한다. 새 회차가 `CLOSED`가 되면 되돌릴 수 없다. 마감 실행의 lease가 남아 있으면 포기는 409 `SETTLEMENT_JOB_RUNNING`이다.
+
+#### 멈춘 까닭 보기
+
+```bash
+# 영업일 행 목록. status(OPEN·DONE·EXPIRED), from, to, page, size 지원. 최근 영업일부터다
+curl -s 'http://localhost:8080/v1/ops/settlement/schedule/days?status=OPEN' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 영업일 하나의 행과 지금의 판정
+curl -s http://localhost:8080/v1/ops/settlement/schedule/days/2026-12-23 \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+하루 응답의 `day`는 행(`status`, `attempts`, `nextAttemptAt`, `lastDetail` 등)이고, 나머지는 **조회 시점**에 주기와 같은 코드로 계산한 값이다. `providers[].steps[]`(`step`, `state`, `cause`), `submitDeadline`, `submitDeadlinePassed`, `unmet`, `prepared`(끝나지 않은 마감 회차), `candidates`·`included`·`excluded`, `pendingAdjustments`다. `prepared`가 있으면 후보 수는 평가하지 않아 0이다. 행이 없는 영업일은 404 `SCHEDULE_DAY_NOT_FOUND`다. 스케줄이 꺼져 있어도 조회된다.
+
+`step`은 `SUBMIT`(①), `TRANSACTIONS`(②), `PAYOUTS`(③), `ACQUISITIONS`(④)다.
+
+| `state` | 뜻 |
+|---|---|
+| `DONE` | 끝났다 |
+| `RUN` | 다음 시도에 실행한다. 직전에 실패했어도 여기다 |
+| `WAITING` | 앞선 일을 기다린다 |
+| `WAIVED` | ①의 기한이 지나 넘어갔다 |
+| `BLOCKED` | 다시 실행해도 끝나지 않는다. 운영자가 필요하다 |
+
+| `cause` | 뜻 | 대응 |
+|---|---|---|
+| `SUBMIT_DEADLINE_PASSED` | ①의 기한 경과 | 없다. 남은 청구는 뒤 영업일의 ①이 보낸다 |
+| `SUBMIT_PENDING` | ③이 그날의 ①을 기다린다 | ①의 실패 원인을 본다 |
+| `EARLIER_DAY_SUBMIT_PENDING` | ③이 앞선 영업일의 ①을 기다린다 | 앞선 영업일을 본다 |
+| `PAYOUTS_PENDING` | ④가 ③을 기다린다 | ③의 상태를 본다 |
+| `REJECTED_FILE` | 결제사에서 받은 그 영업일의 파일이 거부됐다 | 원인을 고친 뒤 재검증하거나, 고친 파일을 업로드한다. 결제사가 파일을 고쳐 내놓았으면 `IMPORT_*`를 직접 실행한다 |
+| `STUCK_LOADING_FILE` | 끝낼 수 없는 중단 파일이 그 출처의 적재를 모두 막는다 | 그 `LOADING` 파일을 재검증한다 |
+
+`lastDetail`은 마지막 시도에서 끝나지 않은 것의 요약이다. 예: `B:SUBMIT=RUN,B:PAYOUTS=WAITING(SUBMIT_PENDING),B:ACQUISITIONS=WAITING(PAYOUTS_PENDING)`
+
+- 끝나지 않은 단계는 `결제사:단계=상태(까닭)`이고, 그 시도에서 실패했으면 `!실패코드`가 붙는다. 결제사 사이는 `;`다.
+- 실행이 중단 처리돼(소유 상실) 끝난 단계는 `!RUN_LOST`다. 실행 기록은 `ABANDONED`이고 `failureCode`가 없다.
+- 단계의 시작이 배타나 미완료 회차에 걸려 멈추면, 그 시도에서 실패한 단계가 있었거나 부른 ①~④가 끝나지 않고 `RUN`으로 남았을 때 횟수를 올리고 요약을 적으며 재시도 간격을 늘린다. 그렇지 않으면 횟수를 올리지 않고 요약도 바꾸지 않는다. 판정에서 미완료 회차가 보여 멈추는 경우도 횟수와 요약을 바꾸지 않는다.
+- 뒤에 `unmet=`(채우지 못한 마감 선행 조건), `excluded=`(제외된 후보 수), `prepared=`(남은 회차 ID), `failed=`(실패한 ⑤⑥, 예: `failed=CLOSE_SETTLEMENT!INTERNAL_ERROR`)가 `;`로 이어진다.
+- `DONE`이면 비어 있고, `EXPIRED`에는 마지막 요약이 남는다.
+
+#### `EXPIRED`가 된 영업일
+
+스케줄로 되돌릴 수 없다. `GET /schedule/days/{날짜}`에서 끝나지 않은 단계를 확인하고, 막힌 파일을 풀고, `POST /jobs`로 남은 단계를 위 "일별 실행 순서"대로 실행한 뒤 ⑤⑥을 실행한다. 영업일 행은 `EXPIRED`로 남는다.
 
 ### 정산 운영 API
 
@@ -494,8 +583,12 @@ curl -s -G http://localhost:8080/v1/ops/settlement/payout-groups/detail \
   --data-urlencode 'provider=A' --data-urlencode "payoutGroupId=$PAYOUT_GROUP_ID" \
   -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
 
-# 실행 기록. jobType, businessDate, status(RUNNING·SUCCEEDED·FAILED·ABANDONED), page, size 지원
+# 실행 기록. jobType, businessDate, status(RUNNING·SUCCEEDED·FAILED·ABANDONED), triggeredBy, page, size 지원
 curl -s 'http://localhost:8080/v1/ops/settlement/job-runs?businessDate=2026-12-23' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 실행 기록 한 건
+curl -s http://localhost:8080/v1/ops/settlement/job-runs/1 \
   -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
 
 # 이슈 목록. stage, issueType, status, handling, provider, from, to(영업일), page, size 지원
@@ -519,7 +612,7 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 |---|---|
 | 200 | 작업 성공. 결과를 확정하지 못한 청구가 남아도 성공이다(`counts.unknown`) |
 | 400 `INVALID_REQUEST` | 형식 오류. 오늘 이후의 영업일, 끝나지 않은 영업일의 청구·적재, 설정에 없는 결제사, 빈 업로드 본문, `IMPORT_DEPOSITS` 작업(입금은 업로드뿐), 입금 업로드의 `source`가 계좌 참조와 다름이나 미래 날짜 등. 대사와 입금 업로드는 오늘 영업일도 받는다 |
-| 400 `SOURCE_FILE_REJECTED` | 파일 검증 실패. 본문 `reason`에 사유. 파일 전체를 거부하며 레코드는 0건이다 |
+| 400 `SOURCE_FILE_REJECTED` | 파일 검증 실패. 본문 `reason`에 사유, `phase`에 거부한 단계(`LOAD`·`PRECOMPLETION`·`REVALIDATION`), 파일 행이 있으면 `importFileId`에 거부된 파일. 파일 전체를 거부하며 레코드는 0건이다. `PRECOMPLETION`은 올린 파일이 아니라 남아 있던 `LOADING` 파일의 거부이고, 그 파일이 넣어 둔 행은 재검증할 때까지 남는다(대사에는 보이지 않는다) |
 | 401 | 운영 API 인증 실패 |
 | 404 `ISSUE_NOT_FOUND` | 없는 이슈 |
 | 404 `PAYOUT_GROUP_NOT_FOUND` | 없는 지급 그룹 |
@@ -532,6 +625,14 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 | 409 `ISSUE_NOT_OPEN` | `OPEN`이 아닌 이슈의 수동 종결 |
 | 409 `SETTLEMENT_CLOSE_IN_PROGRESS` | 끝나지 않은 마감 회차가 있다. 본문 `settlementRunId`·`businessDate`가 그 회차다. 아래 "중단된 마감" |
 | 409 `SETTLEMENT_CLOSE_NOT_READY` | 마감의 선행 조건을 채우지 못했다. 본문 `unmet`. 아래 "마감이 거부될 때" |
+| 202 | 비동기 작업을 시작했다(`async: true`). 결과는 실행 기록으로 본다 |
+| 404 `SETTLEMENT_JOB_RUN_NOT_FOUND` | 없는 실행 기록 |
+| 404 `SOURCE_FILE_NOT_FOUND` | 재검증 대상 파일이 없다 |
+| 404 `SCHEDULE_DAY_NOT_FOUND` | 일별 체인의 행이 없는 영업일 |
+| 409 `SOURCE_FILE_ALREADY_LOADED` | 이미 `LOADED`인 파일의 재검증 |
+| 409 `SETTLEMENT_RUN_LOST` | lease가 지나 실행이 중단 처리됐다. 본문 `runId`의 기록을 확인하고 다시 실행한다. 커밋된 청크는 유효하다. 소유를 잃은 것을 **쓰기가 알아챘을 때**의 응답이다. 소유를 잃은 뒤 본문이 자기 이유로 실패하면 응답은 그 실패의 코드이고, 실행 기록은 실패 코드 없는 `ABANDONED`로 남는다(`GET /job-runs/{id}`로 확인한다) |
+| 502 `SETTLEMENT_PROVIDER_UNRESPONSIVE` | 결제사가 연속으로 응답하지 않아 ①을 멈췄다. 보낸 청구의 결과는 남고, 결제사가 회복되면 다시 실행한다 |
+| 503 `SETTLEMENT_ASYNC_BUSY` | 비동기 실행의 여유가 없다. 실행 기록이 없으므로 잠시 뒤 다시 요청한다 |
 | 409 `SETTLEMENT_JOB_RUNNING` | 배타 관계인 작업이 실행 중이다. 대사와 마감은 다른 모든 정산 작업과, 그 밖의 작업은 같은 (작업 종류, 출처)끼리 배타다. 출처는 결제사 ID이고 입금 업로드는 계좌 참조다 |
 | 415 | 업로드의 `Content-Type`이 `text/csv`가 아니다 |
 | 502 `SETTLEMENT_SOURCE_UNAVAILABLE` | 결제사에서 파일을 받지 못했다. 실행은 `FAILED`이고, D와 D−1 중 받은 파일의 적재는 유효하다. 다시 실행한다 |
@@ -540,8 +641,59 @@ curl -s http://localhost:8080/v1/ops/settlement/issues/1 \
 
 **한계**
 
-- 작업은 요청 스레드에서 동기로 실행된다. 입력이 크면 응답이 늦다. 비동기·스케줄 실행은 4d다.
+- `POST /jobs`는 기본이 동기라 입력이 크면 응답이 늦다. `async`로 피할 수 있지만 업로드와 재검증은 동기로만 돈다.
 - 상한(`settlement.import.max-file-bytes`, 기본 20MB)을 크게 넘는 업로드는 서버가 본문을 다 읽지 않고 400을 쓰므로, Tomcat `max-swallow-size`(기본 2MB) 때문에 클라이언트가 400 대신 연결 끊김을 볼 수 있다(실제 서버로 확인하지는 않았다).
+
+### 비동기 실행
+
+`POST /jobs`에 `"async": true`를 더하면 시작만 하고 202를 답한다. `true`·`false`만 받고(문자열이나 숫자는 400) 생략과 `null`은 동기다.
+
+```bash
+curl -i -X POST http://localhost:8080/v1/ops/settlement/jobs \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"jobType":"RECONCILE","businessDate":"2026-12-23","reason":"일별 정산","async":true}'
+# 202 Accepted
+# Location: /v1/ops/settlement/job-runs/{runId}
+# 본문의 status는 RUNNING, counts는 비어 있다
+
+curl -s http://localhost:8080/v1/ops/settlement/job-runs/1 \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+- `status`가 `RUNNING`이 아닐 때까지 조회한다. 건수는 `summary`, 실패 사유는 `failureCode`다.
+- `leaseExpired`가 참이면 `RUNNING`인데 lease가 지난 것이다. 앱이 내려가 멈췄을 수 있다. 확정은 아니며 다음 작업이 시작할 때 `ABANDONED`로 바뀐다. 비동기 실행은 저절로 이어지지 않으므로 다시 요청한다.
+- 검증 실패(400)와 시작의 409는 동기 요청처럼 바로 답한다. 그 뒤의 실패는 실행 기록에만 남는다.
+- 동시에 받는 비동기 작업은 `settlement.job.async-threads`개다. 넘으면 503 `SETTLEMENT_ASYNC_BUSY`다.
+
+**실패 사유 읽기**: `FAILED` 실행의 `failureCode`는 `SETTLEMENT_SOURCE_UNAVAILABLE`, `SOURCE_FILE_REJECTED`, `SETTLEMENT_PROVIDER_UNRESPONSIVE`, `SETTLEMENT_CLOSE_NOT_READY`, `INTERNAL_ERROR`(그 밖. 로그를 본다) 가운데 하나다. 앞의 두 코드에는 `failureDetail`이 붙는다.
+
+```
+date=2026-12-22 reason=UNEXPECTED_HTTP_STATUS;date=2026-12-23 reason=MERCHANT_MISMATCH file=12
+```
+
+실패한 파일마다 `;`로 나눈다. `file`은 파일 행의 ID(행이 없으면 생략), `phase=PRECOMPLETION`은 남아 있던 `LOADING` 파일을 끝내다 거부된 것, `phase=REVALIDATION`은 재검증에서 거부된 것이다.
+
+### 원천 파일 조회와 재검증
+
+```bash
+# 파일 목록. type, source, businessDate, status(LOADING·LOADED·REJECTED), page, size 지원. 원본 바이트는 싣지 않는다
+curl -s 'http://localhost:8080/v1/ops/settlement/source-files?status=REJECTED' \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+
+# 저장해 둔 원본을 지금의 규칙으로 다시 판정한다
+curl -s -X POST http://localhost:8080/v1/ops/settlement/source-files/12/revalidate \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim' \
+  -H 'Content-Type: application/json' \
+  -d '{"reason":"business-zone 설정 수정"}'
+```
+
+- 대상은 `LOADING`과 `REJECTED` 파일이다. 통과하면 `LOADED`가 되고 다음 대사가 평가한다(그 전에는 마감할 수 없다). 응답은 작업 응답과 같고 `counts.importFileId`가 대상이다.
+- 거부되면 400 `SOURCE_FILE_REJECTED`(`reason`, `phase`, `importFileId`)다. 중단 파일(`LOADING`)은 그 파일이 넣은 행을 지우고 `REJECTED`가 된다. 그러면 그 출처의 다른 파일이 다시 적재된다.
+- `REJECTED` 파일을 재검증할 때 같은 종류·출처에 끝낼 수 없는 `LOADING` 파일이 있으면 그것 때문에 400이 난다. 본문의 `phase`가 `PRECOMPLETION`이면 `importFileId`의 파일을 먼저 재검증한다.
+- 설정(`business-zone`, `merchant-id`)을 잘못 둬서 거부된 파일은 설정을 고쳐 다시 띄운 뒤 재검증한다. 규칙상 받을 수 없는 파일은 고친 파일을 업로드한다.
+- 같은 출처의 적재나 대사·마감이 실행 중이면 409 `SETTLEMENT_JOB_RUNNING`, 미완료 마감 회차가 있으면 409 `SETTLEMENT_CLOSE_IN_PROGRESS`다.
+
 ### 영업일 마감
 
 ⑥의 실행은 다른 작업과 같은 `POST /jobs`다. 응답의 `counts`는 `settlementRunId`, `revision`(회차를 만들었거나 이어 갔을 때), `candidates`, `included`, `excluded`, `adjustments`, `lines`다.
@@ -602,8 +754,8 @@ curl -s -G http://localhost:8080/v1/ops/settlement/closes/items/detail \
 | 아직 `RUNNING`이고 lease가 남았다 | 409 `SETTLEMENT_JOB_RUNNING`(실행 충돌을 먼저 검사한다) |
 | `FAILED`이거나 lease가 지났다 | 409 `SETTLEMENT_CLOSE_IN_PROGRESS` |
 
-- **이어 가기(보통의 대응)**: 같은 영업일로 `CLOSE_SETTLEMENT`를 다시 실행한다. 준비 때 고정한 대상과 정책으로 남은 것부터 처리한다. 죽은 실행이 `RUNNING`으로 남아 있으면 lease(`settlement.job.lease`)가 지날 때까지 409 `SETTLEMENT_JOB_RUNNING`이다.
-- **포기**: 이어 갈 수 없거나 입력을 고쳐야 하면 포기한다. 그 회차의 항목과 행을 지우고 `ABORTED`로 남기며, 그룹과 조정은 다음 회차의 후보로 돌아간다. 마감 실행의 lease가 남아 있으면 409 `SETTLEMENT_JOB_RUNNING`, `PREPARED`가 아닌 회차는 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`이다. `CLOSED` 회차는 되돌리거나 다시 열 수 없다.
+- **이어 가기(보통의 대응)**: 스케줄을 켰으면 주기가 이어 간다(실패하면 간격을 늘려 다시 시도한다). 꺼져 있거나 바로 끝내려면 같은 영업일로 `CLOSE_SETTLEMENT`를 다시 실행한다. 준비 때 고정한 대상과 정책으로 남은 것부터 처리한다. 죽은 실행이 `RUNNING`으로 남아 있으면 lease(`settlement.job.lease`)가 지날 때까지 409 `SETTLEMENT_JOB_RUNNING`이다.
+- **포기**: 이어 갈 수 없거나 입력을 고쳐야 하면 포기한다. 스케줄을 켰으면 먼저 끈다(위 "마감 회차를 포기할 때"). 그 회차의 항목과 행을 지우고 `ABORTED`로 남기며, 그룹과 조정은 다음 회차의 후보로 돌아간다. 마감 실행의 lease가 남아 있으면 409 `SETTLEMENT_JOB_RUNNING`, `PREPARED`가 아닌 회차는 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`이다. `CLOSED` 회차는 되돌리거나 다시 열 수 없다.
 
 ```bash
 curl -s -X POST http://localhost:8080/v1/ops/settlement/closes/1/abort \
@@ -798,7 +950,7 @@ TRAILER,1,206750
 - 지급 예정의 `merchantId`는 `settlement.merchant-id`와 같아야 하고 `currency`는 `KRW`, `status`는 `SCHEDULED` 또는 `HELD`다. 가맹점이 다르면 `MERCHANT_MISMATCH`, 통화가 다르면 `UNSUPPORTED_CURRENCY`로 파일 전체를 거부한다.
 - 입금의 `actualDate`는 머리행 날짜와 같아야 한다. `payoutRef`의 약속된 형식은 `{결제사}:{지급 그룹 ID}`(값 안의 `%`·`:`는 `%25`·`%3A`)이고 형식은 검증하지 않는다.
 - 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다. 두 시각 필드(`occurredAt`, `acquiredAt`) 모두 시는 00~23, 분·초는 00~59이고(24:00:00과 `:60`은 거부한다), `1582-10-15T00:00:00Z`보다 이르면 거부한다.
-- 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다. 같은 식별자(지급 그룹 ID, 은행 거래 ID)가 다른 내용으로 오면 처음 값을 두고 `SOURCE_CONFLICT`를 만든다.
+- 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다(지금의 규칙으로 다시 판정하려면 재검증한다). 같은 식별자(지급 그룹 ID, 은행 거래 ID)가 다른 내용으로 오면 처음 값을 두고 `SOURCE_CONFLICT`를 만든다.
 
 ### 영업일과 시계 전제
 
@@ -811,16 +963,28 @@ TRAILER,1,206750
 | 설정 | 기본값 | 의미 |
 |---|---|---|
 | `settlement.business-zone` | `Asia/Seoul` | 영업일 시간대 |
-| `settlement.merchant-id` | `M001` | 청구에 넣는 가맹점 ID. 지급 예정 행의 검증에도 쓴다. 지급 예정 파일이 `LOADING`인 채로 바꾸면 그 결제사의 적재가 막힌다. `MERCHANT_MISMATCH`로 `REJECTED`가 된 파일도 설정을 고친 뒤 같은 바이트면 다시 거부되므로, 닫힌 영업일의 지급 예정은 다시 받아도 적재되지 않고 `PAYOUT_MISSING`이 남는다 |
+| `settlement.merchant-id` | `M001` | 청구에 넣는 가맹점 ID. 지급 예정 행의 검증에도 쓴다. 지급 예정 파일이 `LOADING`인 채로 바꾸면 그 결제사의 적재가 막힌다. 설정을 되돌리거나 고쳐 다시 띄운 뒤 그 `LOADING` 파일을 재검증하면 풀린다. `MERCHANT_MISMATCH`로 `REJECTED`가 된 파일은 설정을 고친 뒤에도 다시 받거나 업로드해서는 같은 바이트면 거부된다(닫힌 영업일의 지급 예정은 늘 같은 바이트다). 설정을 고쳐 다시 띄운 뒤 그 파일을 재검증하면 적재된다(위 "원천 파일 조회와 재검증") |
 | `settlement.bank-account-ref` | `BANK-001` | 입금 파일을 받는 단일 계좌 참조(영문·숫자·`-`·`_` 1~32자). 실행 기록의 `scope`와 실패 로그에 남으므로 실제 계좌번호가 아닌 별칭을 쓴다 |
 | `settlement.acquisition-due-days` | `1` | 매입 기한(원장 영업일 + N일) |
 | `settlement.pending-due-days` | `1` | 내부 미확정, 원천 파일 미도착, `PAYOUT_MISSING`·`PAYOUT_UNVERIFIED`의 대기 기한. 입금의 기한은 지급 예정일이다 |
 | `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |
 | `settlement.job.lease` | `10m` | 실행 lease |
+| `settlement.job.async-threads` | `2` | 비동기 실행기의 스레드 수. 1 이상 |
+| `settlement.submit.halt-after-unresponsive` | `5` | ①을 멈추는 연속 무응답 건수. 1 이상. 응답 없는 청구가 이 건수 이상 계속 남으면 ①이 매번 `FAILED`라 그 결제사의 ③이 날마다 기한(`settlement.schedule.submit-wait`)까지 밀린다. 그 건수보다 이 값을 크게 올려 다시 띄우면 ①이 성공으로 끝난다 |
+| `settlement.schedule.enabled` | `false` | 일별 체인 스케줄 사용 여부 |
+| `settlement.schedule.start-date` | 없음 | 스케줄이 여는 첫 영업일. 켜면 필수다 |
+| `settlement.schedule.poll-interval` | `1m` | 주기의 간격(앞 주기가 끝난 뒤부터). 양수 |
+| `settlement.schedule.start-delay` | `10m` | 영업일이 끝난 뒤 그 영업일의 행을 열기까지. 0 이상. 결제 트랜잭션이 커밋되는 데 걸리는 최대 시간보다 길게 둔다. 인스턴스가 여럿이면 결제 인스턴스와 스케줄 인스턴스 사이의 시계 차이도 여기에 포함해야 한다. 0이나 아주 짧은 값은 자정을 걸친 결제의 원장을 ①이 놓쳐 늦은 매입을 만들 수 있다 |
+| `settlement.schedule.submit-wait` | `24h` | ①을 기다리는 기한. `start-delay`보다 길고 `lookback-days`일 이하 |
+| `settlement.schedule.lookback-days` | `7` | 따라잡기 상한. 1 이상. 일광절약시간이 있는 `business-zone`에서는 `submit-wait`를 `lookback-days`일보다 1시간 넘게 짧게 둔다 |
+| `settlement.schedule.retry-min` / `retry-max` | `1m` / `1h` | 다시 보는 간격. 양수이고 `retry-min ≤ retry-max` |
+| `settlement.schedule.lease` | `10m` | 주기 lease. 양수 |
 | `settlement.close.chunk-size` | `20` | 마감 청크 트랜잭션 하나가 처리하는 대상 수. 1 이상이고 아니면 기동에 실패한다. 결과(해시)에는 영향이 없다 |
 | `settlement.gateway.connect-timeout` | `300ms` | 청구 전송·파일 내려받기 연결 timeout(기본은 승인용 기본값과 같다) |
 | `settlement.gateway.read-timeout` | `2s` | 응답 timeout. 파일 본문 읽기에도 걸리므로 큰 파일에서는 늘려야 할 수 있다 |
+
+설정 값이 범위를 벗어나면 기동에 실패한다.
 
 Mock 쪽 설정은 `mockpg.payout-delay-days`(기본 `2`, 지급 예정일 = 매입 영업일 + N일)와 `mockpg.fee-rate`(기본 `0.015`)다.
 

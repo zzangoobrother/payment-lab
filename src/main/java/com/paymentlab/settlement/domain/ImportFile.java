@@ -79,6 +79,10 @@ public class ImportFile {
     @Column(name = "reconciled_at")
     private Instant reconciledAt;
 
+    /** 이 바이트를 결제사에서 내려받은 마지막 시각. 업로드로만 들어온 파일은 비어 있다. */
+    @Column(name = "downloaded_at")
+    private Instant downloadedAt;
+
     protected ImportFile() {
     }
 
@@ -100,7 +104,57 @@ public class ImportFile {
             throw new IllegalStateException("LOADING 파일만 LOADED로 바꿉니다: id=" + id + ", status=" + status);
         }
         status = ImportFileStatus.LOADED;
+        rejectReason = null;
         completedAt = now.truncatedTo(ChronoUnit.MICROS);
+    }
+
+    public void markDownloaded(Instant now) {
+        downloadedAt = now.truncatedTo(ChronoUnit.MICROS);
+    }
+
+    /** 저장해 둔 원본을 지금의 규칙으로 읽을 수 없어 끝내지 못한 사유. 상태는 LOADING 그대로다. */
+    public void noteStuck(String rejectReason) {
+        requireReason(rejectReason);
+        requireStatus(ImportFileStatus.LOADING, "LOADING 파일에만 사유를 적습니다");
+        this.rejectReason = rejectReason;
+    }
+
+    /** 중단된 파일을 거부로 돌린다. 넣어 둔 원천 레코드는 호출자가 같은 트랜잭션에서 지운다. */
+    public void reject(String rejectReason) {
+        requireReason(rejectReason);
+        requireStatus(ImportFileStatus.LOADING, "LOADING 파일만 REJECTED로 바꿉니다");
+        status = ImportFileStatus.REJECTED;
+        this.rejectReason = rejectReason;
+        completeness = null;
+        rowCount = 0;
+        resetCounts();
+    }
+
+    /** 거부했던 파일을 다시 적재하려고 LOADING으로 돌린다. */
+    public void reopenForLoad(Completeness completeness, int rowCount) {
+        requireStatus(ImportFileStatus.REJECTED, "REJECTED 파일만 다시 엽니다");
+        status = ImportFileStatus.LOADING;
+        rejectReason = null;
+        this.completeness = completeness;
+        this.rowCount = rowCount;
+    }
+
+    public void changeRejectReason(String rejectReason) {
+        requireReason(rejectReason);
+        requireStatus(ImportFileStatus.REJECTED, "REJECTED 파일의 사유만 바꿉니다");
+        this.rejectReason = rejectReason;
+    }
+
+    private void requireReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            throw new IllegalArgumentException("사유가 비어 있습니다: id=" + id);
+        }
+    }
+
+    private void requireStatus(ImportFileStatus required, String message) {
+        if (status != required) {
+            throw new IllegalStateException(message + ": id=" + id + ", status=" + status);
+        }
     }
 
     public Long id() {
@@ -165,5 +219,9 @@ public class ImportFile {
 
     public Instant reconciledAt() {
         return reconciledAt;
+    }
+
+    public Instant downloadedAt() {
+        return downloadedAt;
     }
 }

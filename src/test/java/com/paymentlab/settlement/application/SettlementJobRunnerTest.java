@@ -506,8 +506,8 @@ class SettlementJobRunnerTest extends IntegrationTest {
     private void insertImportFile(String hashSeed) {
         jdbcTemplate.update("""
                 INSERT INTO import_file (source_type, source, business_date, content_hash, content, row_count,
-                    inserted_count, duplicate_count, conflict_count, status, imported_by, created_at)
-                VALUES ('TRANSACTION', 'A', ?, ?, 'x', 0, 0, 0, 0, 'PROCESSING', 'ops', ?)""",
+                    inserted_count, duplicate_count, conflict_count, status, completeness, imported_by, created_at)
+                VALUES ('TRANSACTION', 'A', ?, ?, 'x', 0, 0, 0, 0, 'PROCESSING', 'FINAL', 'ops', ?)""",
                 DAY, hashSeed, utc(testTime.now()));
     }
 

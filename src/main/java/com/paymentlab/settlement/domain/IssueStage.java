@@ -4,5 +4,6 @@ package com.paymentlab.settlement.domain;
 public enum IssueStage {
     AUTHORIZATION,
     ACQUISITION,
+    DEPOSIT,
     INTERNAL
 }

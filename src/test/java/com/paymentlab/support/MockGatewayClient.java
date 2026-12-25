@@ -11,7 +11,8 @@ import org.springframework.web.client.RestClient;
 public class MockGatewayClient {
 
     public record Stats(long authorizeCalls, long approvedCount, long inquireCalls, long cancelCalls,
-            long canceledCount, long cancelInquireCalls, long acquisitionCalls, long acquisitionAcceptedCount) {
+            long canceledCount, long cancelInquireCalls, long acquisitionCalls, long acquisitionAcceptedCount,
+            LocalDate closedThrough) {
     }
 
     private final RestClient client;
@@ -85,7 +86,7 @@ public class MockGatewayClient {
                 .retrieve().toBodilessEntity();
     }
 
-    /** 끝난 영업일의 원천 파일(transactions, acquisitions)을 받는다. */
+    /** 끝난 영업일의 원천 파일(transactions, acquisitions, payouts)을 받는다. */
     public byte[] settlementFile(String type, LocalDate businessDate) {
         return client.get().uri("/v1/settlement-files/{type}?businessDate={date}", type, businessDate)
                 .retrieve().body(byte[].class);

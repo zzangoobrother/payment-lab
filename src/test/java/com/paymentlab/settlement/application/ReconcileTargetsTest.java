@@ -7,14 +7,18 @@ import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.AcquisitionKind;
 import com.paymentlab.settlement.domain.AcquisitionRecord;
+import com.paymentlab.settlement.domain.DepositRecord;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
+import com.paymentlab.settlement.domain.PayoutRecord;
 import com.paymentlab.settlement.domain.ProviderTransactionRecord;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.DepositRecordRepository;
+import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ProviderTransactionRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconcileTargetReader;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
@@ -30,7 +34,7 @@ import java.time.ZoneOffset;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
-/** 대사가 평가할 단위를 모으는 규칙(설계 5.7 평가 대상 1~3). */
+/** 대사가 평가할 단위를 모으는 규칙(4a 설계 5.7 평가 대상 1~3, 4b 설계 5.8). */
 class ReconcileTargetsTest extends RecoveryScenarios {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
@@ -50,6 +54,10 @@ class ReconcileTargetsTest extends RecoveryScenarios {
     AcquisitionRecordRepository acquisitions;
     @Autowired
     ReconciliationIssueRepository issues;
+    @Autowired
+    PayoutRecordRepository payouts;
+    @Autowired
+    DepositRecordRepository deposits;
 
     private int fileSequence;
 
@@ -81,8 +89,9 @@ class ReconcileTargetsTest extends RecoveryScenarios {
         String hash = String.format("%064d", ++fileSequence);
         jdbcTemplate.update("""
                 INSERT INTO import_file (source_type, source, business_date, content_hash, content, row_count,
-                    inserted_count, duplicate_count, conflict_count, status, imported_by, created_at, reconciled_at)
-                VALUES ('TRANSACTIONS', 'A', ?, ?, '', 0, 0, 0, 0, ?, 'test', ?, ?)""",
+                    inserted_count, duplicate_count, conflict_count, status, completeness, imported_by, created_at,
+                    reconciled_at)
+                VALUES ('TRANSACTIONS', 'A', ?, ?, '', 0, 0, 0, 0, ?, 'FINAL', 'test', ?, ?)""",
                 DAY, hash, status, utc(TestTime.BASE_TIME), reconciledAt == null ? null : utc(reconciledAt));
         return count("SELECT id FROM import_file WHERE content_hash = ?", hash);
     }
@@ -95,7 +104,28 @@ class ReconcileTargetsTest extends RecoveryScenarios {
 
     private long acquisition(long fileId, String provider, String externalId, String requestId) {
         return acquisitions.save(new AcquisitionRecord(provider, externalId, requestId, AcquisitionKind.PURCHASE,
-                Money.won(AMOUNT), "ACQUIRED", null, TestTime.BASE_TIME, DAY, false, fileId, 1)).id();
+                Money.won(AMOUNT), "ACQUIRED", null, TestTime.BASE_TIME, DAY, false,
+                "EXT-ORIGINAL", "G-" + DAY, fileId, 1)).id();
+    }
+
+    private void payout(long fileId, String groupId) {
+        payouts.save(new PayoutRecord("A", groupId, "M001", DAY, DAY.plusDays(2), AMOUNT, Money.won(0), "KRW",
+                "SCHEDULED", fileId, 1));
+    }
+
+    private long deposit(long fileId, String bankTransactionId, String payoutRef) {
+        return deposits.save(new DepositRecord("BANK-001", bankTransactionId, payoutRef, DAY, Money.won(AMOUNT),
+                fileId, 1)).id();
+    }
+
+    private long groupResult(long fileId, String externalId, long entryId, String status, String groupId) {
+        return acquisitions.save(new AcquisitionRecord("A", externalId, "ACQ-" + entryId, AcquisitionKind.PURCHASE,
+                Money.won(AMOUNT), status, null, TestTime.BASE_TIME, DAY, false, "EXT-ORIGINAL", groupId, fileId, 1))
+                .id();
+    }
+
+    private static PayoutGroupKey group(String groupId) {
+        return new PayoutGroupKey("A", groupId);
     }
 
     private void issue(IssueType type, String sourceRef, IssueStatus status) {
@@ -214,5 +244,70 @@ class ReconcileTargetsTest extends RecoveryScenarios {
                 new AuthKey("B", "CANCEL", "C-1"), keyOf(entry), keyOf(matchedEntry));
         assertThat(targets.orphanAcquisitionRecordIds()).containsExactlyInAnyOrder(unmatched, matched);
         assertThat(targets.importFileIds()).isEmpty();
+    }
+
+    @Test
+    void newPayoutAcquisitionAndDepositRowsPointToTheirGroups() {
+        long file = insertFile("LOADED", null);
+        payout(file, "G-PAYOUT");
+        groupResult(file, "X-1", 999_999, "ACQUIRED", "G-RESULT");
+        long known = deposit(file, "BT-1", "A:G-DEPOSIT");
+        long malformed = deposit(file, "BT-2", "garbage");
+
+        long unfinished = insertFile("LOADING", null);
+        payout(unfinished, "G-LOADING-PAYOUT");
+        deposit(unfinished, "BT-3", "A:G-LOADING-DEPOSIT");
+
+        ReconcileTargets targets = reader.collect(DAY, LAST_START);
+
+        assertThat(targets.payoutGroups()).containsExactlyInAnyOrder(group("G-PAYOUT"), group("G-RESULT"),
+                group("G-DEPOSIT"));
+        assertThat(targets.depositIds()).containsExactlyInAnyOrder(known, malformed);
+    }
+
+    @Test
+    void orphanAcquiredResultStillCollectsItsGroup() {
+        long file = insertFile("LOADED", null);
+        long orphan = groupResult(file, "X-1", 999_999, "ACQUIRED", "G-ORPHAN");
+
+        ReconcileTargets targets = reader.collect(DAY, LAST_START);
+
+        assertThat(targets.orphanAcquisitionRecordIds()).containsExactly(orphan);
+        assertThat(targets.payoutGroups()).containsExactly(group("G-ORPHAN"));
+    }
+
+    @Test
+    void openPayoutAndDepositIssuesAreReevaluated() {
+        long reconciled = insertFile("LOADED", TestTime.BASE_TIME);
+        long open = deposit(reconciled, "BT:1", "A:G-DEPOSIT");
+        deposit(reconciled, "BT-2", "A:G-RESOLVED-DEPOSIT");
+
+        issue(IssueType.PAYOUT_MISSING, SourceRef.of("PAYOUT", "A", "G:1%"), IssueStatus.OPEN);
+        issue(IssueType.UNMATCHED_DEPOSIT, SourceRef.of("DEPOSIT", "BANK-001", "BT:1"), IssueStatus.OPEN);
+        issue(IssueType.UNMATCHED_DEPOSIT, SourceRef.of("DEPOSIT", "BANK-001", "BT-NONE"), IssueStatus.OPEN);
+        issue(IssueType.UNMATCHED_DEPOSIT, SourceRef.of("DEPOSIT", "BANK-001", "BT-2"), IssueStatus.RESOLVED);
+        issue(IssueType.PAYOUT_HELD, SourceRef.of("PAYOUT", "A", "G-RESOLVED"), IssueStatus.RESOLVED);
+
+        ReconcileTargets targets = reader.collect(DAY, LAST_START);
+
+        assertThat(targets.payoutGroups()).containsExactlyInAnyOrder(group("G:1%"), group("G-DEPOSIT"));
+        assertThat(targets.depositIds()).containsExactly(open);
+    }
+
+    @Test
+    void changedRequestCollectsGroupsOfAllItsAcquiredResults() {
+        long entry = oldSettledEntry("O-1");
+        long reconciled = insertFile("LOADED", TestTime.BASE_TIME);
+        groupResult(reconciled, "X-1", entry, "ACQUIRED", "G-FIRST");
+        // 인정 결과가 아닌 둘째 결과의 그룹도 첫 결과가 바뀌면 달라진다
+        groupResult(reconciled, "X-2", entry, "ACQUIRED", "G-SECOND");
+        groupResult(reconciled, "X-3", entry, "REJECTED", "G-REJECTED");
+        groupResult(insertFile("LOADING", null), "X-4", entry, "ACQUIRED", "G-LOADING");
+        assertThat(reader.collect(DAY, LAST_START).payoutGroups()).isEmpty();
+
+        setRequest(entry, "updated_at", utc(LAST_START));
+
+        assertThat(reader.collect(DAY, LAST_START).payoutGroups()).containsExactly(group("G-FIRST"),
+                group("G-SECOND"));
     }
 }

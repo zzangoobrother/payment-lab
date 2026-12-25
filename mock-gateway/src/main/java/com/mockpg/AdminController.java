@@ -1,5 +1,6 @@
 package com.mockpg;
 
+import java.time.LocalDate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -9,16 +10,18 @@ import org.springframework.web.bind.annotation.RestController;
 public class AdminController {
 
     public record Stats(long authorizeCalls, long approvedCount, long inquireCalls, long cancelCalls,
-            long canceledCount, long cancelInquireCalls, long acquisitionCalls, long acquisitionAcceptedCount) {
+            long canceledCount, long cancelInquireCalls, long acquisitionCalls, long acquisitionAcceptedCount, LocalDate closedThrough) {
     }
 
     private final AuthorizationStore store;
     private final CancellationStore cancellationStore;
 
     private final AcquisitionStore acquisitionStore;
+    private final PayoutStore payoutStore;
 
     public AdminController(AuthorizationStore store, CancellationStore cancellationStore,
-            AcquisitionStore acquisitionStore) {
+            AcquisitionStore acquisitionStore, PayoutStore payoutStore) {
+        this.payoutStore = payoutStore;
         this.acquisitionStore = acquisitionStore;
         this.store = store;
         this.cancellationStore = cancellationStore;
@@ -30,6 +33,6 @@ public class AdminController {
         return new Stats(store.authorizeCalls(), store.approvedCount(), store.inquireCalls(),
                 cancellationStore.cancelCalls(), cancellationStore.canceledCount(),
                 cancellationStore.cancelInquireCalls(), acquisitionStore.acquisitionCalls(),
-                acquisitionStore.acceptedCount());
+                acquisitionStore.acceptedCount(), payoutStore.closedThrough());
     }
 }

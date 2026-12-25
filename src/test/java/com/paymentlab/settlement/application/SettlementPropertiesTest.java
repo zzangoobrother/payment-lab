@@ -24,6 +24,7 @@ class SettlementPropertiesTest {
             SettlementProperties properties = context.getBean(SettlementProperties.class);
             assertThat(properties.businessZone()).isEqualTo(ZoneId.of("Asia/Seoul"));
             assertThat(properties.merchantId()).isEqualTo("M001");
+            assertThat(properties.bankAccountRef()).isEqualTo("BANK-001");
             assertThat(properties.acquisitionDueDays()).isEqualTo(1);
             assertThat(properties.pendingDueDays()).isEqualTo(1);
             assertThat(properties.importFile().chunkSize()).isEqualTo(500);
@@ -63,6 +64,20 @@ class SettlementPropertiesTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining(key));
         }
+    }
+
+    @Test
+    void bankAccountRefMustBeShortAndPlain() {
+        for (String ref : new String[] {"a".repeat(33), "BANK 001", "BANK:001", "BANK%001", "계좌", ""}) {
+            runner.withPropertyValues("settlement.bank-account-ref=" + ref)
+                    .run(context -> assertThat(context.getStartupFailure())
+                            .as(ref)
+                            .rootCause()
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessageContaining("settlement.bank-account-ref"));
+        }
+        runner.withPropertyValues("settlement.bank-account-ref=" + "aZ0_-".repeat(6) + "bk")
+                .run(context -> assertThat(context).hasNotFailed());
     }
 
     @Test

@@ -16,10 +16,20 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.paymentlab.ops.application.OpsException;
 import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.payment.application.CancelCommand;
+import com.paymentlab.payment.application.CancelService;
+import com.paymentlab.payment.application.PayCommand;
+import com.paymentlab.payment.application.PaymentService;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.ops.application.OpsSettlementService;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
+import com.paymentlab.settlement.domain.PayoutRef;
+import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MutableClock;
@@ -30,7 +40,12 @@ import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -67,6 +82,10 @@ class OpsSettlementApiTest extends IntegrationTest {
     SettlementGateway settlementGateway;
     @MockitoSpyBean
     SettlementHooks hooks;
+    @Autowired
+    PaymentService paymentService;
+    @Autowired
+    CancelService cancelService;
 
     private static MockHttpServletRequestBuilder authed(MockHttpServletRequestBuilder request) {
         return request.header("X-Ops-Token", OPS_TOKEN).header("X-Operator-Id", OPERATOR);
@@ -300,7 +319,7 @@ class OpsSettlementApiTest extends IntegrationTest {
 
         byte[] content = "x".getBytes(StandardCharsets.UTF_8);
         expectInvalid(upload(null, "A", past, "사유", content));
-        expectInvalid(upload("PAYOUTS", "A", past, "사유", content));
+        expectInvalid(upload("UNKNOWN", "A", past, "사유", content));
         expectInvalid(upload("TRANSACTIONS", null, past, "사유", content));
         expectInvalid(upload("TRANSACTIONS", "A", null, "사유", content));
         expectInvalid(upload("TRANSACTIONS", "A", "어제", "사유", content));
@@ -491,6 +510,383 @@ class OpsSettlementApiTest extends IntegrationTest {
     }
 
     @Test
+    void importPayoutsJobRunsAndImportDepositsJobIs400() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+
+        runJob("IMPORT_PAYOUTS", DAY, "A")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jobType").value("IMPORT_PAYOUTS"))
+                .andExpect(jsonPath("$.counts.files").value(2));
+        for (String provider : new String[] {null, "A", "BANK-001"}) {
+            expectInvalid(runJob("IMPORT_DEPOSITS", DAY, provider));
+        }
+
+        assertThat(runCount()).isEqualTo(1);
+    }
+
+    @Test
+    void depositUploadAcceptsTodayAndRejectsFuture() throws Exception {
+        expectInvalid(upload("DEPOSITS", "BANK-001", NEXT_DAY, "입금",
+                DepositFile.of("BANK-001", NEXT_DAY).row("BT-1", "A:G-1", 100).build()));
+        assertNoRows();
+
+        upload("DEPOSITS", "BANK-001", DAY, "입금", DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build())
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jobType").value("IMPORT_DEPOSITS"))
+                .andExpect(jsonPath("$.scope").value("BANK-001"))
+                .andExpect(jsonPath("$.counts.inserted").value(1));
+    }
+
+    @Test
+    void depositSourceMustMatchAccountRefExactly() throws Exception {
+        for (String source : new String[] {"bank-001", " BANK-001", "BANK-001 ", "BANK-002", "A", "", null}) {
+            expectInvalid(upload("DEPOSITS", source, DAY, "입금",
+                    DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build()));
+        }
+
+        assertNoRows();
+    }
+
+    @Test
+    void payoutUploadFollowsProviderRules() throws Exception {
+        LocalDate past = DAY.minusDays(1);
+        byte[] content = mockGateway.settlementFile("payouts", past);
+        for (String source : List.of("C", "a", "BANK-001")) {
+            expectInvalid(upload("PAYOUTS", source, past, "사유", content));
+        }
+        expectInvalid(upload("PAYOUTS", "A", DAY, "사유", content));
+        expectInvalid(upload("PAYOUTS", "A", NEXT_DAY, "사유", content));
+        assertNoRows();
+
+        upload("PAYOUTS", "A", past, "사유", content)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jobType").value("IMPORT_PAYOUTS"));
+    }
+
+    /** 주문을 만들고 승인까지 끝낸 결제(결제사 A). */
+    private long pay(String orderRef, long amount) {
+        testOrders.create(orderRef, Channel.ONLINE, amount);
+        return paymentService.pay(new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(amount))), "mock-approve")).view().paymentId();
+    }
+
+    /** 결제를 거치지 않고 Mock에 직접 청구한 매입. 대응 청구가 없어 NO_REQUEST가 된다. */
+    private void acquireDirectly(String orderRef, long amount) {
+        long paymentId = pay(orderRef, amount);
+        String extTxId = jdbcTemplate.queryForObject("""
+                SELECT a.ext_tx_id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                WHERE l.payment_id = ?""", String.class, paymentId);
+        assertThat(mockGateway.submitAcquisition("DIRECT-1", "PURCHASE", extTxId, null, amount, "M001", DAY))
+                .isEqualTo(200);
+    }
+
+    private void runOk(String jobType, LocalDate businessDate, String provider) throws Exception {
+        runJob(jobType, businessDate, provider).andExpect(status().isOk());
+    }
+
+    /** 순액 1,000원, 수수료 15원인 지급 예정 행을 그룹마다 하나씩 담은 결제사 A의 파일. */
+    private static byte[] payoutFile(LocalDate date, String... groupIds) {
+        CsvTamper csv = CsvTamper.of(("HEADER,PAYOUTS,A," + date + ",FINAL\n"
+                + "payoutGroupId,merchantId,expectedDate,netAmount,feeAmount,currency,status\nTRAILER,0,0\n")
+                .getBytes(StandardCharsets.UTF_8));
+        for (String groupId : groupIds) {
+            csv.addRow(List.of(groupId, "M001", date.plusDays(2).toString(), "1000", "15", "KRW", "SCHEDULED"));
+        }
+        return csv.build();
+    }
+
+    private void uploadPayouts(LocalDate date, String... groupIds) throws Exception {
+        upload("PAYOUTS", "A", date, "지급 예정", payoutFile(date, groupIds)).andExpect(status().isOk());
+    }
+
+    private ResultActions groups(String provider, LocalDate businessDate) throws Exception {
+        return query("/payout-groups?provider=" + provider + "&businessDate=" + businessDate);
+    }
+
+    /** 템플릿 변수로 넘겨 ID가 인코딩된 질의 문자열을 거쳐 들어오게 한다. */
+    private ResultActions group(String provider, String payoutGroupId) throws Exception {
+        return mockMvc.perform(authed(get(BASE + "/payout-groups/detail?provider={provider}&payoutGroupId={id}",
+                provider, payoutGroupId)));
+    }
+
+    private String acquiredGroupId() {
+        return jdbcTemplate.queryForObject("SELECT DISTINCT payout_group_id FROM acquisition_record", String.class);
+    }
+
+    private static List<String> names(JsonNode node) {
+        return node.propertyNames().stream().toList();
+    }
+
+    @Test
+    void concurrentImportPayoutsIs409() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        byte[] file = payoutFile(DAY, "G-1");
+        AtomicBoolean checked = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (checked.compareAndSet(false, true)) {
+                for (ResultActions result : List.of(runJob("IMPORT_PAYOUTS", DAY, "A"),
+                        upload("PAYOUTS", "A", DAY, "겹친 적재", file))) {
+                    result.andExpect(status().isConflict())
+                            .andExpect(jsonPath("$.code").value("SETTLEMENT_JOB_RUNNING"));
+                }
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        upload("PAYOUTS", "A", DAY, "지급 예정", file).andExpect(status().isOk());
+
+        assertThat(checked).isTrue();
+        assertThat(runCount()).isEqualTo(1);
+    }
+
+    @Test
+    void depositUploadDuringReconcileIs409() throws Exception {
+        byte[] deposit = DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build();
+        AtomicBoolean checked = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (checked.compareAndSet(false, true)) {
+                // 훅은 대사의 쓰기 트랜잭션 안이라, 겹친 요청은 실제 요청처럼 다른 스레드에서 보낸다
+                CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return upload("DEPOSITS", "BANK-001", DAY, "겹친 입금", deposit)
+                                .andExpect(status().isConflict())
+                                .andExpect(jsonPath("$.code").value("SETTLEMENT_JOB_RUNNING"));
+                    } catch (Exception e) {
+                        throw new CompletionException(e);
+                    }
+                }).get(5, TimeUnit.SECONDS);
+            }
+            return null;
+        }).when(hooks).beforeIssueWrite(anyLong());
+
+        runOk("RECONCILE", DAY, null);
+
+        assertThat(checked).isTrue();
+        assertThat(runCount()).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isZero();
+    }
+
+    @Test
+    void issuesCanBeFilteredByDepositStage() throws Exception {
+        // 파일이 하나도 없는 대사는 승인·매입·입금 단계의 SOURCE_FILE_MISSING을 만든다
+        runOk("RECONCILE", DAY.minusDays(1), null);
+        long deposits = count("SELECT COUNT(*) FROM reconciliation_issue WHERE stage = 'DEPOSIT'");
+
+        JsonNode page = json(query("/issues?stage=DEPOSIT&size=100"));
+
+        assertThat(deposits).isPositive();
+        assertThat(page.get("totalElements").asLong()).isEqualTo(deposits);
+        assertThat(texts(page, "stage")).containsOnly("DEPOSIT");
+        assertThat(texts(json(query("/issues?stage=AUTHORIZATION&size=100")), "stage"))
+                .isNotEmpty().containsOnly("AUTHORIZATION");
+    }
+
+    @Test
+    void groupDetailShowsBasisAndMembers() throws Exception {
+        pay("O-1", 100_000);
+        pay("O-2", 110_000);
+        long canceled = pay("O-3", 30_000);
+        cancelService.cancel(new CancelCommand("C-1", canceled));
+        testTime.advance(Duration.ofDays(1));
+        runOk("SUBMIT_ACQUISITION", DAY, "A");
+        runOk("IMPORT_PAYOUTS", DAY, "A");
+        runOk("IMPORT_ACQUISITIONS", DAY, "A");
+        runOk("RECONCILE", DAY, null);
+        String groupId = acquiredGroupId();
+
+        JsonNode detail = json(group("A", groupId));
+
+        assertThat(detail.get("provider").asString()).isEqualTo("A");
+        assertThat(detail.get("payoutGroupId").asString()).isEqualTo(groupId);
+        JsonNode payout = detail.get("payout");
+        assertThat(payout.get("status").asString()).isEqualTo("SCHEDULED");
+        assertThat(payout.get("netAmount").asLong()).isEqualTo(206_850);
+        assertThat(payout.get("feeAmount").asLong()).isEqualTo(3_150);
+        assertThat(payout.get("expectedDate").asString()).isEqualTo(DAY.plusDays(2).toString());
+        assertThat(payout.get("merchantId").asString()).isEqualTo("M001");
+        assertThat(payout.get("currency").asString()).isEqualTo("KRW");
+        assertThat(detail.get("acquisitionDates").valueStream().map(JsonNode::asString))
+                .containsExactly(DAY.toString());
+        assertThat(detail.get("finalLoaded").asBoolean()).isTrue();
+        assertThat(detail.get("ourNet").asLong()).isEqualTo(210_000);
+        assertThat(detail.get("policyVersion").asString()).isEqualTo("1");
+        assertThat(detail.get("feeRate").decimalValue()).isEqualByComparingTo("0.015");
+        assertThat(detail.get("ourFee").asLong()).isEqualTo(3_150);
+        assertThat(detail.get("payoutGross").asLong()).isEqualTo(210_000);
+        assertThat(detail.get("expectedDeposit").asLong()).isEqualTo(206_850);
+        assertThat(detail.get("depositSum").asLong()).isZero();
+        assertThat(detail.get("deposits").size()).isZero();
+
+        assertThat(detail.get("issues").size()).isEqualTo(1);
+        JsonNode issue = detail.get("issues").get(0);
+        assertThat(names(issue)).containsExactlyInAnyOrder("issueType", "status", "expectedAmount",
+                "actualAmount", "difference", "lastSeenAt");
+        assertThat(issue.get("issueType").asString()).isEqualTo("NOT_DEPOSITED");
+        assertThat(issue.get("status").asString()).isEqualTo("WAITING");
+        assertThat(issue.get("expectedAmount").asLong()).isEqualTo(206_850);
+        assertThat(issue.get("actualAmount").asLong()).isZero();
+        assertThat(issue.get("difference").asLong()).isEqualTo(-206_850);
+        assertThat(issue.get("lastSeenAt").asString()).isNotBlank();
+
+        List<JsonNode> members = detail.get("members").valueStream().toList();
+        assertThat(members).hasSize(2);
+        assertThat(members).extracting(member -> member.get("requestAmount").asLong())
+                .containsExactlyInAnyOrder(100_000L, 110_000L);
+        assertThat(members).allSatisfy(member -> {
+            assertThat(names(member)).containsExactlyInAnyOrder("recordId", "externalAcquisitionId", "requestId",
+                    "kind", "resultAmount", "entryId", "paymentId", "requestAmount", "counted", "exclusion");
+            assertThat(member.get("kind").asString()).isEqualTo("PURCHASE");
+            assertThat(member.get("counted").asBoolean()).isTrue();
+            assertThat(member.get("exclusion").isNull()).isTrue();
+        });
+    }
+
+    @Test
+    void groupDetailMarksUnrequestedAcquisition() throws Exception {
+        acquireDirectly("O-1", 80_000);
+        testTime.advance(Duration.ofDays(1));
+        runOk("IMPORT_PAYOUTS", DAY, "A");
+        runOk("IMPORT_ACQUISITIONS", DAY, "A");
+
+        JsonNode detail = json(group("A", acquiredGroupId()));
+
+        assertThat(detail.get("ourNet").asLong()).isZero();
+        assertThat(detail.get("payoutGross").asLong()).isEqualTo(80_000);
+        assertThat(detail.get("members").size()).isEqualTo(1);
+        JsonNode member = detail.get("members").get(0);
+        assertThat(member.get("requestId").asString()).isEqualTo("DIRECT-1");
+        assertThat(member.get("resultAmount").asLong()).isEqualTo(80_000);
+        assertThat(member.get("counted").asBoolean()).isFalse();
+        assertThat(member.get("exclusion").asString()).isEqualTo("NO_REQUEST");
+        assertThat(member.get("entryId").isNull()).isTrue();
+        assertThat(member.get("paymentId").isNull()).isTrue();
+        assertThat(member.get("requestAmount").isNull()).isTrue();
+    }
+
+    @Test
+    void unknownGroupIs404() throws Exception {
+        uploadPayoutsAfterDay("G-1");
+
+        // 같은 ID라도 다른 결제사의 그룹은 없고, 대소문자가 다르면 다른 ID다
+        for (ResultActions result : List.of(group("A", "NOPE"), group("B", "G-1"), group("A", "g-1"),
+                group("A", "G-1 "), group("A", "가".repeat(64)))) {
+            result.andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("PAYOUT_GROUP_NOT_FOUND"));
+        }
+    }
+
+    /** DAY가 끝난 뒤 DAY의 지급 예정 파일을 올린다. */
+    private void uploadPayoutsAfterDay(String... groupIds) throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        uploadPayouts(DAY, groupIds);
+    }
+
+    @Test
+    void groupLookupRejectsBadParametersAndAcceptsOddIds() throws Exception {
+        for (String provider : List.of("C", "a", "", "*")) {
+            expectInvalid(group(provider, "G-1"));
+            expectInvalid(groups(provider, DAY));
+        }
+        for (String id : List.of("", "x".repeat(65))) {
+            expectInvalid(group("A", id));
+        }
+        for (String path : List.of("/payout-groups", "/payout-groups?provider=A",
+                "/payout-groups?businessDate=" + DAY, "/payout-groups?provider=A&businessDate=2026-1-1",
+                "/payout-groups?provider=A&businessDate=", "/payout-groups?provider=A&businessDate=2026-13-01",
+                "/payout-groups/detail", "/payout-groups/detail?provider=A",
+                "/payout-groups/detail?payoutGroupId=G-1")) {
+            expectInvalid(query(path));
+        }
+
+        String odd = "G/1 %2F%:?&#=+ ";
+        uploadPayoutsAfterDay(odd);
+        upload("DEPOSITS", "BANK-001", NEXT_DAY, "입금",
+                DepositFile.of("BANK-001", NEXT_DAY).row("BT-1", PayoutRef.of("A", odd), 400).build())
+                .andExpect(status().isOk());
+        runOk("RECONCILE", DAY, null);
+
+        JsonNode detail = json(group("A", odd));
+
+        assertThat(detail.get("payoutGroupId").asString()).isEqualTo(odd);
+        assertThat(detail.get("depositSum").asLong()).isEqualTo(400);
+        JsonNode deposit = detail.get("deposits").get(0);
+        assertThat(names(deposit)).containsExactlyInAnyOrder("bankTransactionId", "actualDate", "amount");
+        assertThat(deposit.get("bankTransactionId").asString()).isEqualTo("BT-1");
+        assertThat(deposit.get("actualDate").asString()).isEqualTo(NEXT_DAY.toString());
+        assertThat(deposit.get("amount").asLong()).isEqualTo(400);
+        assertThat(detail.get("issues").valueStream().map(issue -> issue.get("issueType").asString()))
+                .contains("DEPOSIT_SHORT");
+        // 매입 결과가 없는 그룹
+        assertThat(detail.get("members").size()).isZero();
+        assertThat(detail.get("finalLoaded").asBoolean()).isFalse();
+    }
+
+    @Test
+    void groupListUnionsPayoutsAndAcquisitionOnlyGroups() throws Exception {
+        acquireDirectly("O-1", 80_000);
+        testTime.advance(Duration.ofDays(1));
+        runOk("IMPORT_ACQUISITIONS", DAY, "A");
+        uploadPayouts(DAY, "0-PAYOUT-ONLY");
+        runOk("RECONCILE", DAY, null);
+        String acquiredOnly = acquiredGroupId();
+
+        JsonNode items = json(groups("A", DAY)).get("items");
+
+        assertThat(items.size()).isEqualTo(2);
+        assertThat(items.valueStream().map(item -> item.get("payoutGroupId").asString()))
+                .containsExactlyElementsOf(Stream.of("0-PAYOUT-ONLY", acquiredOnly).sorted().toList());
+        Map<String, JsonNode> byId = items.valueStream()
+                .collect(Collectors.toMap(item -> item.get("payoutGroupId").asString(), item -> item));
+        JsonNode payoutOnly = byId.get("0-PAYOUT-ONLY");
+        assertThat(payoutOnly.get("payoutLoaded").asBoolean()).isTrue();
+        assertThat(payoutOnly.get("netAmount").asLong()).isEqualTo(1_000);
+        assertThat(payoutOnly.get("expectedDate").asString()).isEqualTo(DAY.plusDays(2).toString());
+        // PAYOUT_UNVERIFIED와 NOT_DEPOSITED
+        assertThat(payoutOnly.get("unresolvedIssues").asLong()).isEqualTo(2);
+        JsonNode missing = byId.get(acquiredOnly);
+        assertThat(missing.get("payoutLoaded").asBoolean()).isFalse();
+        assertThat(missing.get("netAmount").isNull()).isTrue();
+        assertThat(missing.get("expectedDate").isNull()).isTrue();
+        assertThat(missing.get("unresolvedIssues").asLong()).isEqualTo(1);
+        assertThat(json(groups("B", DAY)).get("items").size()).isZero();
+        assertThat(json(groups("A", DAY.minusDays(1))).get("items").size()).isZero();
+
+        // 지급 예정이 다른 영업일로 들어와도 매입 결과가 가리키는 그룹에는 지급 예정이 있다
+        uploadPayouts(DAY.minusDays(1), acquiredOnly);
+        runOk("RECONCILE", DAY, null);
+
+        JsonNode loaded = json(groups("A", DAY)).get("items").valueStream()
+                .filter(item -> item.get("payoutGroupId").asString().equals(acquiredOnly))
+                .findFirst().orElseThrow();
+        assertThat(loaded.get("payoutLoaded").asBoolean()).isTrue();
+        assertThat(loaded.get("netAmount").asLong()).isEqualTo(1_000);
+        // 해소된 PAYOUT_MISSING은 세지 않는다
+        assertThat(loaded.get("unresolvedIssues").asLong()).isEqualTo(count(
+                "SELECT COUNT(*) FROM reconciliation_issue WHERE source_ref = 'PAYOUT:A:" + acquiredOnly
+                        + "' AND status <> 'RESOLVED'"));
+        assertThat(count("SELECT COUNT(*) FROM reconciliation_issue WHERE issue_type = 'PAYOUT_MISSING'"
+                + " AND status = 'RESOLVED'")).isEqualTo(1);
+    }
+
+    @Test
+    void groupLookupWritesNothing() throws Exception {
+        uploadPayoutsAfterDay("G-1");
+        runOk("RECONCILE", DAY, null);
+        // 대사 뒤에 들어온 입금. 조회에는 보이지만 이슈는 다음 대사 전까지 그대로다
+        upload("DEPOSITS", "BANK-001", NEXT_DAY, "입금",
+                DepositFile.of("BANK-001", NEXT_DAY).row("BT-1", "A:G-1", 1_000).build())
+                .andExpect(status().isOk());
+        List<Map<String, Object>> issues = jdbcTemplate.queryForList("SELECT * FROM reconciliation_issue ORDER BY id");
+        List<Map<String, Object>> runs = jdbcTemplate.queryForList("SELECT * FROM settlement_job_run ORDER BY id");
+        testTime.advance(Duration.ofDays(5));
+
+        assertThat(json(group("A", "G-1")).get("depositSum").asLong()).isEqualTo(1_000);
+        assertThat(json(groups("A", DAY)).get("items").size()).isEqualTo(1);
+
+        assertThat(jdbcTemplate.queryForList("SELECT * FROM reconciliation_issue ORDER BY id")).isEqualTo(issues);
+        assertThat(jdbcTemplate.queryForList("SELECT * FROM settlement_job_run ORDER BY id")).isEqualTo(runs);
+    }
+
+    @Test
     void settlementApiRequiresOpsToken() throws Exception {
         List<MockHttpServletRequestBuilder> requests = List.of(
                 post(BASE + "/jobs").contentType(MediaType.APPLICATION_JSON)
@@ -499,7 +895,9 @@ class OpsSettlementApiTest extends IntegrationTest {
                         .contentType("text/csv").content("x"),
                 get(BASE + "/job-runs"),
                 get(BASE + "/issues"),
-                get(BASE + "/issues/1"));
+                get(BASE + "/issues/1"),
+                get(BASE + "/payout-groups?provider=A&businessDate=2026-12-15"),
+                get(BASE + "/payout-groups/detail?provider=A&payoutGroupId=G-1"));
         for (MockHttpServletRequestBuilder request : requests) {
             mockMvc.perform(request.header("X-Ops-Token", "wrong").header("X-Operator-Id", OPERATOR))
                     .andExpect(status().isUnauthorized())

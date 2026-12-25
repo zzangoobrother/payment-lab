@@ -6,6 +6,7 @@ import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RejectReason;
 import com.paymentlab.settlement.application.RunContext;
+import com.paymentlab.settlement.application.RunGuard;
 import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.application.SettlementProperties;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
@@ -16,9 +17,11 @@ import com.paymentlab.settlement.domain.SourceType;
 import java.time.LocalDate;
 import java.util.List;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * 원천 파일 적재 작업(IMPORT_TRANSACTIONS, IMPORT_ACQUISITIONS). 내려받기와 업로드는 같은 검증·적재를 탄다.
+ * 원천 파일 적재 작업(IMPORT_*). 내려받기와 업로드는 같은 검증·적재를 탄다. 입금은 업로드로만 들어온다.
  */
 @Component
 public class ImportSourceFileJob {
@@ -27,13 +30,17 @@ public class ImportSourceFileJob {
     private final SourceFileImporter importer;
     private final SettlementGateway gateway;
     private final SettlementProperties properties;
+    private final RunGuard guard;
+    private final TransactionTemplate tx;
 
     public ImportSourceFileJob(SettlementJobRunner runner, SourceFileImporter importer, SettlementGateway gateway,
-            SettlementProperties properties) {
+            SettlementProperties properties, RunGuard guard, PlatformTransactionManager transactionManager) {
         this.runner = runner;
         this.importer = importer;
         this.gateway = gateway;
         this.properties = properties;
+        this.guard = guard;
+        this.tx = new TransactionTemplate(transactionManager);
     }
 
     /**
@@ -76,6 +83,9 @@ public class ImportSourceFileJob {
     }
 
     private void downloadAndImport(SourceType type, String provider, LocalDate date, RunContext run) {
+        // 지급 예정 내려받기는 결제사의 영업일을 닫아 되돌릴 수 없다. 요청 직전에 소유를 확인하고 lease를 연장한다.
+        // 트랜잭션은 여기서 끝낸다. 외부 호출 중에는 트랜잭션도 행 잠금도 잡지 않는다
+        tx.executeWithoutResult(status -> guard.requireOwned(run));
         SettlementFileResult result = gateway.download(provider, type.fileType(), date, maxFileBytes());
         switch (result) {
             case SettlementFileResult.Downloaded downloaded ->
@@ -102,11 +112,17 @@ public class ImportSourceFileJob {
         return switch (type) {
             case IMPORT_TRANSACTIONS -> SourceType.TRANSACTIONS;
             case IMPORT_ACQUISITIONS -> SourceType.ACQUISITIONS;
-            default -> throw new IllegalArgumentException("적재 작업 종류가 아닙니다: " + type);
+            case IMPORT_PAYOUTS -> SourceType.PAYOUTS;
+            default -> throw new IllegalArgumentException("내려받아 적재하는 작업 종류가 아닙니다: " + type);
         };
     }
 
     private static JobType jobTypeOf(SourceType type) {
-        return type == SourceType.TRANSACTIONS ? JobType.IMPORT_TRANSACTIONS : JobType.IMPORT_ACQUISITIONS;
+        return switch (type) {
+            case TRANSACTIONS -> JobType.IMPORT_TRANSACTIONS;
+            case ACQUISITIONS -> JobType.IMPORT_ACQUISITIONS;
+            case PAYOUTS -> JobType.IMPORT_PAYOUTS;
+            case DEPOSITS -> JobType.IMPORT_DEPOSITS;
+        };
     }
 }

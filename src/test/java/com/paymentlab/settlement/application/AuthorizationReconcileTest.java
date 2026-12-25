@@ -23,7 +23,6 @@ import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AuthorizationFactsReader;
 import com.paymentlab.settlement.infrastructure.CardLedgerReader;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
-import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
@@ -175,8 +174,8 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
         assertThat(authIssues()).singleElement().satisfies(issue -> {
             assertThat(issue.issueType()).isEqualTo(IssueType.AMOUNT_MISMATCH);
             assertThat(issue.status()).isEqualTo(IssueStatus.OPEN);
-            assertThat(issue.expectedAmount()).isEqualTo(Money.won(90_000));
-            assertThat(issue.actualAmount()).isEqualTo(Money.won(AMOUNT));
+            assertThat(issue.expectedAmount()).isEqualTo(90_000L);
+            assertThat(issue.actualAmount()).isEqualTo(AMOUNT);
         });
         assertLedgerUnchanged(before);
     }
@@ -281,8 +280,8 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
                         tuple(authRef(extId), IssueType.EXTERNAL_ID_MISMATCH, IssueStatus.OPEN, extId),
                         tuple(cancelRef(original), IssueType.EXTERNAL_ID_MISMATCH, IssueStatus.OPEN, original));
         ReconciliationIssue mismatch = issue(authRef(amount), IssueType.AMOUNT_MISMATCH);
-        assertThat(mismatch.expectedAmount()).isEqualTo(Money.won(AMOUNT));
-        assertThat(mismatch.actualAmount()).isEqualTo(Money.won(90_000));
+        assertThat(mismatch.expectedAmount()).isEqualTo(AMOUNT);
+        assertThat(mismatch.actualAmount()).isEqualTo(90_000L);
         assertThat(mismatch.difference()).isEqualTo(10_000L);
         assertLedgerUnchanged(before);
     }

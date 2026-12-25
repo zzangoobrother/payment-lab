@@ -1,5 +1,6 @@
 package com.paymentlab.support;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -9,7 +10,8 @@ import java.util.stream.Collectors;
 
 /**
  * 원천 CSV 파일을 테스트에서 고치는 도우미. 머리행, 컬럼 이름 행, 데이터 행, 꼬리행 순의 파일을 읽고,
- * {@link #build()}가 꼬리행의 행 수와 금액 합계를 다시 계산한다.
+ * {@link #build()}가 꼬리행의 행 수와 금액 합계를 다시 계산한다. 합계는 netAmount 컬럼이 있으면(지급 예정) 그 합이고
+ * 없으면 amount의 합이다.
  * 조건에 맞는 데이터 행이 없으면 테스트가 아무것도 바꾸지 않은 채 통과하지 않도록 실패한다.
  */
 public final class CsvTamper {
@@ -62,16 +64,17 @@ public final class CsvTamper {
     }
 
     public byte[] build() {
-        int amountColumn = columns.indexOf("amount");
-        long amountSum = 0;
+        int amountColumn = columns.indexOf(columns.contains("netAmount") ? "netAmount" : "amount");
+        // 순액은 부호가 섞이므로 중간 합이 아니라 전체 합으로 범위를 본다
+        BigInteger amountSum = BigInteger.ZERO;
         for (List<String> row : rows) {
-            amountSum = Math.addExact(amountSum, Long.parseLong(row.get(amountColumn)));
+            amountSum = amountSum.add(new BigInteger(row.get(amountColumn)));
         }
         StringBuilder csv = new StringBuilder();
         append(csv, header);
         append(csv, columns);
         rows.forEach(row -> append(csv, row));
-        append(csv, List.of("TRAILER", Integer.toString(rows.size()), Long.toString(amountSum)));
+        append(csv, List.of("TRAILER", Integer.toString(rows.size()), Long.toString(amountSum.longValueExact())));
         return csv.toString().getBytes(StandardCharsets.UTF_8);
     }
 

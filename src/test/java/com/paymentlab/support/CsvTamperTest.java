@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test;
 class CsvTamperTest {
 
     private static final String FILE = """
-            HEADER,TRANSACTIONS,A,2026-12-15
+            HEADER,TRANSACTIONS,A,2026-12-15,FINAL
             kind,extTxId,amount
             AUTH,TX-1,100
             AUTH,"TX,""2""\",200
@@ -38,7 +38,7 @@ class CsvTamperTest {
                 .addRow(List.of("CANCEL", "TX-3", "50")));
 
         assertThat(result).isEqualTo("""
-                HEADER,TRANSACTIONS,A,2026-12-15
+                HEADER,TRANSACTIONS,A,2026-12-15,FINAL
                 kind,extTxId,amount
                 AUTH,"TX,""2""\",250
                 CANCEL,TX-3,50
@@ -48,9 +48,9 @@ class CsvTamperTest {
 
     @Test
     void headerCanBeChanged() {
-        String result = text(tamper().header(header -> List.of(header.get(0), header.get(1), "B", header.get(3))));
+        String result = text(tamper().header(header -> List.of(header.get(0), header.get(1), "B", header.get(3), header.get(4))));
 
-        assertThat(result).startsWith("HEADER,TRANSACTIONS,B,2026-12-15\n");
+        assertThat(result).startsWith("HEADER,TRANSACTIONS,B,2026-12-15,FINAL\n");
     }
 
     @Test
@@ -58,5 +58,19 @@ class CsvTamperTest {
         assertThatThrownBy(() -> tamper().removeRow(row -> false)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> tamper().replace(row -> false, row -> row))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void recomputesNegativeNetAmountSumForPayouts() {
+        byte[] file = """
+                HEADER,PAYOUTS,A,2026-12-15,FINAL
+                payoutGroupId,merchantId,netAmount,feeAmount
+                G-1,M001,1000,15
+                TRAILER,1,1000
+                """.getBytes(StandardCharsets.UTF_8);
+
+        String result = text(CsvTamper.of(file).addRow(List.of("G-2", "M001", "-31000", "0")));
+
+        assertThat(result).endsWith("TRAILER,2,-30000\n");
     }
 }

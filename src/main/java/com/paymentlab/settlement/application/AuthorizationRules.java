@@ -94,6 +94,6 @@ public final class AuthorizationRules {
     private static Verdict.Raise raise(AuthorizationFacts facts, IssueStatus status, Money expected, Money actual,
             String detail) {
         Long paymentId = facts.attempt() == null ? null : facts.attempt().paymentId();
-        return new Verdict.Raise(status, expected, actual, detail, facts.key().provider(), paymentId);
+        return Verdict.Raise.ofMoney(status, expected, actual, detail, facts.key().provider(), paymentId);
     }
 }

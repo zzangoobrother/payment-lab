@@ -75,7 +75,18 @@ public final class SqlFailureSummary {
             Map.entry("chk_acquisition_record_amount", "acquisition_record"),
             Map.entry("fk_acquisition_record_file", "acquisition_record"),
             Map.entry("uk_acquisition_record", "acquisition_record"),
-            Map.entry("uk_reconciliation_issue", "reconciliation_issue"));
+            Map.entry("uk_reconciliation_issue", "reconciliation_issue"),
+            Map.entry("chk_import_file_completeness", "import_file"),
+            Map.entry("chk_payout_record_fee_amount", "payout_record"),
+            Map.entry("chk_payout_record_currency", "payout_record"),
+            Map.entry("fk_payout_record_file", "payout_record"),
+            Map.entry("uk_payout_record_group", "payout_record"),
+            Map.entry("chk_deposit_record_amount", "deposit_record"),
+            Map.entry("fk_deposit_record_file", "deposit_record"),
+            Map.entry("uk_deposit_record_bank_transaction", "deposit_record"),
+            Map.entry("uk_settlement_policy_version_active", "settlement_policy_version"),
+            Map.entry("fk_settlement_fee_rule_version", "settlement_fee_rule"),
+            Map.entry("chk_settlement_fee_rule_rate", "settlement_fee_rule"));
 
     private static final String UNKNOWN = "UNKNOWN";
 

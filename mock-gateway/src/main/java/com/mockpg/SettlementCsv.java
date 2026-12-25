@@ -1,5 +1,6 @@
 package com.mockpg;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.List;
@@ -17,16 +18,19 @@ final class SettlementCsv {
     private SettlementCsv() {
     }
 
-    static byte[] write(String type, String source, LocalDate businessDate, List<String> columns, List<Line> lines) {
+    /** 머리행은 HEADER, 종류, 출처, 영업일, 최종본 표시(FINAL·PARTIAL)다. */
+    static byte[] write(String type, String source, LocalDate businessDate, String completeness,
+            List<String> columns, List<Line> lines) {
         StringBuilder csv = new StringBuilder();
-        append(csv, List.of("HEADER", type, source, businessDate.toString()));
+        append(csv, List.of("HEADER", type, source, businessDate.toString(), completeness));
         append(csv, columns);
-        long amountSum = 0;
+        // 부호가 섞이면 중간값만 넘칠 수 있으므로 전부 더한 뒤 long 범위인지 본다
+        BigInteger amountSum = BigInteger.ZERO;
         for (Line line : lines) {
             append(csv, line.fields());
-            amountSum = Math.addExact(amountSum, line.amount());
+            amountSum = amountSum.add(BigInteger.valueOf(line.amount()));
         }
-        append(csv, List.of("TRAILER", Integer.toString(lines.size()), Long.toString(amountSum)));
+        append(csv, List.of("TRAILER", Integer.toString(lines.size()), Long.toString(amountSum.longValueExact())));
         return csv.toString().getBytes(StandardCharsets.UTF_8);
     }
 

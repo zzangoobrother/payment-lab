@@ -19,6 +19,12 @@ public interface ReconciliationIssueRepository extends JpaRepository<Reconciliat
     Optional<ReconciliationIssue> findByStageAndSourceRefAndIssueType(IssueStage stage, String sourceRef,
             IssueType issueType);
 
+    /** 조회용. 한 원천의 이슈를 처음 만든 순으로 준다. */
+    List<ReconciliationIssue> findByStageAndSourceRefOrderById(IssueStage stage, String sourceRef);
+
+    /** 조회용. 한 원천의 이슈 중 그 상태가 아닌 것의 수. */
+    long countByStageAndSourceRefAndStatusNot(IssueStage stage, String sourceRef, IssueStatus status);
+
     /** 열린(WAITING, OPEN) 이슈 중 excluded 유형을 뺀 것. */
     @Query("select i from ReconciliationIssue i"
             + " where i.status in (com.paymentlab.settlement.domain.IssueStatus.WAITING,"

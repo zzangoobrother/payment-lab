@@ -16,7 +16,7 @@ import org.springframework.stereotype.Component;
 
 /** 내부 데이터만으로 하는 점검(설계 5.7 내부 점검). 영업일과 무관하게 현재 상태 전체를 본다. */
 @Component
-@Order(4)
+@Order(5)
 public class InternalCheckReconciler implements StageReconciler {
 
     private final PointReservationReader reservations;

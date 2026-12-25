@@ -32,7 +32,7 @@ class SettlementSupportTest extends IntegrationTest {
         testTime.advance(Duration.ofDays(1));
         String file = new String(mockGateway.settlementFile("acquisitions", DATE), StandardCharsets.UTF_8);
 
-        assertThat(file).startsWith("HEADER,ACQUISITIONS,A,2026-12-16\n").contains("ACQ-1", "REJECTED");
+        assertThat(file).startsWith("HEADER,ACQUISITIONS,A,2026-12-16,PARTIAL\n").contains("ACQ-1", "REJECTED");
     }
 
     private static String mockExtTxId(String requestId) throws SQLException {

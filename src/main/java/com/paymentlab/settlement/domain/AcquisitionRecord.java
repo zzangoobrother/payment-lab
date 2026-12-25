@@ -62,6 +62,14 @@ public class AcquisitionRecord {
     @Column(name = "preceded_submission", nullable = false, updatable = false)
     private boolean precededSubmission;
 
+    /** 결제사가 알려 준 원승인 거래 ID. V10 이전에 적재한 행은 null이다. */
+    @Column(name = "original_ext_tx_id", updatable = false, length = 64)
+    private String originalExtTxId;
+
+    /** 지급 그룹 ID. ACQUIRED에만 있고, V10 이전에 적재한 행은 null이다. */
+    @Column(name = "payout_group_id", updatable = false, length = 64)
+    private String payoutGroupId;
+
     @Column(name = "import_file_id", nullable = false, updatable = false)
     private long importFileId;
 
@@ -73,7 +81,8 @@ public class AcquisitionRecord {
 
     public AcquisitionRecord(String provider, String externalAcquisitionId, String requestId, AcquisitionKind kind,
             Money amount, String status, String rejectCode, Instant acquiredAt, LocalDate businessDate,
-            boolean precededSubmission, long importFileId, int lineNo) {
+            boolean precededSubmission, String originalExtTxId, String payoutGroupId, long importFileId,
+            int lineNo) {
         this.provider = provider;
         this.externalAcquisitionId = externalAcquisitionId;
         this.requestId = requestId;
@@ -84,6 +93,8 @@ public class AcquisitionRecord {
         this.acquiredAt = acquiredAt.truncatedTo(ChronoUnit.MICROS);
         this.businessDate = businessDate;
         this.precededSubmission = precededSubmission;
+        this.originalExtTxId = originalExtTxId;
+        this.payoutGroupId = payoutGroupId;
         this.importFileId = importFileId;
         this.lineNo = lineNo;
     }
@@ -95,7 +106,7 @@ public class AcquisitionRecord {
 
     /** 유일 키와 금액을 뺀 업무 필드 중 값이 다른 것의 이름. 시각은 저장 정밀도로 비교한다. */
     public List<String> differingFields(String requestId, AcquisitionKind kind, String status, String rejectCode,
-            Instant acquiredAt, LocalDate businessDate) {
+            Instant acquiredAt, LocalDate businessDate, String originalExtTxId, String payoutGroupId) {
         List<String> names = new ArrayList<>();
         if (!this.requestId.equals(requestId)) {
             names.add("requestId");
@@ -114,6 +125,12 @@ public class AcquisitionRecord {
         }
         if (!this.businessDate.equals(businessDate)) {
             names.add("businessDate");
+        }
+        if (!Objects.equals(this.originalExtTxId, originalExtTxId)) {
+            names.add("originalExtTxId");
+        }
+        if (!Objects.equals(this.payoutGroupId, payoutGroupId)) {
+            names.add("payoutGroupId");
         }
         return names;
     }
@@ -160,6 +177,14 @@ public class AcquisitionRecord {
 
     public boolean precededSubmission() {
         return precededSubmission;
+    }
+
+    public String originalExtTxId() {
+        return originalExtTxId;
+    }
+
+    public String payoutGroupId() {
+        return payoutGroupId;
     }
 
     public long importFileId() {

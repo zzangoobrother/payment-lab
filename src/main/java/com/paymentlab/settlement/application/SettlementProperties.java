@@ -2,6 +2,7 @@ package com.paymentlab.settlement.application;
 
 import java.time.Duration;
 import java.time.ZoneId;
+import java.util.regex.Pattern;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.boot.context.properties.bind.Name;
@@ -12,6 +13,7 @@ import org.springframework.util.unit.DataSize;
  *
  * @param businessZone       영업일 시간대
  * @param merchantId         단일 가맹점 ID
+ * @param bankAccountRef     입금 파일을 받는 단일 은행 계좌 참조
  * @param acquisitionDueDays 매입 기한(원장 영업일 + N일)
  * @param pendingDueDays     내부 미확정, 원천 파일 미도착의 대기 기한
  * @param importFile         파일 적재 설정(settlement.import.*)
@@ -21,16 +23,22 @@ import org.springframework.util.unit.DataSize;
 public record SettlementProperties(
         @DefaultValue("Asia/Seoul") ZoneId businessZone,
         @DefaultValue("M001") String merchantId,
+        @DefaultValue("BANK-001") String bankAccountRef,
         @DefaultValue("1") int acquisitionDueDays,
         @DefaultValue("1") int pendingDueDays,
         @Name("import") @DefaultValue Import importFile,
         @DefaultValue Job job) {
 
     private static final int MERCHANT_ID_MAX_LENGTH = 32;
+    /** 입금 상충 이슈의 source_ref가 길이 제한을 넘지 않게 짧고 인코딩이 필요 없는 값만 받는다. */
+    private static final Pattern BANK_ACCOUNT_REF = Pattern.compile("[A-Za-z0-9_-]{1,32}");
 
     public SettlementProperties {
         if (merchantId.isBlank() || merchantId.length() > MERCHANT_ID_MAX_LENGTH) {
             throw new IllegalArgumentException("settlement.merchant-id: 1~32자여야 합니다");
+        }
+        if (!BANK_ACCOUNT_REF.matcher(bankAccountRef).matches()) {
+            throw new IllegalArgumentException("settlement.bank-account-ref: 영문·숫자·-·_ 1~32자여야 합니다");
         }
         if (acquisitionDueDays < 0) {
             throw new IllegalArgumentException("settlement.acquisition-due-days: 음수일 수 없습니다");

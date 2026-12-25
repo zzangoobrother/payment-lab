@@ -63,6 +63,7 @@
 | 정산 작업, 결제사에서 원천 파일을 받지 못함(Phase 4a) | 502 `SETTLEMENT_SOURCE_UNAVAILABLE` |
 | 원천 파일 검증 실패, 업로드·내려받기 모두. 본문 `reason`에 거부 사유(Phase 4a) | 400 `SOURCE_FILE_REJECTED` |
 | 이슈 조회, 없는 이슈 ID(Phase 4a) | 404 `ISSUE_NOT_FOUND` |
+| 지급 그룹 상세 조회, 없는 그룹(Phase 4b) | 404 `PAYOUT_GROUP_NOT_FOUND` |
 
 ### 테스트 시나리오 T08 분할 (PDF p.19 보완)
 - T08a 카드 단독 결제의 취소 응답 유실 → CANCELING, 조회 후 CANCELED. Phase 2.
@@ -429,7 +430,9 @@
   | 사유 | 대상 |
   |---|---|
   | `INVALID_ENCODING` | 잘못된 UTF-8, BOM |
-  | `HEADER_MISMATCH` / `COLUMN_MISMATCH` | 머리행 / 컬럼 이름 행이 기대와 다름 |
+  | `HEADER_MISMATCH` / `COLUMN_MISMATCH` | 머리행 / 컬럼 이름 행이 기대와 다름. 매입 결과가 아닌 파일의 `PARTIAL` 머리행은 `HEADER_MISMATCH`다(4b) |
+  | `MERCHANT_MISMATCH` | 지급 예정 행의 가맹점 ID가 `settlement.merchant-id`와 다름(4b) |
+  | `UNSUPPORTED_CURRENCY` | 지급 예정 행의 통화가 `KRW`가 아님(4b) |
   | `MALFORMED_ROW` | 인용 밖 `\r`·CRLF, 닫히지 않은 인용, 컬럼 수, 필드 값 규칙, 꼬리행 뒤 내용, 꼬리행 형식 |
   | `ROW_OUT_OF_BUSINESS_DATE` | 행이 그 파일의 영업일에 속하지 않음 |
   | `TRAILER_MISSING` | 꼬리행 전에 파일이 끝남 |
@@ -464,13 +467,156 @@
 - 설계 §7의 "평가가 전체 테이블을 훑지 않게 인덱스를 둔다"를 지키지 못했다. 대사의 대상 수집과 청구 생성이 `payment_entry` 전체를 훑는다(조건이 `OR`와 anti-join이라 인덱스 하나로 풀리지 않는다). Phase 5에서 측정·개선한다.
 - 거부된 파일(`REJECTED`)은 원인을 고쳐도 같은 바이트면 다시 적재되지 않는다(저장된 거부 사유를 다시 검증하지 않고 돌려준다). 예를 들면 앱의 `business-zone`을 잘못 둬서 거부된 파일이다. 그 결제사·영업일·종류에 적재된 파일이 하나도 없으면 대사의 `SOURCE_FILE_MISSING`이 남아 숨지는 않는다. 해제 수단은 4c다.
 - 결제사가 응답하지 않아도 청구 작업은 건마다 timeout까지 기다리며 끝까지 보낸다. 그동안 `RECONCILE`은 409다. 연속 실패에서 멈추는 것은 4c의 비동기 실행과 함께 본다.
-- Mock의 매입 접수가 자정에 걸쳐 커밋되면(시각을 읽은 뒤 커밋 전에 다음 날이 되고 그 영업일 파일의 마지막 수집이 지나감) 닫힌 영업일 파일에 행이 늦게 생길 수 있다. 이때 그 청구는 기한이 지나면 `NOT_ACQUIRED` `OPEN`으로 드러나고, 그 영업일로 `IMPORT_ACQUISITIONS`를 다시 실행하면 파일을 다시 받아 복구된다. 파일 조회와 접수를 직렬화하지는 않는다.
+- (4b에서 해소) Mock의 매입 접수가 자정에 걸쳐 커밋되면 닫힌 영업일 파일에 행이 늦게 생길 수 있던 한계. 4b는 지급 예정 파일을 내보낼 때 영업일을 닫고 닫기와 접수를 직렬화하므로, 닫힌 영업일의 매입 결과 파일은 바뀌지 않는다. 거래 내역 파일의 자정 전제(4a 설계 5.3)는 그대로 남는다.
 - 기존 데이터가 있는 DB에 처음 도입할 때의 절차(도입 이전 원장을 청구·대사 대상에서 빼는 기준)는 정하지 않았다. 지금은 첫 실행이 과거 카드 원장 전부를 대상으로 삼는다.
 - 실행 소유를 잃은 작업(`RunLostException`)은 운영 API에서 500이다. 응답 코드는 4c에서 정한다.
-- 매입 결과 파일에는 원승인 ID가 없어 결과를 청구 내용과 묶을 수 없다. 다른 쪽이 같은 요청 ID로 접수한 매입의 결과는, 앱의 청구가 `UNKNOWN`인 동안(충돌 응답이 유실된 경우) 종류·금액·영업일이 같으면 그 청구의 결과로 인정된다. 다음 전송이 409를 받아 `REJECTED`가 되면 그 뒤의 대사에서 `UNEXPECTED_ACQUISITION`으로 드러난다. 4b가 매입 결과 파일을 다시 열 때 다룬다.
+- (4b에서 해소) 매입 결과 파일에 원승인 ID가 없어 결과를 청구 내용과 묶을 수 없던 한계. 4b의 매입 결과 파일은 원승인 ID를 싣고, 원승인이 다른 결과는 `ACQUISITION_ORIGINAL_MISMATCH`로 드러나며 지급 계산에 넣지 않는다.
 
 #### 이월
 
 - 4b: Mock의 지급 그룹·지급 예정 파일, 은행 입금 파일, 수수료 정책과 계산, 입금 대사, T09의 입금 부분(100원 차이, 예정일 이전 대기).
 - 4c: 영업일 마감·스냅샷·재실행 해시·조정 이력(T10, T11), 수수료 정책 버전의 교체와 고정, 이슈 수동 종결과 사유, 스케줄·비동기 실행.
 - 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API는 그 뒤의 별도 단계다(사용자 결정).
+
+### Phase 4b 지급·입금 대사 결정 (2026-12-25)
+
+설계: `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`.
+
+#### 완결 판단 (사용자 결정, 2026-12-25)
+
+- 지급 대상액 비교는 처음 나오는 합계 비교라 매입 결과가 덜 와도 불일치로 보인다. 그래서 "그 영업일의 매입이 다 왔다"의 근거가 필요하다.
+- **닫기를 택했다.** Mock이 지급 예정 파일을 내보내면 그 영업일이 닫히고, 매입 결과 파일은 머리행에 최종본 여부를 쓴다. 지급 예정을 D+1에 알 수 있고, 완결의 근거가 두 시계의 일치가 아니라 결제사의 명시적 상태다.
+- 배제: 4a의 시간 규칙을 늘려 X+1 영업일이 끝나면 확정하는 방식. 지급 예정을 예정일 당일에야 알고, 앱과 Mock의 시계가 같다는 전제에 기대며, 자정에 걸친 접수가 이미 내보낸 지급액을 바꾼다.
+
+#### 4a 설계에서 이어받은 결정
+
+- 지급 예정 파일을 내보내면 그 영업일 이하가 닫히고, 닫힌 뒤 접수된 청구는 다음 영업일 매입이 된다. 닫기와 접수는 직렬화한다.
+- 매입 결과 파일에 최종본 표시(`FINAL`/`PARTIAL`)와 지급 그룹 ID를 더한다. 지급 대상액·수수료 비교는 최종본이 적재된 뒤에만 한다(`PAYOUT_UNVERIFIED`).
+- 입금 차이는 지급 대상액·수수료·입금액 세 층으로 따로 비교한다. 지급 예정이 통째로 오지 않은 그룹도 평가 대상이다(`PAYOUT_MISSING`). 부분 입금도 예정일까지는 대기다.
+- 지급 예정 행의 가맹점 ID를 검증한다.
+- 지급 예정은 Mock이 만들고 은행 입금 파일만 테스트가 작성한다. 불일치를 드러내기까지만 한다. Spring Batch를 쓰지 않는다.
+
+#### 초안과 다르게 정한 것
+
+| 항목 | 초안 | 4b | 이유 |
+|---|---|---|---|
+| 우리 순매입액의 금액 | 매입 결과의 금액 | 청구의 금액 | PDF p.14의 식이 내부 금액 기준이고 4a의 순매입액 정의와 같다. 매입 결과 금액이 변조되면 차이가 매입 단계 이슈 하나로만 남는다 |
+| 보류·음수 지급의 입금 판정 | 입금 층을 평가하지 않음 | 예상 입금액을 0으로 두고 항상 평가 | 평가를 건너뛰면 이미 열린 대기 이슈가 기한 없이 남는다 |
+| 파일 도착에 따른 재평가 | 그 결제사·영업일의 그룹 전부를 다시 평가 | 열린 대기 이슈가 재평가를 맡음 | 4a의 방식이다. 파일 도착이 조건인 단위에는 이미 `WAITING` 이슈가 열려 있다 |
+| Mock의 매입 영업일 | 닫힘 기준 하나 | 4a의 "처음 접수한 날 − 1일" 하한을 두고 닫힘 기준을 더함 | 하한이 늦게 접수된 매입을 그날의 적재 범위(D−1, D) 안에 넣는다 |
+| 적재 작업의 D−1 재수집 | (4a 구현 전) | 유지하고 지급 예정에도 씀 | `PARTIAL`로 받은 영업일의 최종본과 하루 거른 지급 예정이 다음 실행에서 들어온다 |
+| 원승인 ID | 없음 | 매입 결과 파일과 `acquisition_record`에 더하고 청구와 비교 | 4a가 4b로 넘긴 한계다 |
+| 지급 그룹 조회 API | 없음 | 추가 | 지급 대상액 차이는 이슈의 금액만으로는 어떤 거래 때문인지 알 수 없다 |
+| `PAYOUT_GROSS_MISMATCH`의 처리 구분 | `AUTO` | `MANUAL` | 최종본이 적재된 뒤의 차이는 원천이 불변이라 기다려도 풀리지 않는 것이 보통이다 |
+
+#### Mock의 닫기와 지급 그룹
+
+- 매입 영업일은 "요청의 영업일", "처음 접수한 날 − 1일", "마지막으로 닫힌 영업일 + 1일" 중 가장 늦은 날이다(닫힌 적이 없으면 셋째 항은 없다). `DELAY` 장애는 그 위에 더한다. 그래서 닫힌 영업일에는 어떤 접수도 들어가지 않는다. 같은 `requestId`의 재전송은 처음 정한 날을 돌려준다.
+- 닫을 때 그 영업일 이하 그룹의 순매입액·수수료·지급 순액·지급 예정일을 확정해 저장한다. 요율이나 지급 지연 일수를 바꿔 다시 띄워도 닫힌 그룹의 파일은 바뀌지 않는다.
+- 상태를 바꾸는 GET을 둔 이유: "그 영업일의 매입이 다 왔다"의 근거를 결제사의 명시적 상태로 두려면 영업일을 닫는 계기가 있어야 하고, 지급 예정 파일을 내보내는 것을 그 계기로 삼았다. 앱은 Mock을 닫는 별도 호출을 하지 않는다. 닫힘은 지급 예정 내려받기의 결과이고, 업로드로 들어온 지급 예정 파일은 Mock을 닫지 않는다.
+- 그 결과 ③을 ①보다 먼저 실행하면 되돌릴 수 없이 D의 청구가 D+1의 매입이 된다. 실제 결제사가 가맹점 사정과 무관하게 마감하는 것과 같다.
+- 상태를 바꾸는 GET이라 HEAD는 405이고 응답은 `no-store`다.
+
+#### 원천 파일
+
+- 머리행의 최종본 표시는 "이 영업일에 행이 더 생기지 않는다"는 결제사의 신호다. 앱은 지급 검증을 시작해도 되는지에만 쓴다. 앞서 적재한 행과 대조하는 기준으로는 쓰지 않는다(파일은 덧붙여지고, `FINAL`에 없는 기존 행을 철회로 보지 않는다).
+- 새 원천에 좁은 금액 상한을 두지 않는다. 결제 요청·Mock·4a 파서가 양의 `long` 전체를 받으므로, 상한을 두면 정상 매입으로 만든 지급 예정 파일이 거부된다. 대신 합산은 정확한 전체 합으로 하고 `long`을 넘는 경우의 판정을 정했다. 어느 경우에도 대기 유형의 평가는 건너뛰지 않는다.
+  - 순매입액이나 지급 대상액의 합산이 넘치면 `PAYOUT_GROSS_MISMATCH` `OPEN`이다. 구하지 못한 금액은 비우고 `detail`에 `AMOUNT_OVERFLOW`를 적으며, 수수료는 평가하지 않는다(최종본 적재 뒤의 비교다).
+  - 입금 합계가 넘치면 `DEPOSIT_OVER` `OPEN`이다. 실제 금액은 비우고 `detail`에 `AMOUNT_OVERFLOW`를 적는다.
+  - 두 금액은 구했는데 차이만 넘치면 예상·실제는 저장하고 `difference`만 비운다. 적재의 `SOURCE_CONFLICT`도 같다.
+- 지급 예정 행의 가맹점 ID(`settlement.merchant-id`와 바이트 일치)와 통화(`KRW`)를 검증한다. 가맹점이 입금 대사 키에 들어간다(PDF p.14).
+- `payoutRef`는 형식을 검증하지 않고 은행이 준 값 그대로 적재한다. 가리키는 지급이 없으면 대사가 `UNMATCHED_DEPOSIT`으로 드러낸다.
+
+#### 수수료
+
+- 그룹마다 `floor(순매입액 × 요율)`로 한 번만 절사한다. 거래별로 절사해 더하지 않는다. 순매입액이 0 이하면 0이다.
+- 활성 정책에 그 결제사의 요율이 없으면 `FEE_MISMATCH` `OPEN`(`NO_FEE_RULE`)이다. 조용히 건너뛰면 수수료 검증 누락이 숨는다.
+- 4b의 정책은 시드 버전 `1` 하나다(`A`, `B` 모두 `0.015000`). 버전 교체와 마감 고정은 4c다.
+
+#### 매입 대사의 변경
+
+- 결과의 원승인 ID가 청구의 원승인(그 Leg의 승인 시도의 외부 거래 ID)과 다르면 `ACQUISITION_ORIGINAL_MISMATCH`다. 이때 금액과 지연은 비교하지 않는다. 원승인 ID가 비어 있는 결과(V10 이전 적재)는 비교하지 않는다.
+- **인정 결과**: 전송된 청구의, 전송보다 먼저 오지 않은, 먼저 적재된 `ACQUIRED` 결과 한 건이 종류와 원승인까지 청구와 같을 때다. 다르면 둘째 결과로 넘어가지 않고 인정 결과가 없다. 금액은 달라도 인정한다(`ACQUISITION_AMOUNT_MISMATCH`가 드러낸다). 결과를 고르는 코드는 매입 대사와 공유한다.
+
+#### 내려받기 직전의 실행 소유 확인
+
+- `IMPORT_*`는 파일을 내려받기 직전에 짧은 트랜잭션으로 실행 소유를 확인하고 lease를 연장한 뒤, 트랜잭션 밖에서 요청한다(업로드는 외부 호출이 없어 해당 없다). 지급 예정 내려받기는 Mock의 영업일을 닫는 되돌릴 수 없는 요청이라, lease를 잃어 `ABANDONED`가 된 실행이 다음 파일(D)을 요청하면 D가 닫힌다.
+- 한계: 확인을 통과한 뒤 요청이 나가기 전에 멈춘 실행의 요청과 이미 나간 요청이 일으키는 닫힘은 막거나 되돌릴 수 없다.
+
+#### 입금 대사
+
+- 지급 대상액(①), 수수료(②), 입금액(③)을 따로 비교해 차이가 어느 층에서 생겼는지 남긴다. ①이 다르면 ②는 평가하지 않는다. 지급 상태(`NEGATIVE_PAYOUT`, `PAYOUT_HELD`)와 ③은 ①·②와 독립이다.
+- 우리 순매입액은 인정 결과가 그 그룹을 가리키는 청구의 금액 합(`PURCHASE` +, `REFUND` −)이다.
+- 예상 입금액은 지급 상태가 `SCHEDULED`이고 순액이 양수면 순액, 아니면 0이다. 보류·음수를 이 값으로 다뤄 입금 판정을 건너뛰지 않는다.
+- 지급 예정이 있으면 대기가 될 수 있는 유형은 항상 평가한다. 건너뛰는 것은 `PAYOUT_GROSS_MISMATCH`와 `FEE_MISMATCH`뿐이다.
+- 파일 도착에 따른 재평가(`PAYOUT_MISSING`, `PAYOUT_UNVERIFIED`의 해소)는 열린 대기 이슈가 맡는다.
+
+#### 설계서에 없던 것을 구현하며 정한 것
+
+구현 관리 중의 판정:
+
+- P1: 닫기와 접수의 직렬화 테스트는 "막혀 있음"을 1초 `TimeoutException`으로 확인한다. 고정 sleep 금지는 조건을 기다리는 sleep을 겨냥한다.
+- P2: Mock의 지급 그룹 ID를 동시에 만들 때의 재조회는 잠금 읽기(`FOR SHARE`)다. MySQL REPEATABLE READ에서 일반 `SELECT`는 방금 커밋된 행을 못 볼 수 있다.
+- P3: 파일 형식을 바꾼 Task는 계획의 파일 목록에 빠진 픽스처도 고친다.
+- P4: 입금 대사가 생기기 전의 중간 커밋에서는 새 두 종류의 파일이 평가 대상 없이 반영 표시만 된다. 지금 동작에는 영향이 없다.
+- P5: 입금 파일 테스트 도우미(`support/DepositFile`)는 여러 테스트가 필요해진 시점에 만든다.
+- P6: 지급 그룹 조회를 위한 읽기 전용 조회 메서드를 `settlement.infrastructure`에 더한다.
+- P7: "같은 결과 선택 코드"는 인정 결과의 조건 1·2를 매입 대사와 공유한다는 뜻이다. 인정 결과는 거기에 종류·원승인 일치를 더한다.
+- P8: 최종본이 적재되지 않은 그룹은 합산이 넘쳐도 `PAYOUT_GROSS_MISMATCH`·`FEE_MISMATCH`를 올리지 않는다(`PAYOUT_UNVERIFIED`가 평가된다). 입금 합계의 넘침은 최종본과 무관하게 `DEPOSIT_OVER`다.
+- P9: 요율이 없는 결제사의 그룹은 순매입액이 0 이하여도 순매입액과 지급 대상액이 같으면 `FEE_MISMATCH` `OPEN`(`NO_FEE_RULE`)이다.
+- P10: 지급 그룹 상세의 이슈 목록은 그룹 참조(`PAYOUT:…`)의 이슈만 보여 준다. 그 그룹의 지급 예정 행에서 난 `SOURCE_CONFLICT`는 `GET /issues?stage=DEPOSIT`로 본다.
+- P11: 그룹 목록의 `unresolvedIssues`는 `RESOLVED`가 아닌 이슈 수(`WAITING` 포함)다.
+
+구현자 판단:
+
+- Mock: `closed_at`은 Mock 시계다. 접수 시각은 닫힘 잠금을 얻은 뒤에 읽어 잠금 대기가 매입 영업일에 반영된다. 파일 내보내기의 오류 응답에도 `no-store`가 붙고, 미지원 `type`의 HEAD도 405다.
+- 새 제약 11개를 `SqlFailureSummary` 허용 목록에 더했다.
+- `PAYOUT_MISSING`·`PAYOUT_UNVERIFIED`에는 금액과 `detail`이 없고, 넘침이 아닌 `PAYOUT_GROSS_MISMATCH`에는 `detail`이 없다.
+- 입금의 `payoutRef`는 약속된 형식으로 해석해 `payout_record`의 (`provider`, `payout_group_id`)와 바이트로 비교한다. 지급 예정의 도착 여부는 그 영업일의 `LOADED` 파일이 있는지로 본다(지급 예정 파일은 항상 `FINAL`이다).
+- 지급 그룹 상세는 읽기 전용 트랜잭션 하나에서 읽어, 적재와 겹쳐도 한 스냅샷을 본다. 상세의 이슈는 만든 순서다.
+- 그룹 목록은 페이지를 나누지 않는다. 지급 예정이 다른 영업일로 적재된 그룹도 그 지급 예정의 순액·예정일을 보여 준다. 조회의 그룹 ID는 빈 문자열과 64자(코드 포인트) 초과만 거부한다.
+
+#### 기대나 준비를 고친 4a 테스트
+
+승인·매입·내부 단계의 기대를 바꾼 것은 설계가 이름을 적은 두 가지(Q-10', P-7)뿐이다.
+
+| 테스트 | 고친 것 | 이유 |
+|---|---|---|
+| `SettlementAcceptanceTest.q10b_requestAcceptedAfterFileWasFetchedIsLoadedNextDay` | D+1 매입, `ACQUISITION_LATE` `OPEN` | 닫힌 뒤의 접수다 |
+| `AcquisitionReconcileTest.lostConflictResponseIsAcceptedUntilNextSubmitThenUnexpected` → `lostConflictResponseIsOriginalMismatchThenAlsoUnexpected` | 원승인 불일치를 기대 | 원승인 비교(P-7) |
+| `SettlementAcceptanceTest.f1_…`, `t09e_…` | 준비에 `IMPORT_PAYOUTS` | 일별 순서에 ③이 생겼다 |
+| `SettlementAcceptanceTest`의 `s1`, `t09c`, `t09d`, `t09e`, `q1`, `q10`, `q10b`, `f1`, `q7` 시나리오 | 입금 단계 기대 추가 | `stage = DEPOSIT` 이슈 |
+| `ReconcileJobTest` | `importFiles`에 `IMPORT_PAYOUTS`, 파일 수·`SOURCE_FILE_MISSING` 건수(`missingFilesAreWaitingThenOpenThenResolved`, `emptyFilesCountAsArrivedAndOnlyMissingProviderIsReported`, `rerunKeepsRowsAndFirstSeen`, `filesAreMarkedReconciledOnlyOnSuccess`, `reconciledMarkAndSuccessAreAtomic`), 실행 요약의 `payoutGroups`·`deposits`, `requestsChangedSinceLastSuccessfulReconcileAreEvaluated`의 `NOT_DEPOSITED` 1건 | 지급 예정 파일과 입금 단계 |
+| `OpsSettlementApiTest.invalidRequestsAre400WithoutRows` | 미지원 업로드 종류를 `UNKNOWN`으로 | `PAYOUTS`가 지원 종류가 됐다 |
+| `OpsSettlementApiTest.settlementApiRequiresOpsToken` | 새 조회 경로 두 개의 인증 확인 | 경로 추가 |
+| `IssueTypeTest.everyTypeHasExactlyOneHandling` | 새 유형 | 유형 추가 |
+| `IssueRecorderTest`, `SourceFileImporterTest`, `AuthorizationReconcileTest`, `AcquisitionReconcileTest`, `AuthorizationRulesTest`, `AcquisitionRulesTest` | 금액의 타입(수치 기대는 그대로) | 이슈 금액이 부호 있는 `Long`이 됐다 |
+| `SourceFileParserTest`, `SourceFileImporterTest`, `AcquisitionReconcileTest`, `ReconcileTargetsTest`, `SettlementJobRunnerTest`, `SettlementSchemaTest.identifiersAreCaseSensitive`, `CsvTamperTest`, `SettlementSupportTest.mockClientSubmitsAcquisitionAndDownloadsFile`, `AcquisitionRulesTest` | 픽스처와 호출부. `conflictsOfDifferentSourceTypesAndColonIdsDoNotCollide`의 `detail` 기대에 `payoutGroupId` | 파일 형식·스키마 변경 |
+| Mock의 `SettlementFileControllerTest`, `AcquisitionFaultTest` | 파일 형식. 미지원 종류를 `payouts`에서 `unknown`으로 | 파일 형식 변경, `payouts` 추가 |
+
+#### 알려진 한계(4b에서 고치지 않음)
+
+- V10 이전에 적재된 `acquisition_record`는 원승인 비교와 지급 그룹 계산에서 빠진다. 그런 영업일의 파일을 새 형식으로 다시 받으면 새 컬럼 때문에 "내용 다름"(`SOURCE_CONFLICT`)으로 잡힌다. `DepositReconcileTest.recordsLoadedBeforeV10ConflictAndLeaveGroupUnmatched`가 이 동작을 고정한다.
+  - 올린 뒤 첫 일별 실행의 D−1이 4a로 적재한 영업일이면, 운영자가 따로 다시 받지 않아도 그 D−1 재수집에서 일어난다.
+  - 이전에 적재한 매입 행마다 `SOURCE_CONFLICT` `OPEN`이 남는다(파일은 `LOADED`). `detail`은 `ACQUIRED` 행이면 `originalExtTxId, payoutGroupId`, `REJECTED` 행이면 새 형식에서도 그룹 ID가 비어 있어 `originalExtTxId`뿐이다. 이전 적재분은 N에서 빠지므로, 그 지급 그룹의 지급 대상액이 N과 다르면 `PAYOUT_GROSS_MISMATCH` `OPEN`이 남는다(테스트처럼 그룹의 행이 모두 이전 적재분이면 예상 0, 실제 지급 대상액 전부). 매입과 환불이 상쇄되어 지급 대상액이 0인 그룹은 N도 0이라 이 이슈가 생기지 않는다.
+  - 전환 때문에 생긴 것이며 결제사와의 실제 차이가 아니다. 두 유형 모두 `MANUAL`이라 4c의 수동 종결 전에는 닫을 수단이 없다.
+- 파서가 `settlement.merchant-id`에 의존한다. 지급 예정 파일이 `LOADING`으로 남은 채 이 설정을 바꾸면 선완료(재파싱)가 `MERCHANT_MISMATCH`로 실패해 그 결제사의 지급 예정 적재가 막힌다. `LOADING`이 아니라 파일이 `MERCHANT_MISMATCH`로 `REJECTED`가 된 경우도 막힌다. 같은 바이트는 저장된 사유로 다시 거부되고 닫힌 영업일의 지급 예정 파일은 늘 같은 바이트라, `IMPORT_PAYOUTS`를 다시 실행해도 풀리지 않고 그 영업일의 `PAYOUT_MISSING`이 남는다.
+- 지급 그룹 하나를 읽을 때 구성 거래마다 사실을 다시 읽어 조회 수가 거래 수에 비례한다. 읽는 동안에는 쓰기가 없어 실행 lease가 연장되지 않는다. 큰 그룹의 성능은 Phase 5에서 본다.
+- Mock의 그룹 합산이 `long`을 넘으면 지급 예정 내려받기가 500으로 실패하고 영업일이 닫히지 않는다.
+- Mock은 청구의 가맹점 ID를 검증하지 않는다. 다른 가맹점 ID로 직접 청구하면 그 결제사의 지급 예정 파일 전체를 앱이 거부한다(단일 가맹점 전제).
+
+#### 이월
+
+- **Phase 4c**: 영업일 마감·스냅샷·재실행 해시·조정 이력(T10, T11), 수수료 정책 버전의 교체와 고정, 이슈 수동 종결과 사유, 스케줄·비동기 실행, 4a가 4c로 넘긴 해제 수단들.
+- 지급 보류의 해제. 같은 그룹의 상태가 바뀐 행은 지금 규칙으로는 `SOURCE_CONFLICT`다.
+- 음수 지급의 상계, 은행의 입금 반환(음수 입금), 예정일보다 늦은 입금의 분류.
+- 주말·공휴일 영업일 달력(지급 예정일은 달력일이다), 다중 가맹점·통화·계좌, 부분 취소.
+- 최종본이 앞서 받은 행을 빠뜨린 것을 찾는 것. 빠진 행들이 서로 상쇄되어 금액이 맞으면 4b의 이슈로 드러나지 않는다.
+- 거래 내역 파일의 자정 전제(4a 설계 5.3). 닫기는 매입 결과와 지급 예정에만 적용된다.
+- 지급 예정일 경과 미입금, 차이 금액, 이슈 평균 처리시간 지표(PDF p.17)와 10만 건 배치 측정 → Phase 5.
+- 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API → 그 뒤의 별도 단계(사용자 결정).
+
+#### 설계 리뷰
+
+- 설계서는 Codex 리뷰 3회에서 모두 FAIL이었고, 지적 1건은 기각했다. 3회차의 중간 심각도 2건은 고쳤으나 다시 검증하지 않았다.
+- 구현은 Codex 리뷰를 2회 받았다. 1회차는 FAIL(중간 1건: 내려받기 전에 실행 소유를 확인하지 않아 lease를 잃은 실행이 결제사의 영업일을 닫을 수 있음, 낮음 3건)이었고 네 건을 모두 고쳤다. 2회차는 PASS(낮음 3건: 실행 요약의 그룹 수가 평가 대상으로 모은 수라는 점, 255자 `payoutRef`의 적재·대사 통합 테스트, 전환 한계 문구의 조건)였고 세 건을 고쳤다. 2회차 뒤의 수정은 Codex가 다시 보지 않았다.

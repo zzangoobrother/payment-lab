@@ -8,6 +8,10 @@ public enum RejectReason {
     HEADER_MISMATCH,
     COLUMN_MISMATCH,
     MALFORMED_ROW,
+    /** 지급 예정 행의 가맹점이 설정(settlement.merchant-id)과 다르다. */
+    MERCHANT_MISMATCH,
+    /** 지급 예정 행의 통화가 KRW가 아니다. */
+    UNSUPPORTED_CURRENCY,
     ROW_OUT_OF_BUSINESS_DATE,
     TRAILER_MISSING,
     ROW_COUNT_MISMATCH,

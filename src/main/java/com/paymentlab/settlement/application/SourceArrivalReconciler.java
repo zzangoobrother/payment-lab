@@ -18,10 +18,13 @@ import org.springframework.stereotype.Component;
 
 /** 기대하는 원천 파일이 도착했는지 본다(설계 5.7 원천 도착). */
 @Component
-@Order(3)
+@Order(4)
 public class SourceArrivalReconciler implements StageReconciler {
 
     private static final String REF_PREFIX = "FILE";
+    /** 결제사마다 날마다 와야 하는 파일. 입금은 없는 날이 정상일 수 있어 기대하지 않는다(설계 5.8). */
+    private static final List<SourceType> EXPECTED_TYPES =
+            List.of(SourceType.TRANSACTIONS, SourceType.ACQUISITIONS, SourceType.PAYOUTS);
 
     private final Set<String> settlementProviders;
     private final ImportFileRepository files;
@@ -51,7 +54,7 @@ public class SourceArrivalReconciler implements StageReconciler {
     private Set<ExpectedFile> expectedFiles(LocalDate businessDate) {
         Set<ExpectedFile> expected = new LinkedHashSet<>();
         for (String provider : settlementProviders) {
-            for (SourceType type : SourceType.values()) {
+            for (SourceType type : EXPECTED_TYPES) {
                 expected.add(new ExpectedFile(type, provider, businessDate));
             }
         }
@@ -85,6 +88,7 @@ public class SourceArrivalReconciler implements StageReconciler {
         return switch (type) {
             case TRANSACTIONS -> IssueStage.AUTHORIZATION;
             case ACQUISITIONS -> IssueStage.ACQUISITION;
+            case PAYOUTS, DEPOSITS -> IssueStage.DEPOSIT;
         };
     }
 }

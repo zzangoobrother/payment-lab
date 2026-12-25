@@ -57,6 +57,8 @@ public class ReconcileJob {
             run.counters().add("authKeys", targets.authKeys().size());
             run.counters().add("entries", targets.entryIds().size());
             run.counters().add("orphans", targets.orphanAcquisitionRecordIds().size());
+            run.counters().add("payoutGroups", targets.payoutGroups().size());
+            run.counters().add("deposits", targets.depositIds().size());
             run.counters().add("files", targets.importFileIds().size());
             reflectedFileIds.addAll(targets.importFileIds());
             ReconcileScope scope = new ReconcileScope(businessDate, calendar.today(clock), now(), run);

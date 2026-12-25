@@ -28,7 +28,6 @@ import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
-import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
@@ -56,7 +55,7 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     private static final int EXTERNAL_ID = 0;
     private static final int REQUEST_ID = 1;
     private static final int KIND = 2;
-    private static final int AMOUNT_COLUMN = 3;
+    private static final int AMOUNT_COLUMN = 4;
 
     @Autowired
     ReconcileJob job;
@@ -119,8 +118,19 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     private List<String> row(String externalId, long entryId, String status, LocalDate date) {
-        return List.of(externalId, "ACQ-" + entryId, "PURCHASE", Long.toString(AMOUNT), status,
-                status.equals("REJECTED") ? "TEST_REJECT" : "", testTime.now().toString(), date.toString());
+        boolean rejected = status.equals("REJECTED");
+        return List.of(externalId, "ACQ-" + entryId, "PURCHASE", originalExtTxId(entryId), Long.toString(AMOUNT),
+                status, rejected ? "TEST_REJECT" : "", testTime.now().toString(), date.toString(),
+                rejected ? "" : "G-" + date);
+    }
+
+    /** 원장이 속한 Leg의 승인 시도의 외부 거래 ID. 청구 전송이 원승인 ID로 보내는 값이다. */
+    private String originalExtTxId(long entryId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT a.ext_tx_id FROM payment_entry e
+                JOIN payment_entry auth ON auth.leg_id = e.leg_id AND auth.action = 'AUTHORIZE'
+                JOIN payment_attempt a ON a.id = auth.attempt_id
+                WHERE e.id = ?""", String.class, entryId);
     }
 
     private static Predicate<List<String>> rowOf(long entryId) {
@@ -246,7 +256,7 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     @Test
-    void lostConflictResponseIsAcceptedUntilNextSubmitThenUnexpected() {
+    void lostConflictResponseIsOriginalMismatchThenAlsoUnexpected() {
         long paymentA = paidPayment("O-A");
         long paymentB = paidPayment("O-B");
         long entryId = entryId(paymentA);
@@ -275,15 +285,15 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
 
         reconcile(DAY);
 
-        // 알려진 한계: 매입 결과 파일에는 원승인 ID가 없어 B의 접수 결과를 A의 청구 내용과 묶어 가려낼 수 없다.
-        // 요청 ID·종류·금액·영업일이 같으므로 UNKNOWN인 A의 결과로 인정된다
-        assertThat(issuesOf(entryId)).isEmpty();
+        // 요청 ID·종류·금액·영업일이 같아도 B의 접수 결과는 원승인 ID가 A의 청구와 다르다(P-7)
+        assertIssues(entryId, open(IssueType.ACQUISITION_ORIGINAL_MISMATCH));
 
         submit(NEXT_DAY);
         assertThat(requestStatus(entryId)).isEqualTo("REJECTED");
         reconcile(DAY);
 
-        assertIssues(entryId, open(IssueType.UNEXPECTED_ACQUISITION));
+        // 확정된 청구에 결과가 있으면 존재 여부 유형만 평가하므로 원승인 불일치는 열린 채 남는다
+        assertIssues(entryId, open(IssueType.ACQUISITION_ORIGINAL_MISMATCH), open(IssueType.UNEXPECTED_ACQUISITION));
         assertLedgerUnchanged(before);
     }
 
@@ -467,8 +477,8 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
 
         assertIssues(entryId, open(IssueType.ACQUISITION_AMOUNT_MISMATCH));
         ReconciliationIssue mismatch = issue(entryRef(entryId), IssueType.ACQUISITION_AMOUNT_MISMATCH);
-        assertThat(mismatch.expectedAmount()).isEqualTo(Money.won(AMOUNT));
-        assertThat(mismatch.actualAmount()).isEqualTo(Money.won(90_000));
+        assertThat(mismatch.expectedAmount()).isEqualTo(AMOUNT);
+        assertThat(mismatch.actualAmount()).isEqualTo(90_000L);
         assertThat(mismatch.difference()).isEqualTo(10_000L);
         assertLedgerUnchanged(before);
     }

@@ -34,7 +34,8 @@ class SettlementFileControllerTest extends MockDatabaseTest {
     private static final String TRANSACTION_COLUMNS =
             "kind,extTxId,merchantRequestId,originalExtTxId,amount,occurredAt\n";
     private static final String ACQUISITION_COLUMNS =
-            "externalAcquisitionId,requestId,kind,amount,status,rejectCode,acquiredAt,acquisitionDate\n";
+            "externalAcquisitionId,requestId,kind,originalExtTxId,amount,status,rejectCode,acquiredAt,"
+                    + "acquisitionDate,payoutGroupId\n";
 
     @Autowired
     MockMvc mockMvc;
@@ -101,6 +102,11 @@ class SettlementFileControllerTest extends MockDatabaseTest {
                 requestId);
     }
 
+    private String payoutGroupId(String requestId) {
+        return jdbcTemplate.queryForObject(
+                "SELECT payout_group_id FROM mock_acquisition WHERE request_id = ?", String.class, requestId);
+    }
+
     private MvcResult export(String type, String businessDate) throws Exception {
         return mockMvc.perform(get("/v1/settlement-files/" + type).param("businessDate", businessDate)).andReturn();
     }
@@ -138,12 +144,12 @@ class SettlementFileControllerTest extends MockDatabaseTest {
         String authRow = "AUTH,%s,last,,400,2026-12-18T14:59:59.999999Z\n".formatted(lastAuth);
         String cancelRow = "CANCEL,%s,c-last,%s,200,2026-12-18T14:59:59.999999Z\n".formatted(cancelLast, first);
         String sameTime = cancelLast.compareTo(lastAuth) < 0 ? cancelRow + authRow : authRow + cancelRow;
-        assertThat(file("transactions", D)).isEqualTo("HEADER,TRANSACTIONS,A,2026-12-18\n" + TRANSACTION_COLUMNS
+        assertThat(file("transactions", D)).isEqualTo("HEADER,TRANSACTIONS,A,2026-12-18,FINAL\n" + TRANSACTION_COLUMNS
                 + "AUTH,%s,first,,200,2026-12-17T15:00:00Z\n".formatted(first)
                 + sameTime
                 + "TRAILER,3,800\n");
         assertThat(file("transactions", D.plusDays(1)))
-                .contains("HEADER,TRANSACTIONS,A,2026-12-19\n", ",next,,800,2026-12-18T15:00:00Z\n",
+                .contains("HEADER,TRANSACTIONS,A,2026-12-19,FINAL\n", ",next,,800,2026-12-18T15:00:00Z\n",
                         ",c-next," + before + ",100,2026-12-18T15:00:00Z\n", "TRAILER,2,900\n");
     }
 
@@ -179,19 +185,67 @@ class SettlementFileControllerTest extends MockDatabaseTest {
         claim("ACQ-3", "PURCHASE", late, null, 4000);
         setClock(businessDays.endOf(D.plusDays(2)));
 
+        String group = payoutGroupId("ACQ-1");
         String rows = Stream.of(
-                        "%s,ACQ-1,PURCHASE,1000".formatted(externalAcquisitionId("ACQ-1")),
-                        "%s,ACQ-2,PURCHASE,2000".formatted(externalAcquisitionId("ACQ-2")),
-                        "%s,R-1,REFUND,1000".formatted(externalAcquisitionId("R-1")))
+                        "%s,ACQ-1,PURCHASE,%s,1000".formatted(externalAcquisitionId("ACQ-1"), ext),
+                        "%s,ACQ-2,PURCHASE,%s,2000".formatted(externalAcquisitionId("ACQ-2"), other),
+                        "%s,R-1,REFUND,%s,1000".formatted(externalAcquisitionId("R-1"), ext))
                 .sorted()
-                .map(row -> row + ",ACQUIRED,,2026-12-18T00:00:00Z,2026-12-18\n")
+                .map(row -> row + ",ACQUIRED,,2026-12-18T00:00:00Z,2026-12-18," + group + "\n")
                 .collect(Collectors.joining());
         assertThat(file("acquisitions", D)).isEqualTo(
-                "HEADER,ACQUISITIONS,A,2026-12-18\n" + ACQUISITION_COLUMNS + rows + "TRAILER,3,4000\n");
-        assertThat(file("acquisitions", D.plusDays(1))).isEqualTo("HEADER,ACQUISITIONS,A,2026-12-19\n"
-                + ACQUISITION_COLUMNS + "%s,ACQ-3,PURCHASE,4000,ACQUIRED,,2026-12-19T15:00:00Z,2026-12-19\n"
-                        .formatted(externalAcquisitionId("ACQ-3"))
+                "HEADER,ACQUISITIONS,A,2026-12-18,PARTIAL\n" + ACQUISITION_COLUMNS + rows + "TRAILER,3,4000\n");
+        assertThat(file("acquisitions", D.plusDays(1))).isEqualTo("HEADER,ACQUISITIONS,A,2026-12-19,PARTIAL\n"
+                + ACQUISITION_COLUMNS
+                + "%s,ACQ-3,PURCHASE,%s,4000,ACQUIRED,,2026-12-19T15:00:00Z,2026-12-19,%s\n"
+                        .formatted(externalAcquisitionId("ACQ-3"), late, payoutGroupId("ACQ-3"))
                 + "TRAILER,1,4000\n");
+    }
+
+    @Test
+    void acquisitionsFileIsPartialBeforeCloseAndFinalAfter() throws Exception {
+        claim("ACQ-1", "PURCHASE", approve("p1", 1000, AT), null, 1000);
+        setClock(businessDays.endOf(D.plusDays(1)));
+
+        String partial = file("acquisitions", D);
+        assertThat(partial).startsWith("HEADER,ACQUISITIONS,A,2026-12-18,PARTIAL\n");
+
+        // 그 영업일의 지급 예정 파일을 내보내면 닫힌다
+        bytes("payouts", D);
+
+        String closed = file("acquisitions", D);
+        assertThat(closed).isEqualTo(partial.replace(",PARTIAL\n", ",FINAL\n"));
+        // 닫히지 않은 다음 영업일은 그대로 PARTIAL이고, 닫힌 날 이전은 FINAL이다
+        assertThat(file("acquisitions", D.plusDays(1))).startsWith("HEADER,ACQUISITIONS,A,2026-12-19,PARTIAL\n");
+        assertThat(file("acquisitions", D.minusDays(1))).startsWith("HEADER,ACQUISITIONS,A,2026-12-17,FINAL\n");
+    }
+
+    @Test
+    void acquisitionRowsCarryOriginalAndGroupOnlyWhenAcquired() throws Exception {
+        String acquired = approve("p1", 1000, AT);
+        String rejected = approve("p2", 2000, AT);
+        postOk("/admin/acquisition-faults", "{\"requestId\":\"ACQ-2\",\"action\":\"REJECT\"}");
+        claim("ACQ-1", "PURCHASE", acquired, null, 1000);
+        claim("ACQ-2", "PURCHASE", rejected, null, 2000);
+        setClock(businessDays.endOf(D));
+
+        assertThat(file("acquisitions", D)).contains(
+                ",ACQ-1,PURCHASE,%s,1000,ACQUIRED,,2026-12-18T00:00:00Z,2026-12-18,%s\n"
+                        .formatted(acquired, payoutGroupId("ACQ-1")),
+                ",ACQ-2,PURCHASE,%s,2000,REJECTED,TEST_REJECT,2026-12-18T00:00:00Z,2026-12-18,\n"
+                        .formatted(rejected));
+    }
+
+    @Test
+    void transactionsFileIsAlwaysFinal() throws Exception {
+        approve("p1", 1000, AT);
+        setClock(businessDays.endOf(D));
+
+        String open = file("transactions", D);
+        assertThat(open).startsWith("HEADER,TRANSACTIONS,A,2026-12-18,FINAL\n");
+        bytes("payouts", D);
+
+        assertThat(file("transactions", D)).isEqualTo(open);
     }
 
     @Test
@@ -199,9 +253,9 @@ class SettlementFileControllerTest extends MockDatabaseTest {
         setClock(businessDays.endOf(D));
 
         assertThat(file("transactions", D))
-                .isEqualTo("HEADER,TRANSACTIONS,A,2026-12-18\n" + TRANSACTION_COLUMNS + "TRAILER,0,0\n");
+                .isEqualTo("HEADER,TRANSACTIONS,A,2026-12-18,FINAL\n" + TRANSACTION_COLUMNS + "TRAILER,0,0\n");
         assertThat(file("acquisitions", D))
-                .isEqualTo("HEADER,ACQUISITIONS,A,2026-12-18\n" + ACQUISITION_COLUMNS + "TRAILER,0,0\n");
+                .isEqualTo("HEADER,ACQUISITIONS,A,2026-12-18,PARTIAL\n" + ACQUISITION_COLUMNS + "TRAILER,0,0\n");
     }
 
     @Test
@@ -223,7 +277,7 @@ class SettlementFileControllerTest extends MockDatabaseTest {
     void unknownTypeIs404AndInvalidDateIs400() throws Exception {
         setClock(businessDays.endOf(D));
 
-        assertThat(export("payouts", D.toString()).getResponse().getStatus()).isEqualTo(404);
+        assertThat(export("unknown", D.toString()).getResponse().getStatus()).isEqualTo(404);
         for (String date : new String[] {"20261218", "2026-13-01", "+10000-01-01", "", "yesterday"}) {
             assertThat(export("transactions", date).getResponse().getStatus()).as(date).isEqualTo(400);
         }

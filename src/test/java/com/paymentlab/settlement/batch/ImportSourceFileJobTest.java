@@ -8,18 +8,24 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.RejectReason;
+import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import java.time.Duration;
@@ -43,6 +49,8 @@ class ImportSourceFileJobTest extends IntegrationTest {
 
     @Autowired
     ImportSourceFileJob job;
+    @Autowired
+    SettlementJobRunner runner;
     @MockitoSpyBean
     SettlementGateway settlementGateway;
     @MockitoSpyBean
@@ -236,5 +244,104 @@ class ImportSourceFileJobTest extends IntegrationTest {
 
         assertThat(checked).isTrue();
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    /** DAY의 승인 한 건을 Mock에 직접 청구해 DAY의 지급 그룹을 만든다. 시각은 DAY의 다음 날이 된다. */
+    private void acquireOnDay() {
+        authorize("R-1");
+        testTime.advance(Duration.ofDays(1));
+        runTransactions(DAY);
+        String extTxId = jdbcTemplate.queryForObject("SELECT ext_tx_id FROM provider_transaction_record", String.class);
+        assertThat(mockGateway.submitAcquisition("ACQ-1", "PURCHASE", extTxId, null, 10_000, "M001", DAY))
+                .isEqualTo(200);
+    }
+
+    private List<LocalDate> payoutFileDates() {
+        return jdbcTemplate.queryForList(
+                "SELECT business_date FROM import_file WHERE source_type = 'PAYOUTS' AND status = 'LOADED' ORDER BY id",
+                LocalDate.class);
+    }
+
+    @Test
+    void importPayoutsDownloadsPreviousDayAndRequestedDayAndClosesMock() {
+        acquireOnDay();
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        assertThat(mockGateway.stats().closedThrough()).isNull();
+
+        JobRunSummary summary = run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "A");
+
+        assertThat(summary.jobType()).isEqualTo(JobType.IMPORT_PAYOUTS);
+        assertThat(summary.counts()).isEqualTo(counts(2, 1));
+        assertThat(payoutFileDates()).containsExactly(DAY, NEXT_DAY);
+        assertThat(mockGateway.stats().closedThrough()).isEqualTo(NEXT_DAY);
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void skippedDayIsLoadedByNextRun() {
+        acquireOnDay();
+        testTime.advance(Duration.ofDays(1));
+
+        // IMPORT_PAYOUTS(DAY)를 거르고 다음 날 것만 돌린다
+        run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "A");
+
+        assertThat(jdbcTemplate.queryForList("SELECT business_date FROM payout_record", LocalDate.class))
+                .containsExactly(DAY);
+    }
+
+    @Test
+    void runThatLostOwnershipDoesNotDownloadNextDay() {
+        acquireOnDay();
+        testTime.advance(Duration.ofDays(1));
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+        // D−1 내려받기 도중 lease를 잃고, 그 내려받기는 실패해 반복문이 D로 넘어간다
+        doAnswer(invocation -> {
+            jdbcTemplate.update("UPDATE settlement_job_run SET status = 'ABANDONED' WHERE status = 'RUNNING'");
+            return new SettlementFileResult.Unavailable("HTTP_STATUS");
+        }).when(settlementGateway).download(anyString(), anyString(), eq(DAY), anyLong());
+
+        assertThatThrownBy(() -> run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "A")).isInstanceOf(RunLostException.class);
+
+        // 지급 예정 내려받기는 영업일을 닫는다. 소유를 잃은 실행은 D를 요청하지 않아야 한다
+        verify(settlementGateway, never()).download(anyString(), anyString(), eq(NEXT_DAY), anyLong());
+        assertThat(mockGateway.stats().closedThrough()).isNull();
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void importDepositsJobIsNotRunnable() {
+        testTime.advance(Duration.ofDays(1));
+
+        assertThatThrownBy(() -> run(JobType.IMPORT_DEPOSITS, DAY, "BANK-001"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(count("SELECT COUNT(*) FROM settlement_job_run")).isZero();
+    }
+
+    @Test
+    void samePayoutSourceIsExclusive() {
+        acquireOnDay();
+        testTime.advance(Duration.ofDays(1));
+        byte[] deposit = DepositFile.of("BANK-001", DAY).row("BT-1", "A:G-1", 100).build();
+        AtomicBoolean checked = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (checked.compareAndSet(false, true)) {
+                assertThatThrownBy(() -> run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "A"))
+                        .isInstanceOf(SettlementJobRunningException.class);
+                assertThat(run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "B").status()).isEqualTo(JobRunStatus.SUCCEEDED);
+            }
+            return null;
+        }).when(hooks).afterChunkCommitted(anyLong(), anyInt());
+
+        run(JobType.IMPORT_PAYOUTS, NEXT_DAY, "A");
+
+        assertThat(checked).isTrue();
+        // 대사가 도는 동안에는 입금 업로드도 시작하지 못한다
+        runner.run(new JobRequest(JobType.RECONCILE, DAY, "*", "ops", "테스트"), context ->
+                assertThatThrownBy(() -> job.upload(SourceType.DEPOSITS, "BANK-001", DAY, deposit, "ops", "테스트"))
+                        .isInstanceOf(SettlementJobRunningException.class));
+        assertThat(job.upload(SourceType.DEPOSITS, "BANK-001", DAY, deposit, "ops", "테스트").jobType())
+                .isEqualTo(JobType.IMPORT_DEPOSITS);
     }
 }

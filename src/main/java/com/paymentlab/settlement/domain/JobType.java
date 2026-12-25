@@ -5,5 +5,8 @@ public enum JobType {
     SUBMIT_ACQUISITION,
     IMPORT_TRANSACTIONS,
     IMPORT_ACQUISITIONS,
+    IMPORT_PAYOUTS,
+    /** 업로드로만 생기는 실행 기록이다. scope는 은행 계좌 참조다. */
+    IMPORT_DEPOSITS,
     RECONCILE
 }

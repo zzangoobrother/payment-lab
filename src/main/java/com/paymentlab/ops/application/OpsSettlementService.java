@@ -1,20 +1,29 @@
 package com.paymentlab.ops.application;
 
+import com.paymentlab.settlement.application.DepositRules;
 import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.PayoutGroupDetail;
+import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.SettlementProperties;
 import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.IssueStage;
+import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.PayoutRecord;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SettlementJobRun;
+import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
+import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
-import com.paymentlab.shared.money.Money;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -25,7 +34,10 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
@@ -34,13 +46,15 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 정산 작업 실행과 이슈·실행 기록 조회(설계 5.9). 작업은 요청 스레드에서 동기로 돌며, 요청 검증은
+ * 정산 작업 실행과 이슈·실행 기록·지급 그룹 조회(설계 5.9). 작업은 요청 스레드에서 동기로 돌며, 요청 검증은
  * 실행 기록을 만들기 전에 끝낸다.
  */
 @Service
 public class OpsSettlementService {
 
     private static final int MAX_REASON_LENGTH = 200;
+    /** payout_record.payout_group_id 컬럼 길이. */
+    private static final int MAX_PAYOUT_GROUP_ID_LENGTH = 64;
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
     /**
      * 영업일 하한. 내려받기 작업은 전일 파일도 받고, 원천 파일의 시각은 1582-10-15T00:00:00Z보다 이르면
@@ -53,6 +67,9 @@ public class OpsSettlementService {
     private final ReconcileJob reconcileJob;
     private final SettlementJobRunRepository runs;
     private final ReconciliationIssueRepository issues;
+    private final PayoutRecordRepository payouts;
+    private final AcquisitionRecordRepository acquisitions;
+    private final PayoutGroupFactsReader payoutGroupFacts;
     private final Set<String> settlementProviders;
     private final SettlementProperties properties;
     private final BusinessCalendar calendar;
@@ -61,13 +78,17 @@ public class OpsSettlementService {
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
             ReconcileJob reconcileJob, SettlementJobRunRepository runs, ReconciliationIssueRepository issues,
-            Set<String> settlementProviders, SettlementProperties properties, BusinessCalendar calendar,
-            Clock clock, JsonMapper jsonMapper) {
+            PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
+            PayoutGroupFactsReader payoutGroupFacts, Set<String> settlementProviders,
+            SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper) {
         this.submitAcquisitionJob = submitAcquisitionJob;
         this.importSourceFileJob = importSourceFileJob;
         this.reconcileJob = reconcileJob;
         this.runs = runs;
         this.issues = issues;
+        this.payouts = payouts;
+        this.acquisitions = acquisitions;
+        this.payoutGroupFacts = payoutGroupFacts;
         this.settlementProviders = settlementProviders;
         this.properties = properties;
         this.calendar = calendar;
@@ -81,6 +102,10 @@ public class OpsSettlementService {
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
         requireNotFuture(date);
+        // 입금은 업로드뿐이다
+        if (type == JobType.IMPORT_DEPOSITS) {
+            throw invalid();
+        }
         if (type == JobType.RECONCILE) {
             // 대사는 전체가 대상이라 결제사를 받지 않는다. 영업일이 끝나지 않아도 돌 수 있다
             if (provider != null) {
@@ -105,8 +130,13 @@ public class OpsSettlementService {
         LocalDate date = parseDate(businessDate);
         requireReason(reason);
         requireNotFuture(date);
-        requireFinished(date);
-        requireProvider(source);
+        if (sourceType == SourceType.DEPOSITS) {
+            // 은행 입금은 당일에도 확인되므로 영업일이 끝나기를 기다리지 않는다
+            requireBankAccount(source);
+        } else {
+            requireFinished(date);
+            requireProvider(source);
+        }
         byte[] content = readLimited(body);
         // 빈 본문이 적재까지 가면 REJECTED 파일이 남는다
         if (content.length == 0) {
@@ -143,6 +173,65 @@ public class OpsSettlementService {
         return issues.findById(id)
                 .map(OpsSettlementService::toView)
                 .orElseThrow(() -> new OpsException(OpsErrorCode.ISSUE_NOT_FOUND));
+    }
+
+    /** 그 매입 영업일의 지급 예정 그룹과, 그 영업일의 ACQUIRED 결과가 가리키는 그룹을 ID 순으로 준다. */
+    @Transactional(readOnly = true)
+    public PayoutGroupSummaryView.Listing payoutGroups(String provider, String businessDate) {
+        requireProvider(provider);
+        LocalDate date = parseDate(businessDate);
+        Map<String, PayoutRecord> loaded = payouts.findLoadedByProviderAndBusinessDate(provider, date).stream()
+                .collect(Collectors.toMap(PayoutRecord::payoutGroupId, Function.identity()));
+        Set<String> groupIds = new TreeSet<>(loaded.keySet());
+        groupIds.addAll(acquisitions.findLoadedAcquiredPayoutGroupIds(provider, date));
+        return new PayoutGroupSummaryView.Listing(groupIds.stream()
+                .map(groupId -> summary(provider, groupId, loaded.get(groupId)))
+                .toList());
+    }
+
+    /** 대사와 같은 코드로 지금의 값을 계산한다. 아무것도 쓰지 않는다. */
+    @Transactional(readOnly = true)
+    public PayoutGroupView payoutGroup(String provider, String payoutGroupId) {
+        requireProvider(provider);
+        requirePayoutGroupId(payoutGroupId);
+        PayoutGroupDetail detail = payoutGroupFacts
+                .detail(new PayoutGroupKey(provider, payoutGroupId), calendar.today(clock))
+                .orElseThrow(() -> new OpsException(OpsErrorCode.PAYOUT_GROUP_NOT_FOUND));
+        DepositRules.GroupAmounts amounts = DepositRules.amounts(detail.facts());
+        PayoutRecord payout = detail.payout();
+        return new PayoutGroupView(provider, payoutGroupId,
+                payout == null ? null : new PayoutGroupView.Payout(payout.status(), payout.netAmount(),
+                        payout.feeAmount().value(), payout.expectedDate(), payout.merchantId(), payout.currency()),
+                detail.acquisitionDates(), detail.facts().finalLoaded(), amounts.ourNet(),
+                detail.facts().policyVersion(), detail.facts().feeRate(), amounts.ourFee(), amounts.payoutGross(),
+                amounts.expectedDeposit(), amounts.depositSum(),
+                issues.findByStageAndSourceRefOrderById(IssueStage.DEPOSIT, payoutSourceRef(provider, payoutGroupId))
+                        .stream()
+                        .map(issue -> new PayoutGroupView.Issue(issue.issueType().name(), issue.status().name(),
+                                issue.expectedAmount(), issue.actualAmount(), issue.difference(),
+                                issue.lastSeenAt()))
+                        .toList(),
+                detail.members(),
+                detail.deposits().stream()
+                        .map(deposit -> new PayoutGroupView.Deposit(deposit.bankTransactionId(),
+                                deposit.actualDate(), deposit.amount().value()))
+                        .toList());
+    }
+
+    /** onDate는 조회한 영업일의 지급 예정이다. 없으면 다른 영업일로 적재된 지급 예정이 있는지 본다. */
+    private PayoutGroupSummaryView summary(String provider, String groupId, PayoutRecord onDate) {
+        PayoutRecord payout = onDate != null
+                ? onDate
+                : payouts.findLoadedByKey(provider, groupId).orElse(null);
+        return new PayoutGroupSummaryView(groupId, payout != null,
+                payout == null ? null : payout.netAmount(),
+                payout == null ? null : payout.expectedDate(),
+                issues.countByStageAndSourceRefAndStatusNot(IssueStage.DEPOSIT, payoutSourceRef(provider, groupId),
+                        IssueStatus.RESOLVED));
+    }
+
+    private static String payoutSourceRef(String provider, String payoutGroupId) {
+        return SourceRef.of("PAYOUT", provider, payoutGroupId);
     }
 
     /** YYYY-MM-DD 형식의 날짜만 받는다. */
@@ -205,6 +294,20 @@ public class OpsSettlementService {
         }
     }
 
+    /** 공백만 있는 ID도 적재될 수 있으므로 빈 값인지만 본다. 길이는 코드 포인트 수다. */
+    private static void requirePayoutGroupId(String payoutGroupId) {
+        if (payoutGroupId.isEmpty()
+                || payoutGroupId.codePointCount(0, payoutGroupId.length()) > MAX_PAYOUT_GROUP_ID_LENGTH) {
+            throw invalid();
+        }
+    }
+
+    private void requireBankAccount(String source) {
+        if (!properties.bankAccountRef().equals(source)) {
+            throw invalid();
+        }
+    }
+
     private static OpsException invalid() {
         return new OpsException(OpsErrorCode.INVALID_REQUEST);
     }
@@ -220,12 +323,8 @@ public class OpsSettlementService {
     private static SettlementIssueView toView(ReconciliationIssue issue) {
         return new SettlementIssueView(issue.id(), issue.paymentId(), issue.stage().name(), issue.issueType().name(),
                 issue.sourceRef(), issue.issueType().handling().name(), issue.status().name(),
-                won(issue.expectedAmount()), won(issue.actualAmount()), issue.difference(), issue.provider(),
+                issue.expectedAmount(), issue.actualAmount(), issue.difference(), issue.provider(),
                 issue.businessDate(), issue.detail(), issue.firstSeenAt(), issue.lastSeenAt(), issue.resolvedAt(),
                 issue.resolutionRef());
-    }
-
-    private static Long won(Money amount) {
-        return amount == null ? null : amount.value();
     }
 }

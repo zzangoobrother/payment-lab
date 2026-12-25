@@ -60,7 +60,7 @@ public abstract class RecoveryScenarios extends IntegrationTest {
     }
 
     protected static PayCommand command(String key, String orderRef, long amount, String token) {
-        return new PayCommand(key, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, key, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(amount))), token);
     }
 
@@ -162,7 +162,8 @@ public abstract class RecoveryScenarios extends IntegrationTest {
             jdbcTemplate.update("UPDATE point_lot SET reserved = 0 WHERE member_id = ?", ORDER_MEMBER_ID);
             return result;
         }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE,
+        long paymentId = paymentService.pay(new PayCommand(TestCallers.MEMBER,
+                "PAY-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(AMOUNT)),
                         new LegSpec(PaymentMethod.POINT, Money.won(20_000))),
                 "mock-approve")).view().paymentId();

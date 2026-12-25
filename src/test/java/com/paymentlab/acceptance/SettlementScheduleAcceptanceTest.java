@@ -33,6 +33,7 @@ import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.PrematurePayoutWatch;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.SourceFileFixtures;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import com.paymentlab.support.TestRoutePolicies;
 import java.nio.charset.StandardCharsets;
@@ -157,7 +158,7 @@ class SettlementScheduleAcceptanceTest extends RecoveryScenarios {
         pay("O-1", 100_000);
         pay("O-2", 110_000);
         long canceled = pay("O-3", 30_000);
-        cancelService.cancel(new CancelCommand("C-" + canceled, canceled));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + canceled, canceled));
         payOnB("O-B", 80_000);
         nextDay();
         takeLedger();

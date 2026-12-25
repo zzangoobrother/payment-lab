@@ -12,6 +12,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.DeadGateway;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies.Rule;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PaymentService;
@@ -56,7 +57,7 @@ class PaymentNotSentTest extends IntegrationTest {
     void notSentClosesInquiryTaskInSameTransaction() {
         testOrders.create("O-NS", Channel.ONLINE, 80_000);
 
-        PayOutcome outcome = paymentService.pay(new PayCommand("K-NS", "O-NS", Channel.ONLINE,
+        PayOutcome outcome = paymentService.pay(new PayCommand(TestCallers.MEMBER, "K-NS", "O-NS", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve"));
 
         long paymentId = outcome.view().paymentId();

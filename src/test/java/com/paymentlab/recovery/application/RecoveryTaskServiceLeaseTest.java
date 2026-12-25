@@ -13,6 +13,7 @@ import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -39,7 +40,8 @@ class RecoveryTaskServiceLeaseTest extends IntegrationTest {
 
     private long newAttempt() {
         testOrders.create("O-LEASE", Channel.ONLINE, 80_000);
-        PreparedPayment prepared = preparation.prepareAndClaim(new PayCommand("K-LEASE", "O-LEASE", Channel.ONLINE,
+        PreparedPayment prepared = preparation.prepareAndClaim(new PayCommand(TestCallers.MEMBER,
+                "K-LEASE", "O-LEASE", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve"));
         return prepared.attemptId();
     }

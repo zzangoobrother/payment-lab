@@ -12,6 +12,7 @@ import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies.Rule;
 import java.time.Duration;
 import java.util.List;
@@ -52,7 +53,7 @@ class PolicyChangeExistingTransactionsTest extends RecoveryScenarios {
 
         routePolicies.activate("test-b-only", List.of(Rule.of("*", "*", "B")));
 
-        CancelOutcome cancelled = cancelService.cancel(new CancelCommand("c-pc2", paidId));
+        CancelOutcome cancelled = cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "c-pc2", paidId));
         assertThat(cancelled.kind()).isEqualTo(CancelResultKind.CANCELED);
         assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
         assertThat(mockGatewayB.stats().cancelCalls()).isZero();
@@ -74,7 +75,7 @@ class PolicyChangeExistingTransactionsTest extends RecoveryScenarios {
                 UPDATE payment_attempt SET provider = 'GONE' WHERE leg_id IN
                 (SELECT id FROM payment_leg WHERE payment_id = ?)""", paymentId);
 
-        assertThatThrownBy(() -> cancelService.cancel(new CancelCommand("c-pc3", paymentId)))
+        assertThatThrownBy(() -> cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "c-pc3", paymentId)))
                 .isInstanceOfSatisfying(PaymentException.class,
                         e -> assertThat(e.code()).isEqualTo(PaymentErrorCode.PROVIDER_UNAVAILABLE));
 

@@ -40,6 +40,7 @@ import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.MockGatewayClient;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -498,7 +499,7 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
     /** A에 한 건을 결제·청구·적재·대사하고 그 지급 그룹 ID를 준다. 마감은 하지 않는다. */
     private String reconciledGroupOfA() {
         testOrders.create("O-1", Channel.ONLINE, 80_000);
-        paymentService.pay(new PayCommand("PAY-O-1", "O-1", Channel.ONLINE,
+        paymentService.pay(new PayCommand(TestCallers.MEMBER, "PAY-O-1", "O-1", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve"));
         submitJob.run(DAY, "A", "ops", "테스트");
         testTime.advance(Duration.ofDays(1));
@@ -750,7 +751,7 @@ class OpsSettlementCloseApiTest extends IntegrationTest {
 
     private void pay(String orderRef, long amount) {
         testOrders.create(orderRef, Channel.ONLINE, amount);
-        paymentService.pay(new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE,
+        paymentService.pay(new PayCommand(TestCallers.MEMBER, "PAY-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(amount))), "mock-approve"));
     }
 

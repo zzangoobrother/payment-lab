@@ -16,6 +16,7 @@ import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
+import com.paymentlab.payment.infrastructure.PaymentOwner;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.idempotency.IdempotencyRequest;
@@ -69,14 +70,16 @@ public class CancelPreparation {
     }
 
     /**
-     * 채널 스칼라 조회 → 멱등 조회 → Payment·Leg 잠금 → 상태 판정 → 저장 순서로 진행한다.
+     * 소유자 스칼라 조회 → 소유권 검사 → 멱등 조회 → Payment·Leg 잠금 → 상태 판정 → 저장 순서로 진행한다.
      * 잠금 전에 Payment 엔티티를 읽지 않는다. 잠금 쿼리가 최초 로딩이어야 다른 TX가 그사이 커밋한 상태를 읽는다.
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public PreparedCancel prepare(CancelCommand command) {
         long paymentId = command.paymentId();
-        Channel channel = payments.findChannelById(paymentId).orElseThrow(() -> notFound(paymentId));
-        hooks.afterChannelRead(paymentId);
+        PaymentOwner owner = payments.findOwnerById(paymentId).orElseThrow(() -> notFound(paymentId));
+        requireOwner(command, owner);
+        hooks.afterOwnerRead(paymentId);
+        Channel channel = owner.channel();
 
         String payloadHash = PayloadHasher.hashCancel(paymentId);
         Optional<IdempotencyRequest> existing = findIdempotencyRow(channel, command);
@@ -106,8 +109,10 @@ public class CancelPreparation {
     /** 멱등 키 충돌로 TX1이 롤백된 뒤, 새 트랜잭션에서 먼저 처리된 취소를 찾는다. 없으면 NoSuchElementException. */
     @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
     public PreparedCancel findExisting(CancelCommand command) {
-        Channel channel = payments.findChannelById(command.paymentId())
+        PaymentOwner owner = payments.findOwnerById(command.paymentId())
                 .orElseThrow(() -> new NoSuchElementException("결제가 없습니다: " + command.paymentId()));
+        requireOwner(command, owner);
+        Channel channel = owner.channel();
         IdempotencyRequest row = findIdempotencyRow(channel, command).orElseThrow(
                 () -> new NoSuchElementException("멱등 행이 없습니다: " + command.idempotencyKey()));
         return replay(row, PayloadHasher.hashCancel(command.paymentId()));
@@ -198,6 +203,13 @@ public class CancelPreparation {
                     "같은 멱등 키가 다른 요청 내용으로 사용되었습니다");
         }
         return PreparedCancel.replay(row.paymentId());
+    }
+
+    /** 남의 결제는 없는 결제와 같은 오류다. 회원과 채널은 바뀌지 않으므로 잠근 뒤에 다시 검사하지 않는다. */
+    private static void requireOwner(CancelCommand command, PaymentOwner owner) {
+        if (!command.caller().owns(owner.channel(), owner.memberId())) {
+            throw notFound(command.paymentId());
+        }
     }
 
     private static PaymentException notFound(long paymentId) {

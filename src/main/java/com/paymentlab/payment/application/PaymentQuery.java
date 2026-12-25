@@ -18,17 +18,41 @@ public class PaymentQuery {
         this.payments = payments;
     }
 
+    /** API의 조회. 호출자의 결제가 아니면 없는 결제와 같은 오류를 낸다. */
     @Transactional(readOnly = true)
-    public PaymentView view(long paymentId) {
+    public PaymentView viewOwnedBy(Caller caller, long paymentId) {
+        List<PaymentLegRow> rows = rowsOf(paymentId);
+        PaymentLegRow head = rows.getFirst();
+        if (!caller.owns(head.channel(), head.memberId())) {
+            throw notFound(paymentId);
+        }
+        return toView(rows);
+    }
+
+    /** 소유권을 검사하지 않는 내부 조회. 이미 검사한 결제의 응답을 만드는 서비스만 쓴다. */
+    @Transactional(readOnly = true)
+    PaymentView view(long paymentId) {
+        return toView(rowsOf(paymentId));
+    }
+
+    private List<PaymentLegRow> rowsOf(long paymentId) {
         List<PaymentLegRow> rows = payments.findViewRows(paymentId);
         if (rows.isEmpty()) {
-            throw new PaymentException(PaymentErrorCode.PAYMENT_NOT_FOUND, "결제를 찾을 수 없습니다: " + paymentId);
+            throw notFound(paymentId);
         }
+        return rows;
+    }
+
+    private static PaymentView toView(List<PaymentLegRow> rows) {
         PaymentLegRow head = rows.getFirst();
         List<LegView> legs = rows.stream()
                 .map(row -> new LegView(row.method(), row.legAmount(), row.legStatus()))
                 .toList();
         return new PaymentView(head.paymentId(), head.paymentStatus(), head.paymentAmount(), legs,
                 head.updatedAt());
+    }
+
+    private static PaymentException notFound(long paymentId) {
+        return new PaymentException(PaymentErrorCode.PAYMENT_NOT_FOUND, "결제를 찾을 수 없습니다: " + paymentId);
     }
 }

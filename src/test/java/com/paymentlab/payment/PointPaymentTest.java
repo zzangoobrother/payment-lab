@@ -23,6 +23,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestTime;
 import java.time.Duration;
 import java.time.Instant;
@@ -92,12 +93,12 @@ class PointPaymentTest extends RecoveryScenarios {
     }
 
     private static PayCommand pointOnly(String key, String orderRef, long amount) {
-        return new PayCommand(key, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, key, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.POINT, Money.won(amount))), null);
     }
 
     private static PayCommand composite(String key, String orderRef, long card, long point) {
-        return new PayCommand(key, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, key, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(card)),
                         new LegSpec(PaymentMethod.POINT, Money.won(point))), "mock-approve");
     }

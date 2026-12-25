@@ -19,6 +19,7 @@ import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -66,7 +67,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     RecoveryWorker recoveryWorker;
 
     private CancelOutcome cancel(String key, long paymentId) {
-        return cancelService.cancel(new CancelCommand(key, paymentId));
+        return cancelService.cancel(new CancelCommand(TestCallers.MEMBER, key, paymentId));
     }
 
     private List<Map<String, Object>> cancelAttempts(long paymentId) {
@@ -196,8 +197,10 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     void cancelAmountMismatchStaysCanceling(CapturedOutput output) {
         long canceledMismatch = paidPayment("O-6006");
         long rejectedMismatch = paidPayment("O-6007");
-        PreparedCancel first = cancelPreparation.prepare(new CancelCommand("c-1", canceledMismatch));
-        PreparedCancel second = cancelPreparation.prepare(new CancelCommand("c-2", rejectedMismatch));
+        PreparedCancel first = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                "c-1", canceledMismatch));
+        PreparedCancel second = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                "c-2", rejectedMismatch));
 
         cancelCompletion.applyResult(first.cancelAttemptId(), new CancelResult.Canceled("cx-secret", Money.won(1)));
         cancelCompletion.applyResult(second.cancelAttemptId(), new CancelResult.Rejected("rj-secret", Money.won(1)));
@@ -284,7 +287,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
 
     private void assertLateTx2OnDoneTaskChangesNothing(boolean unknown) {
         long paymentId = paidPayment(unknown ? "O-6041" : "O-6040");
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-1", paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
         CancelResult result = unknown ? new CancelResult.Unknown("timeout") : gateway.cancel(prepared.request());
         // 작업만 DONE이고 Attempt는 SENDING인 예외 상황
         assertThat(jdbcTemplate.update("""
@@ -315,7 +318,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     void lateTx2RejectedCompletesParkedTask() {
         long paymentId = paidPayment("O-6042");
         mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-1", paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
         CancelResult result = gateway.cancel(prepared.request());
         assertThat(result).isInstanceOf(CancelResult.Rejected.class);
         parkTaskOf(prepared.cancelAttemptId());
@@ -336,7 +339,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
 
     private void assertAmountMismatchKeepsParked(String orderRef, CancelResult mismatch, CapturedOutput output) {
         long paymentId = paidPayment(orderRef);
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-" + orderRef, paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                "c-" + orderRef, paymentId));
         long attemptId = prepared.cancelAttemptId();
         parkTaskOf(attemptId);
         Map<String, Object> taskBefore = taskRow(attemptId);
@@ -550,7 +554,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
                 }
             }
             return null;
-        }).when(hooks).afterChannelRead(anyLong());
+        }).when(hooks).afterOwnerRead(anyLong());
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -599,7 +603,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
                 }
             }
             return null;
-        }).when(hooks).afterChannelRead(anyLong());
+        }).when(hooks).afterOwnerRead(anyLong());
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             Future<CancelOutcome> b = executor.submit(() -> cancel("c-B", paymentId));
@@ -745,7 +749,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
                 throw new IllegalStateException("동기화 대기 시간 초과");
             }
             return null;
-        }).when(hooks).afterChannelRead(anyLong());
+        }).when(hooks).afterOwnerRead(anyLong());
     }
 
     @Test
@@ -832,8 +836,10 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     void amountMismatchSchedulesFirstCheckAndWarnsOncePerAttempt(CapturedOutput output) {
         long canceledMismatch = paidPayment("O-6060");
         long rejectedMismatch = paidPayment("O-6061");
-        PreparedCancel first = cancelPreparation.prepare(new CancelCommand("c-1", canceledMismatch));
-        PreparedCancel second = cancelPreparation.prepare(new CancelCommand("c-2", rejectedMismatch));
+        PreparedCancel first = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                "c-1", canceledMismatch));
+        PreparedCancel second = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                "c-2", rejectedMismatch));
 
         cancelCompletion.applyResult(first.cancelAttemptId(),
                 new CancelResult.Canceled("cx-ext-9917", Money.won(MISMATCH_AMOUNT)));
@@ -857,7 +863,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     @Test
     void amountMismatchWarnIsNotLoggedWhenTransactionRollsBack(CapturedOutput output) {
         long paymentId = paidPayment("O-6062");
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("c-1", paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
         // 경고 콜백이 등록된 뒤(작업 갱신 단계)에 실패하도록 주입한다
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> doThrow(
                 new IllegalStateException("작업 갱신 실패 주입")).when(recoveryScheduling)

@@ -30,6 +30,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.MockGatewayClient;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -210,7 +211,7 @@ class CloseChunkWriterTest extends RecoveryScenarios {
         long first = pay("O-1", 100_000);
         long second = pay("O-2", 110_000);
         long canceled = pay("O-3", 30_000);
-        cancelService.cancel(new CancelCommand("C-" + canceled, canceled));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + canceled, canceled));
         submitAndNextDay("A");
         importAll("A");
         reconcile();

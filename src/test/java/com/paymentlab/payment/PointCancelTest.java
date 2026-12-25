@@ -36,6 +36,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -89,7 +90,7 @@ class PointCancelTest extends RecoveryScenarios {
     }
 
     private static PayCommand composite(String orderRef) {
-        return new PayCommand("K-" + orderRef, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, "K-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(CARD)),
                         new LegSpec(PaymentMethod.POINT, Money.won(POINT))), "mock-approve");
     }
@@ -103,14 +104,15 @@ class PointCancelTest extends RecoveryScenarios {
 
     private long paidPointOnly(String orderRef) {
         testOrders.create(orderRef, Channel.ONLINE, POINT);
-        long paymentId = paymentService.pay(new PayCommand("K-" + orderRef, orderRef, Channel.ONLINE,
+        long paymentId = paymentService.pay(new PayCommand(TestCallers.MEMBER,
+                "K-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.POINT, Money.won(POINT))), null)).view().paymentId();
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
         return paymentId;
     }
 
     private CancelOutcome cancel(long paymentId, String key) {
-        return cancelService.cancel(new CancelCommand(key, paymentId));
+        return cancelService.cancel(new CancelCommand(TestCallers.MEMBER, key, paymentId));
     }
 
     private String legStatus(long paymentId, PaymentMethod method) {
@@ -444,7 +446,8 @@ class PointCancelTest extends RecoveryScenarios {
             testOrders.create("O-A" + round, Channel.ONLINE, TOTAL);
             long toCancel = paidComposite("O-C" + round);
             // 취소 TX1과 결제사 취소를 미리 끝내 두고, 동시 구간에서는 복원이 있는 결과 반영만 실행한다
-            PreparedCancel canceling = cancelPreparation.prepare(new CancelCommand("C-R" + round, toCancel));
+            PreparedCancel canceling = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                    "C-R" + round, toCancel));
             CancelResult canceled = gateway.cancel(canceling.request());
             PreparedPayment toConfirm = preparation.prepareAndClaim(composite("O-A" + round));
             GatewayResult approved = gateway.authorize(toConfirm.request());

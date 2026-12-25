@@ -53,6 +53,7 @@ import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MockGatewayClient;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.SourceFileFixtures;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -161,7 +162,7 @@ class CloseSettlementJobTest extends RecoveryScenarios {
         firstPaymentOfA = pay("O-1", 100_000);
         pay("O-2", 110_000);
         long canceled = pay("O-3", 30_000);
-        cancelService.cancel(new CancelCommand("C-" + canceled, canceled));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + canceled, canceled));
         routePolicies.activate("test-b-only", List.of(TestRoutePolicies.Rule.of("*", "*", "B")));
         paidPayment("O-B");
         for (String provider : List.of("A", "B")) {

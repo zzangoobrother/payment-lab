@@ -51,6 +51,7 @@ import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.PrematurePayoutWatch;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.SourceFileFixtures;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import com.paymentlab.support.TestRoutePolicies;
 import com.paymentlab.support.TestTime;
@@ -241,7 +242,7 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         firstPaymentOfA = pay("O-1", 100_000);
         pay("O-2", 110_000);
         long canceled = pay("O-3", 30_000);
-        cancelService.cancel(new CancelCommand("C-" + canceled, canceled));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + canceled, canceled));
         payB("");
     }
 

@@ -18,6 +18,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.support.DeadGateway;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies.Rule;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import java.time.Duration;
@@ -63,7 +64,7 @@ class CancelCircuitTest extends RecoveryScenarios {
     }
 
     private CancelOutcome cancel(String key, long paymentId) {
-        return cancelService.cancel(new CancelCommand(key, paymentId));
+        return cancelService.cancel(new CancelCommand(TestCallers.MEMBER, key, paymentId));
     }
 
     private long cancelAttemptCount(long paymentId) {
@@ -135,7 +136,7 @@ class CancelCircuitTest extends RecoveryScenarios {
         testOrders.create("O-CC4", Channel.ONLINE, AMOUNT);
         long paymentId = paymentService.pay(command("PAY-CC4", "O-CC4", AMOUNT, "mock-approve")).view().paymentId();
         // 취소를 TX1까지만 진행(결제사 전송 전 중단)한 뒤, 시계를 유효 기한 너머로 옮겨 복구 작업자가 확정 미처리로 전환하게 한다
-        cancelPreparation.prepare(new CancelCommand("c-1", paymentId));
+        cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
         long cancelAttemptId = cancelAttemptId(paymentId);
         testTime.advance(Duration.ofMinutes(6));
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);

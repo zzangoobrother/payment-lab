@@ -31,6 +31,7 @@ import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -188,7 +189,7 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
     }
 
     private void cancel(long paymentId) {
-        cancelService.cancel(new CancelCommand("C-" + paymentId, paymentId));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + paymentId, paymentId));
     }
 
     private void assertLedgerUnchanged(LedgerSnapshot before) {

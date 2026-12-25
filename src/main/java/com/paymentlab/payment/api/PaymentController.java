@@ -1,5 +1,6 @@
 package com.paymentlab.payment.api;
 
+import com.paymentlab.payment.application.Caller;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelOutcome;
 import com.paymentlab.payment.application.CancelService;
@@ -20,6 +21,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -49,19 +51,21 @@ public class PaymentController {
 
     @PostMapping
     public ResponseEntity<PaymentView> pay(
+            @RequestAttribute(ClientAuthInterceptor.CALLER_ATTRIBUTE) Caller caller,
             @RequestHeader HttpHeaders headers,
             @Valid @RequestBody PaymentRequest request) {
         String idempotencyKey = idempotencyKeyOf(headers);
-        PayOutcome outcome = paymentService.pay(toCommand(idempotencyKey, request));
+        PayOutcome outcome = paymentService.pay(toCommand(caller, idempotencyKey, request));
         return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
     }
 
     /** 전액 취소. 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다. */
     @PostMapping("/{id}/cancel")
     public ResponseEntity<PaymentView> cancel(@PathVariable long id,
+            @RequestAttribute(ClientAuthInterceptor.CALLER_ATTRIBUTE) Caller caller,
             @RequestHeader HttpHeaders headers) {
         String idempotencyKey = idempotencyKeyOf(headers);
-        CancelOutcome outcome = cancelService.cancel(new CancelCommand(idempotencyKey, id));
+        CancelOutcome outcome = cancelService.cancel(new CancelCommand(caller, idempotencyKey, id));
         return switch (outcome.kind()) {
             case CANCELED -> ResponseEntity.ok(outcome.view());
             case IN_PROGRESS -> ResponseEntity.accepted().body(outcome.view());
@@ -72,8 +76,9 @@ public class PaymentController {
     }
 
     @GetMapping("/{id}")
-    public PaymentView get(@PathVariable long id) {
-        return paymentQuery.view(id);
+    public PaymentView get(@PathVariable long id,
+            @RequestAttribute(ClientAuthInterceptor.CALLER_ATTRIBUTE) Caller caller) {
+        return paymentQuery.viewOwnedBy(caller, id);
     }
 
     /**
@@ -102,8 +107,8 @@ public class PaymentController {
         }
     }
 
-    private static PayCommand toCommand(String idempotencyKey, PaymentRequest request) {
-        return new PayCommand(idempotencyKey, request.orderRef(), request.channel(),
+    private static PayCommand toCommand(Caller caller, String idempotencyKey, PaymentRequest request) {
+        return new PayCommand(caller, idempotencyKey, request.orderRef(), request.channel(),
                 request.legs().stream()
                         .map(leg -> new LegSpec(leg.method(), Money.won(leg.amount())))
                         .toList(),

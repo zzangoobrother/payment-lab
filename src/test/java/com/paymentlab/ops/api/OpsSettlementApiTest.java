@@ -47,6 +47,7 @@ import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MutableClock;
 import com.paymentlab.support.SourceFileFixtures;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -607,7 +608,7 @@ class OpsSettlementApiTest extends IntegrationTest {
     /** 주문을 만들고 승인까지 끝낸 결제(결제사 A). */
     private long pay(String orderRef, long amount) {
         testOrders.create(orderRef, Channel.ONLINE, amount);
-        return paymentService.pay(new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE,
+        return paymentService.pay(new PayCommand(TestCallers.MEMBER, "PAY-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(amount))), "mock-approve")).view().paymentId();
     }
 
@@ -727,7 +728,7 @@ class OpsSettlementApiTest extends IntegrationTest {
         pay("O-1", 100_000);
         pay("O-2", 110_000);
         long canceled = pay("O-3", 30_000);
-        cancelService.cancel(new CancelCommand("C-1", canceled));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-1", canceled));
         testTime.advance(Duration.ofDays(1));
         runOk("SUBMIT_ACQUISITION", DAY, "A");
         runOk("IMPORT_PAYOUTS", DAY, "A");

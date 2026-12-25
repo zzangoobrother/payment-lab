@@ -172,7 +172,7 @@ class PaymentRoutingTest extends IntegrationTest {
     }
 
     private PreparedPayment prepare(String key, String cardGroup) {
-        return preparation.prepareAndClaim(new PayCommand(key, ORDER_REF, Channel.ONLINE,
+        return preparation.prepareAndClaim(new PayCommand(TestCallers.MEMBER, key, ORDER_REF, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve", cardGroup));
     }
 

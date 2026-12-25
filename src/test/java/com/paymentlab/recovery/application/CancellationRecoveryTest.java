@@ -18,6 +18,7 @@ import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PreparedCancel;
 import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -74,7 +75,8 @@ class CancellationRecoveryTest extends RecoveryScenarios {
 
     private PreparedCancelState prepareCancel(String orderRef) {
         long paymentId = paidPayment(orderRef);
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("C-" + orderRef, paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER,
+                "C-" + orderRef, paymentId));
         return new PreparedCancelState(paymentId, prepared);
     }
 
@@ -163,7 +165,7 @@ class CancellationRecoveryTest extends RecoveryScenarios {
     private long unknownCancelAttempt(long paymentId, String key) {
         mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "DELAY_AFTER_SAVE",
                 OVER_READ_TIMEOUT_MILLIS);
-        CancelOutcome outcome = cancelService.cancel(new CancelCommand(key, paymentId));
+        CancelOutcome outcome = cancelService.cancel(new CancelCommand(TestCallers.MEMBER, key, paymentId));
         assertThat(outcome.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
         long attemptId = jdbcTemplate.queryForObject("""
                 SELECT a.id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
@@ -223,7 +225,7 @@ class CancellationRecoveryTest extends RecoveryScenarios {
         assertThat(cancelEntries()).isZero();
         assertThat(taskRow(s.attemptId()).get("state")).isEqualTo("DONE");
         // 확정 미처리이므로 새 취소가 가능하다
-        CancelOutcome retry = cancelService.cancel(new CancelCommand("C-retry", s.paymentId()));
+        CancelOutcome retry = cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-retry", s.paymentId()));
         assertThat(retry.kind()).isEqualTo(CancelResultKind.CANCELED);
         assertThat(paymentStatus(s.paymentId())).isEqualTo("CANCELED");
     }

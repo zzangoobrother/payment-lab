@@ -12,6 +12,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.DeadGateway;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies.Rule;
 import java.util.ArrayList;
 import java.util.List;
@@ -45,7 +46,7 @@ class PaymentFailoverDisabledTest extends IntegrationTest {
 
     private PayOutcome pay() {
         testOrders.create(ORDER, Channel.ONLINE, 80_000);
-        return paymentService.pay(new PayCommand("K-FD", ORDER, Channel.ONLINE,
+        return paymentService.pay(new PayCommand(TestCallers.MEMBER, "K-FD", ORDER, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "mock-approve"));
     }
 

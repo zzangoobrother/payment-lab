@@ -472,7 +472,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
     @Test
     void sendTaskLinkedToCustomerCancelAttemptIsNotSent() {
         long paymentId = paidPayment("G-5");
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("C-G-5", paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "C-G-5", paymentId));
         jdbcTemplate.update("""
                 INSERT INTO recovery_task (attempt_id, task_type, state, retry_count, next_run_at, version,
                     created_at, updated_at)

@@ -22,9 +22,11 @@ import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
+import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
@@ -32,9 +34,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 import org.assertj.core.groups.Tuple;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -47,8 +51,9 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Phase 4a 인수 테스트(T09의 승인·매입 부분, 설계 6장). 정산 작업과 파일 업로드는 운영 API로만 실행하고
- * 결과는 DB 행과 이슈 조회 API로 확인한다. 영업일마다의 순서는 설계 5.1(청구 → 거래 내역 → 매입 결과 → 대사)이다.
+ * 정산 인수 테스트(T09와 PDF 예시, Phase 4a·4b 설계 6장). 정산 작업과 파일 업로드는 운영 API로만 실행하고
+ * 결과는 DB 행과 이슈 조회 API로 확인한다. 영업일마다의 순서는 4b 설계 5.1(청구 → 거래 내역 → 지급 예정 →
+ * 매입 결과 → 대사)이다.
  */
 @AutoConfigureMockMvc
 class SettlementAcceptanceTest extends RecoveryScenarios {
@@ -62,6 +67,9 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
     private static final LocalDate NEXT_DAY = DAY.plusDays(1);
+    /** S-2의 지급 예정일(매입 영업일 + 2일). */
+    private static final LocalDate EXPECTED_DATE = DAY.plusDays(2);
+    private static final String BANK_ACCOUNT_REF = "BANK-001";
 
     @Autowired
     MockMvc mockMvc;
@@ -487,6 +495,460 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertNoUnresolvedIssues();
         assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
         assertLedgersIntact(before);
+    }
+
+    private void uploadDeposit(LocalDate date, String bankTransactionId, String payoutRef, long amount)
+            throws Exception {
+        upload("DEPOSITS", BANK_ACCOUNT_REF, date,
+                DepositFile.of(BANK_ACCOUNT_REF, date).row(bankTransactionId, payoutRef, amount).build());
+    }
+
+    private String payoutGroupId(String provider, LocalDate businessDate) {
+        return jdbcTemplate.queryForObject(
+                "SELECT payout_group_id FROM payout_record WHERE provider = ? AND business_date = ?",
+                String.class, provider, businessDate);
+    }
+
+    private String payoutRef(LocalDate businessDate) {
+        return PayoutRef.of("A", payoutGroupId("A", businessDate));
+    }
+
+    /** ①~⑤를 실행하되, A의 지급 예정 파일은 Mock에서 받아 고친 것을 ③ 대신 업로드한다. */
+    private void dailyWithTamperedPayout(UnaryOperator<List<String>> change) throws Exception {
+        submit(DAY);
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_TRANSACTIONS", DAY, provider);
+        }
+        upload("PAYOUTS", "A", DAY, CsvTamper.of(mockGateway.settlementFile("payouts", DAY))
+                .replace(row -> true, change).build());
+        runJob("IMPORT_PAYOUTS", DAY, "B");
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_ACQUISITIONS", DAY, provider);
+        }
+        reconcile(DAY);
+    }
+
+    private static List<String> with(List<String> row, int column, String value) {
+        List<String> changed = new ArrayList<>(row);
+        changed.set(column, value);
+        return changed;
+    }
+
+    /** A의 지급 예정 내려받기가 실패하는 동안의 하루 흐름 ①~⑤. */
+    private void dailyWithoutPayoutsOfA(LocalDate businessDate) throws Exception {
+        submit(businessDate);
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_TRANSACTIONS", businessDate, provider);
+        }
+        postJob("IMPORT_PAYOUTS", businessDate, "A")
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.code").value("SETTLEMENT_SOURCE_UNAVAILABLE"));
+        runJob("IMPORT_PAYOUTS", businessDate, "B");
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_ACQUISITIONS", businessDate, provider);
+        }
+        reconcile(businessDate);
+    }
+
+    private void failPayoutDownloadOfA() {
+        doReturn(new SettlementFileResult.Unavailable("HTTP_500")).when(settlementGateway)
+                .download(eq("A"), eq("payouts"), any(), anyLong());
+    }
+
+    private long issueCount(String issueType) {
+        return count("SELECT COUNT(*) FROM reconciliation_issue WHERE issue_type = ?", issueType);
+    }
+
+    private List<Object> amounts(String issueType) {
+        Map<String, Object> row = issueRow(issueType);
+        return Arrays.asList(row.get("expected_amount"), row.get("actual_amount"), row.get("difference"));
+    }
+
+    private String issueStatus(String issueType, String sourceRef) {
+        return jdbcTemplate.queryForObject(
+                "SELECT status FROM reconciliation_issue WHERE issue_type = ? AND source_ref = ?",
+                String.class, issueType, sourceRef);
+    }
+
+    /** PDF p.13의 예시를 D+1에 ①~⑤까지 실행한 상태(S-2). */
+    private LedgerSnapshot pdfExampleSettledOnNextDay() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        daily(DAY);
+        return before;
+    }
+
+    @Test
+    void s2_pdfExamplePayoutIs206850WithFee3150() throws Exception {
+        LedgerSnapshot before = pdfExampleSettledOnNextDay();
+
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT provider, business_date, expected_date, fee_amount, net_amount FROM payout_record"))
+                .extracting(row -> row.get("provider"), row -> row.get("business_date").toString(),
+                        row -> row.get("expected_date").toString(), row -> row.get("fee_amount"),
+                        row -> row.get("net_amount"))
+                .containsExactly(tuple("A", DAY.toString(), EXPECTED_DATE.toString(), 3_150L, 206_850L));
+        assertThat(jdbcTemplate.queryForObject("SELECT completeness FROM import_file"
+                + " WHERE source_type = 'ACQUISITIONS' AND source = 'A' AND business_date = ?", String.class, DAY))
+                .isEqualTo("FINAL");
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void t09a_noDepositWaitsUntilExpectedDateThenOpens() throws Exception {
+        LedgerSnapshot before = pdfExampleSettledOnNextDay();
+        Map<String, Object> first = issueRow("NOT_DEPOSITED");
+
+        nextDay();
+        reconcile(DAY);
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
+
+        nextDay();
+        reconcile(DAY);
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "OPEN"));
+        Map<String, Object> open = issueRow("NOT_DEPOSITED");
+        assertThat(open.get("id")).isEqualTo(first.get("id"));
+        assertThat(open.get("first_seen_at")).isEqualTo(first.get("first_seen_at"));
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void t09b_depositShortBy100WaitsThenOpens() throws Exception {
+        LedgerSnapshot before = pdfExampleSettledOnNextDay();
+        nextDay();
+        uploadDeposit(EXPECTED_DATE, "BANK-TX-1", payoutRef(DAY), 206_750);
+
+        reconcile(DAY);
+
+        assertThat(issueRow("NOT_DEPOSITED").get("status")).isEqualTo("RESOLVED");
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("DEPOSIT_SHORT", "WAITING"));
+
+        nextDay();
+        reconcile(DAY);
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("DEPOSIT_SHORT", "OPEN"));
+        assertThat(amounts("DEPOSIT_SHORT")).containsExactly(206_850L, 206_750L, -100L);
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void t09b2_fullDepositLeavesNoUnresolvedIssue() throws Exception {
+        LedgerSnapshot before = pdfExampleSettledOnNextDay();
+        nextDay();
+        uploadDeposit(EXPECTED_DATE, "BANK-TX-1", payoutRef(DAY), 206_850);
+
+        reconcile(DAY);
+
+        assertThat(issueRow("NOT_DEPOSITED").get("status")).isEqualTo("RESOLVED");
+        assertUnresolved();
+        assertUnresolvedDeposit();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void t09f_duplicatedDepositRowCountsOnce() throws Exception {
+        LedgerSnapshot before = pdfExampleSettledOnNextDay();
+        nextDay();
+        String payoutRef = payoutRef(DAY);
+
+        upload("DEPOSITS", BANK_ACCOUNT_REF, EXPECTED_DATE, DepositFile.of(BANK_ACCOUNT_REF, EXPECTED_DATE)
+                .row("BANK-TX-1", payoutRef, 206_850)
+                .row("BANK-TX-1", payoutRef, 206_850)
+                .build());
+        reconcile(DAY);
+
+        assertThat(count("SELECT COUNT(*) FROM deposit_record")).isEqualTo(1);
+        // 두 번 더해졌다면 DEPOSIT_OVER가 생긴다
+        assertUnresolved();
+        assertUnresolvedDeposit();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void p1_feeTamperedPayoutIsFeeMismatchOnly() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        // 컬럼 3은 netAmount, 4는 feeAmount다
+        dailyWithTamperedPayout(row -> with(with(row, 3, "206750"), 4, "3250"));
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("FEE_MISMATCH", "OPEN"), tuple("NOT_DEPOSITED", "WAITING"));
+        assertThat(amounts("FEE_MISMATCH")).containsExactly(3_150L, 3_250L, 100L);
+        assertThat((String) issueRow("FEE_MISMATCH").get("detail")).contains("policyVersion=1");
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertThat(issueRow("NOT_DEPOSITED").get("expected_amount")).isEqualTo(206_750L);
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void p2_netTamperedPayoutIsGrossMismatchOnly() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        dailyWithTamperedPayout(row -> with(row, 3, "196850"));
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("PAYOUT_GROSS_MISMATCH", "OPEN"), tuple("NOT_DEPOSITED", "WAITING"));
+        assertThat(amounts("PAYOUT_GROSS_MISMATCH")).containsExactly(210_000L, 200_000L, -10_000L);
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void p3_droppedAcquisitionGroupIsConsistent() throws Exception {
+        PdfExample example = pdfExample();
+        mockGateway.armAcquisitionFault(acquisitionRequestId(example.second()), "DROP", 0);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        daily(DAY);
+
+        assertThat(jdbcTemplate.queryForList("SELECT fee_amount, net_amount FROM payout_record"))
+                .extracting(row -> row.get("fee_amount"), row -> row.get("net_amount"))
+                .containsExactly(tuple(1_500L, 98_500L));
+        assertUnresolved(tuple("NOT_ACQUIRED", "WAITING"));
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertLedgersIntact(before);
+    }
+
+    /** P-10의 첫 대사까지: ② → ④(닫히기 전의 빈 파일) → ① → ③ → 대사. */
+    private void reconcileWithAcquisitionsFetchedBeforePayouts() throws Exception {
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_TRANSACTIONS", DAY, provider);
+            runJob("IMPORT_ACQUISITIONS", DAY, provider);
+        }
+        submit(DAY);
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_PAYOUTS", DAY, provider);
+        }
+        reconcile(DAY);
+    }
+
+    private void assertWaitingForFinalAcquisitions() throws Exception {
+        // 청구 두 건이 모두 결과를 기다린다
+        assertUnresolved(tuple("NOT_ACQUIRED", "WAITING"), tuple("NOT_ACQUIRED", "WAITING"));
+        assertUnresolvedDeposit(tuple("PAYOUT_UNVERIFIED", "WAITING"), tuple("NOT_DEPOSITED", "WAITING"));
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+    }
+
+    private void assertVerifiedWithoutMismatch() throws Exception {
+        assertThat(issueRow("PAYOUT_UNVERIFIED").get("status")).isEqualTo("RESOLVED");
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"));
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+    }
+
+    @Test
+    void p10_acquisitionsBeforePayoutsWaitsThenResolvesOnFinal() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        reconcileWithAcquisitionsFetchedBeforePayouts();
+
+        assertWaitingForFinalAcquisitions();
+
+        for (String provider : PROVIDERS) {
+            runJob("IMPORT_ACQUISITIONS", DAY, provider);
+        }
+        reconcile(DAY);
+
+        assertVerifiedWithoutMismatch();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void p10b_nextDailyRunFetchesFinalOfPreviousDay() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        reconcileWithAcquisitionsFetchedBeforePayouts();
+        assertWaitingForFinalAcquisitions();
+
+        nextDay();
+        daily(NEXT_DAY);
+
+        assertVerifiedWithoutMismatch();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void p13_payoutDownloadFailingTwoDaysIsRecoveredByRerun() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        failPayoutDownloadOfA();
+        nextDay();
+        dailyWithoutPayoutsOfA(DAY);
+        nextDay();
+        dailyWithoutPayoutsOfA(NEXT_DAY);
+        nextDay();
+        reconcile(DAY);
+
+        String missingFile = "FILE:PAYOUTS:A:" + DAY;
+        String missingNextFile = "FILE:PAYOUTS:A:" + NEXT_DAY;
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("SOURCE_FILE_MISSING", "OPEN"), tuple("SOURCE_FILE_MISSING", "OPEN"),
+                tuple("PAYOUT_MISSING", "OPEN"));
+        assertThat(issueStatus("SOURCE_FILE_MISSING", missingFile)).isEqualTo("OPEN");
+
+        reset(settlementGateway);
+        runJob("IMPORT_PAYOUTS", DAY, "A");
+        runJob("IMPORT_ACQUISITIONS", DAY, "A");
+        reconcile(DAY);
+
+        assertThat(issueStatus("SOURCE_FILE_MISSING", missingFile)).isEqualTo("RESOLVED");
+        assertThat(issueRow("PAYOUT_MISSING").get("status")).isEqualTo("RESOLVED");
+        assertThat(count("SELECT COUNT(*) FROM import_file WHERE source_type = 'ACQUISITIONS' AND source = 'A'"
+                + " AND business_date = ? AND completeness = 'FINAL' AND status = 'LOADED'", DAY)).isEqualTo(1);
+        // D+1의 지급 예정은 다시 받지 않았으므로 남고, 예정일이 지났으므로 미입금은 바로 OPEN이다
+        assertThat(issueStatus("SOURCE_FILE_MISSING", missingNextFile)).isEqualTo("OPEN");
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("SOURCE_FILE_MISSING", "OPEN"), tuple("NOT_DEPOSITED", "OPEN"));
+        assertThat(issueCount("PAYOUT_UNVERIFIED")).isZero();
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void p14_lateAcceptanceDuringPayoutOutageLandsInFetchedRange() throws Exception {
+        PdfExample example = pdfExample();
+        String late = acquisitionRequestId(example.second());
+        LedgerSnapshot before = snapshot();
+        failPayoutDownloadOfA();
+        // 이 청구 하나만 Mock에 도착하지 않는다
+        doAnswer(invocation -> {
+            AcquisitionSubmission submission = invocation.getArgument(0);
+            return submission.requestId().equals(late)
+                    ? new AcquisitionSubmitResult.Unknown("미도달")
+                    : invocation.callRealMethod();
+        }).when(settlementGateway).submit(any());
+        nextDay();
+        dailyWithoutPayoutsOfA(DAY);
+        nextDay();
+        dailyWithoutPayoutsOfA(NEXT_DAY);
+        assertUnresolved(tuple("NOT_ACQUIRED", "OPEN"));
+
+        reset(settlementGateway);
+        nextDay();
+        LocalDate lateDate = DAY.plusDays(2);
+        daily(lateDate);
+
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT business_date FROM acquisition_record WHERE request_id = ?", String.class, late))
+                .isEqualTo(lateDate.toString());
+        assertThat(issueRow("NOT_ACQUIRED").get("status")).isEqualTo("RESOLVED");
+        assertUnresolved(tuple("ACQUISITION_LATE", "OPEN"));
+        // D의 지급 예정은 이 실행의 범위(D+1, D+2) 밖이라 남는다. D+2의 그룹은 예정일 전이다
+        assertUnresolvedDeposit(tuple("SOURCE_FILE_MISSING", "OPEN"), tuple("PAYOUT_MISSING", "OPEN"),
+                tuple("NOT_DEPOSITED", "WAITING"));
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void d1_heldPayoutThenDepositIsOver() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        // 컬럼 6은 status다
+        dailyWithTamperedPayout(row -> with(row, 6, "HELD"));
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("PAYOUT_HELD", "OPEN"));
+        assertThat(issueCount("NOT_DEPOSITED")).isZero();
+
+        uploadDeposit(NEXT_DAY, "BANK-TX-1", payoutRef(DAY), 206_850);
+        reconcile(DAY);
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("PAYOUT_HELD", "OPEN"), tuple("DEPOSIT_OVER", "OPEN"));
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void d4_refundOnlyDayIsNegativePayout() throws Exception {
+        long paymentId = pay("O-1", 100_000);
+        nextDay();
+        daily(DAY);
+        cancel(paymentId);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        daily(NEXT_DAY);
+
+        assertUnresolved();
+        assertUnresolvedDeposit(tuple("NOT_DEPOSITED", "WAITING"), tuple("NEGATIVE_PAYOUT", "OPEN"));
+        String refundGroup = "PAYOUT:" + payoutRef(NEXT_DAY);
+        assertThat(issueRow("NEGATIVE_PAYOUT").get("source_ref")).isEqualTo(refundGroup);
+        // 미입금 대기는 D의 매입 그룹 것이고 환불 그룹에는 없다
+        assertThat(issueRow("NOT_DEPOSITED").get("source_ref")).isEqualTo("PAYOUT:" + payoutRef(DAY));
+        assertThat(issueCount("PAYOUT_GROSS_MISMATCH")).isZero();
+        assertThat(issueCount("FEE_MISMATCH")).isZero();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void d7_purchaseAndRefundInSameGroupNetZero() throws Exception {
+        long paymentId = pay("O-1", 100_000);
+        mockGateway.armAcquisitionFault(acquisitionRequestId(paymentId), "DELAY", 1);
+        nextDay();
+        daily(DAY);
+        cancel(paymentId);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        daily(NEXT_DAY);
+
+        assertThat(jdbcTemplate.queryForList("SELECT business_date, fee_amount, net_amount FROM payout_record"))
+                .extracting(row -> row.get("business_date").toString(), row -> row.get("fee_amount"),
+                        row -> row.get("net_amount"))
+                .containsExactly(tuple(NEXT_DAY.toString(), 0L, 0L));
+        assertUnresolved(tuple("ACQUISITION_LATE", "OPEN"));
+        assertUnresolvedDeposit();
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void f2_missingFeeRuleIsReported() throws Exception {
+        pdfExample();
+        LedgerSnapshot before = snapshot();
+        nextDay();
+        jdbcTemplate.update("DELETE FROM settlement_fee_rule WHERE version = '1' AND provider = 'A'");
+        try {
+            daily(DAY);
+
+            assertUnresolved();
+            assertUnresolvedDeposit(tuple("FEE_MISMATCH", "OPEN"), tuple("NOT_DEPOSITED", "WAITING"));
+            assertThat((String) issueRow("FEE_MISMATCH").get("detail")).contains("NO_FEE_RULE");
+            assertThat(issueRow("FEE_MISMATCH").get("expected_amount")).isNull();
+            assertLedgersIntact(before);
+        } finally {
+            // 시드는 마이그레이션이 한 번만 넣으므로 실패해도 되돌린다
+            jdbcTemplate.update("INSERT INTO settlement_fee_rule (version, provider, fee_rate)"
+                    + " VALUES ('1', 'A', 0.015000)");
+        }
+    }
+
+    private String acquisitionRequestId(long paymentId) {
+        return "ACQ-" + entryId(paymentId, "AUTHORIZE");
     }
 
     private long payComposite(String orderRef) {

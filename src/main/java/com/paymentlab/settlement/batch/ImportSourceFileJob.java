@@ -2,6 +2,7 @@ package com.paymentlab.settlement.batch;
 
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.settlement.application.FailureNote;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RejectReason;
@@ -57,10 +58,12 @@ public class ImportSourceFileJob {
             for (LocalDate date : List.of(businessDate.minusDays(1), businessDate)) {
                 try {
                     downloadAndImport(sourceType, provider, date, run);
-                } catch (SettlementSourceUnavailableException | SourceFileRejectedException e) {
-                    if (failure == null) {
-                        failure = e;
-                    }
+                } catch (SettlementSourceUnavailableException e) {
+                    note(run, date, e.reason());
+                    failure = failure == null ? e : failure;
+                } catch (SourceFileRejectedException e) {
+                    note(run, date, e.reason().name());
+                    failure = failure == null ? e : failure;
                 }
             }
             if (failure != null) {
@@ -78,7 +81,12 @@ public class ImportSourceFileJob {
         JobRequest request = new JobRequest(jobTypeOf(type), businessDate, source, triggeredBy, reason);
         return runner.run(request, run -> {
             initCounts(run);
-            importer.importFile(type, source, businessDate, content, run);
+            try {
+                importer.importFile(type, source, businessDate, content, run);
+            } catch (SourceFileRejectedException e) {
+                note(run, businessDate, e.reason().name());
+                throw e;
+            }
         });
     }
 
@@ -95,6 +103,10 @@ public class ImportSourceFileJob {
             case SettlementFileResult.Unavailable unavailable ->
                     throw new SettlementSourceUnavailableException(provider, type, date, unavailable.reason());
         }
+    }
+
+    private static void note(RunContext run, LocalDate date, String reason) {
+        run.failures().add(new FailureNote(date, reason, null, FailureNote.Phase.LOAD));
     }
 
     private long maxFileBytes() {

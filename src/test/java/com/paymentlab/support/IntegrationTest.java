@@ -50,7 +50,7 @@ public abstract class IntegrationTest {
             "settlement_run_target", "settlement_run",
             "reconciliation_issue", "acquisition_record", "provider_transaction_record",
             "deposit_record", "payout_record", "import_file",
-            "acquisition_request", "settlement_job_run",
+            "acquisition_request", "settlement_job_run", "settlement_schedule_day",
             "point_reservation_lot", "point_reservation", "point_ledger", "point_lot", "point_account",
             "ops_audit_log", "recovery_task", "payment_entry", "payment_attempt", "payment_leg",
             "idempotency_request", "orders", "payment");
@@ -182,6 +182,9 @@ public abstract class IntegrationTest {
         for (String table : TABLES_IN_DELETE_ORDER) {
             jdbcTemplate.execute("DELETE FROM " + table);
         }
+        // 주기 상태는 행이 하나뿐이라 지우지 않고 처음 값으로 되돌린다
+        jdbcTemplate.update("UPDATE settlement_schedule_state SET lease_owner = NULL, lease_until = NULL,"
+                + " resume_settlement_run_id = NULL, resume_attempts = 0, resume_next_at = NULL");
         mockGateway.reset();
         mockGatewayB.reset();
         // Mock reset은 시계를 건드리지 않으므로 매 테스트 시작 시 두 시계를 같은 기준 시각으로 맞춘다

@@ -37,6 +37,7 @@ import java.io.UncheckedIOException;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +62,8 @@ import tools.jackson.databind.json.JsonMapper;
 public class OpsSettlementService {
 
     private static final int MAX_REASON_LENGTH = 200;
+    /** settlement_job_run.triggered_by 컬럼 길이. */
+    private static final int MAX_TRIGGERED_BY_LENGTH = 64;
     /** payout_record.payout_group_id 컬럼 길이. */
     private static final int MAX_PAYOUT_GROUP_ID_LENGTH = 64;
     private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
@@ -174,14 +177,27 @@ public class OpsSettlementService {
     }
 
     @Transactional(readOnly = true)
-    public SettlementJobRunPage jobRuns(String jobType, String businessDate, String status, int page, int size) {
+    public SettlementJobRunPage jobRuns(String jobType, String businessDate, String status, String triggeredBy,
+            int page, int size) {
+        if (triggeredBy != null) {
+            requireTriggeredBy(triggeredBy);
+        }
         Page<SettlementJobRun> result = runs.search(
                 jobType == null ? null : parseName(JobType.class, jobType),
                 businessDate == null ? null : parseDate(businessDate),
                 status == null ? null : parseName(JobRunStatus.class, status),
+                triggeredBy,
                 PageRequest.of(page, size));
         return new SettlementJobRunPage(result.getContent().stream().map(this::toView).toList(), page, size,
                 result.getTotalElements());
+    }
+
+    /** 아무것도 쓰지 않는다. lease가 지난 실행도 그대로 둔다. */
+    @Transactional(readOnly = true)
+    public SettlementJobRunView jobRun(long id) {
+        return runs.findById(id)
+                .map(this::toView)
+                .orElseThrow(() -> new OpsException(OpsErrorCode.SETTLEMENT_JOB_RUN_NOT_FOUND));
     }
 
     @Transactional(readOnly = true)
@@ -337,6 +353,13 @@ public class OpsSettlementService {
         }
     }
 
+    private static void requireTriggeredBy(String triggeredBy) {
+        if (triggeredBy.isEmpty()
+                || triggeredBy.codePointCount(0, triggeredBy.length()) > MAX_TRIGGERED_BY_LENGTH) {
+            throw invalid();
+        }
+    }
+
     private void requireBankAccount(String source) {
         if (!properties.bankAccountRef().equals(source)) {
             throw invalid();
@@ -352,7 +375,9 @@ public class OpsSettlementService {
                 ? Map.of()
                 : jsonMapper.readValue(run.summary(), new TypeReference<Map<String, Long>>() { });
         return new SettlementJobRunView(run.id(), run.jobType().name(), run.businessDate(), run.scope(),
-                run.status().name(), run.triggeredBy(), run.reason(), summary, run.startedAt(), run.finishedAt());
+                run.status().name(), run.triggeredBy(), run.reason(), summary, run.startedAt(), run.finishedAt(),
+                run.failureCode(), run.failureDetail(),
+                run.isExpired(clock.instant().truncatedTo(ChronoUnit.MICROS)));
     }
 
     /** 종결 기록과 조정 참조는 이슈마다 조회하지 않고 한 번에 읽는다. */

@@ -9,6 +9,7 @@ import com.paymentlab.ops.application.SettlementIssueFilter;
 import com.paymentlab.ops.application.SettlementIssuePage;
 import com.paymentlab.ops.application.SettlementIssueView;
 import com.paymentlab.ops.application.SettlementJobRunPage;
+import com.paymentlab.ops.application.SettlementJobRunView;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.domain.IssueHandling;
 import com.paymentlab.settlement.domain.IssueStage;
@@ -59,10 +60,16 @@ public class OpsSettlementController {
             @RequestParam(name = "jobType", required = false) String jobType,
             @RequestParam(name = "businessDate", required = false) String businessDate,
             @RequestParam(name = "status", required = false) String status,
+            @RequestParam(name = "triggeredBy", required = false) String triggeredBy,
             @RequestParam(name = "page", defaultValue = "0") int page,
             @RequestParam(name = "size", defaultValue = "20") int size) {
         requirePage(page, size);
-        return service.jobRuns(jobType, businessDate, status, page, size);
+        return service.jobRuns(jobType, businessDate, status, triggeredBy, page, size);
+    }
+
+    @GetMapping("/job-runs/{id}")
+    public SettlementJobRunView jobRun(@PathVariable("id") long id) {
+        return service.jobRun(id);
     }
 
     @GetMapping("/issues")

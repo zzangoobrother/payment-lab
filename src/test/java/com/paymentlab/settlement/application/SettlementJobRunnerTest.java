@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.SourceType;
+import com.paymentlab.settlement.infrastructure.ClosePreconditionReader.Unmet;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import com.paymentlab.support.IntegrationTest;
 import java.sql.SQLException;
@@ -14,8 +16,11 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
@@ -446,6 +451,114 @@ class SettlementJobRunnerTest extends IntegrationTest {
         assertThat(runCount()).isZero();
         assertThat(runner.run(request(JobType.CLOSE_SETTLEMENT, "*"), run -> { }).status())
                 .isEqualTo(JobRunStatus.SUCCEEDED);
+    }
+
+    @Test
+    void failedRunRecordsCodeByExceptionType() {
+        Map<RuntimeException, String> cases = new LinkedHashMap<>();
+        cases.put(new SettlementSourceUnavailableException("A", SourceType.TRANSACTIONS, DAY, "HTTP_STATUS"),
+                "SETTLEMENT_SOURCE_UNAVAILABLE");
+        cases.put(new SourceFileRejectedException(RejectReason.HEADER_MISMATCH), "SOURCE_FILE_REJECTED");
+        cases.put(new SettlementCloseNotReadyException(Set.of(Unmet.values()[0])), "SETTLEMENT_CLOSE_NOT_READY");
+        cases.put(new IllegalStateException("그 밖의 실패"), "INTERNAL_ERROR");
+
+        cases.forEach((failure, code) -> {
+            AtomicLong runId = new AtomicLong();
+            assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+                runId.set(run.runId());
+                throw failure;
+            })).isSameAs(failure);
+            assertThat(column(runId.get(), "status")).isEqualTo("FAILED");
+            assertThat(column(runId.get(), "failure_code")).as("%s", failure.getClass()).isEqualTo(code);
+        });
+    }
+
+    @Test
+    void succeededAndAbandonedRunsHaveNoFailureCode() throws Exception {
+        long succeeded = runner.run(request(JobType.IMPORT_TRANSACTIONS, "B"), run -> { }).runId();
+        HeldRun abandoned = hold(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { }, run -> {
+            run.failures().add(new FailureNote(DAY, "TOO_LARGE", null, FailureNote.Phase.LOAD));
+            throw new SourceFileRejectedException(RejectReason.TOO_LARGE);
+        }, run -> { });
+        testTime.advance(properties.job().lease());
+        runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> { });
+        abandoned.release();
+        assertThatThrownBy(abandoned::await).hasCauseInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(column(abandoned.runId(), "status")).isEqualTo("ABANDONED");
+        for (long id : List.of(succeeded, abandoned.runId())) {
+            assertThat(column(id, "failure_code")).isNull();
+            assertThat(column(id, "failure_detail")).isNull();
+        }
+    }
+
+    @Test
+    void failureDetailIsWrittenOnlyForFileCodesAndNeverHoldsTheExceptionMessage() {
+        FailureNote note = new FailureNote(DAY, "TOO_LARGE", null, FailureNote.Phase.LOAD);
+        String marker = "SECRET-MARKER";
+        long internal = failWith(note, new IllegalStateException(marker));
+        long notReady = failWith(note, new SettlementCloseNotReadyException(Set.of(Unmet.values()[0])));
+        long unavailable = failWith(note,
+                new SettlementSourceUnavailableException(marker, SourceType.TRANSACTIONS, DAY, marker));
+        long rejected = failWith(note, new SourceFileRejectedException(RejectReason.TOO_LARGE));
+
+        assertThat(column(internal, "failure_detail")).isNull();
+        assertThat(column(notReady, "failure_detail")).isNull();
+        assertThat(column(unavailable, "failure_detail")).isEqualTo(note.text());
+        assertThat(column(rejected, "failure_detail")).isEqualTo(note.text());
+        assertThat(jdbcTemplate.queryForList("SELECT * FROM settlement_job_run").toString())
+                .doesNotContain(marker);
+    }
+
+    @Test
+    void failureNoteTextOmitsAbsentFileAndLoadPhaseAndSanitizesReason() {
+        LocalDate date = LocalDate.of(2026, 12, 23);
+
+        assertThat(new FailureNote(date, "TOO_LARGE", null, FailureNote.Phase.LOAD).text())
+                .isEqualTo("date=2026-12-23 reason=TOO_LARGE");
+        assertThat(new FailureNote(date, "MERCHANT_MISMATCH", 12L, FailureNote.Phase.PRECOMPLETION).text())
+                .isEqualTo("date=2026-12-23 reason=MERCHANT_MISMATCH file=12 phase=PRECOMPLETION");
+        assertThat(new FailureNote(date, "A".repeat(40), 3L, FailureNote.Phase.REVALIDATION).text())
+                .isEqualTo("date=2026-12-23 reason=" + "A".repeat(40) + " file=3 phase=REVALIDATION");
+        for (String reason : new String[] {"x y", "lower", "", "A".repeat(41), null}) {
+            assertThat(new FailureNote(date, reason, null, FailureNote.Phase.LOAD).text())
+                    .as("%s", reason)
+                    .isEqualTo("date=2026-12-23 reason=OTHER");
+        }
+    }
+
+    @Test
+    void failureDetailDropsNotesThatWouldExceed255Chars() {
+        LocalDate date = LocalDate.of(2026, 12, 23);
+        // 32자 노트 일곱 개는 구분자를 더해 230자다
+        FailureNote note = new FailureNote(date, "TOO_LARGE", null, FailureNote.Phase.LOAD);
+        // 24자 노트는 구분자를 더해 정확히 255자가 된다
+        FailureNote shortest = new FailureNote(date, "A", null, FailureNote.Phase.LOAD);
+        String seven = String.join(";", Collections.nCopies(7, note.text()));
+
+        assertThat(new RunFailures().detail()).isNull();
+
+        RunFailures fits = new RunFailures();
+        Collections.nCopies(7, note).forEach(fits::add);
+        fits.add(shortest);
+        assertThat(fits.detail()).isEqualTo(seven + ";" + shortest.text()).hasSize(255);
+
+        RunFailures overflows = new RunFailures();
+        Collections.nCopies(7, note).forEach(overflows::add);
+        overflows.add(note);
+        // 앞에서 하나를 버렸으면 뒤의 짧은 노트도 싣지 않는다
+        overflows.add(shortest);
+        assertThat(overflows.detail()).isEqualTo(seven);
+    }
+
+    private long failWith(FailureNote note, RuntimeException failure) {
+        AtomicLong runId = new AtomicLong();
+        assertThatThrownBy(() -> runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> {
+            runId.set(run.runId());
+            run.failures().add(note);
+            throw failure;
+        })).isSameAs(failure);
+        return runId.get();
     }
 
     private long insertPreparedRun(LocalDate businessDate) {

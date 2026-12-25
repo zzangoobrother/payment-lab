@@ -2,6 +2,7 @@ package com.paymentlab.settlement.batch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -201,6 +202,57 @@ class ImportSourceFileJobTest extends IntegrationTest {
         assertThat(count("SELECT COUNT(*) FROM import_file")).isEqualTo(1);
         assertThat(lastRun("status")).isEqualTo("FAILED");
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void bothFailedDatesAreNotedWhileTheFirstFailureDecidesTheCode() {
+        testTime.advance(Duration.ofDays(2));
+        SettlementFileResult unavailable = new SettlementFileResult.Unavailable("HTTP_STATUS");
+        SettlementFileResult broken = new SettlementFileResult.Downloaded(new byte[] {'x'});
+        doReturn(unavailable).when(settlementGateway).download(anyString(), anyString(), eq(DAY), anyLong());
+        doReturn(broken).when(settlementGateway).download(anyString(), anyString(), eq(NEXT_DAY), anyLong());
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY))
+                .isInstanceOf(SettlementSourceUnavailableException.class);
+
+        assertThat(lastRun("failure_code")).isEqualTo("SETTLEMENT_SOURCE_UNAVAILABLE");
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=HTTP_STATUS;date=2026-12-17 reason=HEADER_MISMATCH");
+
+        // 반대 순서
+        doReturn(broken).when(settlementGateway).download(anyString(), anyString(), eq(DAY), anyLong());
+        doReturn(unavailable).when(settlementGateway).download(anyString(), anyString(), eq(NEXT_DAY), anyLong());
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY)).isInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=HEADER_MISMATCH;date=2026-12-17 reason=HTTP_STATUS");
+    }
+
+    @Test
+    void tooLargeDownloadNotesReasonWithoutFile() {
+        testTime.advance(Duration.ofDays(2));
+        doReturn(new SettlementFileResult.TooLarge()).when(settlementGateway)
+                .download(anyString(), anyString(), any(), anyLong());
+
+        assertThatThrownBy(() -> runTransactions(NEXT_DAY)).isInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
+        assertThat(lastRun("failure_detail"))
+                .isEqualTo("date=2026-12-16 reason=TOO_LARGE;date=2026-12-17 reason=TOO_LARGE");
+        assertThat(count("SELECT COUNT(*) FROM import_file")).isZero();
+    }
+
+    @Test
+    void rejectedUploadNotesItsBusinessDate() {
+        testTime.advance(Duration.ofDays(1));
+
+        assertThatThrownBy(() -> job.upload(SourceType.TRANSACTIONS, "A", DAY, new byte[] {'x'}, "ops", "테스트"))
+                .isInstanceOf(SourceFileRejectedException.class);
+
+        assertThat(lastRun("failure_code")).isEqualTo("SOURCE_FILE_REJECTED");
+        assertThat(lastRun("failure_detail")).isEqualTo("date=2026-12-16 reason=HEADER_MISMATCH");
     }
 
     @Test

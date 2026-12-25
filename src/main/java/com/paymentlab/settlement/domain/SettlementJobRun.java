@@ -1,5 +1,6 @@
 package com.paymentlab.settlement.domain;
 
+import com.paymentlab.settlement.application.RunFailureCode;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -53,6 +54,14 @@ public class SettlementJobRun {
     /** 마지막으로 커밋된 처리 건수(JSON). */
     @Column(length = 1000)
     private String summary;
+
+    /** 실패한 실행의 코드. FAILED가 아니면 null. */
+    @Column(name = "failure_code", length = 64)
+    private String failureCode;
+
+    /** 실패한 파일들의 요약. 파일에 관한 실패 코드에만 있다. */
+    @Column(name = "failure_detail", length = 255)
+    private String failureDetail;
 
     @Column(name = "started_at", nullable = false)
     private Instant startedAt;
@@ -114,8 +123,10 @@ public class SettlementJobRun {
     }
 
     /** 요약은 마지막으로 커밋된 값을 그대로 둔다. */
-    public void fail(Instant now) {
+    public void fail(Instant now, RunFailureCode code, String detail) {
         finish(JobRunStatus.FAILED, now);
+        this.failureCode = code.name();
+        this.failureDetail = detail;
     }
 
     /** 요약은 마지막으로 커밋된 값을 그대로 둔다. */
@@ -153,6 +164,18 @@ public class SettlementJobRun {
 
     public JobRunStatus status() {
         return status;
+    }
+
+    public Instant leaseUntil() {
+        return leaseUntil;
+    }
+
+    public String failureCode() {
+        return failureCode;
+    }
+
+    public String failureDetail() {
+        return failureDetail;
     }
 
     public String triggeredBy() {

@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -15,6 +16,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
@@ -36,7 +38,10 @@ import com.paymentlab.support.MutableClock;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -887,6 +892,92 @@ class OpsSettlementApiTest extends IntegrationTest {
     }
 
     @Test
+    void jobRunViewShowsFailureCodeDetailAndLeaseExpiry() throws Exception {
+        testTime.advance(Duration.ofDays(1));
+        doReturn(new SettlementFileResult.Unavailable("HTTP_STATUS")).when(settlementGateway)
+                .download(anyString(), anyString(), any(), anyLong());
+        runJob("IMPORT_TRANSACTIONS", DAY, "A").andExpect(status().isBadGateway());
+
+        JsonNode failed = json(query("/job-runs")).get("items").get(0);
+        assertThat(failed.get("failureCode").asString()).isEqualTo("SETTLEMENT_SOURCE_UNAVAILABLE");
+        assertThat(failed.get("failureDetail").asString())
+                .isEqualTo("date=2026-12-15 reason=HTTP_STATUS;date=2026-12-16 reason=HTTP_STATUS");
+        assertThat(failed.get("leaseExpired").asBoolean()).isFalse();
+        JsonNode one = json(query("/job-runs/" + failed.get("id").asLong()));
+        assertThat(one).isEqualTo(failed);
+
+        // 프로세스가 죽어 RUNNING으로 남은 실행
+        LocalDateTime leaseUntil = utc(testTime.now().plus(Duration.ofMinutes(10)));
+        long id = insertRun("RUNNING", "ops", leaseUntil);
+        assertThat(json(query("/job-runs/" + id)).get("leaseExpired").asBoolean()).isFalse();
+        // lease_until ≤ 지금 경계
+        testTime.advance(Duration.ofMinutes(10));
+
+        JsonNode expired = json(query("/job-runs/" + id));
+        assertThat(expired.get("status").asString()).isEqualTo("RUNNING");
+        assertThat(expired.get("leaseExpired").asBoolean()).isTrue();
+        assertThat(expired.get("failureCode").isNull()).isTrue();
+        assertThat(expired.get("failureDetail").isNull()).isTrue();
+        assertThat(jdbcTemplate.queryForMap("SELECT status, lease_until FROM settlement_job_run WHERE id = ?", id))
+                .containsEntry("status", "RUNNING")
+                .containsEntry("lease_until", leaseUntil);
+
+        runJob("RECONCILE", DAY, null).andExpect(status().isOk());
+
+        JsonNode abandoned = json(query("/job-runs/" + id));
+        assertThat(abandoned.get("status").asString()).isEqualTo("ABANDONED");
+        assertThat(abandoned.get("leaseExpired").asBoolean()).isFalse();
+        assertThat(abandoned.get("failureCode").isNull()).isTrue();
+    }
+
+    @Test
+    void jobRunLookupOfUnknownIdIs404() throws Exception {
+        for (String id : List.of("0", "-1", "999999")) {
+            query("/job-runs/" + id)
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("SETTLEMENT_JOB_RUN_NOT_FOUND"));
+        }
+        expectInvalid(query("/job-runs/abc"));
+    }
+
+    @Test
+    void jobRunFilterAcceptsSchedulerTriggerAndRejectsMalformed() throws Exception {
+        long scheduled = insertRun("SUCCEEDED", "system:scheduler", utc(testTime.now()));
+        insertRun("SUCCEEDED", "ops", utc(testTime.now()));
+
+        JsonNode page = json(query("/job-runs?triggeredBy=system:scheduler"));
+
+        assertThat(page.get("totalElements").asLong()).isEqualTo(1);
+        assertThat(page.get("items").get(0).get("id").asLong()).isEqualTo(scheduled);
+        assertThat(json(query("/job-runs?triggeredBy=" + "a".repeat(64))).get("totalElements").asLong()).isZero();
+        expectInvalid(query("/job-runs?triggeredBy="));
+        expectInvalid(query("/job-runs?triggeredBy=" + "a".repeat(65)));
+    }
+
+    @Test
+    void operatorCannotImpersonateScheduler() throws Exception {
+        mockMvc.perform(post(BASE + "/jobs").header("X-Ops-Token", OPS_TOKEN)
+                        .header("X-Operator-Id", "system:scheduler")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonMapper.writeValueAsString(jobBody("RECONCILE", DAY, null, "사유"))))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("OPS_UNAUTHORIZED"));
+
+        assertThat(runCount()).isZero();
+    }
+
+    private long insertRun(String status, String triggeredBy, LocalDateTime leaseUntil) {
+        jdbcTemplate.update("INSERT INTO settlement_job_run (job_type, business_date, scope, status, lease_until,"
+                + " triggered_by, reason, started_at) VALUES ('IMPORT_TRANSACTIONS', ?, 'A', ?, ?, ?, '테스트', ?)",
+                DAY, status, leaseUntil, triggeredBy, utc(testTime.now()));
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM settlement_job_run", Long.class);
+    }
+
+    private static LocalDateTime utc(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneOffset.UTC);
+    }
+
+    @Test
     void settlementApiRequiresOpsToken() throws Exception {
         List<MockHttpServletRequestBuilder> requests = List.of(
                 post(BASE + "/jobs").contentType(MediaType.APPLICATION_JSON)
@@ -894,6 +985,7 @@ class OpsSettlementApiTest extends IntegrationTest {
                 post(BASE + "/source-files?type=TRANSACTIONS&source=A&businessDate=2026-12-15&reason=x")
                         .contentType("text/csv").content("x"),
                 get(BASE + "/job-runs"),
+                get(BASE + "/job-runs/1"),
                 get(BASE + "/issues"),
                 get(BASE + "/issues/1"),
                 get(BASE + "/payout-groups?provider=A&businessDate=2026-12-15"),

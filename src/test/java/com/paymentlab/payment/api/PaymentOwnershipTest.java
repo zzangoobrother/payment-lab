@@ -259,6 +259,34 @@ class PaymentOwnershipTest extends IntegrationTest {
     }
 
     @Test
+    void foreignCancelDoesNotWaitForLock() throws Exception {
+        long paymentId = paidByA(ORDER_REF, "k-1");
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> holder = executor.submit(() -> transactions.executeWithoutResult(status -> {
+                jdbcTemplate.queryForList("SELECT id FROM payment WHERE id = ? FOR UPDATE", paymentId);
+                locked.countDown();
+                await(release);
+            }));
+            assertThat(locked.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+            Future<Response> others = executor.submit(() -> cancel(B, "c-1", paymentId));
+
+            assertNotFound(others.get(WAIT_SECONDS, TimeUnit.SECONDS), "PAYMENT_NOT_FOUND");
+            assertThat(holder.isDone()).as("잠금을 놓기 전에 응답해야 한다").isFalse();
+            release.countDown();
+            holder.get(WAIT_SECONDS, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(storedStatus(paymentId)).isEqualTo("PAID");
+    }
+
+    @Test
     void orderReplacedAfterOwnershipCheckIsNotPaid() throws Exception {
         long orderId = testOrders.create(ORDER_REF, Channel.ONLINE, AMOUNT).id();
         testPoints.earn(2, 100_000, testTime.now().plus(Duration.ofDays(365)));

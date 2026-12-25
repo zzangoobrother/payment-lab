@@ -566,7 +566,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         }).when(gateway).cancel(any(CancellationRequest.class));
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
-            // B가 채널을 읽은 직후 멈춘다
+            // B가 소유자를 읽은 직후 멈춘다
             Future<CancelOutcome> b = executor.submit(() -> cancel("c-B", paymentId));
             assertThat(bPaused.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
             // A의 TX1이 커밋된 뒤 호출 중에 멈춘다
@@ -740,7 +740,7 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
 
     // ---------- 같은 멱등 키의 동시 충돌 (L-1) ----------
 
-    /** 두 요청이 모두 채널을 읽은 뒤(= 멱등 행 조회 전)에 함께 진행하도록 맞춘다. 둘 다 "행 없음"을 보게 된다. */
+    /** 두 요청이 모두 소유자를 읽은 뒤(= 멱등 행 조회 전)에 함께 진행하도록 맞춘다. 둘 다 "행 없음"을 보게 된다. */
     private void syncBothBeforeIdempotencyLookup() {
         CountDownLatch arrived = new CountDownLatch(2);
         doAnswer(invocation -> {

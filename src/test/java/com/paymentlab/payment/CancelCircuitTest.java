@@ -11,10 +11,15 @@ import com.paymentlab.payment.application.CancelOutcome;
 import com.paymentlab.payment.application.CancelPreparation;
 import com.paymentlab.payment.application.CancelResultKind;
 import com.paymentlab.payment.application.CancelService;
+import com.paymentlab.payment.application.Caller;
+import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PayOutcome;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.shared.Channel;
+import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.DeadGateway;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.support.RecoveryScenarios;
@@ -250,5 +255,77 @@ class CancelCircuitTest extends RecoveryScenarios {
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
         // 새 키는 여전히 503이다
         assertUnavailable("c-new", paymentId);
+    }
+
+    /** X가 멱등 행 없음을 확인한 뒤 멈춘 사이 같은 키의 Y가 거절로 끝나고 회로가 열리면, X는 Y의 결과를 재생한다. */
+    private void assertSameKeyReplaysAfterCircuitOpened(long paymentId) throws Exception {
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
+        CountDownLatch xPaused = new CountDownLatch(1);
+        CountDownLatch xResume = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (first.getAndSet(false)) {
+                xPaused.countDown();
+                if (!xResume.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("재개 대기 시간 초과");
+                }
+            }
+            return null;
+        }).when(hooks).afterIdempotencyMiss(anyLong());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<CancelOutcome> x = executor.submit(() -> cancel("c-same", paymentId));
+            assertThat(xPaused.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+            CancelOutcome y = cancel("c-same", paymentId);
+            assertThat(y.kind()).isEqualTo(CancelResultKind.REJECTED);
+            providerCircuits.circuitBreaker("A").transitionToForcedOpenState();
+            xResume.countDown();
+
+            CancelOutcome xOutcome = x.get(WAIT_SECONDS, TimeUnit.SECONDS);
+            assertThat(xOutcome.kind()).isEqualTo(y.kind());
+            assertThat(xOutcome.view()).isEqualTo(y.view());
+        } finally {
+            xResume.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    /** 회원 2가 자기 결제를 같은 키 'c-same'으로 먼저 취소해 둔다. */
+    private void cancelByOtherMemberWithSameKey() {
+        Caller other = TestCallers.member(2);
+        testOrders.create("O-CC-OTHER", Channel.ONLINE, 2, AMOUNT);
+        long otherId = paymentService.pay(new PayCommand(other, "PAY-CC-OTHER", "O-CC-OTHER", Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(AMOUNT))), "mock-approve")).view().paymentId();
+        assertThat(cancelService.cancel(new CancelCommand(other, "c-same", otherId)).kind())
+                .isEqualTo(CancelResultKind.CANCELED);
+    }
+
+    /** 회로가 열려 있을 때의 재조회는 다른 회원의 같은 키 행이 있어도 자기 행을 재생한다. */
+    @Test
+    void circuitOpenRecheckReplaysOwnRowNotOthers() throws Exception {
+        cancelByOtherMemberWithSameKey();
+        long paymentId = paidPayment("O-CC9");
+        long callsBefore = mockGateway.stats().cancelCalls();
+
+        assertSameKeyReplaysAfterCircuitOpened(paymentId);
+
+        assertThat(mockGateway.stats().cancelCalls() - callsBefore).isEqualTo(1);
+    }
+
+    /** 자기 행이 없으면 다른 회원의 같은 키 행은 보지 않고 503이다. */
+    @Test
+    void circuitOpenRecheckIgnoresOthersRow() {
+        cancelByOtherMemberWithSameKey();
+        long paymentId = paidPayment("O-CC10");
+        long callsBefore = mockGateway.stats().cancelCalls();
+        providerCircuits.circuitBreaker("A").transitionToForcedOpenState();
+
+        assertUnavailable("c-same", paymentId);
+
+        assertThat(mockGateway.stats().cancelCalls() - callsBefore).isZero();
+        assertThat(count("SELECT COUNT(*) FROM idempotency_request"
+                + " WHERE operation = 'CANCEL_PAYMENT' AND payment_id = ?", paymentId)).isZero();
     }
 }

@@ -346,7 +346,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
             try {
                 executor.submit(() -> jdbcTemplate.update("""
                         INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash,
-                            payment_id, created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
+                            payment_id, created_at) VALUES ('ONLINE:1', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
                         "0".repeat(64), firstPaymentId)).get(10, TimeUnit.SECONDS);
             } finally {
                 executor.shutdownNow();

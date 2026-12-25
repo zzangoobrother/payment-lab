@@ -290,7 +290,7 @@ class SchemaConstraintTest extends IntegrationTest {
         }
     }
 
-    /** 별도 트랜잭션에서 (channel, orderRef)로 찾은 주문의 저장된 주문 참조를 돌려준다. */
+    /** (channel, orderRef)로 소유자를 찾아 그 주문의 저장된 주문 참조를 돌려준다. */
     private String storedOrderRef(String orderRef) {
         return orderRepository.findOwner(Channel.ONLINE, orderRef)
                 .flatMap(owner -> orderRepository.findById(owner.orderId()))

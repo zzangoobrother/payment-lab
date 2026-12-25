@@ -192,7 +192,7 @@ public class PaymentPreparation {
     private void linkOrderAndSaveIdempotencyRow(PayCommand command, OrderStub order, Payment payment,
             String payloadHash, Instant now) {
         order.assignActivePayment(payment.id());
-        idempotencyRequests.save(IdempotencyRequest.of(command.channel().name(), OPERATION_CREATE_PAYMENT,
+        idempotencyRequests.save(IdempotencyRequest.of(command.caller().idempotencyScope(), OPERATION_CREATE_PAYMENT,
                 command.idempotencyKey(), payloadHash, payment.id(), now));
         // 유일 제약 위반을 커밋 전에, 이 메서드 안에서 드러내기 위해 flush한다
         idempotencyRequests.flush();
@@ -209,7 +209,7 @@ public class PaymentPreparation {
 
     private Optional<IdempotencyRequest> findIdempotencyRow(PayCommand command) {
         return idempotencyRequests.findByClientScopeAndOperationAndIdemKey(
-                command.channel().name(), OPERATION_CREATE_PAYMENT, command.idempotencyKey());
+                command.caller().idempotencyScope(), OPERATION_CREATE_PAYMENT, command.idempotencyKey());
     }
 
     private PreparedPayment replay(IdempotencyRequest row, String payloadHash) {

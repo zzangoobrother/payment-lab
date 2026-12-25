@@ -19,15 +19,19 @@ public class OpsSettlementCloseService {
     private static final int MAX_VERSION_LENGTH = 32;
     /** settlement_fee_rule.fee_rate의 소수 자릿수. */
     private static final int RATE_SCALE = 6;
+    /** settlement_adjustment.adjustment_ref 컬럼 길이. */
+    private static final int MAX_ADJUSTMENT_REF_LENGTH = 64;
 
     private final OpsSettlementCloseTransaction transaction;
     private final FeePolicyReader feePolicies;
+    private final OpsSettlementService settlementService;
     private final Set<String> settlementProviders;
 
     public OpsSettlementCloseService(OpsSettlementCloseTransaction transaction, FeePolicyReader feePolicies,
-            Set<String> settlementProviders) {
+            OpsSettlementService settlementService, Set<String> settlementProviders) {
         this.transaction = transaction;
         this.feePolicies = feePolicies;
+        this.settlementService = settlementService;
         this.settlementProviders = settlementProviders;
     }
 
@@ -58,6 +62,20 @@ public class OpsSettlementCloseService {
 
     public FeePolicyView.Listing feePolicies() {
         return new FeePolicyView.Listing(feePolicies.all().stream().map(OpsSettlementCloseService::toView).toList());
+    }
+
+    /**
+     * @param adjustmentRef 관련 조정이 없으면 null
+     * @return 종결한 뒤의 이슈
+     */
+    public SettlementIssueView closeIssue(long issueId, String reason, String adjustmentRef, String operatorId) {
+        OpsSettlementService.requireReason(reason);
+        if (adjustmentRef != null && (adjustmentRef.isEmpty()
+                || adjustmentRef.codePointCount(0, adjustmentRef.length()) > MAX_ADJUSTMENT_REF_LENGTH)) {
+            throw invalid();
+        }
+        transaction.closeIssue(issueId, reason, adjustmentRef, operatorId);
+        return settlementService.issue(issueId);
     }
 
     /** 길이는 DB 컬럼처럼 글자(코드 포인트) 수로 잰다. */

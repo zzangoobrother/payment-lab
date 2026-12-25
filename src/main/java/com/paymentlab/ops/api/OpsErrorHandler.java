@@ -2,6 +2,9 @@ package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.OpsErrorCode;
 import com.paymentlab.ops.application.OpsException;
+import com.paymentlab.settlement.application.AdjustmentNotFoundException;
+import com.paymentlab.settlement.application.IssueNotFoundException;
+import com.paymentlab.settlement.application.IssueNotOpenException;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
 import com.paymentlab.settlement.application.SettlementSourceUnavailableException;
 import com.paymentlab.settlement.application.SourceFileRejectedException;
@@ -33,6 +36,21 @@ public class OpsErrorHandler {
     @ExceptionHandler(SettlementJobRunningException.class)
     ResponseEntity<ProblemDetail> handleJobRunning(SettlementJobRunningException e) {
         return problem(OpsErrorCode.SETTLEMENT_JOB_RUNNING);
+    }
+
+    @ExceptionHandler(IssueNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleIssueNotFound(IssueNotFoundException e) {
+        return problem(OpsErrorCode.ISSUE_NOT_FOUND);
+    }
+
+    @ExceptionHandler(IssueNotOpenException.class)
+    ResponseEntity<ProblemDetail> handleIssueNotOpen(IssueNotOpenException e) {
+        return problem(OpsErrorCode.ISSUE_NOT_OPEN);
+    }
+
+    @ExceptionHandler(AdjustmentNotFoundException.class)
+    ResponseEntity<ProblemDetail> handleAdjustmentNotFound(AdjustmentNotFoundException e) {
+        return problem(OpsErrorCode.ADJUSTMENT_NOT_FOUND);
     }
 
     @ExceptionHandler(SettlementSourceUnavailableException.class)

@@ -2,9 +2,11 @@ package com.paymentlab.ops.api;
 
 import com.paymentlab.ops.application.FeePolicyView;
 import com.paymentlab.ops.application.OpsSettlementCloseService;
+import com.paymentlab.ops.application.SettlementIssueView;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -30,6 +32,12 @@ public class OpsSettlementCloseController {
                 body.effectiveFrom(), body.rates(), body.reason(), operatorId);
         return ResponseEntity.status(registration.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .body(registration.policy());
+    }
+
+    @PostMapping("/issues/{id}/close")
+    public SettlementIssueView closeIssue(@PathVariable long id, @RequestBody IssueCloseRequest body,
+            @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
+        return service.closeIssue(id, body.reason(), body.adjustmentRef(), operatorId);
     }
 
     @GetMapping("/fee-policies")

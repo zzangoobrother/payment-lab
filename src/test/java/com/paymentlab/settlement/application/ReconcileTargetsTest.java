@@ -134,6 +134,9 @@ class ReconcileTargetsTest extends RecoveryScenarios {
         if (status == IssueStatus.RESOLVED) {
             issue.resolve(null, TestTime.BASE_TIME);
         }
+        if (status == IssueStatus.CLOSED) {
+            issue.closeManually("CLOSURE:1", TestTime.BASE_TIME);
+        }
         issues.save(issue);
     }
 
@@ -309,5 +312,20 @@ class ReconcileTargetsTest extends RecoveryScenarios {
 
         assertThat(reader.collect(DAY, LAST_START).payoutGroups()).containsExactly(group("G-FIRST"),
                 group("G-SECOND"));
+    }
+
+    @Test
+    void closedIssueUnitIsCollectedButClosedSourceConflictIsNot() {
+        long entry = oldSettledEntry("O-1");
+        long conflictEntry = oldSettledEntry("O-2");
+        issue(IssueType.NOT_ACQUIRED, SourceRef.of("ENTRY", entry), IssueStatus.CLOSED);
+        issue(IssueType.PAYOUT_HELD, SourceRef.of("PAYOUT", "A", "G-CLOSED"), IssueStatus.CLOSED);
+        issue(IssueType.SOURCE_CONFLICT, SourceRef.of("ENTRY", conflictEntry), IssueStatus.CLOSED);
+
+        ReconcileTargets targets = reader.collect(DAY, LAST_START);
+
+        assertThat(targets.entryIds()).containsExactly(entry);
+        assertThat(targets.authKeys()).containsExactly(keyOf(entry));
+        assertThat(targets.payoutGroups()).containsExactly(group("G-CLOSED"));
     }
 }

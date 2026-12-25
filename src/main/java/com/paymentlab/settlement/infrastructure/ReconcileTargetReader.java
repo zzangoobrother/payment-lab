@@ -101,7 +101,7 @@ public class ReconcileTargetReader {
                     .forEach(deposit -> addDeposit(deposit, payoutGroups, depositIds));
         }
 
-        for (ReconciliationIssue issue : issues.findOpenExcluding(IssueType.SOURCE_CONFLICT)) {
+        for (ReconciliationIssue issue : issues.findReevaluatedExcluding(IssueType.SOURCE_CONFLICT)) {
             addIssueUnit(SourceRef.parts(issue.sourceRef()), authKeys, entryIds, orphanRecordIds, payoutGroups,
                     depositIds);
         }
@@ -142,7 +142,7 @@ public class ReconcileTargetReader {
                 .collect(Collectors.toMap(AcquisitionRequest::requestId, Function.identity()));
     }
 
-    /** 열린 이슈의 source_ref가 가리키는 단위. FILE, RESERVATION은 각 재조정기가 스스로 다시 본다. */
+    /** 열렸거나 수동 종결한 이슈의 source_ref가 가리키는 단위. FILE, RESERVATION은 각 재조정기가 스스로 다시 본다. */
     private void addIssueUnit(List<String> parts, Set<AuthKey> authKeys, Set<Long> entryIds,
             Set<Long> orphanRecordIds, Set<PayoutGroupKey> payoutGroups, Set<Long> depositIds) {
         switch (parts.getFirst()) {

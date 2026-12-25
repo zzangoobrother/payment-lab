@@ -19,6 +19,8 @@ public class OpsAuditLog {
     public static final String POINT_LOT = "POINT_LOT";
     public static final String REGISTER_FEE_POLICY = "REGISTER_FEE_POLICY";
     public static final String FEE_POLICY_VERSION = "FEE_POLICY_VERSION";
+    public static final String CLOSE_ISSUE = "CLOSE_ISSUE";
+    public static final String RECONCILIATION_ISSUE = "RECONCILIATION_ISSUE";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

@@ -9,6 +9,7 @@ import com.paymentlab.settlement.batch.ImportSourceFileJob;
 import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.batch.SubmitAcquisitionJob;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.IssueClosure;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
@@ -16,13 +17,16 @@ import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.settlement.domain.PayoutRecord;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
+import com.paymentlab.settlement.domain.SettlementAdjustment;
 import com.paymentlab.settlement.domain.SettlementJobRun;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
+import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.settlement.infrastructure.SettlementAdjustmentRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,6 +37,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
@@ -67,6 +72,8 @@ public class OpsSettlementService {
     private final ReconcileJob reconcileJob;
     private final SettlementJobRunRepository runs;
     private final ReconciliationIssueRepository issues;
+    private final IssueClosureRepository closures;
+    private final SettlementAdjustmentRepository adjustments;
     private final PayoutRecordRepository payouts;
     private final AcquisitionRecordRepository acquisitions;
     private final PayoutGroupFactsReader payoutGroupFacts;
@@ -78,6 +85,7 @@ public class OpsSettlementService {
 
     public OpsSettlementService(SubmitAcquisitionJob submitAcquisitionJob, ImportSourceFileJob importSourceFileJob,
             ReconcileJob reconcileJob, SettlementJobRunRepository runs, ReconciliationIssueRepository issues,
+            IssueClosureRepository closures, SettlementAdjustmentRepository adjustments,
             PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
             PayoutGroupFactsReader payoutGroupFacts, Set<String> settlementProviders,
             SettlementProperties properties, BusinessCalendar calendar, Clock clock, JsonMapper jsonMapper) {
@@ -86,6 +94,8 @@ public class OpsSettlementService {
         this.reconcileJob = reconcileJob;
         this.runs = runs;
         this.issues = issues;
+        this.closures = closures;
+        this.adjustments = adjustments;
         this.payouts = payouts;
         this.acquisitions = acquisitions;
         this.payoutGroupFacts = payoutGroupFacts;
@@ -164,14 +174,13 @@ public class OpsSettlementService {
                 .toList();
         Page<ReconciliationIssue> result = issues.search(filter.stage(), filter.issueType(), types,
                 filter.status(), filter.provider(), filter.from(), filter.to(), PageRequest.of(page, size));
-        return new SettlementIssuePage(result.getContent().stream().map(OpsSettlementService::toView).toList(),
-                page, size, result.getTotalElements());
+        return new SettlementIssuePage(toViews(result.getContent()), page, size, result.getTotalElements());
     }
 
     @Transactional(readOnly = true)
     public SettlementIssueView issue(long id) {
         return issues.findById(id)
-                .map(OpsSettlementService::toView)
+                .map(issue -> toViews(List.of(issue)).getFirst())
                 .orElseThrow(() -> new OpsException(OpsErrorCode.ISSUE_NOT_FOUND));
     }
 
@@ -226,8 +235,8 @@ public class OpsSettlementService {
         return new PayoutGroupSummaryView(groupId, payout != null,
                 payout == null ? null : payout.netAmount(),
                 payout == null ? null : payout.expectedDate(),
-                issues.countByStageAndSourceRefAndStatusNot(IssueStage.DEPOSIT, payoutSourceRef(provider, groupId),
-                        IssueStatus.RESOLVED));
+                issues.countByStageAndSourceRefAndStatusIn(IssueStage.DEPOSIT, payoutSourceRef(provider, groupId),
+                        IssueStatus.unresolved()));
     }
 
     private static String payoutSourceRef(String provider, String payoutGroupId) {
@@ -320,11 +329,31 @@ public class OpsSettlementService {
                 run.status().name(), run.triggeredBy(), run.reason(), summary, run.startedAt(), run.finishedAt());
     }
 
-    private static SettlementIssueView toView(ReconciliationIssue issue) {
+    /** 종결 기록과 조정 참조는 이슈마다 조회하지 않고 한 번에 읽는다. */
+    private List<SettlementIssueView> toViews(List<ReconciliationIssue> found) {
+        List<IssueClosure> closed = closures.findByIssueIdInOrderById(
+                found.stream().map(ReconciliationIssue::id).toList());
+        Map<Long, String> adjustmentRefs = adjustments.findAllById(
+                        closed.stream().map(IssueClosure::adjustmentId).filter(Objects::nonNull).distinct().toList())
+                .stream()
+                .collect(Collectors.toMap(SettlementAdjustment::id, SettlementAdjustment::adjustmentRef));
+        Map<Long, List<SettlementIssueView.Closure>> byIssue = closed.stream()
+                .collect(Collectors.groupingBy(IssueClosure::issueId, Collectors.mapping(
+                        closure -> new SettlementIssueView.Closure(closure.reason(),
+                                closure.adjustmentId() == null ? null : adjustmentRefs.get(closure.adjustmentId()),
+                                closure.closedBy(), closure.closedAt()),
+                        Collectors.toList())));
+        return found.stream()
+                .map(issue -> toView(issue, byIssue.getOrDefault(issue.id(), List.of())))
+                .toList();
+    }
+
+    private static SettlementIssueView toView(ReconciliationIssue issue,
+            List<SettlementIssueView.Closure> closures) {
         return new SettlementIssueView(issue.id(), issue.paymentId(), issue.stage().name(), issue.issueType().name(),
                 issue.sourceRef(), issue.issueType().handling().name(), issue.status().name(),
                 issue.expectedAmount(), issue.actualAmount(), issue.difference(), issue.provider(),
                 issue.businessDate(), issue.detail(), issue.firstSeenAt(), issue.lastSeenAt(), issue.resolvedAt(),
-                issue.resolutionRef());
+                issue.resolutionRef(), closures);
     }
 }

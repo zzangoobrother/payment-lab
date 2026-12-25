@@ -13,6 +13,7 @@ import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.InternalCheckReconciler;
+import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementHooks;
@@ -25,6 +26,7 @@ import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.domain.Verdict;
+import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
@@ -66,6 +68,10 @@ class ReconcileJobTest extends RecoveryScenarios {
     ReconciliationIssueRepository issues;
     @Autowired
     FeePolicyRegistrar registrar;
+    @Autowired
+    IssueCloseService closeService;
+    @Autowired
+    IssueClosureRepository closures;
     @MockitoSpyBean
     SettlementHooks hooks;
     @MockitoSpyBean
@@ -468,7 +474,7 @@ class ReconcileJobTest extends RecoveryScenarios {
     private List<ReconciliationIssue> unresolvedOf(String groupId) {
         return issues.findAll().stream()
                 .filter(issue -> issue.sourceRef().equals(SourceRef.of("PAYOUT", "A", groupId))
-                        && issue.status() != IssueStatus.RESOLVED)
+                        && issue.status().isUnresolved())
                 .toList();
     }
 
@@ -584,5 +590,52 @@ class ReconcileJobTest extends RecoveryScenarios {
         assertThat(reconciledAtOf("2")).isNull();
         reconcile();
         assertThat(reconciledAtOf("2")).isNotNull();
+    }
+
+    @Test
+    void closedFileMissingAndOrphanReservationStayClosedAfterReconcile() {
+        orphanReservation();
+        testTime.advance(Duration.ofDays(2));
+        reconcile();
+        ReconciliationIssue arriving = fileIssue(IssueStage.AUTHORIZATION, SourceType.TRANSACTIONS, "A");
+        ReconciliationIssue neverArriving = fileIssue(IssueStage.AUTHORIZATION, SourceType.TRANSACTIONS, "B");
+        ReconciliationIssue orphan = issuesOf(IssueType.ORPHAN_POINT_RESERVATION).getFirst();
+        List<Long> ids = List.of(arriving.id(), neverArriving.id(), orphan.id());
+        ids.forEach(id -> closeService.close(id, "확인함", null, "op"));
+        List<String> closureRefs = closures.findByIssueIdInOrderById(ids).stream()
+                .map(closure -> SourceRef.of("CLOSURE", closure.id()))
+                .toList();
+        assertThat(closureRefs).hasSize(3);
+        testTime.advance(Duration.ofHours(1));
+        importFiles("A");
+        Instant evaluated = testTime.now();
+
+        reconcile();
+
+        assertStillClosed(ids, closureRefs);
+        // 파일이 아직 없는 B와 그대로인 예약은 다시 발견돼 lastSeenAt만 바뀐다. 파일이 온 A는 해소 판정이라 그대로다
+        assertThat(issues.findById(neverArriving.id()).orElseThrow().lastSeenAt()).isEqualTo(evaluated);
+        assertThat(issues.findById(orphan.id()).orElseThrow().lastSeenAt()).isEqualTo(evaluated);
+        assertThat(issues.findById(arriving.id()).orElseThrow().lastSeenAt()).isEqualTo(arriving.lastSeenAt());
+
+        // 예약이 더는 이상 예약이 아니어도 사람이 닫은 기록은 그대로다
+        jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'");
+        reconcile();
+
+        assertStillClosed(ids, closureRefs);
+        assertThat(closures.findByIssueIdInOrderById(ids)).hasSize(3);
+    }
+
+    private void assertStillClosed(List<Long> ids, List<String> closureRefs) {
+        for (int i = 0; i < ids.size(); i++) {
+            ReconciliationIssue issue = issues.findById(ids.get(i)).orElseThrow();
+            assertThat(issue.status()).isEqualTo(IssueStatus.CLOSED);
+            assertThat(issue.resolutionRef()).isEqualTo(closureRefs.get(i));
+        }
+    }
+
+    private ReconciliationIssue fileIssue(IssueStage stage, SourceType type, String provider) {
+        return issues.findByStageAndSourceRefAndIssueType(stage, fileRef(type, provider),
+                IssueType.SOURCE_FILE_MISSING).orElseThrow();
     }
 }

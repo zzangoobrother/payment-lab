@@ -17,7 +17,17 @@ public enum IssueType {
     ACQUISITION_LATE(IssueHandling.MANUAL),
     DUPLICATE_ACQUISITION(IssueHandling.MANUAL),
     ORPHAN_POINT_RESERVATION(IssueHandling.MANUAL),
-    SOURCE_CONFLICT(IssueHandling.MANUAL);
+    SOURCE_CONFLICT(IssueHandling.MANUAL),
+    PAYOUT_MISSING(IssueHandling.AUTO),
+    PAYOUT_UNVERIFIED(IssueHandling.AUTO),
+    NOT_DEPOSITED(IssueHandling.AUTO),
+    DEPOSIT_SHORT(IssueHandling.AUTO),
+    UNMATCHED_DEPOSIT(IssueHandling.AUTO),
+    PAYOUT_GROSS_MISMATCH(IssueHandling.MANUAL),
+    FEE_MISMATCH(IssueHandling.MANUAL),
+    NEGATIVE_PAYOUT(IssueHandling.MANUAL),
+    PAYOUT_HELD(IssueHandling.MANUAL),
+    DEPOSIT_OVER(IssueHandling.MANUAL);
 
     private final IssueHandling handling;
 

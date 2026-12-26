@@ -1,0 +1,62 @@
+package com.paymentlab.settlement.infrastructure;
+
+import com.paymentlab.settlement.domain.AcquisitionKind;
+import com.paymentlab.settlement.domain.AcquisitionRequestStatus;
+import com.paymentlab.shared.money.Money;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+/** 매입 청구를 값으로 묶어 읽는다. 엔티티를 세션에 남기지 않고, 앞의 JPA 변경을 flush하지도 않는다. */
+@Repository
+public class AcquisitionRequestReader {
+
+    public record Row(long id, String requestId, long paymentEntryId, AcquisitionKind kind, String provider,
+            Money amount, AcquisitionRequestStatus status, String rejectCode, int submitCount) {
+    }
+
+    private static final String SELECT = """
+            SELECT id, request_id, payment_entry_id, kind, provider, amount, status, reject_code, submit_count
+            FROM acquisition_request
+            """;
+
+    private final JdbcTemplate jdbcTemplate;
+
+    public AcquisitionRequestReader(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    /** 원장 ID → 청구. 청구가 없는 원장은 빠진다. */
+    public Map<Long, Row> byEntryIds(Collection<Long> entryIds) {
+        return read("payment_entry_id", entryIds, Row::paymentEntryId);
+    }
+
+    /** 요청 ID → 청구. 결제사가 같은지는 부르는 쪽이 확인한다. */
+    public Map<String, Row> byRequestIds(Collection<String> requestIds) {
+        return read("request_id", requestIds, Row::requestId);
+    }
+
+    private <K> Map<K, Row> read(String column, Collection<K> keys, Function<Row, K> keyOf) {
+        Map<K, Row> found = new LinkedHashMap<>();
+        for (List<K> batch : SqlBatches.split(new LinkedHashSet<>(keys))) {
+            jdbcTemplate.query(SELECT + "WHERE " + column + " IN (" + SqlBatches.placeholders(batch.size()) + ")",
+                            AcquisitionRequestReader::map, batch.toArray())
+                    .forEach(row -> found.put(keyOf.apply(row), row));
+        }
+        return found;
+    }
+
+    private static Row map(ResultSet rs, int rowNum) throws SQLException {
+        return new Row(rs.getLong("id"), rs.getString("request_id"), rs.getLong("payment_entry_id"),
+                AcquisitionKind.valueOf(rs.getString("kind")), rs.getString("provider"),
+                Money.won(rs.getLong("amount")), AcquisitionRequestStatus.valueOf(rs.getString("status")),
+                rs.getString("reject_code"), rs.getInt("submit_count"));
+    }
+}

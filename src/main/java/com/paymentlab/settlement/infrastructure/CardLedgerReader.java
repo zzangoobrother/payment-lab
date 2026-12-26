@@ -7,7 +7,12 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -49,27 +54,56 @@ public class CardLedgerReader {
     }
 
     public boolean cancelEntryExists(long legId) {
-        return findEntryId(legId, "CANCEL").isPresent();
+        return findCancelEntryId(legId).isPresent();
     }
 
     /** Leg의 카드 승인 원장 ID. */
     public Optional<Long> findAuthorizationEntryId(long legId) {
-        return findEntryId(legId, "AUTHORIZE");
+        return Optional.ofNullable(findAuthorizationEntryIds(List.of(legId)).get(legId));
     }
 
     /** Leg의 카드 취소 원장 ID. */
     public Optional<Long> findCancelEntryId(long legId) {
-        return findEntryId(legId, "CANCEL");
+        return Optional.ofNullable(findCancelEntryIds(List.of(legId)).get(legId));
+    }
+
+    /** Leg ID → 카드 승인 원장 ID. 없는 Leg는 빠진다. */
+    public Map<Long, Long> findAuthorizationEntryIds(Collection<Long> legIds) {
+        return findEntryIds(legIds, "AUTHORIZE");
+    }
+
+    /** Leg ID → 카드 취소 원장 ID. 없는 Leg는 빠진다. */
+    public Map<Long, Long> findCancelEntryIds(Collection<Long> legIds) {
+        return findEntryIds(legIds, "CANCEL");
     }
 
     public Optional<CardEntry> findEntry(long entryId) {
-        return jdbcTemplate.query(SELECT + "WHERE e.id = ?", CardLedgerReader::map, entryId).stream().findFirst();
+        return Optional.ofNullable(findEntries(List.of(entryId)).get(entryId));
     }
 
-    private Optional<Long> findEntryId(long legId, String action) {
-        return jdbcTemplate.queryForList(
-                "SELECT id FROM payment_entry WHERE leg_id = ? AND action = ? AND attempt_id IS NOT NULL",
-                Long.class, legId, action).stream().findFirst();
+    /** 원장 ID → 카드 원장. 없는 원장은 빠진다. */
+    public Map<Long, CardEntry> findEntries(Collection<Long> entryIds) {
+        Map<Long, CardEntry> entries = new LinkedHashMap<>();
+        for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(entryIds))) {
+            jdbcTemplate.query(SELECT + "WHERE e.id IN (" + SqlBatches.placeholders(batch.size()) + ")",
+                            CardLedgerReader::map, batch.toArray())
+                    .forEach(entry -> entries.put(entry.entryId(), entry));
+        }
+        return entries;
+    }
+
+    private Map<Long, Long> findEntryIds(Collection<Long> legIds, String action) {
+        Map<Long, Long> entryIds = new LinkedHashMap<>();
+        for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(legIds))) {
+            List<Object> args = new ArrayList<>(batch);
+            args.add(action);
+            jdbcTemplate.query("SELECT leg_id, id FROM payment_entry WHERE leg_id IN ("
+                            + SqlBatches.placeholders(batch.size()) + ") AND action = ? AND attempt_id IS NOT NULL",
+                    rs -> {
+                        entryIds.put(rs.getLong("leg_id"), rs.getLong("id"));
+                    }, args.toArray());
+        }
+        return entryIds;
     }
 
     private static CardEntry map(ResultSet rs, int rowNum) throws SQLException {

@@ -1,14 +1,13 @@
 package com.paymentlab.settlement.application;
 
-import com.paymentlab.settlement.domain.AcquisitionRecord;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.AcquisitionFactsReader;
-import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
-import com.paymentlab.settlement.infrastructure.AcquisitionRequestRepository;
+import com.paymentlab.settlement.infrastructure.AcquisitionRecordReader;
+import com.paymentlab.settlement.infrastructure.AcquisitionRequestReader;
 import java.util.List;
 import java.util.Map;
 import org.springframework.core.annotation.Order;
@@ -20,12 +19,12 @@ import org.springframework.stereotype.Component;
 public class AcquisitionReconciler implements StageReconciler {
 
     private final AcquisitionFactsReader reader;
-    private final AcquisitionRecordRepository records;
-    private final AcquisitionRequestRepository requests;
+    private final AcquisitionRecordReader records;
+    private final AcquisitionRequestReader requests;
     private final IssueRecorder recorder;
 
-    public AcquisitionReconciler(AcquisitionFactsReader reader, AcquisitionRecordRepository records,
-            AcquisitionRequestRepository requests, IssueRecorder recorder) {
+    public AcquisitionReconciler(AcquisitionFactsReader reader, AcquisitionRecordReader records,
+            AcquisitionRequestReader requests, IssueRecorder recorder) {
         this.reader = reader;
         this.records = records;
         this.requests = requests;
@@ -35,8 +34,9 @@ public class AcquisitionReconciler implements StageReconciler {
     @Override
     public void reconcile(ReconcileTargets targets, ReconcileScope scope) {
         for (long entryId : targets.entryIds()) {
-            recorder.apply(IssueStage.ACQUISITION, SourceRef.of("ENTRY", entryId),
-                    AcquisitionRules.judge(reader.read(entryId, scope)), scope.businessDate(), scope.run());
+            AcquisitionFacts facts = reader.readAll(List.of(entryId), scope.today()).get(entryId);
+            recorder.apply(IssueStage.ACQUISITION, SourceRef.of("ENTRY", entryId), AcquisitionRules.judge(facts),
+                    scope.businessDate(), scope.run());
         }
         for (long recordId : targets.orphanAcquisitionRecordIds()) {
             reconcileOrphan(recordId, scope);
@@ -45,10 +45,13 @@ public class AcquisitionReconciler implements StageReconciler {
 
     /** 목록의 결과에 그사이 청구가 생겼을 수 있으므로 다시 조회해 판정한다. */
     private void reconcileOrphan(long recordId, ReconcileScope scope) {
-        AcquisitionRecord record = records.findLoadedById(recordId).orElseThrow(
-                () -> new IllegalStateException("적재된 매입 결과가 없습니다: recordId=" + recordId));
-        boolean matched = requests.findByRequestIdIn(List.of(record.requestId())).stream()
-                .anyMatch(request -> request.provider().equals(record.provider()));
+        AcquisitionRecordReader.Row record = records.loadedByIds(List.of(recordId)).get(recordId);
+        if (record == null) {
+            throw new IllegalStateException("적재된 매입 결과가 없습니다: recordId=" + recordId);
+        }
+        AcquisitionRequestReader.Row request = requests.byRequestIds(List.of(record.requestId()))
+                .get(record.requestId());
+        boolean matched = request != null && request.provider().equals(record.provider());
         Verdict verdict = matched
                 ? new Verdict.Clear(SourceRef.of("ACQREQ", record.requestId()))
                 : new Verdict.Raise(IssueStatus.OPEN, null, null, null, record.provider(), null);

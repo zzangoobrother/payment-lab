@@ -3,6 +3,7 @@ package com.paymentlab.settlement.application;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.infrastructure.AuthorizationFactsReader;
+import java.util.List;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
@@ -21,9 +22,11 @@ public class AuthorizationReconciler implements StageReconciler {
 
     @Override
     public void reconcile(ReconcileTargets targets, ReconcileScope scope) {
+        AuthorizationFactsReader.LoadedTransactionDates loadedDates = reader.loadedTransactionDates();
         for (AuthKey key : targets.authKeys()) {
+            AuthorizationFacts facts = reader.readAll(List.of(key), scope, loadedDates).get(key);
             recorder.apply(IssueStage.AUTHORIZATION, SourceRef.of(key.kind(), key.provider(), key.requestId()),
-                    AuthorizationRules.judge(reader.read(key, scope)), scope.businessDate(), scope.run());
+                    AuthorizationRules.judge(facts), scope.businessDate(), scope.run());
         }
     }
 }

@@ -102,13 +102,12 @@ public class AcquisitionRequest {
 
     /** 한 번도 보내지 않은 청구면 true. */
     public boolean isUnsent() {
-        return status == AcquisitionRequestStatus.CREATED && submitCount == 0;
+        return status.isUnsent(submitCount);
     }
 
     /** 결제사가 접수했거나 접수했을 수 있으면 true. */
     public boolean isSent() {
-        return status == AcquisitionRequestStatus.ACCEPTED || status == AcquisitionRequestStatus.UNKNOWN
-                || (status == AcquisitionRequestStatus.CREATED && submitCount > 0);
+        return status.isSent(submitCount);
     }
 
     /** 매입 전 취소. 보낸 적 있는 청구는 결제사가 접수했을 수 있어 바꿀 수 없다. */

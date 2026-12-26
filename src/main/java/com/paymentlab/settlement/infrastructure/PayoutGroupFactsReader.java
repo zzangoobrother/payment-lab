@@ -129,7 +129,8 @@ public class PayoutGroupFactsReader {
             return new Member(result.id(), result.externalAcquisitionId(), result.requestId(), result.kind().name(),
                     result.amount().value(), null, null, null, false, AcquisitionRules.Exclusion.NO_REQUEST);
         }
-        AcquisitionFacts facts = acquisitionFacts.read(request.paymentEntryId(), today);
+        AcquisitionFacts facts = acquisitionFacts.readAll(List.of(request.paymentEntryId()), today)
+                .get(request.paymentEntryId());
         AcquisitionRules.Exclusion exclusion = AcquisitionRules.exclusionOf(facts, result.id()).orElse(null);
         return new Member(result.id(), result.externalAcquisitionId(), result.requestId(), result.kind().name(),
                 result.amount().value(), request.paymentEntryId(), facts.paymentId(), request.amount().value(),

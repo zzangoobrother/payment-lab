@@ -9,5 +9,15 @@ public enum AcquisitionRequestStatus {
     ACCEPTED,
     REJECTED,
     /** 매입 전에 취소되어 보내지 않음 */
-    NETTED
+    NETTED;
+
+    /** 한 번도 보내지 않은 청구면 true. */
+    public boolean isUnsent(int submitCount) {
+        return this == CREATED && submitCount == 0;
+    }
+
+    /** 결제사가 접수했거나 접수했을 수 있으면 true. */
+    public boolean isSent(int submitCount) {
+        return this == ACCEPTED || this == UNKNOWN || (this == CREATED && submitCount > 0);
+    }
 }

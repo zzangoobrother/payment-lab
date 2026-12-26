@@ -84,6 +84,7 @@ def preflight(args):
     if not (args.command == 'prepare' and args.input == 'mismatch'):
         environment.require_free_ports()
     environment.sql('SELECT 1', 'mysql')
+    environment.require_free_disk()
 
 
 # ---- 명령 ----
@@ -257,7 +258,8 @@ def measurement(args):
     discard(stale)
     succeeded = False
     try:
-        code = MEASUREMENTS[args.command](args, day)
+        with environment.CommitWatch():
+            code = MEASUREMENTS[args.command](args, day)
         day.check()
         succeeded = code == 0
         return code

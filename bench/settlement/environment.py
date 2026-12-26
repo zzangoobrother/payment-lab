@@ -13,6 +13,8 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +36,12 @@ APP_PORT = 18080
 MANAGEMENT_PORT = 18081
 MOCK_URL = {'A': 'http://localhost:18091', 'B': 'http://localhost:18092'}
 HEAP = '2g'
+DATA_DIR = '/var/lib/mysql'
+# MySQL 데이터 디스크가 이보다 적게 남으면 측정을 시작하지 않는다
+MIN_FREE_BYTES = 10 * 1024 ** 3
+# 커밋이 이보다 오래 멈춰 있으면 디스크가 가득 찬 것으로 본다. 가득 차면 COMMIT은 오류 없이 끝나지 않는다
+STALL_SECONDS = 60
+WATCH_SECONDS = 10
 XML_NIL = '{http://www.w3.org/2001/XMLSchema-instance}nil'
 
 
@@ -177,6 +185,73 @@ def analyze():
             sql(f'ANALYZE TABLE {",".join(tables)}', db)
 
 
+# ---- 디스크 ----
+
+def reset_binlogs():
+    """도구의 MySQL에서 binlog를 비운다. 덤프를 되돌리거나 seed한 내용이 쌓여 Docker 디스크를 채운다.
+    측정 조건은 같아야 하므로 binlog 기록 자체는 끄지 않는다."""
+    sql('RESET BINARY LOGS AND GTIDS', 'mysql')
+
+
+def free_bytes():
+    """MySQL 데이터 디렉터리가 있는 파일 시스템의 남은 바이트."""
+    result = subprocess.run(mysql_command('df', '-Pk', DATA_DIR), capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f'MySQL 디스크의 여유를 읽지 못했습니다: {result.stderr}')
+    return int(result.stdout.splitlines()[-1].split()[3]) * 1024
+
+
+def require_free_disk():
+    free = free_bytes()
+    if free < MIN_FREE_BYTES:
+        raise SystemExit(f'MySQL 데이터 디스크의 여유가 {free / 1024 ** 3:.1f} GB라 측정을 시작하지 않습니다'
+                         f'({MIN_FREE_BYTES // 1024 ** 3} GB 필요). `bench.py down` 뒤 `up`으로 도구의 볼륨을 '
+                         '비우거나 Docker 디스크를 늘리세요')
+
+
+def stalled_commits():
+    """STALL_SECONDS보다 오래 커밋에 멈춰 있는 연결의 수."""
+    return int(scalar("SELECT COUNT(*) FROM performance_schema.processlist "
+                      f"WHERE STATE = 'waiting for handler commit' AND TIME > {STALL_SECONDS}", 'mysql'))
+
+
+def interrupt_main():
+    """막혀 있는 HTTP 호출이나 자식 프로세스 대기를 끊는다. bench.py의 SIGTERM 처리기가 finally를 돌린다."""
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+
+class CommitWatch:
+    """측정하는 동안 커밋이 멈췄는지 본다. 멈췄으면 이유를 알리고 한 번 on_stall을 부른다."""
+
+    def __init__(self, on_stall=interrupt_main, interval=WATCH_SECONDS):
+        self.on_stall = on_stall
+        self.interval = interval
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+
+    def _watch(self):
+        while not self.stopped.wait(self.interval):
+            try:
+                if not stalled_commits():
+                    continue
+                free = f'{free_bytes() / 1024 ** 3:.1f} GB'
+            except (Exception, SystemExit) as error:
+                print(f'커밋 정지 확인 실패: {error}', file=sys.stderr, flush=True)
+                continue
+            print(f'MySQL의 COMMIT이 {STALL_SECONDS}초 넘게 멈춰 있어 중단합니다. Docker 디스크가 가득 찼는지 '
+                  f'보세요(데이터 디스크 여유 {free})', file=sys.stderr, flush=True)
+            self.on_stall()
+            return
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stopped.set()
+        self.thread.join()
+
+
 # ---- 덤프 ----
 
 def discard_dump(name):
@@ -201,6 +276,8 @@ def dump(name, day, **meta):
         partial.unlink(missing_ok=True)
     info = {'made': day.started, 'day': day.business_date, **meta}
     (DUMPS / f'{name}.json').write_text(json.dumps(info, ensure_ascii=False))
+    # 덤프 뒤에 이어지는 측정 전에 seed가 남긴 binlog를 비운다
+    reset_binlogs()
 
 
 def dump_info(name, now=None):
@@ -228,6 +305,7 @@ def restore(name, now=None):
     info = dump_info(name, now)
     mysql_load(DUMPS / f'{name}.sql')
     analyze()
+    reset_binlogs()
     return info
 
 

@@ -3,8 +3,11 @@ import contextlib
 import io
 import json
 import pathlib
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -121,6 +124,93 @@ class DumpTest(unittest.TestCase):
         self.assertTrue(dump.call_args.kwargs['fast'])
 
 
+class DiskTest(unittest.TestCase):
+    """덤프와 복원이 binlog로 디스크를 채우지 않고, 가득 차면 기다리지 않고 끝난다."""
+
+    def test_binlogs_are_reset_after_restore(self):
+        calls = []
+        with mock.patch.object(environment, 'dump_info', return_value={}), \
+                mock.patch.object(environment, 'mysql_load', side_effect=lambda path: calls.append('load')), \
+                mock.patch.object(environment, 'analyze', side_effect=lambda: calls.append('analyze')), \
+                mock.patch.object(environment, 'sql', side_effect=lambda text, db: calls.append(text)):
+            environment.restore('normal-10-after')
+        self.assertEqual(['load', 'analyze', 'RESET BINARY LOGS AND GTIDS'], calls)
+
+    def test_binlogs_are_reset_after_successful_dump_only(self):
+        for code in (0, 1):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(environment, 'DUMPS', pathlib.Path(tmp)), \
+                    mock.patch.object(environment, 'mysql_command', return_value=['mysqldump']), \
+                    mock.patch.object(environment.subprocess, 'run', return_value=mock.Mock(returncode=code)), \
+                    mock.patch.object(environment, 'reset_binlogs') as reset:
+                with contextlib.suppress(SystemExit):
+                    environment.dump('normal-10-after', mock.Mock(started='d', business_date='d'))
+            self.assertEqual(1 - code, reset.call_count, code)
+
+    def test_refuses_to_start_with_little_free_disk(self):
+        def df(available_kb):
+            return mock.Mock(returncode=0, stdout='Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+                                                  f'/dev/vda1 61000000 1 {available_kb} 1% /var/lib/mysql\n')
+
+        with mock.patch.object(environment, 'mysql_command', return_value=['df']):
+            with mock.patch.object(environment.subprocess, 'run', return_value=df(10 * 1024 ** 2)):
+                environment.require_free_disk()
+            with mock.patch.object(environment.subprocess, 'run', return_value=df(10 * 1024 ** 2 - 1)), \
+                    self.assertRaisesRegex(SystemExit, '여유'):
+                environment.require_free_disk()
+
+    def test_preflight_checks_free_disk(self):
+        args = bench.parser().parse_args(['prepare', 'mismatch', '--rows', '400', '--jar', __file__])
+        with mock.patch.object(environment, 'dump_info'), mock.patch.object(environment, 'sql'), \
+                mock.patch.object(environment, 'require_free_disk', side_effect=SystemExit('여유')), \
+                self.assertRaisesRegex(SystemExit, '여유'):
+            PREFLIGHT(args)
+
+    def watch(self, stalled):
+        fired, checked = threading.Event(), threading.Event()
+
+        def count():
+            checked.set()
+            return stalled
+
+        errors = io.StringIO()
+        with mock.patch.object(environment, 'stalled_commits', side_effect=count), \
+                mock.patch.object(environment, 'free_bytes', return_value=0), \
+                contextlib.redirect_stderr(errors), \
+                environment.CommitWatch(on_stall=fired.set, interval=0.01):
+            self.assertTrue(checked.wait(5))
+            if stalled:
+                self.assertTrue(fired.wait(5))
+        return fired.is_set(), errors.getvalue()
+
+    def test_stalled_commit_stops_the_measurement(self):
+        fired, message = self.watch(1)
+        self.assertTrue(fired)
+        self.assertIn('COMMIT', message)
+        self.assertEqual((False, ''), self.watch(0))
+
+    def test_interrupt_breaks_a_blocked_main_thread(self):
+        previous = signal.signal(signal.SIGTERM, bench.terminate)
+        try:
+            timer = threading.Timer(0.1, environment.interrupt_main)
+            started = time.monotonic()
+            with self.assertRaises(SystemExit):
+                timer.start()
+                subprocess.run(['sleep', '30'])
+            self.assertLess(time.monotonic() - started, 10)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def test_measurement_runs_under_commit_watch(self):
+        args = bench.parser().parse_args(['replay', 'normal', '--rows', '400', '--jar', 'x', '--label', 'l'])
+        with mock.patch.object(environment, 'Day'), mock.patch.object(bench, 'preflight'), \
+                mock.patch.object(bench, 'outputs', return_value=[]), \
+                mock.patch.object(environment, 'CommitWatch') as watch, \
+                mock.patch.dict(bench.MEASUREMENTS, replay=mock.Mock(return_value=0)):
+            self.assertEqual(0, bench.measurement(args))
+        watch.return_value.__enter__.assert_called_once()
+
+
 class OutputTest(unittest.TestCase):
     """실패한 측정은 비교에 쓸 수 있는 캡처와 결과를 남기지 않는다."""
 
@@ -189,7 +279,8 @@ class OutputTest(unittest.TestCase):
         """실제 preflight를 돌리고, 측정이 시작되면 실패시킨다."""
         with self.outputs() as files, \
                 mock.patch.object(bench, 'preflight', PREFLIGHT), \
-                mock.patch.object(environment, 'DUMPS', dumps):
+                mock.patch.object(environment, 'DUMPS', dumps), \
+                mock.patch.object(environment, 'require_free_disk'):
             with mock.patch.object(environment, 'port_open', return_value=port_used), \
                     mock.patch.object(environment, 'sql', side_effect=mysql), \
                     mock.patch.dict(bench.MEASUREMENTS, replay=mock.Mock(side_effect=SystemExit('실패'))):

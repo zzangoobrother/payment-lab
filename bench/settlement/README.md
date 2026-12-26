@@ -77,6 +77,7 @@ B-4 비교 기준을 처음부터 만드는 전체(입력 셋의 `prepare`, `rep
 
 ## 제한
 
+- **디스크:** 덤프 복원과 seed는 MySQL의 binlog에도 쌓여 Docker 디스크를 채운다. 도구는 덤프를 만든 뒤와 되돌린 뒤에 자기 MySQL의 binlog를 비운다(`RESET BINARY LOGS AND GTIDS`). 측정하는 동안 binlog 기록은 켠 채다. MySQL 데이터 디스크의 여유가 10 GB 미만이면 측정을 시작하지 않는다. 측정 중에 COMMIT이 60초 넘게 `waiting for handler commit`에 멈추면(디스크가 가득 차면 오류 없이 멈춘다) 중단한다.
 - **자정:** 앱과 Mock이 실제 시계를 쓴다. 한국 시간 21:00부터는 측정(`prepare`, `replay`, `create-only`, `kill-test`, `issue-heavy`)을 시작하지 않고, 도중에 날짜가 바뀌면 무효로 끝낸다.
 - **덤프는 만든 날에만** 되돌릴 수 있다. 날짜가 바뀌면 `prepare`부터 다시 한다. 캡처 비교의 기준(`base-*`)도 같은 날의 덤프에서 나온 것끼리만 맞는다.
 - 한 번에 명령 하나만 DB와 컨테이너를 만진다(`~/.cache/paylab-bench/lock`, `up`·`down` 포함). 다른 worktree에서 실행해도 같은 잠금이다. `compare`는 파일만 읽으므로 잠그지 않는다. 측정하는 동안 Gradle 테스트를 돌리지 않는다.

@@ -4,19 +4,14 @@ import com.paymentlab.settlement.application.ParsedSourceFile.AcquisitionRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.DepositRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.PayoutRow;
 import com.paymentlab.settlement.application.ParsedSourceFile.TransactionRow;
-import com.paymentlab.settlement.domain.AcquisitionKind;
-import com.paymentlab.settlement.domain.AcquisitionRecord;
 import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.DepositRecord;
 import com.paymentlab.settlement.domain.ImportFile;
 import com.paymentlab.settlement.domain.ImportFileStatus;
-import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.PayoutRecord;
-import com.paymentlab.settlement.domain.ProviderTransactionRecord;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.AcquisitionRecordRepository;
-import com.paymentlab.settlement.infrastructure.AcquisitionRequestRepository;
 import com.paymentlab.settlement.infrastructure.DepositRecordRepository;
 import com.paymentlab.settlement.infrastructure.ImportFileRepository;
 import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
@@ -27,6 +22,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -43,6 +39,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class SourceFileImporter {
 
+    /** 지급 예정과 입금은 행이 적어 한 줄씩 저장한다. */
     private enum Outcome {
         INSERTED,
         DUPLICATE,
@@ -52,7 +49,8 @@ public class SourceFileImporter {
     private final ImportFileRepository files;
     private final ProviderTransactionRecordRepository transactions;
     private final AcquisitionRecordRepository acquisitions;
-    private final AcquisitionRequestRepository requests;
+    private final TransactionChunkLoader transactionLoader;
+    private final AcquisitionChunkLoader acquisitionLoader;
     private final PayoutRecordRepository payouts;
     private final DepositRecordRepository deposits;
     private final SourceFileParser parser;
@@ -64,14 +62,16 @@ public class SourceFileImporter {
     private final TransactionTemplate writeTx;
 
     public SourceFileImporter(ImportFileRepository files, ProviderTransactionRecordRepository transactions,
-            AcquisitionRecordRepository acquisitions, AcquisitionRequestRepository requests,
-            PayoutRecordRepository payouts, DepositRecordRepository deposits, SourceFileParser parser,
-            IssueRecorder issueRecorder, RunGuard guard, SettlementHooks hooks, SettlementProperties properties,
-            Clock clock, PlatformTransactionManager transactionManager) {
+            AcquisitionRecordRepository acquisitions, TransactionChunkLoader transactionLoader,
+            AcquisitionChunkLoader acquisitionLoader, PayoutRecordRepository payouts,
+            DepositRecordRepository deposits, SourceFileParser parser, IssueRecorder issueRecorder, RunGuard guard,
+            SettlementHooks hooks, SettlementProperties properties, Clock clock,
+            PlatformTransactionManager transactionManager) {
         this.files = files;
         this.transactions = transactions;
         this.acquisitions = acquisitions;
-        this.requests = requests;
+        this.transactionLoader = transactionLoader;
+        this.acquisitionLoader = acquisitionLoader;
         this.payouts = payouts;
         this.deposits = deposits;
         this.parser = parser;
@@ -281,83 +281,29 @@ public class SourceFileImporter {
             if (first) {
                 file.resetCounts();
             }
-            int[] tally = new int[Outcome.values().length];
-            for (Object row : chunk) {
-                Outcome outcome = switch (row) {
-                    case TransactionRow transaction -> store(transaction, parsed, importFileId, run);
-                    case AcquisitionRow acquisition -> store(acquisition, parsed, importFileId, run);
-                    case PayoutRow payout -> store(payout, parsed, importFileId, run);
-                    case DepositRow deposit -> store(deposit, parsed, importFileId, run);
-                    default -> throw new IllegalStateException("알 수 없는 행입니다: " + row.getClass());
-                };
-                tally[outcome.ordinal()]++;
-            }
-            int inserted = tally[Outcome.INSERTED.ordinal()];
-            int duplicates = tally[Outcome.DUPLICATE.ordinal()];
-            int conflicts = tally[Outcome.CONFLICT.ordinal()];
+            ChunkTally tally = switch (parsed.type()) {
+                case TRANSACTIONS -> transactionLoader.load(parsed,
+                        chunk.stream().map(TransactionRow.class::cast).toList(), importFileId, run);
+                case ACQUISITIONS -> acquisitionLoader.load(parsed,
+                        chunk.stream().map(AcquisitionRow.class::cast).toList(), importFileId, run);
+                case PAYOUTS -> tally(chunk.stream()
+                        .map(row -> store((PayoutRow) row, parsed, importFileId, run)).toList());
+                case DEPOSITS -> tally(chunk.stream()
+                        .map(row -> store((DepositRow) row, parsed, importFileId, run)).toList());
+            };
+            int inserted = tally.inserted();
+            int duplicates = tally.duplicates();
+            int conflicts = tally.conflicts();
             file.addCounts(inserted, duplicates, conflicts);
             count(run, inserted, duplicates, conflicts);
             guard.saveProgress(run);
         });
     }
 
-    private Outcome store(TransactionRow row, ParsedSourceFile parsed, long importFileId, RunContext run) {
-        String provider = parsed.source();
-        LocalDate date = parsed.businessDate();
-        Money amount = Money.won(row.amount());
-        Optional<ProviderTransactionRecord> found =
-                transactions.findByProviderAndKindAndExtTxId(provider, row.kind(), row.extTxId());
-        if (found.isEmpty()) {
-            transactions.save(new ProviderTransactionRecord(provider, row.kind(), row.extTxId(),
-                    row.merchantRequestId(), row.originalExtTxId(), amount, row.occurredAt(), date, importFileId,
-                    row.lineNo()));
-            return Outcome.INSERTED;
-        }
-        ProviderTransactionRecord existing = found.get();
-        // 이 파일이 끊기기 전에 넣은 행이다
-        if (existing.isFrom(importFileId, row.lineNo())) {
-            return Outcome.INSERTED;
-        }
-        List<String> differing = existing.differingFields(row.merchantRequestId(), row.originalExtTxId(),
-                row.occurredAt(), date);
-        if (differing.isEmpty() && existing.amount().equals(amount)) {
-            return Outcome.DUPLICATE;
-        }
-        conflict(IssueStage.AUTHORIZATION, SourceRef.of("SRC", SourceType.TRANSACTIONS.name(), provider, row.kind(),
-                row.extTxId(), importFileId, row.lineNo()), existing.amount().value(), amount.value(), differing,
-                provider, parsed, run);
-        return Outcome.CONFLICT;
-    }
-
-    private Outcome store(AcquisitionRow row, ParsedSourceFile parsed, long importFileId, RunContext run) {
-        String provider = parsed.source();
-        Money amount = Money.won(row.amount());
-        AcquisitionKind kind = AcquisitionKind.valueOf(row.kind());
-        Optional<AcquisitionRecord> found =
-                acquisitions.findByProviderAndExternalAcquisitionId(provider, row.externalAcquisitionId());
-        if (found.isEmpty()) {
-            // 청구 전송(TX-A)도 같은 행을 잠그므로 결과 적재와 전송의 선후가 정해진다(설계 5.4)
-            boolean preceded = requests.findByProviderAndRequestIdForUpdate(provider, row.requestId())
-                    .map(request -> request.submitCount() == 0)
-                    .orElse(true);
-            acquisitions.save(new AcquisitionRecord(provider, row.externalAcquisitionId(), row.requestId(), kind,
-                    amount, row.status(), row.rejectCode(), row.acquiredAt(), row.acquisitionDate(), preceded,
-                    row.originalExtTxId(), row.payoutGroupId(), importFileId, row.lineNo()));
-            return Outcome.INSERTED;
-        }
-        AcquisitionRecord existing = found.get();
-        if (existing.isFrom(importFileId, row.lineNo())) {
-            return Outcome.INSERTED;
-        }
-        List<String> differing = existing.differingFields(row.requestId(), kind, row.status(), row.rejectCode(),
-                row.acquiredAt(), row.acquisitionDate(), row.originalExtTxId(), row.payoutGroupId());
-        if (differing.isEmpty() && existing.amount().equals(amount)) {
-            return Outcome.DUPLICATE;
-        }
-        conflict(IssueStage.ACQUISITION, SourceRef.of("SRC", SourceType.ACQUISITIONS.name(), provider,
-                row.externalAcquisitionId(), importFileId, row.lineNo()), existing.amount().value(), amount.value(),
-                differing, provider, parsed, run);
-        return Outcome.CONFLICT;
+    private static ChunkTally tally(List<Outcome> outcomes) {
+        return new ChunkTally(Collections.frequency(outcomes, Outcome.INSERTED),
+                Collections.frequency(outcomes, Outcome.DUPLICATE),
+                Collections.frequency(outcomes, Outcome.CONFLICT));
     }
 
     private Outcome store(PayoutRow row, ParsedSourceFile parsed, long importFileId, RunContext run) {
@@ -379,7 +325,7 @@ public class SourceFileImporter {
         if (differing.isEmpty() && existing.netAmount() == row.netAmount()) {
             return Outcome.DUPLICATE;
         }
-        conflict(IssueStage.DEPOSIT, SourceRef.of("SRC", SourceType.PAYOUTS.name(), provider, row.payoutGroupId(),
+        conflict(SourceType.PAYOUTS, SourceRef.of("SRC", SourceType.PAYOUTS.name(), provider, row.payoutGroupId(),
                 importFileId, row.lineNo()), existing.netAmount(), row.netAmount(), differing, provider, parsed, run);
         return Outcome.CONFLICT;
     }
@@ -403,17 +349,16 @@ public class SourceFileImporter {
             return Outcome.DUPLICATE;
         }
         // 입금 파일의 출처는 계좌 참조이지 결제사가 아니므로 provider를 비운다
-        conflict(IssueStage.DEPOSIT, SourceRef.of("SRC", SourceType.DEPOSITS.name(), bankAccountRef,
+        conflict(SourceType.DEPOSITS, SourceRef.of("SRC", SourceType.DEPOSITS.name(), bankAccountRef,
                 row.bankTransactionId(), importFileId, row.lineNo()), existing.amount().value(), amount.value(),
                 differing, null, parsed, run);
         return Outcome.CONFLICT;
     }
 
-    /** detail에는 달랐던 필드 이름만 남긴다. 값은 넣지 않는다. */
-    private void conflict(IssueStage stage, String sourceRef, long expected, long actual, List<String> differing,
+    private void conflict(SourceType type, String sourceRef, long expected, long actual, List<String> differing,
             String provider, ParsedSourceFile parsed, RunContext run) {
-        issueRecorder.recordConflict(stage, sourceRef, expected, actual,
-                differing.isEmpty() ? null : String.join(", ", differing), provider, parsed.businessDate(), run);
+        issueRecorder.recordConflict(type.stage(), sourceRef, expected, actual,
+                IssueRecorder.conflictDetail(differing), provider, parsed.businessDate(), run);
     }
 
     private static void count(RunContext run, int inserted, int duplicates, int conflicts) {

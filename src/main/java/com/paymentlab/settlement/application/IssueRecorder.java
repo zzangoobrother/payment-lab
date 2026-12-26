@@ -92,6 +92,11 @@ public class IssueRecorder {
         }));
     }
 
+    /** 상충 이슈의 detail에는 달랐던 필드 이름만 남긴다. 값은 넣지 않는다. */
+    static String conflictDetail(List<String> differing) {
+        return differing.isEmpty() ? null : String.join(", ", differing);
+    }
+
     /**
      * 적재 중 상충한 행의 SOURCE_CONFLICT를 없을 때만 만든다. 호출자의 청크 트랜잭션에 참여하며,
      * 실행 소유 확인은 호출자가 그 트랜잭션의 맨 앞에서 이미 했다.

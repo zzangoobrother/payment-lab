@@ -5,7 +5,9 @@ import com.paymentlab.settlement.domain.AcquisitionRequestStatus;
 import com.paymentlab.shared.money.Money;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -13,6 +15,8 @@ import java.util.Map;
 import java.util.function.Function;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 /** 매입 청구를 값으로 묶어 읽는다. 엔티티를 세션에 남기지 않고, 앞의 JPA 변경을 flush하지도 않는다. */
 @Repository
@@ -41,6 +45,29 @@ public class AcquisitionRequestReader {
     /** 요청 ID → 청구. 결제사가 같은지는 부르는 쪽이 확인한다. */
     public Map<String, Row> byRequestIds(Collection<String> requestIds) {
         return read("request_id", requestIds, Row::requestId);
+    }
+
+    /**
+     * 이 결제사의 청구를 잠그고 요청 ID → 전송 횟수를 준다. 그런 청구가 없는 요청 ID는 빠진다. 잠금이 남아야 하므로
+     * 호출자의 트랜잭션 안에서 부른다. 인덱스를 정하지 않으면 청구가 적을 때 전체를 훑어 다른 청구까지 잠그므로
+     * 요청 ID의 유일 인덱스를 지정한다.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Map<String, Integer> lockSubmitCounts(String provider, Collection<String> requestIds) {
+        Map<String, Integer> counts = new HashMap<>();
+        for (List<String> batch : SqlBatches.split(new LinkedHashSet<>(requestIds))) {
+            List<Object> args = new ArrayList<>(batch.size() + 1);
+            args.add(provider);
+            args.addAll(batch);
+            jdbcTemplate.query("SELECT request_id, submit_count FROM acquisition_request"
+                            + " FORCE INDEX (uk_acquisition_request_request_id)"
+                            + " WHERE provider = ? AND request_id IN (" + SqlBatches.placeholders(batch.size())
+                            + ") FOR UPDATE",
+                    rs -> {
+                        counts.put(rs.getString("request_id"), rs.getInt("submit_count"));
+                    }, args.toArray());
+        }
+        return counts;
     }
 
     private <K> Map<K, Row> read(String column, Collection<K> keys, Function<Row, K> keyOf) {

@@ -126,7 +126,7 @@ public class GroupIssueReader {
             // ';'는 ':'의 바로 다음 글자라 [from, to)가 from으로 시작하는 문자열 전부다
             String to = from.substring(0, from.length() - 1) + ";";
             jdbcTemplate.query(SELECT + " WHERE stage = ? AND source_ref >= ? AND source_ref < ? AND issue_type = ?",
-                            GroupIssueReader::read, stageOf(SourceType.valueOf(scope.get(1))).name(), from, to,
+                            GroupIssueReader::read, SourceType.valueOf(scope.get(1)).stage().name(), from, to,
                             IssueType.SOURCE_CONFLICT.name()).stream()
                     .filter(issue -> keys.contains(uniqueKeyOf(issue.sourceRef())))
                     .forEach(found::add);
@@ -138,15 +138,6 @@ public class GroupIssueReader {
     private static List<String> uniqueKeyOf(String sourceRef) {
         List<String> parts = SourceRef.parts(sourceRef);
         return parts.subList(0, parts.size() - 2);
-    }
-
-    /** 적재가 그 원천의 상충 이슈를 만드는 단계. */
-    private static IssueStage stageOf(SourceType type) {
-        return switch (type) {
-            case TRANSACTIONS -> IssueStage.AUTHORIZATION;
-            case ACQUISITIONS -> IssueStage.ACQUISITION;
-            case PAYOUTS, DEPOSITS -> IssueStage.DEPOSIT;
-        };
     }
 
     private static AttachedIssue read(ResultSet rs, int rowNum) throws SQLException {

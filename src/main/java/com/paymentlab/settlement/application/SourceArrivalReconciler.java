@@ -1,6 +1,5 @@
 package com.paymentlab.settlement.application;
 
-import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.SourceRef;
@@ -72,7 +71,7 @@ public class SourceArrivalReconciler implements StageReconciler {
         Verdict verdict = files.findFirstLoadedId(file.type(), file.provider(), file.businessDate())
                 .<Verdict>map(id -> new Verdict.Clear(SourceRef.of("IMPORT_FILE", id)))
                 .orElseGet(() -> missing(file, scope.today()));
-        recorder.apply(stageOf(file.type()),
+        recorder.apply(file.type().stage(),
                 SourceRef.of(REF_PREFIX, file.type().name(), file.provider(), file.businessDate()),
                 Map.of(IssueType.SOURCE_FILE_MISSING, verdict), file.businessDate(), scope.run());
     }
@@ -82,13 +81,5 @@ public class SourceArrivalReconciler implements StageReconciler {
                 ? IssueStatus.OPEN
                 : IssueStatus.WAITING;
         return new Verdict.Raise(status, null, null, null, file.provider(), null);
-    }
-
-    private static IssueStage stageOf(SourceType type) {
-        return switch (type) {
-            case TRANSACTIONS -> IssueStage.AUTHORIZATION;
-            case ACQUISITIONS -> IssueStage.ACQUISITION;
-            case PAYOUTS, DEPOSITS -> IssueStage.DEPOSIT;
-        };
     }
 }

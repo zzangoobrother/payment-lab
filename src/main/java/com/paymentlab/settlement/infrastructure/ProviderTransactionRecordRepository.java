@@ -14,9 +14,13 @@ import org.springframework.data.repository.query.Param;
  */
 public interface ProviderTransactionRecordRepository extends JpaRepository<ProviderTransactionRecord, Long> {
 
-    /** 파일 상태와 무관한 유일 키 조회. 적재만 쓴다. */
+    /** 파일 상태와 무관한 유일 키 조회. 적재는 묶음 조회를 쓰고, 이것은 테스트가 쓴다. */
     Optional<ProviderTransactionRecord> findByProviderAndKindAndExtTxId(String provider, String kind,
             String extTxId);
+
+    /** 파일 상태와 무관한 유일 키 묶음 조회. 적재만 쓴다. */
+    List<ProviderTransactionRecord> findByProviderAndKindAndExtTxIdIn(String provider, String kind,
+            Collection<String> extTxIds);
 
     @Query("select r from ProviderTransactionRecord r, ImportFile f where f.id = r.importFileId"
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED order by r.id")

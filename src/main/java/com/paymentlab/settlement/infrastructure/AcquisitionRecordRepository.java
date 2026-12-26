@@ -4,7 +4,6 @@ import com.paymentlab.settlement.domain.AcquisitionRecord;
 import java.time.LocalDate;
 import java.util.Collection;
 import java.util.List;
-import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -15,9 +14,8 @@ import org.springframework.data.repository.query.Param;
  */
 public interface AcquisitionRecordRepository extends JpaRepository<AcquisitionRecord, Long> {
 
-    /** 파일 상태와 무관한 유일 키 조회. 적재만 쓴다. */
-    Optional<AcquisitionRecord> findByProviderAndExternalAcquisitionId(String provider,
-            String externalAcquisitionId);
+    /** 파일 상태와 무관한 유일 키 묶음 조회. 적재만 쓴다. */
+    List<AcquisitionRecord> findByProviderAndExternalAcquisitionIdIn(String provider, Collection<String> ids);
 
     @Query("select r from AcquisitionRecord r, ImportFile f where f.id = r.importFileId"
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED order by r.id")

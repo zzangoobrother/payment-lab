@@ -1192,7 +1192,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 결제 시도 하나는 `INITIAL`(결제사의 첫 응답 반영)을 최대 한 번, `RECOVERY`(복구 조회로 확정)를 최대 한 번 센다. 다른 경로가 이미 처리해 버려진 응답과 멱등 재생은 세지 않는다. `RECOVERY`는 확정됐을 때만 세고 재예약은 세지 않는다.
 - 트랜잭션의 `afterCommit`에서 센다. 롤백되면 세지 않는다. 기록 중의 예외는 기록하는 쪽에서 잡아 결제·취소·복구의 결과를 바꾸지 않는다.
 - 최초 승인율·거절율·미확정율은 `INITIAL`의 각 결과 ÷ `INITIAL` 전체, 최종 승인율은 `APPROVED`(두 phase) ÷ `UNKNOWN`을 뺀 전체, 장애 비율은 `INITIAL`의 (`UNKNOWN` + `NOT_SENT`) ÷ `INITIAL` 전체다. 거절은 장애가 아니다.
-- `payment.attempt.results`의 태그 조합은 기동할 때 0으로 만든다. 처음 생긴 장애가 한 수집 간격에 몰리면 `increase`가 그 증가를 보지 못하기 때문이다. 회로 전이와 선점 실패 누계도 같다.
+- `payment.attempt.results`의 태그 조합은 기동할 때 0으로 만든다. 처음 생긴 장애가 한 수집 간격에 몰리면 `increase`가 그 증가를 보지 못하기 때문이다. 회로 전이와 선점 실패 누계도 같다. `payment.recovery.duration`(결제사 × operation)과 `payment.attempt.call`(결제사 × 채널 × `AUTHORIZE`·`CANCEL`) 타이머도 0건으로 만들어 둔다. 기동 뒤 첫 사건이 첫 수집 전에 끝나도 복구 소요와 채널별 지연에 보이게 하기 위해서다.
 - `payment.gateway.calls`는 실제로 나간 HTTP 호출만 잰다(계측 래퍼를 회로 래퍼 안쪽에 둔다). 회로가 열려 부르지 않은 요청이 0ms로 섞이면 지연이 좋아 보인다.
 - 태그에는 앱이 정한 상수만 넣는다. 결제 ID, 주문 참조, 회원·단말·운영자 ID, 외부 거래 ID, 토큰, 결제사의 `declineCode`는 넣지 않는다.
 - 같은 DB나 서버를 본 값(SQL 집계, `mysql.row.lock.*`)은 인스턴스 사이에서 `max`, 각자 센 사건은 `sum`, 인스턴스마다 다른 상태(연속 선점 실패, 회로, Bulkhead, 커넥션 풀, 집계 성공 시각, 최근 대사 상태)는 `instance`별로 본다.

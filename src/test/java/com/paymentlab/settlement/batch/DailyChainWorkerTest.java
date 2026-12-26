@@ -16,6 +16,8 @@ import static org.mockito.Mockito.reset;
 
 import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
+import com.paymentlab.ops.metrics.SettlementSnapshot;
+import com.paymentlab.ops.metrics.SnapshotJdbc;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelService;
 import com.paymentlab.settlement.application.AdjustmentService;
@@ -48,6 +50,7 @@ import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
+import com.paymentlab.support.MeterProbe;
 import com.paymentlab.support.PrematurePayoutWatch;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.SourceFileFixtures;
@@ -55,6 +58,7 @@ import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import com.paymentlab.support.TestRoutePolicies;
 import com.paymentlab.support.TestTime;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -74,6 +78,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -130,6 +135,8 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     SettlementGateway settlementGateway;
     @MockitoSpyBean
     SourceFileParser parser;
+    @Autowired
+    DataSource dataSource;
 
     private PrematurePayoutWatch watch;
     /** 결제를 마친 뒤의 결제·포인트 행. 체인은 이를 바꾸지 않는다. */
@@ -854,6 +861,29 @@ class DailyChainWorkerTest extends RecoveryScenarios {
         assertThat(run(DAY, 1).status()).isEqualTo(SettlementRunStatus.CLOSED);
         assertThat(scheduleStateRow().get("resume_settlement_run_id")).isNull();
         assertThat(scheduleStateRow().get("resume_attempts")).isEqualTo(0);
+    }
+
+    @Test
+    void stuckResumeIsVisibleWithoutAnyDayRow() {
+        paidDay();
+        settle(DAY);
+        long runId = interruptedClose(DAY);
+        failEveryCloseChunk();
+        jdbcTemplate.update("DELETE FROM settlement_schedule_day");
+        testTime.advance(Duration.ofMinutes(1));
+
+        tick();
+
+        assertThat(scheduleStateRow().get("resume_settlement_run_id")).isEqualTo(runId);
+        assertThat(count("SELECT COUNT(*) FROM settlement_schedule_day")).isZero();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        SettlementProperties.Schedule base = properties.schedule();
+        SettlementProperties.Schedule enabled = new SettlementProperties.Schedule(true, DAY, base.pollInterval(),
+                base.startDelay(), base.submitWait(), base.lookbackDays(), base.retryMin(), base.retryMax(),
+                base.lease());
+        new SettlementSnapshot(new SnapshotJdbc(dataSource), registry, calendar, enabled).refresh(testTime.now());
+        assertThat(MeterProbe.gauge(registry, "settlement.schedule.missing.days").orElseThrow()).isPositive();
+        assertThat(MeterProbe.gauge(registry, "settlement.close.prepared.age")).hasValue(60);
     }
 
     @Test

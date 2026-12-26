@@ -8,6 +8,7 @@ import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.RetryIntervals;
 import com.paymentlab.settlement.application.RunFailureCode;
 import com.paymentlab.settlement.application.RunLostException;
+import com.paymentlab.settlement.application.ScheduleWindow;
 import com.paymentlab.settlement.application.SettlementCloseInProgressException;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunningException;
@@ -171,19 +172,12 @@ public class DailyChainWorker {
 
     private void openAndExpireDays() {
         Instant now = now();
-        LocalDate today = calendar.dateOf(now);
-        LocalDate first = today.minusDays(schedule.lookbackDays());
-        LocalDate startDate = schedule.startDate();
-        if (startDate != null) {
-            if (startDate.isAfter(first)) {
-                first = startDate;
-            }
-            for (LocalDate date = first; date.isBefore(today); date = date.plusDays(1)) {
-                if (!calendar.endOf(date).plus(schedule.startDelay()).isAfter(now) && !days.existsById(date)) {
-                    days.openIfAbsent(date, now);
-                }
+        for (LocalDate date : ScheduleWindow.dueDays(now, calendar, schedule)) {
+            if (!days.existsById(date)) {
+                days.openIfAbsent(date, now);
             }
         }
+        LocalDate first = ScheduleWindow.firstDay(now, calendar, schedule);
         for (LocalDate date : days.findOpenDatesBefore(first)) {
             if (days.expire(date, now) == 1) {
                 log.warn("끝나지 않은 영업일이 따라잡기 상한을 넘겨 만료됐습니다: businessDate={}", date);

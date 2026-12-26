@@ -1,7 +1,6 @@
 package com.paymentlab.gateway.routing;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 
 import com.paymentlab.support.MeterProbe;
 import io.github.resilience4j.bulkhead.Bulkhead;
@@ -13,8 +12,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 /** 회로·Bulkhead 지표(설계 5.5). */
+@ExtendWith(OutputCaptureExtension.class)
 class ProviderCircuitMetersTest {
 
     private static final String STATE = "payment.gateway.circuit.state";
@@ -90,7 +93,7 @@ class ProviderCircuitMetersTest {
     }
 
     @Test
-    void failingCounterDoesNotEscapeTransition() {
+    void failingCounterLogsOnlyExceptionClass(CapturedOutput output) {
         SimpleMeterRegistry broken = new SimpleMeterRegistry() {
             @Override
             protected Counter newCounter(Meter.Id id) {
@@ -114,6 +117,9 @@ class ProviderCircuitMetersTest {
         };
         new ProviderCircuitMeters(circuits).bindTo(broken);
 
-        assertThatCode(() -> circuits.circuitBreaker("A").transitionToOpenState()).doesNotThrowAnyException();
+        circuits.circuitBreaker("A").transitionToOpenState();
+
+        // 리스너의 예외는 resilience4j도 잡아 주지만 그때는 메시지와 스택이 로그에 남는다
+        assertThat(output).contains("exception=IllegalStateException").doesNotContain("지표 저장소 장애");
     }
 }

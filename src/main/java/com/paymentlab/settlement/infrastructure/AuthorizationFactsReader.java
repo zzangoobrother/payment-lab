@@ -102,6 +102,7 @@ public class AuthorizationFactsReader {
      */
     private void findAttempts(ProviderKind group, List<String> requestIds, Map<AuthKey, InternalAttempt> attempts) {
         String operation = operationOf(group.kind());
+        // 인덱스와 조인 순서를 정하는 까닭은 SqlBatches를 본다
         for (List<String> batch : SqlBatches.split(requestIds)) {
             List<Object> args = new ArrayList<>(batch.size() + 3);
             args.add(group.provider());
@@ -109,14 +110,15 @@ public class AuthorizationFactsReader {
             args.add(operation);
             args.addAll(batch);
             jdbcTemplate.query("""
-                    SELECT a.merchant_request_id, l.payment_id, a.status, COALESCE(e.amount, a.amount) AS amount,
+                    SELECT STRAIGHT_JOIN a.merchant_request_id, l.payment_id, a.status, COALESCE(e.amount, a.amount) AS amount,
                            a.ext_tx_id, a.created_at, e.id AS entry_id,
                            e.created_at AS entry_created_at, auth_attempt.ext_tx_id AS authorization_ext_tx_id
-                    FROM payment_attempt a
-                    JOIN payment_leg l ON l.id = a.leg_id
-                    LEFT JOIN payment_entry e ON e.attempt_id = a.id
-                    LEFT JOIN payment_entry auth ON auth.leg_id = a.leg_id AND auth.action = 'AUTHORIZE'
-                    LEFT JOIN payment_attempt auth_attempt ON auth_attempt.id = auth.attempt_id
+                    FROM payment_attempt a FORCE INDEX (uk_payment_attempt_provider_request)
+                    JOIN payment_leg l FORCE INDEX (PRIMARY) ON l.id = a.leg_id
+                    LEFT JOIN payment_entry e FORCE INDEX (fk_payment_entry_attempt) ON e.attempt_id = a.id
+                    LEFT JOIN payment_entry auth FORCE INDEX (uk_payment_entry_leg_action)
+                        ON auth.leg_id = a.leg_id AND auth.action = 'AUTHORIZE'
+                    LEFT JOIN payment_attempt auth_attempt FORCE INDEX (PRIMARY) ON auth_attempt.id = auth.attempt_id
                     WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ?
                       AND a.operation = ? AND a.merchant_request_id IN (%s)"""
                     .formatted(SqlBatches.placeholders(batch.size())), rs -> {

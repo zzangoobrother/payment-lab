@@ -1,12 +1,15 @@
 package com.paymentlab.settlement.infrastructure;
 
 import com.paymentlab.settlement.domain.AcquisitionRecord;
+import jakarta.persistence.QueryHint;
 import java.time.LocalDate;
 import java.util.Collection;
 import java.util.List;
+import org.hibernate.jpa.HibernateHints;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.QueryHints;
 import org.springframework.data.repository.query.Param;
 
 /**
@@ -14,8 +17,15 @@ import org.springframework.data.repository.query.Param;
  */
 public interface AcquisitionRecordRepository extends JpaRepository<AcquisitionRecord, Long> {
 
-    /** 파일 상태와 무관한 유일 키 묶음 조회. 적재만 쓴다. */
-    List<AcquisitionRecord> findByProviderAndExternalAcquisitionIdIn(String provider, Collection<String> ids);
+    /**
+     * 파일 상태와 무관한 유일 키 묶음 조회. 적재만 쓴다. 인덱스를 정하려고 native다({@link SqlBatches}). 공간 힌트가
+     * 있어 파생 조회처럼 이 테이블의 변경만 flush한다.
+     */
+    @Query(value = "select * from acquisition_record force index (uk_acquisition_record)"
+            + " where provider = :provider and external_acquisition_id in (:ids)", nativeQuery = true)
+    @QueryHints(@QueryHint(name = HibernateHints.HINT_NATIVE_SPACES, value = "acquisition_record"))
+    List<AcquisitionRecord> findByProviderAndExternalAcquisitionIdIn(@Param("provider") String provider,
+            @Param("ids") Collection<String> ids);
 
     @Query("select r from AcquisitionRecord r, ImportFile f where f.id = r.importFileId"
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED order by r.id")

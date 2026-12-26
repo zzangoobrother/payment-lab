@@ -35,10 +35,11 @@ public class TransactionRecordReader {
             args.add(provider);
             args.add(kind);
             args.addAll(batch);
+            // 인덱스와 조인 순서를 정하는 까닭은 SqlBatches를 본다
             jdbcTemplate.query("""
-                    SELECT r.id, r.provider, r.kind, r.ext_tx_id, r.merchant_request_id, r.original_ext_tx_id,
+                    SELECT STRAIGHT_JOIN r.id, r.provider, r.kind, r.ext_tx_id, r.merchant_request_id, r.original_ext_tx_id,
                            r.amount, r.business_date
-                    FROM provider_transaction_record r
+                    FROM provider_transaction_record r FORCE INDEX (idx_provider_transaction_request)
                     JOIN import_file f ON f.id = r.import_file_id
                     WHERE f.status = 'LOADED' AND r.provider = ? AND r.kind = ?
                       AND r.merchant_request_id IN (%s)

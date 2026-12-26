@@ -24,8 +24,9 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class CardLedgerReader {
 
-    private static final String SELECT = """
-            SELECT e.id, e.leg_id, l.payment_id, e.action, e.amount, a.provider, a.ext_tx_id,
+    /** SELECT 뒤의 컬럼과 조인. 앞에 "SELECT "나 옵티마이저 힌트를 붙인다. */
+    private static final String LEDGER = """
+            e.id, e.leg_id, l.payment_id, e.action, e.amount, a.provider, a.ext_tx_id,
                    auth_attempt.ext_tx_id AS authorization_ext_tx_id, e.created_at,
                    a.created_at AS attempt_created_at
             FROM payment_entry e
@@ -34,6 +35,10 @@ public class CardLedgerReader {
             LEFT JOIN payment_entry auth ON auth.leg_id = e.leg_id AND auth.action = 'AUTHORIZE'
             LEFT JOIN payment_attempt auth_attempt ON auth_attempt.id = auth.attempt_id
             """;
+
+    /** 원장 ID 묶음 조회의 SELECT. 인덱스와 조인 순서를 정하는 까닭은 {@link SqlBatches}를 본다. */
+    private static final String SELECT_BY_IDS = "SELECT /*+ JOIN_FIXED_ORDER() INDEX(e PRIMARY) INDEX(a PRIMARY)"
+            + " INDEX(l PRIMARY) INDEX(auth uk_payment_entry_leg_action) INDEX(auth_attempt PRIMARY) */ ";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -46,7 +51,7 @@ public class CardLedgerReader {
      * payment_attempt.provider는 대소문자를 무시하므로 바이트 일치 조건을 더한다(앞의 조건은 인덱스용이다).
      */
     public List<CardEntry> findWithoutRequest(String provider, Instant createdBefore) {
-        return jdbcTemplate.query(SELECT + """
+        return jdbcTemplate.query("SELECT " + LEDGER + """
                 WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ? AND e.created_at < ?
                   AND NOT EXISTS (SELECT 1 FROM acquisition_request r WHERE r.payment_entry_id = e.id)
                 ORDER BY CASE e.action WHEN 'AUTHORIZE' THEN 0 ELSE 1 END, e.id""",
@@ -80,7 +85,7 @@ public class CardLedgerReader {
     public Map<Long, CardEntry> findEntries(Collection<Long> entryIds) {
         Map<Long, CardEntry> entries = new LinkedHashMap<>();
         for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(entryIds))) {
-            jdbcTemplate.query(SELECT + "WHERE e.id IN (" + SqlBatches.placeholders(batch.size()) + ")",
+            jdbcTemplate.query(SELECT_BY_IDS + LEDGER + "WHERE e.id IN (" + SqlBatches.placeholders(batch.size()) + ")",
                             CardLedgerReader::map, batch.toArray())
                     .forEach(entry -> entries.put(entry.entryId(), entry));
         }
@@ -92,7 +97,8 @@ public class CardLedgerReader {
         for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(legIds))) {
             List<Object> args = new ArrayList<>(batch);
             args.add(action);
-            jdbcTemplate.query("SELECT leg_id, id FROM payment_entry WHERE leg_id IN ("
+            jdbcTemplate.query("SELECT leg_id, id FROM payment_entry FORCE INDEX (uk_payment_entry_leg_action)"
+                            + " WHERE leg_id IN ("
                             + SqlBatches.placeholders(batch.size()) + ") AND action = ? AND attempt_id IS NOT NULL",
                     rs -> {
                         entryIds.put(rs.getLong("leg_id"), rs.getLong("id"));

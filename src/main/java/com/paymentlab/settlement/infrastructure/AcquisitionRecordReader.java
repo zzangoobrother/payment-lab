@@ -24,10 +24,11 @@ public class AcquisitionRecordReader {
             String payoutGroupId) {
     }
 
+    /** %s는 r의 인덱스 힌트다. 인덱스와 조인 순서를 정하는 까닭은 {@link SqlBatches}를 본다. */
     private static final String SELECT = """
-            SELECT r.id, r.provider, r.external_acquisition_id, r.request_id, r.kind, r.amount, r.status,
+            SELECT STRAIGHT_JOIN r.id, r.provider, r.external_acquisition_id, r.request_id, r.kind, r.amount, r.status,
                    r.business_date, r.preceded_submission, r.original_ext_tx_id, r.payout_group_id
-            FROM acquisition_record r
+            FROM acquisition_record r %s
             JOIN import_file f ON f.id = r.import_file_id
             WHERE f.status = 'LOADED'
             """;
@@ -42,7 +43,8 @@ public class AcquisitionRecordReader {
     public Map<String, List<Row>> loadedByRequestIds(String provider, Collection<String> requestIds) {
         Map<String, List<Row>> found = new LinkedHashMap<>();
         for (List<String> batch : SqlBatches.split(new LinkedHashSet<>(requestIds))) {
-            query("AND r.provider = ? AND r.request_id IN (" + SqlBatches.placeholders(batch.size()) + ")",
+            query("FORCE INDEX (idx_acquisition_record_request)",
+                    "AND r.provider = ? AND r.request_id IN (" + SqlBatches.placeholders(batch.size()) + ")",
                     provider, batch)
                     .forEach(row -> found.computeIfAbsent(row.requestId(), id -> new ArrayList<>()).add(row));
         }
@@ -51,7 +53,8 @@ public class AcquisitionRecordReader {
 
     /** 그 지급 그룹을 가리키는 ACQUIRED 결과. */
     public List<Row> loadedAcquiredOfGroup(String provider, String payoutGroupId) {
-        return jdbcTemplate.query(SELECT + "AND r.provider = ? AND r.payout_group_id = ? AND r.status = 'ACQUIRED'"
+        return jdbcTemplate.query(SELECT.formatted("")
+                + "AND r.provider = ? AND r.payout_group_id = ? AND r.status = 'ACQUIRED'"
                 + " ORDER BY r.id", AcquisitionRecordReader::map, provider, payoutGroupId);
     }
 
@@ -59,7 +62,7 @@ public class AcquisitionRecordReader {
         Map<Long, Row> found = new LinkedHashMap<>();
         for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(ids))) {
             put(found, Row::id, jdbcTemplate.query(
-                    SELECT + "AND r.id IN (" + SqlBatches.placeholders(batch.size()) + ") ORDER BY r.id",
+                    SELECT.formatted("FORCE INDEX (PRIMARY)") + "AND r.id IN (" + SqlBatches.placeholders(batch.size()) + ") ORDER BY r.id",
                     AcquisitionRecordReader::map, batch.toArray()));
         }
         return found;
@@ -69,17 +72,18 @@ public class AcquisitionRecordReader {
     public Map<String, Row> loadedByExternalIds(String provider, Collection<String> externalAcquisitionIds) {
         Map<String, Row> found = new LinkedHashMap<>();
         for (List<String> batch : SqlBatches.split(new LinkedHashSet<>(externalAcquisitionIds))) {
-            put(found, Row::externalAcquisitionId, query("AND r.provider = ? AND r.external_acquisition_id IN ("
-                    + SqlBatches.placeholders(batch.size()) + ")", provider, batch));
+            put(found, Row::externalAcquisitionId, query("FORCE INDEX (uk_acquisition_record)",
+                    "AND r.provider = ? AND r.external_acquisition_id IN (" + SqlBatches.placeholders(batch.size())
+                            + ")", provider, batch));
         }
         return found;
     }
 
-    private List<Row> query(String condition, String provider, List<String> keys) {
+    private List<Row> query(String index, String condition, String provider, List<String> keys) {
         List<Object> args = new ArrayList<>(keys.size() + 1);
         args.add(provider);
         args.addAll(keys);
-        return jdbcTemplate.query(SELECT + condition + " ORDER BY r.id", AcquisitionRecordReader::map,
+        return jdbcTemplate.query(SELECT.formatted(index) + condition + " ORDER BY r.id", AcquisitionRecordReader::map,
                 args.toArray());
     }
 

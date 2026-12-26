@@ -221,10 +221,12 @@ public class ReconcileTargetReader {
     private List<PayoutGroupKey> findPayoutGroups(Set<Long> entryIds) {
         Set<PayoutGroupKey> groups = new HashSet<>();
         for (List<Long> batch : SqlBatches.split(entryIds)) {
+            // 인덱스와 조인 순서를 정하는 까닭은 SqlBatches를 본다
             groups.addAll(jdbcTemplate.query("""
-                    SELECT DISTINCT r.provider, r.payout_group_id
-                    FROM acquisition_request q
-                    JOIN acquisition_record r ON r.provider = q.provider AND r.request_id = q.request_id
+                    SELECT DISTINCT STRAIGHT_JOIN r.provider, r.payout_group_id
+                    FROM acquisition_request q FORCE INDEX (uk_acquisition_request_entry)
+                    JOIN acquisition_record r FORCE INDEX (idx_acquisition_record_request)
+                        ON r.provider = q.provider AND r.request_id = q.request_id
                     JOIN import_file f ON f.id = r.import_file_id
                     WHERE q.payment_entry_id IN (%s)
                       AND f.status = 'LOADED' AND r.status = 'ACQUIRED' AND r.payout_group_id IS NOT NULL"""
@@ -265,9 +267,9 @@ public class ReconcileTargetReader {
         // 받은 순서는 원장 ID 순이 아닐 수 있다. 전체를 정렬한 뒤 나눠야 결과가 원장 ID 순이 된다
         for (List<Long> batch : SqlBatches.split(entryIds.stream().sorted().toList())) {
             keys.addAll(jdbcTemplate.query("""
-                    SELECT e.action, a.provider, a.merchant_request_id
-                    FROM payment_entry e
-                    JOIN payment_attempt a ON a.id = e.attempt_id
+                    SELECT STRAIGHT_JOIN e.action, a.provider, a.merchant_request_id
+                    FROM payment_entry e FORCE INDEX (PRIMARY)
+                    JOIN payment_attempt a FORCE INDEX (PRIMARY) ON a.id = e.attempt_id
                     WHERE e.id IN (%s)
                     ORDER BY e.id""".formatted(SqlBatches.placeholders(batch.size())),
                     (rs, rowNum) -> new AuthKey(rs.getString("provider"), kindOf(rs.getString("action")),

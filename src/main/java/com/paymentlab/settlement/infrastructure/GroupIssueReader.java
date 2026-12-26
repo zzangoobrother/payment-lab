@@ -34,7 +34,7 @@ import org.springframework.stereotype.Repository;
 public class GroupIssueReader {
 
     private static final String SELECT = "SELECT id, stage, source_ref, issue_type, status, expected_amount,"
-            + " actual_amount FROM reconciliation_issue";
+            + " actual_amount FROM reconciliation_issue FORCE INDEX (uk_reconciliation_issue)";
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionRecordReader transactions;

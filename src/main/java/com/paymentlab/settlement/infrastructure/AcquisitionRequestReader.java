@@ -39,12 +39,12 @@ public class AcquisitionRequestReader {
 
     /** 원장 ID → 청구. 청구가 없는 원장은 빠진다. */
     public Map<Long, Row> byEntryIds(Collection<Long> entryIds) {
-        return read("payment_entry_id", entryIds, Row::paymentEntryId);
+        return read("payment_entry_id", "uk_acquisition_request_entry", entryIds, Row::paymentEntryId);
     }
 
     /** 요청 ID → 청구. 결제사가 같은지는 부르는 쪽이 확인한다. */
     public Map<String, Row> byRequestIds(Collection<String> requestIds) {
-        return read("request_id", requestIds, Row::requestId);
+        return read("request_id", "uk_acquisition_request_request_id", requestIds, Row::requestId);
     }
 
     /**
@@ -70,10 +70,11 @@ public class AcquisitionRequestReader {
         return counts;
     }
 
-    private <K> Map<K, Row> read(String column, Collection<K> keys, Function<Row, K> keyOf) {
+    /** 인덱스를 정하는 까닭은 {@link SqlBatches}를 본다. */
+    private <K> Map<K, Row> read(String column, String index, Collection<K> keys, Function<Row, K> keyOf) {
         Map<K, Row> found = new LinkedHashMap<>();
         for (List<K> batch : SqlBatches.split(new LinkedHashSet<>(keys))) {
-            jdbcTemplate.query(SELECT + "WHERE " + column + " IN (" + SqlBatches.placeholders(batch.size()) + ")",
+            jdbcTemplate.query(SELECT + "FORCE INDEX (" + index + ") WHERE " + column + " IN (" + SqlBatches.placeholders(batch.size()) + ")",
                             AcquisitionRequestReader::map, batch.toArray())
                     .forEach(row -> found.put(keyOf.apply(row), row));
         }

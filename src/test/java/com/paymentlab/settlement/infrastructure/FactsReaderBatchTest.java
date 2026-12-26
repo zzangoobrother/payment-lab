@@ -7,7 +7,9 @@ import com.paymentlab.settlement.application.AcquisitionFacts;
 import com.paymentlab.settlement.application.AcquisitionRules;
 import com.paymentlab.settlement.application.AuthKey;
 import com.paymentlab.settlement.application.AuthorizationFacts;
+import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.ReconcileScope;
+import com.paymentlab.settlement.application.ReconcileTargets;
 import com.paymentlab.settlement.domain.AcquisitionKind;
 import com.paymentlab.settlement.domain.AcquisitionRecord;
 import com.paymentlab.settlement.domain.IssueType;
@@ -19,8 +21,11 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -49,6 +54,8 @@ class FactsReaderBatchTest extends IntegrationTest {
     AcquisitionFactsReader acquisitionFacts;
     @Autowired
     AuthorizationFactsReader authorizationFacts;
+    @Autowired
+    ReconcileTargetReader targetReader;
     @Autowired
     AcquisitionRecordRepository records;
     @Autowired
@@ -292,6 +299,38 @@ class FactsReaderBatchTest extends IntegrationTest {
         assertThat(read.getFirst()).hasSize(501);
         assertThat(read.getFirst().keySet()).containsExactlyElementsOf(entryIds);
         assertThat(read.getFirst().values()).allSatisfy(facts -> assertThat(facts.results()).hasSize(1));
+    }
+
+    @Test
+    void authKeysFollowLedgerIdAcrossBatches() {
+        List<Card> cards = acquiredCards(501);
+        List<Long> shuffled = new ArrayList<>(cards.stream().map(Card::entryId).toList());
+        Collections.shuffle(shuffled, new Random(7));
+        List<List<AuthKey>> found = new ArrayList<>();
+
+        List<String> sent = statements.capture(
+                () -> found.add(targetReader.findAuthKeys(new LinkedHashSet<>(shuffled))));
+
+        assertThat(found.getFirst()).containsExactlyElementsOf(cards.stream().map(FactsReaderBatchTest::keyOf)
+                .toList());
+        assertThat(StatementLog.longestInList(sent)).isEqualTo(SqlBatches.SIZE);
+    }
+
+    @Test
+    void payoutGroupsOfAllBatchesAreSortedByBytes() {
+        List<Card> cards = acquiredCards(501);
+        jdbcTemplate.update("UPDATE import_file SET reconciled_at = ?", now());
+        // 첫 묶음의 그룹이 뒤 묶음의 그룹보다 바이트 순으로 뒤다. 대소문자를 무시하면 순서가 반대가 된다
+        jdbcTemplate.update("UPDATE acquisition_record SET payout_group_id = 'g-a'");
+        jdbcTemplate.update("UPDATE acquisition_record SET payout_group_id = 'G-b' WHERE request_id = ?",
+                "ACQ-" + cards.getLast().entryId());
+        List<ReconcileTargets> targets = new ArrayList<>();
+
+        List<String> sent = statements.capture(() -> targets.add(targetReader.collect(DAY, null)));
+
+        assertThat(targets.getFirst().payoutGroups()).containsExactly(new PayoutGroupKey("A", "G-b"),
+                new PayoutGroupKey("A", "g-a"));
+        assertThat(StatementLog.longestInList(sent)).isEqualTo(SqlBatches.SIZE);
     }
 
     @Test

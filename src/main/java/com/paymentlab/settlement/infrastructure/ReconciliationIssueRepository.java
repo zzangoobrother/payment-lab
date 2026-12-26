@@ -21,6 +21,9 @@ public interface ReconciliationIssueRepository extends JpaRepository<Reconciliat
     Optional<ReconciliationIssue> findByStageAndSourceRefAndIssueType(IssueStage stage, String sourceRef,
             IssueType issueType);
 
+    /** 대사가 한 묶음의 기존 이슈를 읽는다. 순서는 정하지 않는다. sourceRefs는 {@link SqlBatches#SIZE}개까지다. */
+    List<ReconciliationIssue> findByStageAndSourceRefIn(IssueStage stage, Collection<String> sourceRefs);
+
     /** 조회용. 한 원천의 이슈를 처음 만든 순으로 준다. */
     List<ReconciliationIssue> findByStageAndSourceRefOrderById(IssueStage stage, String sourceRef);
 

@@ -6,8 +6,11 @@ import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.settlement.infrastructure.SqlBatches;
 import java.time.Clock;
 import java.time.LocalDate;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -33,6 +36,13 @@ public class IssueRecorder {
         this.clock = clock;
     }
 
+    /** 이슈를 쓰는 단위 하나(원천)와 그 판정. */
+    public record IssueUnit(String sourceRef, Map<IssueType, Verdict> verdicts) {
+    }
+
+    private record IssueKey(String sourceRef, IssueType type) {
+    }
+
     /**
      * 단위 하나의 판정을 한 트랜잭션으로 반영한다.
      *
@@ -42,18 +52,44 @@ public class IssueRecorder {
     @Transactional
     public void apply(IssueStage stage, String sourceRef, Map<IssueType, Verdict> verdicts, LocalDate evaluatedDate,
             RunContext run) {
+        applyAll(stage, List.of(new IssueUnit(sourceRef, verdicts)), evaluatedDate, run);
+    }
+
+    /**
+     * 여러 단위의 판정을 한 트랜잭션으로 반영한다. 기존 이슈는 한 번에 읽고, 새 이슈는 단위 순서, 유형 순서로
+     * 만든다.
+     *
+     * @param evaluatedDate 처음 만드는 이슈의 영업일
+     * @throws RunLostException 실행이 중단 처리돼 쓰지 못했을 때
+     */
+    @Transactional
+    public void applyAll(IssueStage stage, List<IssueUnit> units, LocalDate evaluatedDate, RunContext run) {
         hooks.beforeIssueWrite(run.runId());
         guard.requireOwned(run);
-        verdicts.forEach((type, verdict) -> {
+        Map<IssueKey, ReconciliationIssue> issues = new HashMap<>();
+        for (List<String> batch : SqlBatches.split(units.stream().map(IssueUnit::sourceRef).distinct().toList())) {
+            repository.findByStageAndSourceRefIn(stage, batch)
+                    .forEach(issue -> issues.put(new IssueKey(issue.sourceRef(), issue.issueType()), issue));
+        }
+        units.forEach(unit -> unit.verdicts().forEach((type, verdict) -> {
+            IssueKey key = new IssueKey(unit.sourceRef(), type);
+            ReconciliationIssue issue = issues.get(key);
             switch (verdict) {
-                case Verdict.Raise raise -> repository.findByStageAndSourceRefAndIssueType(stage, sourceRef, type)
-                        .ifPresentOrElse(issue -> issue.observe(raise, clock.instant()),
-                                () -> repository.save(ReconciliationIssue.raise(stage, sourceRef, type, raise,
-                                        evaluatedDate, clock.instant())));
-                case Verdict.Clear clear -> repository.findByStageAndSourceRefAndIssueType(stage, sourceRef, type)
-                        .ifPresent(issue -> issue.resolve(clear.resolutionRef(), clock.instant()));
+                case Verdict.Raise raise -> {
+                    if (issue == null) {
+                        issues.put(key, repository.save(ReconciliationIssue.raise(stage, unit.sourceRef(), type,
+                                raise, evaluatedDate, clock.instant())));
+                    } else {
+                        issue.observe(raise, clock.instant());
+                    }
+                }
+                case Verdict.Clear clear -> {
+                    if (issue != null) {
+                        issue.resolve(clear.resolutionRef(), clock.instant());
+                    }
+                }
             }
-        });
+        }));
     }
 
     /**

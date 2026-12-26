@@ -119,6 +119,20 @@ class SettlementPropertiesTest {
     }
 
     @Test
+    void reconcileChunkSize() {
+        runner.run(context -> assertThat(context.getBean(SettlementProperties.class).reconcile().chunkSize())
+                .isEqualTo(500));
+        runner.withPropertyValues("settlement.reconcile.chunk-size=7")
+                .run(context -> assertThat(context.getBean(SettlementProperties.class).reconcile().chunkSize())
+                        .isEqualTo(7));
+        runner.withPropertyValues("settlement.reconcile.chunk-size=0")
+                .run(context -> assertThat(context.getStartupFailure())
+                        .rootCause()
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("settlement.reconcile.chunk-size: 1 이상이어야 합니다"));
+    }
+
+    @Test
     void asyncThreadsMustBePositive() {
         assertThat(new SettlementProperties.Job(Duration.ofMinutes(1)).asyncThreads()).isEqualTo(2);
         runner.withPropertyValues("settlement.job.async-threads=1")

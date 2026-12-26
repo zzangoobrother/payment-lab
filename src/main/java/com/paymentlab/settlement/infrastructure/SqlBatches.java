@@ -18,10 +18,15 @@ public final class SqlBatches {
 
     /** 순서를 유지해 SIZE개씩 나눈다. 빈 입력이면 빈 목록이라 문장을 보내지 않게 된다. */
     public static <T> List<List<T>> split(Collection<T> items) {
+        return split(items, SIZE);
+    }
+
+    /** 순서를 유지해 size개씩 나눈다. 트랜잭션 크기처럼 설정에서 온 크기로 나눌 때 쓴다. */
+    public static <T> List<List<T>> split(Collection<T> items, int size) {
         List<T> all = List.copyOf(items);
         List<List<T>> batches = new ArrayList<>();
-        for (int from = 0; from < all.size(); from += SIZE) {
-            batches.add(all.subList(from, Math.min(from + SIZE, all.size())));
+        for (int from = 0; from < all.size(); from += size) {
+            batches.add(all.subList(from, Math.min(from + size, all.size())));
         }
         return batches;
     }

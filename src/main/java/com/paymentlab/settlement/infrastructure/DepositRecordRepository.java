@@ -29,6 +29,13 @@ public interface DepositRecordRepository extends JpaRepository<DepositRecord, Lo
     Optional<DepositRecord> findLoadedByKey(@Param("bankAccountRef") String bankAccountRef,
             @Param("bankTransactionId") String bankTransactionId);
 
+    /** 그 계좌의 거래 ID들에 해당하는 것. 순서는 정하지 않는다. bankTransactionIds는 {@link SqlBatches#SIZE}개까지다. */
+    @Query("select r from DepositRecord r, ImportFile f where f.id = r.importFileId"
+            + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
+            + " and r.bankAccountRef = :bankAccountRef and r.bankTransactionId in :bankTransactionIds")
+    List<DepositRecord> findLoadedByKeys(@Param("bankAccountRef") String bankAccountRef,
+            @Param("bankTransactionIds") Collection<String> bankTransactionIds);
+
     @Query("select r from DepositRecord r, ImportFile f where f.id = r.importFileId"
             + " and f.status = com.paymentlab.settlement.domain.ImportFileStatus.LOADED"
             + " and r.importFileId in :importFileIds order by r.id")

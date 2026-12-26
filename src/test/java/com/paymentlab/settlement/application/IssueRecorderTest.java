@@ -3,7 +3,10 @@ package com.paymentlab.settlement.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
@@ -15,9 +18,11 @@ import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -228,6 +233,76 @@ class IssueRecorderTest extends IntegrationTest {
         assertThat(conflict.expectedAmount()).isEqualTo(-30_000L);
         assertThat(conflict.actualAmount()).isZero();
         assertThat(conflict.difference()).isEqualTo(30_000L);
+    }
+
+    private static final String OTHER_REF = "AUTH:A:R-2";
+
+    private void seed(RunContext run) {
+        apply(run, IssueType.AMOUNT_MISMATCH, open("처음"));
+        apply(run, IssueType.EXTERNAL_MISSING, raise(IssueStatus.WAITING, "대기"));
+        apply(run, IssueType.DUPLICATE_EXTERNAL, open("남는 것"));
+    }
+
+    /** 다시 발견, 해소, 새 이슈, 없는 이슈의 해소, 같은 원천이 다시 나오는 단위. */
+    private static List<IssueRecorder.IssueUnit> mixedUnits() {
+        Map<IssueType, Verdict> first = new EnumMap<>(IssueType.class);
+        first.put(IssueType.AMOUNT_MISMATCH, open("다시"));
+        first.put(IssueType.EXTERNAL_MISSING, new Verdict.Clear("TX:1"));
+        first.put(IssueType.INTERNAL_MISSING, new Verdict.Clear("TX:1"));
+        return List.of(new IssueRecorder.IssueUnit(REF, first),
+                new IssueRecorder.IssueUnit(OTHER_REF, Map.of(IssueType.AMOUNT_MISMATCH, open("새것"))),
+                new IssueRecorder.IssueUnit(OTHER_REF, Map.of(IssueType.AMOUNT_MISMATCH, open("또"))));
+    }
+
+    /** ID를 뺀 이슈 행. 만든 순서대로다. */
+    private List<String> issueRows() {
+        return jdbcTemplate.query("""
+                SELECT source_ref, issue_type, status, detail, first_seen_at, last_seen_at, resolved_at,
+                       resolution_ref
+                FROM reconciliation_issue ORDER BY id""", (rs, rowNum) -> String.join("|",
+                rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
+                rs.getString(6), String.valueOf(rs.getString(7)), String.valueOf(rs.getString(8))));
+    }
+
+    @Test
+    void applyAllHandlesMixedUnits() {
+        inRun(run -> {
+            seed(run);
+            testTime.advance(Duration.ofHours(1));
+            mixedUnits().forEach(unit -> recorder.apply(IssueStage.AUTHORIZATION, unit.sourceRef(), unit.verdicts(),
+                    DAY, run));
+        });
+        List<String> oneByOne = issueRows();
+        jdbcTemplate.update("DELETE FROM reconciliation_issue");
+        testTime.set(TestTime.BASE_TIME);
+
+        inRun(run -> {
+            seed(run);
+            testTime.advance(Duration.ofHours(1));
+            clearInvocations(hooks);
+            recorder.applyAll(IssueStage.AUTHORIZATION, mixedUnits(), DAY, run);
+            verify(hooks, times(1)).beforeIssueWrite(run.runId());
+        });
+
+        assertThat(issueRows()).containsExactlyElementsOf(oneByOne).hasSize(4);
+        assertThat(issueOf(IssueType.AMOUNT_MISMATCH).detail()).isEqualTo("다시");
+        assertThat(issueOf(IssueType.EXTERNAL_MISSING).status()).isEqualTo(IssueStatus.RESOLVED);
+        assertThat(issueOf(IssueType.DUPLICATE_EXTERNAL).lastSeenAt()).isEqualTo(TestTime.BASE_TIME);
+        assertThat(issues.findByStageAndSourceRefAndIssueType(IssueStage.AUTHORIZATION, OTHER_REF,
+                IssueType.AMOUNT_MISMATCH).orElseThrow().detail()).isEqualTo("또");
+    }
+
+    @Test
+    void applyAllRollsBackTogether() {
+        List<IssueRecorder.IssueUnit> units = List.of(
+                new IssueRecorder.IssueUnit(REF, Map.of(IssueType.AMOUNT_MISMATCH, open("앞"))),
+                // 컬럼 길이를 넘겨 마지막 저장만 실패한다
+                new IssueRecorder.IssueUnit("X".repeat(401), Map.of(IssueType.AMOUNT_MISMATCH, open("뒤"))));
+
+        assertThatThrownBy(() -> inRun(run -> recorder.applyAll(IssueStage.AUTHORIZATION, units, DAY, run)))
+                .hasStackTraceContaining("source_ref");
+
+        assertThat(issues.count()).isZero();
     }
 
     @Test

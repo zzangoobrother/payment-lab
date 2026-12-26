@@ -65,6 +65,7 @@ public class ClosePreparer {
                 .count();
         if (evaluation.nothingToClose()) {
             count(run, evaluation, included);
+            guard.renewLease(run);
             return new Prepared(null, evaluation);
         }
         SettlementRun prepared = runs.save(SettlementRun.prepare(businessDate, runs.maxRevision(businessDate) + 1,
@@ -77,6 +78,8 @@ public class ClosePreparer {
         run.counters().add("revision", prepared.revision());
         count(run, evaluation, included);
         hooks.beforeClosePrepareCommit(businessDate);
+        // 트랜잭션이 lease보다 길었어도 커밋한 뒤에 만료로 보이지 않게 마지막에 다시 잡는다
+        guard.renewLease(run);
         return new Prepared(runId, evaluation);
     }
 

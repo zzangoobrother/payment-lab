@@ -472,8 +472,8 @@ class DayPlannerTest extends RecoveryScenarios {
     void preparedRunMakesPlanNeitherCloseNeededNorDone() {
         paidSubmittedAndImported();
         reconcile();
-        // 항목을 모두 커밋하고 확정 직전에 중단한다. 결제사마다 그룹 하나라 청크 하나다
-        doThrow(new IllegalStateException("확정 전 중단")).when(hooks).afterCloseChunkCommitted(anyLong(), eq(0));
+        // 항목을 모두 커밋하고 확정 직전에 중단한다. 청크 하나가 그룹 하나라 둘째 청크 뒤다
+        doThrow(new IllegalStateException("확정 전 중단")).when(hooks).afterCloseChunkCommitted(anyLong(), eq(1));
         assertThatThrownBy(() -> closeJob.run(DAY, "ops", "마감")).hasMessage("확정 전 중단");
         reset(hooks);
         assertThat(count("SELECT COUNT(*) FROM settlement_item")).isEqualTo(2);

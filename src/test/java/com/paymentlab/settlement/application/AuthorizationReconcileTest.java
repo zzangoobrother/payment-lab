@@ -156,8 +156,12 @@ class AuthorizationReconcileTest extends RecoveryScenarios {
 
         assertThat(ledger.findWithoutRequest("A", before)).hasSize(1);
         assertThat(ledger.findWithoutRequest("a", before)).isEmpty();
-        assertThat(factsReader.read(new AuthKey("A", "AUTH", requestId), scope).attempt()).isNotNull();
-        assertThat(factsReader.read(new AuthKey("a", "AUTH", requestId), scope).attempt()).isNull();
+        AuthKey upper = new AuthKey("A", "AUTH", requestId);
+        AuthKey lower = new AuthKey("a", "AUTH", requestId);
+        Map<AuthKey, AuthorizationFacts> facts = factsReader.readAll(List.of(upper, lower), scope,
+                factsReader.loadedTransactionDates());
+        assertThat(facts.get(upper).attempt()).isNotNull();
+        assertThat(facts.get(lower).attempt()).isNull();
     }
 
     @Test

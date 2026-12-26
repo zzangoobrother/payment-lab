@@ -1,0 +1,39 @@
+# 정산 배치 측정 전용 compose 프로젝트. 개발용 docker-compose.yml과 이름·볼륨·포트가 겹치지 않는다.
+name: paylab-bench
+services:
+  mysql:
+    image: mysql:9.7
+    ports: ["127.0.0.1:13306:3306"]
+    environment:
+      MYSQL_DATABASE: payment_lab
+      MYSQL_USER: paymentlab
+      MYSQL_PASSWORD: paymentlab
+      MYSQL_ROOT_PASSWORD: root
+      TZ: UTC
+    command: [--character-set-server=utf8mb4, --collation-server=utf8mb4_0900_ai_ci, "--default-time-zone=+00:00"]
+    healthcheck:
+      test: ["CMD", "mysql", "--protocol=TCP", "-h", "127.0.0.1", "-uroot", "-proot", "-e", "SELECT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    volumes: [bench-data:/var/lib/mysql]
+  mock-a:
+    build: ../../mock-gateway
+    ports: ["127.0.0.1:18091:8090"]
+    environment:
+      MOCKPG_PROVIDER_ID: A
+      MOCKPG_DB_URL: "jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true"
+      MOCKPG_DB_USERNAME: root
+      MOCKPG_DB_PASSWORD: root
+    depends_on: {mysql: {condition: service_healthy}}
+  mock-b:
+    build: ../../mock-gateway
+    ports: ["127.0.0.1:18092:8090"]
+    environment:
+      MOCKPG_PROVIDER_ID: B
+      MOCKPG_DB_URL: "jdbc:mysql://mysql:3306/mockpg_b?createDatabaseIfNotExist=true"
+      MOCKPG_DB_USERNAME: root
+      MOCKPG_DB_PASSWORD: root
+    depends_on: {mysql: {condition: service_healthy}}
+volumes:
+  bench-data: {}

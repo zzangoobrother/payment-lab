@@ -22,6 +22,7 @@ import com.paymentlab.settlement.infrastructure.IssueClosureRepository;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
+import com.paymentlab.support.LockWaits;
 import com.paymentlab.support.RecoveryScenarios;
 import java.time.Duration;
 import java.time.Instant;
@@ -38,8 +39,6 @@ import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -205,7 +204,7 @@ class IssueCloseServiceTest extends RecoveryScenarios {
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
             jdbcTemplate.queryForList("SELECT id FROM settlement_job_lock WHERE id = 1 FOR UPDATE");
             closing.add(pool.submit(() -> service.close(id, "사유", null, "op")));
-            awaitLockWait("settlement_job_lock");
+            LockWaits.await("settlement_job_lock", 1);
             testTime.advance(properties.job().lease());
         });
 
@@ -285,27 +284,5 @@ class IssueCloseServiceTest extends RecoveryScenarios {
         return issues.findAll().stream()
                 .filter(issue -> issue.issueType() == IssueType.SOURCE_CONFLICT)
                 .toList();
-    }
-
-    private static void awaitLockWait(String table) {
-        // performance_schema 조회에는 권한이 필요하므로 root 계정으로 별도 연결한다
-        JdbcTemplate root = new JdbcTemplate(
-                new DriverManagerDataSource(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (root.queryForObject("""
-                SELECT COUNT(*) FROM performance_schema.data_lock_waits w
-                JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
-                WHERE l.OBJECT_SCHEMA = ? AND l.OBJECT_NAME = ?""", Long.class,
-                MYSQL.getDatabaseName(), table) < 1) {
-            if (System.nanoTime() > deadline) {
-                throw new AssertionError("5초 안에 잠금 대기가 관측되지 않았다: " + table);
-            }
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError("폴링 중 인터럽트되었다", e);
-            }
-        }
     }
 }

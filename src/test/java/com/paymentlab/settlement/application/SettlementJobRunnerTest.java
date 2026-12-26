@@ -11,6 +11,7 @@ import com.paymentlab.settlement.infrastructure.SettlementJobRunRepository;
 import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
 import com.paymentlab.support.AsyncRuns;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.LockWaits;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
@@ -41,8 +42,6 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -389,7 +388,7 @@ class SettlementJobRunnerTest extends IntegrationTest {
                     return runner.run(request(JobType.IMPORT_TRANSACTIONS, "A"), run -> await(release));
                 }));
             }
-            awaitLockWaits("settlement_job_lock", 2);
+            LockWaits.await("settlement_job_lock", 2);
         });
 
         // 진 쪽이 먼저 끝난다. 이긴 쪽은 본문에서 붙잡혀 있다
@@ -864,17 +863,6 @@ class SettlementJobRunnerTest extends IntegrationTest {
 
     private static void awaitAnyDone(List<Future<JobRunSummary>> futures) {
         poll(() -> futures.stream().anyMatch(Future::isDone), "먼저 끝나는 요청");
-    }
-
-    private static void awaitLockWaits(String table, int expected) {
-        // performance_schema 조회에는 권한이 필요하므로 root 계정으로 별도 연결한다
-        JdbcTemplate root = new JdbcTemplate(
-                new DriverManagerDataSource(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
-        poll(() -> root.queryForObject("""
-                SELECT COUNT(*) FROM performance_schema.data_lock_waits w
-                JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
-                WHERE l.OBJECT_SCHEMA = ? AND l.OBJECT_NAME = ?""", Long.class,
-                MYSQL.getDatabaseName(), table) >= expected, table + " 잠금 대기 " + expected + "건");
     }
 
     private static void poll(java.util.function.BooleanSupplier condition, String description) {

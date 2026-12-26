@@ -64,9 +64,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /** 대사 작업(RECONCILE): 원천 도착, 내부 점검, reconciled_at 표시, 중단·경합을 검증한다. */
+// 단위마다의 커밋과 훅 호출에 기대는 테스트가 있어 대사 묶음을 1로 둔다
+@TestPropertySource(properties = "settlement.reconcile.chunk-size=1")
 class ReconcileJobTest extends RecoveryScenarios {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
@@ -639,7 +642,7 @@ class ReconcileJobTest extends RecoveryScenarios {
                 throw new IllegalStateException("매입 판정 실패");
             }
             return invocation.callRealMethod();
-        }).when(recorder).apply(eq(IssueStage.ACQUISITION), any(), any(), any(), any());
+        }).when(recorder).applyAll(eq(IssueStage.ACQUISITION), any(), any(), any());
         assertThatThrownBy(this::reconcile).hasMessage("매입 판정 실패");
 
         assertThat(issuesOf(IssueType.NOT_ACQUIRED)).extracting(ReconciliationIssue::status)

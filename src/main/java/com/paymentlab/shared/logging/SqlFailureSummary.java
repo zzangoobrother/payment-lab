@@ -2,12 +2,16 @@ package com.paymentlab.shared.logging;
 
 import java.sql.SQLException;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.hibernate.exception.ConstraintViolationException;
 
 /**
  * 예외 원인 체인에서 SQL 실패의 진단 정보만 뽑아 로그용 문자열로 만든다.
- * 예외 메시지에는 중복된 값(외부 거래 ID, 멱등 키 등)이 들어갈 수 있어 절대 읽지 않고,
- * 제약 이름·SQLState·벤더 오류 코드만 사용한다.
+ * 예외 메시지에는 중복된 값(외부 거래 ID, 멱등 키 등)이 들어갈 수 있어 로그에 옮기지 않고,
+ * 제약 이름·SQLState·벤더 오류 코드만 출력한다.
+ * 제약 이름은 Hibernate의 {@code ConstraintViolationException}에서 얻는다. JDBC로 직접 쓴 경우처럼 그 예외가 없으면
+ * 제약 위반 오류 코드(1062, 3819, 1451, 1452)에 한해 메시지에서 이름 자리만 읽는다.
  * Hibernate는 MySQL 오류 메시지의 문자열 구간에서 제약 이름을 추출하므로, 중복된 값 안에 특정 문자열이 들어 있으면
  * 그 값이 제약 이름으로 나올 수 있다. 그래서 마이그레이션에 정의된 이름과 정확히 일치할 때만 정규 이름을 출력하고,
  * 그 외에는 {@code UNKNOWN}으로 대체한다.
@@ -115,6 +119,11 @@ public final class SqlFailureSummary {
 
     private static final String UNKNOWN = "UNKNOWN";
 
+    /** 중복 값이 앞에 오므로 메시지 끝에 고정한다. 값 안의 같은 모양은 끝에 닿지 않는다. */
+    private static final Pattern DUPLICATE_KEY = Pattern.compile(" for key '([A-Za-z0-9_.]+)'\\z");
+    private static final Pattern CHECK_VIOLATION = Pattern.compile("\\ACheck constraint '([^']+)' is violated");
+    private static final Pattern FOREIGN_KEY = Pattern.compile("CONSTRAINT `([^`]+)` FOREIGN KEY");
+
     private SqlFailureSummary() {
     }
 
@@ -122,10 +131,14 @@ public final class SqlFailureSummary {
     public static String of(Throwable error) {
         String constraint = null;
         SQLException sql = null;
+        boolean hibernate = false;
         Throwable t = error;
         for (int depth = 0; t != null && depth < MAX_DEPTH; depth++) {
-            if (constraint == null && t instanceof ConstraintViolationException violation) {
-                constraint = violation.getConstraintName();
+            if (t instanceof ConstraintViolationException violation) {
+                hibernate = true;
+                if (constraint == null) {
+                    constraint = violation.getConstraintName();
+                }
             }
             if (sql == null && t instanceof SQLException e) {
                 sql = e;
@@ -134,6 +147,10 @@ public final class SqlFailureSummary {
                 break;
             }
             t = t.getCause();
+        }
+        // Hibernate 예외가 있으면 이름이 없더라도 메시지를 읽지 않는다
+        if (!hibernate && sql != null) {
+            constraint = nameInMessage(sql);
         }
         if (constraint == null && sql == null) {
             return "";
@@ -146,6 +163,21 @@ public final class SqlFailureSummary {
             summary.append(", sqlState=").append(sql.getSQLState()).append(", errorCode=").append(sql.getErrorCode());
         }
         return summary.toString();
+    }
+
+    /** 제약 위반 메시지의 이름 자리. 결과는 {@link #canonical}을 거쳐야만 출력할 수 있다. */
+    private static String nameInMessage(SQLException sql) {
+        Pattern pattern = switch (sql.getErrorCode()) {
+            case 1062 -> DUPLICATE_KEY;
+            case 3819 -> CHECK_VIOLATION;
+            case 1451, 1452 -> FOREIGN_KEY;
+            default -> null;
+        };
+        if (pattern == null || sql.getMessage() == null) {
+            return null;
+        }
+        Matcher matcher = pattern.matcher(sql.getMessage());
+        return matcher.find() ? matcher.group(1) : null;
     }
 
     /** 허용 목록과 정확히 일치하는 이름(또는 그 제약의 테이블 접두사 `table.`가 붙은 이름)만 정규 이름으로 돌려준다. */

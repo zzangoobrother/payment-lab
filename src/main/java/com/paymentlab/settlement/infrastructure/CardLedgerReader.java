@@ -7,7 +7,12 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -19,8 +24,9 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class CardLedgerReader {
 
-    private static final String SELECT = """
-            SELECT e.id, e.leg_id, l.payment_id, e.action, e.amount, a.provider, a.ext_tx_id,
+    /** SELECT 뒤의 컬럼과 조인. 앞에 "SELECT "나 옵티마이저 힌트를 붙인다. */
+    private static final String LEDGER = """
+            e.id, e.leg_id, l.payment_id, e.action, e.amount, a.provider, a.ext_tx_id,
                    auth_attempt.ext_tx_id AS authorization_ext_tx_id, e.created_at,
                    a.created_at AS attempt_created_at
             FROM payment_entry e
@@ -29,6 +35,10 @@ public class CardLedgerReader {
             LEFT JOIN payment_entry auth ON auth.leg_id = e.leg_id AND auth.action = 'AUTHORIZE'
             LEFT JOIN payment_attempt auth_attempt ON auth_attempt.id = auth.attempt_id
             """;
+
+    /** 원장 ID 묶음 조회의 SELECT. 인덱스와 조인 순서를 정하는 까닭은 {@link SqlBatches}를 본다. */
+    private static final String SELECT_BY_IDS = "SELECT /*+ JOIN_FIXED_ORDER() INDEX(e PRIMARY) INDEX(a PRIMARY)"
+            + " INDEX(l PRIMARY) INDEX(auth uk_payment_entry_leg_action) INDEX(auth_attempt PRIMARY) */ ";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -41,7 +51,7 @@ public class CardLedgerReader {
      * payment_attempt.provider는 대소문자를 무시하므로 바이트 일치 조건을 더한다(앞의 조건은 인덱스용이다).
      */
     public List<CardEntry> findWithoutRequest(String provider, Instant createdBefore) {
-        return jdbcTemplate.query(SELECT + """
+        return jdbcTemplate.query("SELECT " + LEDGER + """
                 WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ? AND e.created_at < ?
                   AND NOT EXISTS (SELECT 1 FROM acquisition_request r WHERE r.payment_entry_id = e.id)
                 ORDER BY CASE e.action WHEN 'AUTHORIZE' THEN 0 ELSE 1 END, e.id""",
@@ -49,27 +59,52 @@ public class CardLedgerReader {
     }
 
     public boolean cancelEntryExists(long legId) {
-        return findEntryId(legId, "CANCEL").isPresent();
-    }
-
-    /** Leg의 카드 승인 원장 ID. */
-    public Optional<Long> findAuthorizationEntryId(long legId) {
-        return findEntryId(legId, "AUTHORIZE");
+        return findCancelEntryId(legId).isPresent();
     }
 
     /** Leg의 카드 취소 원장 ID. */
     public Optional<Long> findCancelEntryId(long legId) {
-        return findEntryId(legId, "CANCEL");
+        return Optional.ofNullable(findCancelEntryIds(List.of(legId)).get(legId));
+    }
+
+    /** Leg ID → 카드 승인 원장 ID. 없는 Leg는 빠진다. */
+    public Map<Long, Long> findAuthorizationEntryIds(Collection<Long> legIds) {
+        return findEntryIds(legIds, "AUTHORIZE");
+    }
+
+    /** Leg ID → 카드 취소 원장 ID. 없는 Leg는 빠진다. */
+    public Map<Long, Long> findCancelEntryIds(Collection<Long> legIds) {
+        return findEntryIds(legIds, "CANCEL");
     }
 
     public Optional<CardEntry> findEntry(long entryId) {
-        return jdbcTemplate.query(SELECT + "WHERE e.id = ?", CardLedgerReader::map, entryId).stream().findFirst();
+        return Optional.ofNullable(findEntries(List.of(entryId)).get(entryId));
     }
 
-    private Optional<Long> findEntryId(long legId, String action) {
-        return jdbcTemplate.queryForList(
-                "SELECT id FROM payment_entry WHERE leg_id = ? AND action = ? AND attempt_id IS NOT NULL",
-                Long.class, legId, action).stream().findFirst();
+    /** 원장 ID → 카드 원장. 없는 원장은 빠진다. */
+    public Map<Long, CardEntry> findEntries(Collection<Long> entryIds) {
+        Map<Long, CardEntry> entries = new LinkedHashMap<>();
+        for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(entryIds))) {
+            jdbcTemplate.query(SELECT_BY_IDS + LEDGER + "WHERE e.id IN (" + SqlBatches.placeholders(batch.size()) + ")",
+                            CardLedgerReader::map, batch.toArray())
+                    .forEach(entry -> entries.put(entry.entryId(), entry));
+        }
+        return entries;
+    }
+
+    private Map<Long, Long> findEntryIds(Collection<Long> legIds, String action) {
+        Map<Long, Long> entryIds = new LinkedHashMap<>();
+        for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(legIds))) {
+            List<Object> args = new ArrayList<>(batch);
+            args.add(action);
+            jdbcTemplate.query("SELECT leg_id, id FROM payment_entry FORCE INDEX (uk_payment_entry_leg_action)"
+                            + " WHERE leg_id IN ("
+                            + SqlBatches.placeholders(batch.size()) + ") AND action = ? AND attempt_id IS NOT NULL",
+                    rs -> {
+                        entryIds.put(rs.getLong("leg_id"), rs.getLong("id"));
+                    }, args.toArray());
+        }
+        return entryIds;
     }
 
     private static CardEntry map(ResultSet rs, int rowNum) throws SQLException {

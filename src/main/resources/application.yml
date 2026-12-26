@@ -82,9 +82,12 @@ settlement:
     lease: 10m
     # 비동기 실행(POST /jobs의 async)의 스레드 수. 대기열이 없어 동시에 받는 비동기 작업의 상한이다
     async-threads: 2
+  reconcile:
+    # 대사가 한 트랜잭션으로 이슈를 쓰는 단위 수
+    chunk-size: 500
   close:
-    # 마감 청크 트랜잭션 하나가 처리하는 대상 수
-    chunk-size: 20
+    # 마감 청크 트랜잭션 하나가 처리하는 대상 수. 대상은 그룹과 조정이다. 그룹 하나의 구성 거래는 나누지 않는다
+    chunk-size: 1
   submit:
     # 결제사가 연속으로 이 건수만큼 응답하지 않으면 남은 청구를 보내지 않고 실행을 실패로 끝낸다
     halt-after-unresponsive: 5

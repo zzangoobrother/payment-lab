@@ -8,7 +8,8 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
 /**
- * 그룹 항목의 구성 거래 하나(4c 설계 5.4). 순매입액에 들어가지 않은 것도 남긴다. 삽입만 한다.
+ * 그룹 항목의 구성 거래 하나(4c 설계 5.4). 순매입액에 들어가지 않은 것도 남긴다. 삽입만 하는 행이며 이 엔티티는 읽기용이다.
+ * 삽입은 {@code SettlementItemLineWriter}가 한다.
  */
 @Entity
 @Table(name = "settlement_item_line")
@@ -55,20 +56,6 @@ public class SettlementItemLine {
     protected SettlementItemLine() {
     }
 
-    private SettlementItemLine(long itemId, Values values) {
-        this.itemId = itemId;
-        this.externalAcquisitionId = values.externalAcquisitionId();
-        this.requestId = values.requestId();
-        this.kind = values.kind();
-        this.resultAmount = values.resultAmount();
-        this.requestAmount = values.requestAmount();
-        this.paymentEntryId = values.paymentEntryId();
-        this.paymentId = values.paymentId();
-        this.counted = values.counted();
-        this.exclusion = values.exclusion();
-        this.acquisitionRecordId = values.acquisitionRecordId();
-    }
-
     /**
      * @param counted   순매입액에 들어갔는지
      * @param exclusion 빠진 사유. 들어갔으면 null
@@ -76,10 +63,6 @@ public class SettlementItemLine {
     public record Values(String externalAcquisitionId, String requestId, String kind, long resultAmount,
             Long requestAmount, Long paymentEntryId, Long paymentId, boolean counted, String exclusion,
             long acquisitionRecordId) {
-    }
-
-    public static SettlementItemLine of(long itemId, Values values) {
-        return new SettlementItemLine(itemId, values);
     }
 
     public Long id() {

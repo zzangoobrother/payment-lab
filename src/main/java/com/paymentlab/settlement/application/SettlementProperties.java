@@ -23,6 +23,7 @@ import org.springframework.util.unit.DataSize;
  * @param close              영업일 마감 설정(settlement.close.*)
  * @param submit             매입 청구 전송 설정(settlement.submit.*)
  * @param schedule           일별 체인 스케줄 설정(settlement.schedule.*)
+ * @param reconcile          대사 설정(settlement.reconcile.*)
  */
 @ConfigurationProperties("settlement")
 public record SettlementProperties(
@@ -35,7 +36,8 @@ public record SettlementProperties(
         @DefaultValue Job job,
         @DefaultValue Close close,
         @DefaultValue Submit submit,
-        @DefaultValue Schedule schedule) {
+        @DefaultValue Schedule schedule,
+        @DefaultValue Reconcile reconcile) {
 
     private static final int MERCHANT_ID_MAX_LENGTH = 32;
     /** 입금 상충 이슈의 source_ref가 길이 제한을 넘지 않게 짧고 인코딩이 필요 없는 값만 받는다. */
@@ -58,11 +60,12 @@ public record SettlementProperties(
         }
     }
 
-    /** 마감, 청구 전송, 스케줄 설정을 기본값으로 둔다. */
+    /** 마감, 청구 전송, 스케줄, 대사 설정을 기본값으로 둔다. */
     public SettlementProperties(ZoneId businessZone, String merchantId, String bankAccountRef,
             int acquisitionDueDays, int pendingDueDays, Import importFile, Job job) {
         this(businessZone, merchantId, bankAccountRef, acquisitionDueDays, pendingDueDays, importFile, job,
-                new Close(20), new Submit(5), Schedule.disabled());
+                new Close(1), new Submit(5), Schedule.disabled(),
+                new Reconcile(500));
     }
 
     /**
@@ -106,12 +109,22 @@ public record SettlementProperties(
         }
     }
 
-    /** @param chunkSize 마감 청크 트랜잭션 하나가 처리하는 대상 수 */
-    public record Close(@DefaultValue("20") int chunkSize) {
+    /** @param chunkSize 마감 청크 트랜잭션 하나가 처리하는 대상(그룹과 조정) 수. 그룹의 구성 거래는 나누지 않는다 */
+    public record Close(@DefaultValue("1") int chunkSize) {
 
         public Close {
             if (chunkSize < 1) {
                 throw new IllegalArgumentException("settlement.close.chunk-size: 1 이상이어야 합니다");
+            }
+        }
+    }
+
+    /** @param chunkSize 대사가 한 트랜잭션으로 이슈를 쓰는 단위 수 */
+    public record Reconcile(@DefaultValue("500") int chunkSize) {
+
+        public Reconcile {
+            if (chunkSize < 1) {
+                throw new IllegalArgumentException("settlement.reconcile.chunk-size: 1 이상이어야 합니다");
             }
         }
     }

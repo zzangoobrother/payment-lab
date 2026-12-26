@@ -37,6 +37,11 @@ public class RunGuard {
         lockRunning(run).extendLease(now.plus(properties.job().lease()));
     }
 
+    /** 이미 잠근 실행 행의 lease를 지금부터 다시 잡는다. 긴 트랜잭션이 커밋 직전에 부른다(5c 설계 5.6). */
+    public void renewLease(RunContext run) {
+        requireOwned(run);
+    }
+
     /** 지금까지의 처리 건수를 요약에 적는다. 건수를 올린 트랜잭션이 커밋 직전에 부른다. */
     public void saveProgress(RunContext run) {
         lockRunning(run).recordSummary(jsonMapper.writeValueAsString(run.counters().snapshot()));

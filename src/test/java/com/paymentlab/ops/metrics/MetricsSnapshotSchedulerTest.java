@@ -31,7 +31,11 @@ class MetricsSnapshotSchedulerTest {
     }
 
     private void start(Duration interval, Duration settlementInterval, SnapshotGroup... groups) {
-        var refresher = new MetricsSnapshotRefresher(List.of(groups), new SimpleMeterRegistry(), Clock.systemUTC());
+        start(interval, settlementInterval,
+                new MetricsSnapshotRefresher(List.of(groups), new SimpleMeterRegistry(), Clock.systemUTC()));
+    }
+
+    private void start(Duration interval, Duration settlementInterval, MetricsSnapshotRefresher refresher) {
         scheduler = new MetricsSnapshotScheduler(refresher,
                 new MetricsSnapshotProperties(true, interval, settlementInterval));
         scheduler.start();
@@ -60,12 +64,19 @@ class MetricsSnapshotSchedulerTest {
     void schedulerSurvivesErrorAndRunsAgain() throws InterruptedException {
         AtomicInteger runs = new AtomicInteger();
         CountDownLatch second = new CountDownLatch(1);
-        start(SHORT, HOUR, group(Cadence.FAST, () -> {
-            if (runs.incrementAndGet() == 1) {
-                throw new AssertionError("첫 실행 실패");
+        // 묶음의 실패는 refresher가 잡으므로, 스케줄러의 가드는 refresh 자체가 던져야 확인된다
+        start(SHORT, HOUR, new MetricsSnapshotRefresher(List.of(), new SimpleMeterRegistry(), Clock.systemUTC()) {
+            @Override
+            void refresh(Cadence cadence) {
+                if (cadence != Cadence.FAST) {
+                    return;
+                }
+                if (runs.incrementAndGet() == 1) {
+                    throw new AssertionError("첫 실행 실패");
+                }
+                second.countDown();
             }
-            second.countDown();
-        }));
+        });
 
         assertThat(second.await(5, TimeUnit.SECONDS)).isTrue();
     }

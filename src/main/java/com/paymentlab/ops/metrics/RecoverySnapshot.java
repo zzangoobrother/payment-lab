@@ -5,12 +5,9 @@ import com.paymentlab.recovery.domain.RecoveryTask;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.MultiGauge;
 import io.micrometer.core.instrument.Tags;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -125,13 +122,9 @@ public class RecoverySnapshot implements SnapshotGroup {
     private Map<String, Aged> aged(Instant now, String sql, Object... args) {
         Map<String, Aged> result = new HashMap<>();
         jdbc.template().query(sql, rs -> {
-            result.put(rs.getString(1), new Aged(rs.getLong(2), ageSeconds(rs, now)));
+            result.put(rs.getString(1),
+                    new Aged(rs.getLong(2), SnapshotJdbc.ageSeconds(rs.getObject(3, LocalDateTime.class), now)));
         }, args);
         return result;
-    }
-
-    private static double ageSeconds(ResultSet rs, Instant now) throws SQLException {
-        Instant oldest = rs.getObject(3, LocalDateTime.class).toInstant(ZoneOffset.UTC);
-        return Duration.between(oldest, now).toMillis() / 1000.0;
     }
 }

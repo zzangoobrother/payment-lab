@@ -51,7 +51,8 @@ class MetricsSnapshotRefresher {
             try {
                 group.refresh(now);
                 lastSuccess.get(group.name()).set(now.toEpochMilli());
-            } catch (RuntimeException e) {
+            } catch (Throwable e) {
+                // Error까지 잡는다. 빠져나가면 같은 주기의 뒤 묶음이 갱신되지 않는다
                 log.warn("지표 집계 실패: group={}, exception={}", group.name(), e.getClass().getName());
             }
         }

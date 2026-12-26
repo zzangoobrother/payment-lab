@@ -150,10 +150,11 @@ public class SettlementSnapshot implements SnapshotGroup {
         resolutionCount.register(countRows, true);
         scheduleDays.register(List.of(dayRow(dayCounts, ScheduleDayStatus.OPEN),
                 dayRow(dayCounts, ScheduleDayStatus.EXPIRED)), true);
-        set(expiredRecent, recentlyExpired);
-        set(openAge, oldestOpen.isEmpty() ? 0 : ageSeconds(calendar.endOf(oldestOpen.getFirst()), now));
-        set(missingDays, missing);
-        set(preparedAge, preparedAt == null ? 0 : ageSeconds(preparedAt.toInstant(ZoneOffset.UTC), now));
+        SnapshotJdbc.set(expiredRecent, recentlyExpired);
+        SnapshotJdbc.set(openAge, oldestOpen.isEmpty() ? 0
+                : SnapshotJdbc.ageSeconds(SnapshotJdbc.utc(calendar.endOf(oldestOpen.getFirst())), now));
+        SnapshotJdbc.set(missingDays, missing);
+        SnapshotJdbc.set(preparedAge, SnapshotJdbc.ageSeconds(preparedAt, now));
         List<MultiGauge.Row<?>> latestRows = new ArrayList<>();
         for (JobRunStatus status : JobRunStatus.values()) {
             latestRows.add(MultiGauge.Row.of(Tags.of("status", status.name()),
@@ -213,14 +214,5 @@ public class SettlementSnapshot implements SnapshotGroup {
 
     private static MultiGauge.Row<?> dayRow(Map<ScheduleDayStatus, Long> counts, ScheduleDayStatus status) {
         return MultiGauge.Row.of(Tags.of("status", status.name()), counts.getOrDefault(status, 0L));
-    }
-
-    private static void set(MultiGauge gauge, Number value) {
-        gauge.register(List.of(MultiGauge.Row.of(Tags.empty(), value)), true);
-    }
-
-    /** 커밋이 now를 읽은 뒤였거나 인스턴스의 시계가 달라도 음수를 내지 않는다. */
-    private static double ageSeconds(Instant since, Instant now) {
-        return Math.max(0, Duration.between(since, now).toMillis()) / 1000.0;
     }
 }

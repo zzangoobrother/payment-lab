@@ -2,18 +2,23 @@ package com.paymentlab.ops.metrics;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.paymentlab.ops.metrics.SnapshotGroup.Cadence;
 import com.paymentlab.recovery.application.RecoveryProperties;
 import com.paymentlab.support.MeterProbe;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestTime;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 
 /** 복구 적체 집계(설계 5.7). 묶음은 테스트마다 새 레지스트리로 직접 만든다. */
 class RecoverySnapshotTest extends RecoveryScenarios {
@@ -136,6 +141,60 @@ class RecoverySnapshotTest extends RecoveryScenarios {
         assertThat(tasks("PARKED")).isEqualTo(2);
         assertThat(value(UNRESOLVED_AGE, AUTHORIZATION)).isEqualTo(3600);
         assertThat(value(UNRESOLVED_LONG, AUTHORIZATION)).isEqualTo(1);
+    }
+
+    @Test
+    void attemptCreatedAfterNowHasZeroAge() {
+        Sending sending = prepareSending("O-1", "mock-approve");
+        updateAttempt(sending.attemptId(), "SENDING", NOW.plusSeconds(5));
+
+        snapshot.refresh(NOW);
+
+        assertThat(value(UNRESOLVED_AGE, AUTHORIZATION)).isZero();
+    }
+
+    /** 마지막 쿼리만 실패해도 앞 쿼리의 값으로 게이지를 바꾸지 않는다. */
+    @Test
+    void failureKeepsLastValueThenRecovers() {
+        AtomicInteger allowed = new AtomicInteger(Integer.MAX_VALUE);
+        AtomicInteger refused = new AtomicInteger();
+        DataSource limited = new DelegatingDataSource(dataSource) {
+            @Override
+            public Connection getConnection() throws SQLException {
+                if (allowed.getAndDecrement() <= 0) {
+                    refused.incrementAndGet();
+                    throw new SQLException("연결 실패");
+                }
+                return super.getConnection();
+            }
+        };
+        var refresher = new MetricsSnapshotRefresher(
+                List.of(new RecoverySnapshot(new SnapshotJdbc(limited), registry, properties)),
+                registry, testTime.clock());
+        prepareSending("O-1", "mock-approve");
+        refresher.refresh(Cadence.FAST);
+        double firstSuccess = lastSuccess();
+        assertThat(tasks("PENDING")).isEqualTo(1);
+
+        prepareSending("O-2", "mock-approve");
+        testTime.advance(Duration.ofSeconds(15));
+        // 집계의 쿼리 셋 가운데 앞의 둘만 성공한다
+        allowed.set(2);
+        refresher.refresh(Cadence.FAST);
+
+        assertThat(refused.get()).isEqualTo(1);
+        assertThat(tasks("PENDING")).isEqualTo(1);
+        assertThat(lastSuccess()).isEqualTo(firstSuccess);
+
+        allowed.set(Integer.MAX_VALUE);
+        refresher.refresh(Cadence.FAST);
+
+        assertThat(tasks("PENDING")).isEqualTo(2);
+        assertThat(lastSuccess()).isEqualTo(firstSuccess + 15);
+    }
+
+    private double lastSuccess() {
+        return MeterProbe.gauge(registry, "payment.metrics.snapshot.last.success", "group", "recovery").orElseThrow();
     }
 
     @Test

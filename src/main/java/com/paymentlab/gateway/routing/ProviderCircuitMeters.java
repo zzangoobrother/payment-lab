@@ -47,12 +47,13 @@ public class ProviderCircuitMeters implements MeterBinder {
                     .tags("provider", provider, "to", state.name())
                     .register(registry));
         }
-        // 전이 이벤트는 결제 호출 스레드에서도 오므로 기록 실패를 내보내지 않는다
+        // 리스너의 예외는 resilience4j가 잡아 호출 스레드로 전파되지 않는다. 그래도 여기서 잡는 것은
+        // 라이브러리가 예외 메시지와 스택을 로그에 남기지 않게 하기 위해서다
         circuitBreaker.getEventPublisher().onStateTransition(event -> {
             try {
                 transitions.get(event.getStateTransition().getToState()).increment();
             } catch (RuntimeException e) {
-                log.warn("회로 전이 지표 기록 실패 exception={}", e.getClass().getSimpleName());
+                log.warn("회로 전이 지표 기록 실패 exception={}", e.getClass().getName());
             }
         });
     }

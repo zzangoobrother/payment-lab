@@ -120,6 +120,6 @@ class ProviderCircuitMetersTest {
         circuits.circuitBreaker("A").transitionToOpenState();
 
         // 리스너의 예외는 resilience4j도 잡아 주지만 그때는 메시지와 스택이 로그에 남는다
-        assertThat(output).contains("exception=IllegalStateException").doesNotContain("지표 저장소 장애");
+        assertThat(output).contains("exception=java.lang.IllegalStateException").doesNotContain("지표 저장소 장애");
     }
 }

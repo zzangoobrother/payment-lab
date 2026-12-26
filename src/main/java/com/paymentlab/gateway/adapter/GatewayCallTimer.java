@@ -48,7 +48,7 @@ final class GatewayCallTimer {
                     .register(registry)
                     .record(elapsed);
         } catch (RuntimeException e) {
-            log.warn("결제사 호출 지표 기록 실패 exception={}", e.getClass().getSimpleName());
+            log.warn("결제사 호출 지표 기록 실패 exception={}", e.getClass().getName());
         }
     }
 

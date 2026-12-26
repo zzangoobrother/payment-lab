@@ -4,6 +4,7 @@
 """
 import fcntl
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -15,12 +16,15 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timedelta, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 WORK = HERE / 'work'
 DUMPS = WORK / 'dumps'
+# compose 프로젝트는 저장소(worktree)가 달라도 하나이므로 잠금도 사용자 단위의 한 곳이다
+LOCK_FILE = pathlib.Path.home() / '.cache' / 'paylab-bench' / 'lock'
 
 KST = timezone(timedelta(hours=9))
 PROJECT = 'paylab-bench'
@@ -30,6 +34,7 @@ APP_PORT = 18080
 MANAGEMENT_PORT = 18081
 MOCK_URL = {'A': 'http://localhost:18091', 'B': 'http://localhost:18092'}
 HEAP = '2g'
+XML_NIL = '{http://www.w3.org/2001/XMLSchema-instance}nil'
 
 
 def now_kst():
@@ -63,12 +68,13 @@ class Day:
 
 
 def lock():
-    """work/lock을 배타로 잡는다. 돌려준 파일을 프로세스가 끝날 때까지 들고 있어야 한다."""
-    WORK.mkdir(parents=True, exist_ok=True)
-    handle = open(WORK / 'lock', 'w')
+    """LOCK_FILE을 배타로 잡는다. 돌려준 파일을 프로세스가 끝날 때까지 들고 있어야 한다."""
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK_FILE, 'a')
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        handle.close()
         raise SystemExit('다른 측정이 돌고 있습니다')
     return handle
 
@@ -142,13 +148,21 @@ def sql(text, db='payment_lab'):
     return [line.split('\t') for line in result.stdout.split('\n') if line]
 
 
-def sql_with_header(text, db='payment_lab'):
-    """첫 행이 컬럼 이름인 조회 결과. 결과가 없으면 빈 목록이다."""
-    command = [part for part in mysql_client(db) if part != '-N']
-    result = subprocess.run(command, input=text, capture_output=True, text=True)
+def sql_rows(text, db='payment_lab'):
+    """조회 결과를 행마다 {컬럼: 값}으로 돌려준다. XML로 받아 SQL NULL(None)과 문자열 'NULL'을 구분한다."""
+    command = [part for part in mysql_client('--xml', db) if part not in ('-N', '-B')]
+    result = subprocess.run(command, input=text.encode(), capture_output=True)
     if result.returncode:
-        raise SystemExit(result.stderr)
-    return [line.split('\t') for line in result.stdout.split('\n') if line]
+        raise SystemExit(result.stderr.decode())
+    if not result.stdout.strip():
+        return []
+    rows = []
+    for _, element in ElementTree.iterparse(io.BytesIO(result.stdout)):
+        if element.tag == 'row':
+            rows.append({field.get('name'): None if field.get(XML_NIL) == 'true' else field.text or ''
+                         for field in element})
+            element.clear()
+    return rows
 
 
 def scalar(text, db='payment_lab'):
@@ -251,9 +265,12 @@ class App:
                    SPRING_DATASOURCE_USERNAME='paymentlab', SPRING_DATASOURCE_PASSWORD='paymentlab')
         # 결제사 URL은 환경 변수로 주면 이름이 소문자가 되어 기동에 실패하므로 실행 인자로 준다
         command = [java(), f'-Xmx{HEAP}', '-Xlog:gc:gc.log', '-jar', str(self.jar), '--spring.profiles.active=local',
+                   # 고정 토큰을 쓰므로 같은 호스트에서만 닿게 한다
+                   '--server.address=127.0.0.1',
                    f'--payment.gateway.providers.A.base-url={MOCK_URL["A"]}',
                    f'--payment.gateway.providers.B.base-url={MOCK_URL["B"]}',
                    f'--settlement.job.lease={self.lease}', *self.extra]
+        WORK.mkdir(parents=True, exist_ok=True)
         with open(WORK / 'app.log', 'ab') as log:
             self.process = subprocess.Popen(command, cwd=WORK, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -286,6 +303,10 @@ class App:
 
 # ---- 결과에 함께 적는 환경 ----
 
+def jar_sha256(jar):
+    return hashlib.sha256(pathlib.Path(jar).read_bytes()).hexdigest()
+
+
 def describe(jar):
     def output(*command):
         result = subprocess.run(command, capture_output=True, text=True, cwd=REPO)
@@ -298,7 +319,8 @@ def describe(jar):
                         '", flush_log_at_trx_commit ", @@innodb_flush_log_at_trx_commit, '
                         '", sync_binlog ", @@sync_binlog)'),
         'heap': HEAP,
-        'repo_commit': output('git', 'rev-parse', 'HEAD'),
+        # jar를 만든 커밋이 아니라 측정 도구가 있는 저장소의 커밋이다
+        'tool_commit': output('git', 'rev-parse', 'HEAD'),
         'jar': str(jar),
-        'jar_sha256': hashlib.sha256(pathlib.Path(jar).read_bytes()).hexdigest(),
+        'jar_sha256': jar_sha256(jar),
     }

@@ -32,12 +32,8 @@ def normalize_ref(ref, ids):
 # ---- 캡처 ----
 
 def rows(text):
-    """머리행을 켠 조회. 행마다 {컬럼: 값} 하나다. NULL은 None이다."""
-    result = environment.sql_with_header(text)
-    if not result:
-        return []
-    header = result[0]
-    return [{name: None if value == 'NULL' else value for name, value in zip(header, row)} for row in result[1:]]
+    """행마다 {컬럼: 값} 하나다. NULL은 None이다."""
+    return environment.sql_rows(text)
 
 
 def keyed(items, key):
@@ -56,11 +52,13 @@ def slash(*parts):
 
 def number_within(items, group, column):
     """저장(ID) 순서대로 받은 행에 group 안의 순서를 column 값으로 붙인다. ID 자체는 비교하지 않기 때문이다."""
+    groups = (group,) if isinstance(group, str) else group
     counts = {}
     numbered = []
     for item in items:
-        counts[item[group]] = counts.get(item[group], 0) + 1
-        numbered.append(dict(item, **{column: counts[item[group]]}))
+        name = tuple(item[c] for c in groups)
+        counts[name] = counts.get(name, 0) + 1
+        numbered.append(dict(item, **{column: counts[name]}))
     return numbered
 
 
@@ -93,7 +91,7 @@ def job_runs():
     runs = rows('SELECT job_type, business_date, scope, status, summary, failure_code FROM settlement_job_run '
                 'ORDER BY id')
     for run in runs:
-        summary = json.loads(run['summary'].replace('\\\\', '\\')) if run['summary'] else {}
+        summary = json.loads(run['summary']) if run['summary'] else {}
         run['summary'] = {k: v for k, v in summary.items() if k not in ('settlementRunId', 'importFileId')}
     return {f'{index:04d}': run for index, run in enumerate(runs, 1)}
 
@@ -131,20 +129,23 @@ def capture_tables():
         'prepare_reason, closed_at IS NOT NULL closed, aborted_by, abort_reason FROM settlement_run'),
         lambda r: slash(r['business_date'], r['revision']))
 
-    tables['settlement_run_target'] = keyed(rows(
+    # 회차 안의 저장 순서를 함께 비교한다(ID 자체는 비교하지 않는다)
+    run_columns = ('business_date', 'revision')
+    tables['settlement_run_target'] = keyed(number_within(rows(
         'SELECT r.business_date, r.revision, t.source_ref, t.kind, t.disposition, t.exclusion_reason, t.provider, '
         't.payout_group_id, a.adjustment_ref, t.open_issue_count, t.closed_issue_count, t.processed '
         'FROM settlement_run_target t JOIN settlement_run r ON r.id = t.run_id '
-        'LEFT JOIN settlement_adjustment a ON a.id = t.adjustment_id'),
+        'LEFT JOIN settlement_adjustment a ON a.id = t.adjustment_id ORDER BY t.id'), run_columns, 'target_order'),
         lambda r: slash(r['business_date'], r['revision'], r['source_ref']))
 
     item_columns = ('kind', 'source_ref', 'provider', 'payout_group_id', 'expected_date', 'payout_status',
                     'purchase_sum', 'refund_sum', 'our_net', 'policy_version', 'fee_rate', 'our_fee', 'payout_net',
                     'payout_fee', 'payout_gross', 'expected_deposit', 'closed_issue_count', 'adjustment_ref',
                     'external_acquisition_id', 'amount', 'reason')
-    tables['settlement_item'] = keyed(rows(
+    tables['settlement_item'] = keyed(number_within(rows(
         f"SELECT r.business_date, r.revision, {', '.join('i.' + c for c in item_columns)} "
-        'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id'), lambda r: r['source_ref'])
+        'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id ORDER BY i.id'), run_columns, 'item_order'),
+        lambda r: r['source_ref'])
 
     tables['settlement_item_line'] = line_table(rows(
         'SELECT i.source_ref, l.external_acquisition_id, l.request_id, l.kind, l.result_amount, l.request_amount, '
@@ -222,6 +223,7 @@ def compare(left, right, without_runs=False):
     """다르면 첫 차이 20개를 보이고 1을 돌려준다. 입력, 건수, 영업일이 다르면 비교하지 않고 1이다."""
     loaded = [json.loads((CAPTURES / f'{label}.json').read_text()) for label in (left, right)]
     metas = [capture.get('meta', {}) for capture in loaded]
+    print(f"jar_sha256: left={metas[0].get('jar_sha256')} right={metas[1].get('jar_sha256')}")
     mismatched = [key for key in ('input', 'rows', 'day') if metas[0].get(key) != metas[1].get(key)]
     if mismatched:
         print(f'비교할 수 없음: {left}와 {right}의 ' + ', '.join(
@@ -290,6 +292,13 @@ def audit(input_name, row_count):
         ledger.pop(('B',), None)
     check('③ 항목의 매입 합계', pairs(
         "SELECT provider, SUM(purchase_sum) FROM settlement_item WHERE kind = 'GROUP' GROUP BY provider"), ledger)
+
+    if input_name == 'normal':
+        check('③ 항목의 환불 합계', pairs(
+            "SELECT provider, SUM(refund_sum) FROM settlement_item WHERE kind = 'GROUP' GROUP BY provider"),
+            {provider: 0 for provider in ledger})
+        check('③ 항목의 순매입액', pairs(
+            "SELECT provider, SUM(our_net) FROM settlement_item WHERE kind = 'GROUP' GROUP BY provider"), ledger)
 
     check('④ 미해소 이슈', pairs(
         "SELECT issue_type, status, COUNT(*) FROM reconciliation_issue WHERE status IN ('WAITING', 'OPEN') "

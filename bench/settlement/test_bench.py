@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime
@@ -134,6 +135,17 @@ class OutputTest(unittest.TestCase):
                     mock.patch.object(environment, 'Day'):
                 yield [captures / 'old.json', results / 'old.json']
 
+    def test_refused_command_keeps_old_outputs(self):
+        rows = ['replay', 'normal', '--rows', '401', '--jar', 'x.jar', '--label', 'old']
+        two_day = ['replay', 'two-day', '--rows', '400', '--jar', 'x.jar', '--label', 'old']
+        for argv, late in ((rows, False), (two_day, False), (self.ARGS, True)):
+            with self.outputs() as files:
+                if late:
+                    environment.Day.side_effect = SystemExit('21시 이후')
+                with self.assertRaises(SystemExit):
+                    bench.main(argv)
+                self.assertEqual([True, True], [file.exists() for file in files], argv)
+
     def test_failed_command_leaves_no_old_capture(self):
         with self.outputs() as files, \
                 mock.patch.dict(bench.MEASUREMENTS, replay=mock.Mock(side_effect=SystemExit('실패'))):
@@ -167,7 +179,238 @@ class OutputTest(unittest.TestCase):
             self.assertEqual([False, False], [file.exists() for file in files])
 
 
+class LabelTest(unittest.TestCase):
+    """이름은 파일 경로가 되므로 삭제·저장보다 먼저 거른다."""
+
+    BAD = ('../x', '/tmp/x', 'a/b', 'a.b', '', 'x' * 65, '한글', 'a\n')
+
+    def test_refuses_path_like_names(self):
+        replay = ['replay', 'normal', '--rows', '400', '--jar', 'x.jar', '--label']
+        for name in self.BAD:
+            for argv in (replay + [name], ['compare', name, 'ok'], ['compare', 'ok', name]):
+                with mock.patch.object(environment, 'lock') as lock, \
+                        mock.patch.object(bench, 'discard') as discard, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit, msg=repr(argv)):
+                        bench.main(argv)
+                    lock.assert_not_called()
+                    discard.assert_not_called()
+
+    def test_refuses_unknown_input_name(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.parser().parse_args(['prepare', '../normal', '--rows', '400', '--jar', 'x.jar'])
+
+    def test_accepts_plain_names(self):
+        for name in ('base-normal_2', 'A', 'x' * 64):
+            args = bench.parser().parse_args(['compare', name, name])
+            self.assertEqual(name, args.left)
+
+
+class LockTest(unittest.TestCase):
+
+    def test_lock_is_per_user_and_exclusive(self):
+        self.assertEqual(pathlib.Path.home() / '.cache' / 'paylab-bench' / 'lock', environment.LOCK_FILE)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(environment, 'LOCK_FILE', pathlib.Path(tmp, 'a', 'lock')):
+            held = environment.lock()
+            try:
+                with self.assertRaises(SystemExit):
+                    environment.lock()
+            finally:
+                held.close()
+            environment.lock().close()
+
+    def test_every_command_but_compare_locks(self):
+        commands = [['up'], ['down'], ['prepare', 'normal'], ['replay', 'normal'], ['create-only', 'normal'],
+                    ['kill-test', 'normal'], ['issue-heavy']]
+        for argv in commands:
+            if len(argv) > 1 or argv[0] == 'issue-heavy':
+                argv = argv + ['--rows', '400', '--jar', 'x.jar']
+                if argv[0] != 'prepare':
+                    argv += ['--label', 'l']
+                if argv[0] == 'kill-test':
+                    argv += ['--stage', '4']
+            with mock.patch.object(environment, 'lock', side_effect=SystemExit('잠김')), \
+                    mock.patch.object(environment, 'up') as up, mock.patch.object(environment, 'down') as down, \
+                    mock.patch.object(bench, 'measurement') as measurement:
+                with self.assertRaises(SystemExit, msg=repr(argv)):
+                    bench.main(argv)
+                for touched in (up, down, measurement):
+                    touched.assert_not_called()
+
+
+class AppTest(unittest.TestCase):
+
+    def test_app_listens_on_loopback_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = pathlib.Path(tmp, 'x.jar')
+            jar.write_bytes(b'jar')
+            with mock.patch.object(environment, 'WORK', pathlib.Path(tmp)), \
+                    mock.patch.object(environment, 'port_open', return_value=False), \
+                    mock.patch.object(environment, 'java', return_value='java'), \
+                    mock.patch.object(environment, 'wait_http'), \
+                    mock.patch.object(environment.shutil, 'which', return_value=None), \
+                    mock.patch.object(environment.subprocess, 'Popen') as popen:
+                environment.App(jar).__enter__()
+        self.assertIn('--server.address=127.0.0.1', popen.call_args.args[0])
+
+
+class CaptureRowsTest(unittest.TestCase):
+
+    def test_null_and_null_string_differ(self):
+        output = ('''<?xml version="1.0"?>
+
+<resultset statement="SELECT ..." xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <row>
+\t<field name="a" xsi:nil="true" />
+\t<field name="b">NULL</field>
+\t<field name="c"></field>
+\t<field name="d">x\\y\t&lt;&amp;&gt;
+z</field>
+  </row>
+</resultset>
+''')
+        done = subprocess.CompletedProcess([], 0, output.encode(), b'')
+        with mock.patch.object(environment, 'mysql_client', return_value=['mysql']), \
+                mock.patch.object(environment.subprocess, 'run', return_value=done):
+            self.assertEqual([{'a': None, 'b': 'NULL', 'c': '', 'd': 'x\\y\t<&>\nz'}], compare.rows('SELECT ...'))
+
+    def test_captures_target_and_item_order_within_run(self):
+        queries = []
+
+        def fake(order):
+            def rows(query):
+                queries.append(query)
+                for table, alias in (('settlement_run_target t', 't'), ('settlement_item i', 'i')):
+                    if f'FROM {table} JOIN settlement_run r' in query:
+                        return [{'business_date': 'd', 'revision': '1', 'source_ref': ref} for ref in order]
+                return []
+
+            with mock.patch.object(compare, 'rows', rows):
+                return {'tables': compare.capture_tables()}
+
+        self.assertEqual([], compare.differences(fake(['1', '2']), fake(['1', '2'])))
+        found = compare.differences(fake(['1', '2']), fake(['2', '1']))
+        self.assertEqual(4, len(found))
+        self.assertIn('[settlement_item] 1: item_order', ' '.join(found))
+        self.assertIn('target_order', ' '.join(found))
+        for alias in ('t', 'i'):
+            self.assertTrue(any(query.endswith(f'ORDER BY {alias}.id') for query in queries), alias)
+
+
+class AuditTest(unittest.TestCase):
+
+    def audit(self, refund_sum, our_net):
+        def sql(query, db='payment_lab'):
+            if 'SUM(refund_sum)' in query:
+                return [['A', str(refund_sum)]]
+            if 'SUM(our_net)' in query:
+                return [['A', str(our_net)]]
+            if 'SUM(purchase_sum)' in query or 'SUM(e.amount)' in query:
+                return [['A', '1000']]
+            return []
+
+        with mock.patch.object(environment, 'sql', sql), mock.patch.object(environment, 'scalar', return_value='0'):
+            return ' / '.join(compare.audit('normal', 400))
+
+    def test_audit_checks_refund_sum_and_our_net(self):
+        clean = self.audit(0, 1000)
+        self.assertNotIn('환불 합계', clean)
+        self.assertNotIn('순매입액', clean)
+        self.assertIn('환불 합계', self.audit(5, 1000))
+        self.assertIn('순매입액', self.audit(0, 999))
+
+
+class MeasurementOutputTest(unittest.TestCase):
+    """①의 측정(설계 B-2)과 결과 파일."""
+
+    def test_creation_time_is_start_to_first_lease_change(self):
+        sampler = stages.Sampler.__new__(stages.Sampler)
+        sampler.samples = [(0.0, '-', 0), (0.5, 'a', 0), (1.0, 'a', 0), (1.5, 'b', 0), (2.0, 'c', 0)]
+        sampler.stopped = mock.Mock()
+        sampler.session = mock.Mock()
+        sampler.join = mock.Mock()
+        self.assertAlmostEqual(1.5 + 0.5, sampler.finish(0.0, 2.2)['create_sec'])
+        sampler.samples = [(0.5, 'a', 0)]
+        self.assertIsNone(sampler.finish(0.0, 1.0)['create_sec'])
+
+    @contextlib.contextmanager
+    def environment(self, unknown=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            results = pathlib.Path(tmp, 'results')
+            results.mkdir()
+
+            def measure(name, actions, row_count, day):
+                return {'stage': name, 'counts': [{'unknown': unknown}]}
+
+            with mock.patch.object(stages, 'RESULTS', results), \
+                    mock.patch.object(compare, 'CAPTURES', pathlib.Path(tmp, 'captures')), \
+                    mock.patch.object(stages, 'measure', side_effect=measure), \
+                    mock.patch.object(stages, 'submit_job', return_value=(502, {
+                        'code': 'SETTLEMENT_PROVIDER_UNRESPONSIVE'})), \
+                    mock.patch.object(environment, 'lock'), \
+                    mock.patch.object(environment, 'Day', return_value=mock.Mock(business_date='d')), \
+                    mock.patch.object(environment, 'App'), mock.patch.object(environment, 'dump'), \
+                    mock.patch.object(environment, 'discard_dump'), mock.patch.object(environment, 'analyze'), \
+                    mock.patch.object(environment, 'compose'), mock.patch.object(environment, 'wait_mocks'), \
+                    mock.patch.object(environment, 'restore', return_value={'day': 'd'}), \
+                    mock.patch.object(environment, 'describe', return_value={'jar_sha256': 'h'}), \
+                    mock.patch.object(bench.seed, 'reset'), mock.patch.object(bench.seed, 'seed_normal'), \
+                    mock.patch.object(bench.seed, 'fill_submit'), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                yield results
+
+    PREPARE = ['prepare', 'normal', '--rows', '400', '--jar', 'x.jar']
+
+    def test_prepare_saves_submit_measurement_per_provider(self):
+        with self.environment() as results:
+            self.assertEqual(0, bench.main(self.PREPARE))
+            saved = json.loads((results / 'prepare-normal-400.json').read_text())
+        self.assertEqual(['submit-A', 'submit-B'], [stage['stage'] for stage in saved['stages']])
+        self.assertEqual({'jar_sha256': 'h'}, saved['env'])
+
+    def test_failed_or_fast_prepare_leaves_no_old_result(self):
+        for argv, unknown, fails in ((self.PREPARE, 1, True), (self.PREPARE + ['--fast'], 0, False)):
+            with self.environment(unknown) as results:
+                (results / 'prepare-normal-400.json').write_text('{}')
+                if fails:
+                    with self.assertRaises(SystemExit):
+                        bench.main(argv)
+                else:
+                    self.assertEqual(0, bench.main(argv))
+                self.assertEqual([], list(results.iterdir()), argv)
+
+    def test_create_only_saves_result_and_jar_hash(self):
+        with self.environment() as results, mock.patch.object(compare, 'save') as save:
+            self.assertEqual(0, bench.main(['create-only', 'normal', '--rows', '400', '--jar', 'x.jar',
+                                            '--label', 'c']))
+            saved = json.loads((results / 'c.json').read_text())
+        self.assertEqual(['submit-A', 'submit-B'], [stage['stage'] for stage in saved['stages']])
+        self.assertEqual('h', save.call_args.kwargs['jar_sha256'])
+
+    def test_tool_commit_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = pathlib.Path(tmp, 'x.jar')
+            jar.write_bytes(b'jar')
+            done = subprocess.CompletedProcess([], 0, 'abc\n', '')
+            with mock.patch.object(environment.subprocess, 'run', return_value=done), \
+                    mock.patch.object(environment, 'scalar', return_value='9.7'):
+                env = environment.describe(jar)
+        self.assertEqual('abc', env['tool_commit'])
+        self.assertNotIn('repo_commit', env)
+
+
 class CompareTest(unittest.TestCase):
+
+    def test_compare_shows_both_jar_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            captures = pathlib.Path(tmp)
+            for name, digest in (('left', 'aaa'), ('right', 'aaa')):
+                (captures / f'{name}.json').write_text(json.dumps({'meta': {'jar_sha256': digest}, 'tables': {}}))
+            output = io.StringIO()
+            with mock.patch.object(compare, 'CAPTURES', captures), contextlib.redirect_stdout(output):
+                self.assertEqual(0, bench.main(['compare', 'left', 'right']))
+        self.assertIn('jar_sha256: left=aaa right=aaa', output.getvalue().splitlines())
 
     def test_compare_reports_changed_line_order(self):
         def line(external_id):

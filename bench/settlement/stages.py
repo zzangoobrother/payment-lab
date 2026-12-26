@@ -10,7 +10,7 @@ import environment
 import seed
 
 RESULTS = environment.WORK / 'results'
-OPS_URL = f'http://localhost:{environment.APP_PORT}/v1/ops/settlement'
+OPS_URL = f'http://127.0.0.1:{environment.APP_PORT}/v1/ops/settlement'
 PROVIDERS = ('A', 'B')
 SAMPLE_SECONDS = 0.5
 # 4천 건 이하의 replay는 ⑤를 두 번 돌린다(B-4)
@@ -139,7 +139,10 @@ class Sampler(threading.Thread):
         observed = [start] + [sample[0] for sample in samples] + [end]
         observation = lease_gap(observed, [])
         prepared = next((at for at, _, count in samples if count), None)
+        # 첫 lease 변경은 ①의 청구 생성 커밋이다(실행 시작 -> 생성 커밋)
+        renewed = changes[2:]
         return {'lease_gap': lease_gap(observed, changes), 'observation_gap': observation,
+                'create_sec': renewed[0] - start + observation if renewed else None,
                 'ready_sec': None if prepared is None else prepared - start + observation}
 
 
@@ -166,17 +169,20 @@ def measure(name, actions, row_count, day):
         counts.append(response.get('counts'))
     statements = statement_count() - before
     ready = [s['ready_sec'] for s in samples if s['ready_sec'] is not None]
+    created = [s['create_sec'] for s in samples if s['create_sec'] is not None]
     result = {
         'stage': name, 'sec': round(seconds, 2), 'sql': statements,
         'sql_per_row': round(statements / row_count, 2),
         'lease_gap': round(max(s['lease_gap'] for s in samples), 2),
         'observation_gap': round(max(s['observation_gap'] for s in samples), 2),
         'ready_sec': round(max(ready), 2) if ready and name.startswith('close') else None,
+        'create_sec': round(max(created), 2) if created and name.startswith('submit') else None,
         'counts': counts,
     }
     print(f"{name:<22}{seconds:9.2f}s  SQL {statements:>8} ({result['sql_per_row']}/행)  "
           f"lease 간격 {result['lease_gap']}s"
-          + (f"  준비 {result['ready_sec']}s" if result['ready_sec'] is not None else ''), flush=True)
+          + (f"  준비 {result['ready_sec']}s" if result['ready_sec'] is not None else '')
+          + (f"  생성 {result['create_sec']}s" if result['create_sec'] is not None else ''), flush=True)
     day.check()
     return result
 

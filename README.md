@@ -279,7 +279,7 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 
 **Phase 5b 마이그레이션(V14).** V14는 `reconciliation_issue`에 이슈가 `OPEN`이 된 시각(`opened_at`)과 인덱스 둘(`reconciliation_issue (opened_at, resolved_at)`, `point_reservation (status, created_at)`)을 더한다. **적용하기 전에 옛 버전 앱을 모두 내린다.** 옛 앱은 이 컬럼을 몰라, 새 앱이 끝낸 이슈를 옛 앱이 다시 열면 앞선 `opened_at`이 남아 끝나 있던 기간까지 처리시간에 들어간다. 기존 행의 `opened_at`은 비워 두며, 비어 있는 이슈는 평균 처리시간에서 빠진다.
 
-Phase 5b부터 `/actuator/**`는 결제 API 포트(8080)에서 열리지 않고 관리 포트(8081)에서만 열린다. 8080의 `/actuator/health`를 보던 점검이 있으면 8081로 바꾼다.
+Phase 5b부터 `/actuator/**`는 결제 API 포트(8080)에서 열리지 않고 관리 포트(8081)에서만 열린다. 8080의 `/actuator/health`를 보던 점검이 있으면 8081로 바꾼다. 다만 8081은 `127.0.0.1`에만 열려 **같은 호스트에서만 닿는다.** 다른 호스트의 로드 밸런서나 감시 도구가 점검한다면 주소를 바꿔야 하며, 그 전에 "지표와 알림 (Phase 5b)"의 "관리 포트와 주소" 절을 본다. 한 호스트에 앱을 둘 띄우면 `SERVER_PORT`뿐 아니라 `MANAGEMENT_SERVER_PORT`도 서로 다르게 줘야 한다.
 
 ## 결제사 승인 기록 보존 전제
 
@@ -347,7 +347,7 @@ curl -s http://127.0.0.1:9090/api/v1/alerts
 
 | 화면 | 주소 |
 |---|---|
-| Grafana 대시보드(로그인 없이 보기 권한) | http://127.0.0.1:3000/d/payment-lab |
+| Grafana 대시보드(로그인 없이 보기 권한. 로그인 폼과 Basic 인증은 껐다) | http://127.0.0.1:3000/d/payment-lab |
 | Prometheus | http://127.0.0.1:9090 |
 
 종료할 때도 프로파일을 함께 준다. 프로파일 없이 `docker compose down`을 하면 Prometheus와 Grafana 컨테이너가 남는다.
@@ -366,7 +366,7 @@ Docker Desktop(macOS에서 확인)의 컨테이너는 `host.docker.internal`로 
 
 ### 지표
 
-이름은 Micrometer 표기다. Prometheus에서는 `.`이 `_`로 바뀌고, 카운터에는 `_total`, 타이머에는 `_seconds`(`_bucket`·`_count`·`_sum`)가 붙는다.
+이름은 Micrometer 표기다. Prometheus에서는 `.`이 `_`로 바뀌고, 카운터에는 `_total`, 타이머에는 `_seconds`(`_bucket`·`_count`·`_sum`)가 붙는다. 단위가 있는 값은 이름 끝에 단위도 붙는다. 예를 들어 `payment.attempt.results`는 `payment_attempt_results_total`, `payment.gateway.calls`는 `payment_gateway_calls_seconds_count`, `payment.recovery.overdue.age.max`는 `payment_recovery_overdue_age_max_seconds`, `mysql.row.lock.time`은 `mysql_row_lock_time_milliseconds_total`이다.
 
 | 항목 | 지표 | 태그 |
 |---|---|---|
@@ -410,12 +410,12 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 
 | 알림(등급) | 뜻 | 먼저 볼 것 |
 |---|---|---|
-| `UnresolvedOver30Minutes`(critical) | 30분 넘게 미확정인 결제 시도가 있다 | 앱 로그의 30분 초과 WARN(어느 결제인지), 결제사 호출 실패 사유 패널, "복구 작업 점검"과 "격리(PARKED) 작업 점검 절차" |
+| `UnresolvedOver30Minutes`(critical) | 30분 넘게 미확정인 결제 시도가 있다 | 앱 로그의 30분 초과 WARN(어느 결제인지. 30분이 되기 전에 `PARKED`된 작업은 더는 선점되지 않아 이 WARN이 없을 수 있으므로 격리된 작업도 본다), 결제사 호출 실패 사유 패널, "복구 작업 점검"과 "격리(PARKED) 작업 점검 절차" |
 | `RecoveryStuck`(critical) | 실행 시각이 지난 복구 작업이 60초 넘게 밀린 상태가 2분 이어진다 | "복구 작업 점검"의 선점 실패 로그와 적체 SQL. 선점 실패가 없으면 처리량(작업 수와 결제사 지연) |
 | `RecoveryClaimFailing`(critical) | 한 인스턴스에서 선점이 연속 3번 이상 실패한 상태가 1분 이어진다 | 앱 로그 `복구 작업 선점 실패`, DB 상태, "복구 작업 점검" |
 | `RecoveryTaskParked`(warning) | 격리된 복구 작업이 있다 | "격리(PARKED) 작업 점검 절차" |
 | `CircuitOpened`(warning) | 최근 5분에 회로가 열렸거나 지금 `OPEN`·`FORCED_OPEN`이다 | 타임아웃·실패 사유 패널, 결제사 상태, "Circuit Breaker와 Bulkhead" |
-| `AuthorizationFailureRatioHigh`(warning) | 5분에 최초 승인 시도가 20건 이상이고 미확정+미전송이 20%를 넘는다(거절은 세지 않는다) | 최초 결과 비율과 장애 비율 패널, `reason`(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`), 결제사 호출 실패 사유 |
+| `AuthorizationFailureRatioHigh`(warning) | 결제사별로, 5분에 최초 승인 시도가 20건 이상이고 미확정+미전송이 20%를 넘는다(거절은 세지 않는다) | 최초 결과 비율과 장애 비율 패널, 결과·사유별 건수(표 아래 쿼리), 결제사 호출 실패 사유 |
 | `PaymentApiSlow`(warning) | `POST /v1/payments`의 p95가 500ms를 넘는 상태가 5분 이어진다 | 호출 지연 p95(결제사·작업), 커넥션 획득 p95, 행 잠금 대기. 결제사 지연이면 앱이 아니라 결제사 쪽이다 |
 | `ConnectionPoolExhausted`(warning) | DB 커넥션을 기다리는 요청이 1분 이어진다 | 커넥션 사용·대기, 행 잠금 대기, MySQL의 긴 트랜잭션 |
 | `ScheduleDayExpired`(critical) | 최근 3일 안에 `EXPIRED`가 된 정산 영업일이 있다 | "`EXPIRED`가 된 영업일" |
@@ -425,6 +425,12 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 | `DepositOverdue`(warning) | `NOT_DEPOSITED`·`DEPOSIT_SHORT`의 `OPEN` 이슈가 있다 | "입금 단계 이슈와 대응" |
 | `MetricsSnapshotStale`(warning) | 상태 집계가 5분 넘게 갱신되지 않았거나, 한 번도 성공하지 못한 채 1분이 지났다. 그 묶음의 값과 알림은 믿을 수 없다 | 알림의 `group` 라벨, 앱 로그의 집계 실패, DB 상태 |
 | `AppDown`(critical) | Prometheus가 1분 넘게 앱의 지표를 수집하지 못한다. 이 동안 상태 지표와 그 알림은 사라진다 | 앱 프로세스와 로그, 관리 포트의 주소·포트 설정(리눅스면 위 "관리 포트와 주소") |
+
+`AuthorizationFailureRatioHigh`의 내역은 Prometheus 화면에서 다음 쿼리로 본다. `NOT_SENT`는 `reason`(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`)으로 나뉘고, `UNKNOWN`의 `reason`은 `NONE`이므로 까닭은 결제사 호출 실패 사유에서 본다.
+
+```promql
+sum by (provider, result, reason) (increase(payment_attempt_results_total{operation="AUTHORIZE",phase="INITIAL",result=~"UNKNOWN|NOT_SENT"}[5m]))
+```
 
 알려진 한계는 [docs/spec/decisions.md](docs/spec/decisions.md)의 "Phase 5b 지표 결정"에 있다.
 

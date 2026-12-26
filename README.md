@@ -16,6 +16,8 @@ Phase 4d에서 일별 체인 스케줄과 따라잡기, 운영 API의 비동기 
 
 Phase 5a에서 결제 API의 호출자 신원, 거래 소유권 검사, 회원별 멱등성 범위를 구현했다(아래 "결제 API의 호출자").
 
+Phase 5b에서 Prometheus 지표, 로컬 Grafana 대시보드, 알림 규칙을 구현했다(아래 "지표와 알림 (Phase 5b)").
+
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
 - Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
@@ -25,6 +27,7 @@ Phase 5a에서 결제 API의 호출자 신원, 거래 소유권 검사, 회원�
 - Phase 4c 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4c-settlement-close.md)
 - Phase 4d 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4d-schedule-async.md)
 - Phase 5a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5a-ownership.md)
+- Phase 5b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5b-metrics-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5b-metrics.md)
 
 ## 사전 요구사항
 
@@ -274,6 +277,10 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 
 **Phase 5a 마이그레이션(V13).** V13은 `ONLINE` 채널의 멱등 행(`idempotency_request.client_scope = 'ONLINE'`, 결제 생성·취소)을 결제의 회원 범위 `ONLINE:{memberId}`로 옮긴다. POS 행은 그대로다. **적용하기 전에 옛 버전 앱을 모두 내린다.** 내리지 않으면 적용 뒤에 옛 앱이 `'ONLINE'`으로 쓴 행을 새 앱이 찾지 못해, 같은 키의 재요청이 새 요청으로 처리된다. 이중 승인은 활성 결제 검사가 막지만, 재요청이 저장된 결과를 받지 못하고, `FAILED`로 끝난 결제의 재요청은 새 결제를 만든다. 거절로 PAID에 돌아온 취소를 같은 키로 다시 보내면 저장된 거절 대신 새 취소를 시작한다. 신원 헤더가 없는 기존 호출은 새 앱에서 모두 401이므로 호출하는 쪽도 함께 바꾼다.
 
+**Phase 5b 마이그레이션(V14).** V14는 `reconciliation_issue`에 이슈가 `OPEN`이 된 시각(`opened_at`)과 인덱스 둘(`reconciliation_issue (opened_at, resolved_at)`, `point_reservation (status, created_at)`)을 더한다. **적용하기 전에 옛 버전 앱을 모두 내린다.** 옛 앱은 이 컬럼을 몰라, 새 앱이 끝낸 이슈를 옛 앱이 다시 열면 앞선 `opened_at`이 남아 끝나 있던 기간까지 처리시간에 들어간다. 기존 행의 `opened_at`은 비워 두며, 비어 있는 이슈는 평균 처리시간에서 빠진다.
+
+Phase 5b부터 `/actuator/**`는 결제 API 포트(8080)에서 열리지 않고 관리 포트(8081)에서만 열린다. 8080의 `/actuator/health`를 보던 점검이 있으면 8081로 바꾼다.
+
 ## 결제사 승인 기록 보존 전제
 
 `WINDOWED` 시도의 확정 미처리 판정(NOT_FOUND_FINAL → FAILED)은 **결제사(Mock) 승인 기록이 끊김 없이 보존된다**는 전제 위에 있다. Mock DB(`mockpg`)가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제로 있던 승인을 찾지 못하고 `NOT_PROCESSED`를 **저장**한 뒤 NOT_FOUND_FINAL을 돌려준다. 앱은 이를 FAILED로 확정하고 같은 주문의 재결제를 허용하므로 이중 승인이 될 수 있다. 조회 자체가 판정을 저장하므로 한 번 잘못 저장된 판정은 이후 조회와 승인 요청에도 그대로 쓰인다. 빈 DB 자동 생성(`createDatabaseIfNotExist`, Mock Flyway)은 최초 기동 편의 기능일 뿐 기록 복구를 보장하지 않는다.
@@ -311,7 +318,115 @@ FROM recovery_task
 WHERE state = 'PENDING' AND next_run_at <= UTC_TIMESTAMP(6);
 ```
 
-`oldest`가 계속 같고 `overdue`가 늘면 선점이 첫 행에서 막힌 것이다. 반영 실패로 격리된 작업은 아래 "운영 API"로 다루고, 선점 실패 행 식별과 연속 실패·적체의 지표 감시는 Phase 5 후속 후보다.
+`oldest`가 계속 같고 `overdue`가 늘면 선점이 첫 행에서 막힌 것이다. 반영 실패로 격리된 작업은 아래 "운영 API"로 다룬다.
+
+연속 선점 실패는 지표 `payment.recovery.claim.consecutive.failures`, 적체는 `payment.recovery.overdue`와 `payment.recovery.overdue.age.max`로도 본다(아래 "지표와 알림 (Phase 5b)"). 지표는 막혔다는 것까지만 알린다. 어느 행에서 막혔는지는 위 SQL의 조건으로 `next_run_at`이 가장 이른 작업부터 확인한다.
+
+## 지표와 알림 (Phase 5b)
+
+앱은 관리 포트에 Prometheus 형식의 지표를 내고, compose의 `monitoring` 프로파일이 Prometheus(수집·알림 규칙)와 Grafana(대시보드)를 띄운다. **알림은 외부로 보내지 않는다.** Grafana와 Prometheus 화면을 봐야 알 수 있고, Prometheus가 꺼져 있으면 아무것도 알리지 않는다.
+
+### 실행
+
+"로컬 실행"의 2번에서 프로파일을 함께 준다. 앱 기동(3·4번)은 그대로다. 프로파일 없이 `docker compose up -d --build`를 쓰면 MySQL과 Mock만 뜬다.
+
+```bash
+docker compose --profile monitoring up -d --build
+```
+
+```bash
+# 앱의 지표(관리 포트. 같은 호스트에서만 닿는다)
+curl -s http://127.0.0.1:8081/actuator/prometheus
+curl -s http://127.0.0.1:8081/actuator/health
+
+# Prometheus의 수집 대상, 알림 규칙, 지금 켜진 알림
+curl -s http://127.0.0.1:9090/api/v1/targets
+curl -s http://127.0.0.1:9090/api/v1/rules
+curl -s http://127.0.0.1:9090/api/v1/alerts
+```
+
+| 화면 | 주소 |
+|---|---|
+| Grafana 대시보드(로그인 없이 보기 권한) | http://127.0.0.1:3000/d/payment-lab |
+| Prometheus | http://127.0.0.1:9090 |
+
+종료할 때도 프로파일을 함께 준다. 프로파일 없이 `docker compose down`을 하면 Prometheus와 Grafana 컨테이너가 남는다.
+
+```bash
+docker compose --profile monitoring down        # 데이터까지 지우려면 -v
+```
+
+설정, 알림 규칙, 대시보드는 `monitoring/` 아래에 있고 읽기 전용으로 마운트한다. 수집 간격은 15초다. Prometheus와 Grafana의 데이터에는 볼륨을 두지 않았다.
+
+### 관리 포트와 주소
+
+관리 포트는 `127.0.0.1:8081`이다. 환경 변수 `MANAGEMENT_SERVER_PORT`, `MANAGEMENT_SERVER_ADDRESS`로 바꾼다(포트를 바꾸면 `monitoring/prometheus/prometheus.yml`의 대상도 바꾼다). **지표 경로에는 인증이 없다.** 같은 호스트에서만 닿는 것이 유일한 경계이므로, 주소를 넓히면 방화벽 등 네트워크에서 8081을 막아야 한다.
+
+Docker Desktop(macOS에서 확인)의 컨테이너는 `host.docker.internal`로 호스트의 `127.0.0.1:8081`에 닿는다. **리눅스의 Docker Engine에서는 닿지 않는다.** `MANAGEMENT_SERVER_ADDRESS`를 컨테이너에서 닿는 주소(Docker 브리지 주소 등)로 바꾸고, `prometheus` 서비스에 `extra_hosts: ["host.docker.internal:host-gateway"]`를 더해야 한다. 리눅스에서는 실행해 확인하지 않았다.
+
+### 지표
+
+이름은 Micrometer 표기다. Prometheus에서는 `.`이 `_`로 바뀌고, 카운터에는 `_total`, 타이머에는 `_seconds`(`_bucket`·`_count`·`_sum`)가 붙는다.
+
+| 항목 | 지표 | 태그 |
+|---|---|---|
+| 승인/거절/미확정/미전송(결제사·채널·단계) | `payment.attempt.results` | `provider`, `channel`, `operation`, `phase`, `result`, `reason` |
+| 응답시간 p50/p95/p99 | `http.server.requests`, `payment.gateway.calls` | |
+| 결제사 호출(실제로 나간 HTTP만) | `payment.gateway.calls` | `provider`, `operation`, `outcome`, `reason` |
+| 결제사·채널별 지연 | `payment.attempt.call` | `provider`, `channel`, `operation` |
+| 외부 API 타임아웃 | `payment.gateway.calls`의 `reason="RESPONSE_TIMEOUT"` | |
+| 회로와 Bulkhead | `payment.gateway.circuit.state`, `payment.gateway.circuit.transitions`, `payment.gateway.bulkhead.available` | `provider`, `state` 또는 `to` |
+| DB 풀 | `hikaricp.connections.*` | `pool` |
+| 행 잠금 대기(**MySQL 서버 전체**) | `mysql.row.lock.waits`, `mysql.row.lock.time`, `mysql.row.lock.current.waits` | |
+| 복구 작업 수와 적체 | `payment.recovery.tasks`, `payment.recovery.overdue`, `payment.recovery.overdue.age.max` | `task_type`(`tasks`는 `state`도) |
+| 미확정의 나이, 30분 초과 | `payment.recovery.unresolved.age.max`, `payment.recovery.unresolved.long` | `task_type` |
+| 선점 실패 | `payment.recovery.claim.failures`, `payment.recovery.claim.consecutive.failures` | |
+| 복구 소요 | `payment.recovery.duration` | `provider`, `operation` |
+| 매입 지연, 미입금, 차이 금액 | `settlement.issues`, `settlement.issue.difference` | `issue_type`, `provider`(`issues`는 `handling`, `status`도) |
+| 이슈 평균 처리시간(최근 30일) | `settlement.issue.resolution.avg`, `settlement.issue.resolution.count` | `issue_type`, `status` |
+| 스케줄 막힘·`EXPIRED`·누락 | `settlement.schedule.days`, `settlement.schedule.expired.recent`, `settlement.schedule.open.age.max`, `settlement.schedule.missing.days`, `settlement.close.prepared.age` | `days`만 `status` |
+| 대사 상태 | `settlement.reconcile.latest`, `settlement.reconcile.last.success` | `latest`만 `status` |
+| 포인트 잔액·예약 적체 | `point.balance`, `point.reserved`, `point.reservations.held`, `point.reservations.held.age.max` | |
+| 상태 집계가 멈췄는지 | `payment.metrics.snapshot.last.success` | `group` |
+
+- **사건**(시도 결과, 호출 타이머, HTTP, 회로 전이, 선점 실패 누계)은 앱이 난 순간에 센다. 시도 결과는 트랜잭션이 커밋된 뒤에 세며, 커밋과 기록 사이에 프로세스가 죽으면 그 건은 빠진다. 재시작하면 0부터다.
+- **상태**(복구, 정산, 포인트, 행 잠금)는 앱이 주기적으로 DB를 읽어 갱신한다(복구·행 잠금 15초, 정산·포인트 1분. 설정 `payment.metrics.snapshot.*`). 조회가 실패하면 마지막 값을 그대로 둔다.
+- 정산 이슈 지표는 대사가 커밋한 이슈 행의 집계다. 대사를 돌리지 않거나 도중에 실패하면 실제보다 늦으므로 `settlement.reconcile.latest`를 함께 본다.
+- 평균 처리시간은 `resolved_at - opened_at`이다. 끝난 이슈가 없으면 그 시계열이 없어 패널에 "데이터 없음"이 보인다.
+- 앱이 내려가면 대시보드의 값 하나를 보이는 패널은 "No data" 또는 "데이터 없음"이 된다("앱 상태"는 `DOWN`, "켜진 알림 수"는 켜진 알림 수). 그래프 패널은 앞서 수집한 구간을 계속 그린다.
+
+### 정확한 건수
+
+지표는 추이용이다. 정확한 건수는 원장 DB에서 센다.
+
+```sql
+-- 카운터는 추이용이다. 정확한 건수는 원장에서 센다
+SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provider, operation, status;
+```
+
+### 알림 대응
+
+규칙 파일은 `monitoring/prometheus/rules/payment-lab.rules.yml`이다. **수치는 실측 전의 가정**이며 Phase 5d에서 실측한 뒤 고친다.
+
+| 알림(등급) | 뜻 | 먼저 볼 것 |
+|---|---|---|
+| `UnresolvedOver30Minutes`(critical) | 30분 넘게 미확정인 결제 시도가 있다 | 앱 로그의 30분 초과 WARN(어느 결제인지), 결제사 호출 실패 사유 패널, "복구 작업 점검"과 "격리(PARKED) 작업 점검 절차" |
+| `RecoveryStuck`(critical) | 실행 시각이 지난 복구 작업이 60초 넘게 밀린 상태가 2분 이어진다 | "복구 작업 점검"의 선점 실패 로그와 적체 SQL. 선점 실패가 없으면 처리량(작업 수와 결제사 지연) |
+| `RecoveryClaimFailing`(critical) | 한 인스턴스에서 선점이 연속 3번 이상 실패한 상태가 1분 이어진다 | 앱 로그 `복구 작업 선점 실패`, DB 상태, "복구 작업 점검" |
+| `RecoveryTaskParked`(warning) | 격리된 복구 작업이 있다 | "격리(PARKED) 작업 점검 절차" |
+| `CircuitOpened`(warning) | 최근 5분에 회로가 열렸거나 지금 `OPEN`·`FORCED_OPEN`이다 | 타임아웃·실패 사유 패널, 결제사 상태, "Circuit Breaker와 Bulkhead" |
+| `AuthorizationFailureRatioHigh`(warning) | 5분에 최초 승인 시도가 20건 이상이고 미확정+미전송이 20%를 넘는다(거절은 세지 않는다) | 최초 결과 비율과 장애 비율 패널, `reason`(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`), 결제사 호출 실패 사유 |
+| `PaymentApiSlow`(warning) | `POST /v1/payments`의 p95가 500ms를 넘는 상태가 5분 이어진다 | 호출 지연 p95(결제사·작업), 커넥션 획득 p95, 행 잠금 대기. 결제사 지연이면 앱이 아니라 결제사 쪽이다 |
+| `ConnectionPoolExhausted`(warning) | DB 커넥션을 기다리는 요청이 1분 이어진다 | 커넥션 사용·대기, 행 잠금 대기, MySQL의 긴 트랜잭션 |
+| `ScheduleDayExpired`(critical) | 최근 3일 안에 `EXPIRED`가 된 정산 영업일이 있다 | "`EXPIRED`가 된 영업일" |
+| `ScheduleDayStuck`(warning) | `OPEN` 영업일이 끝난 지 48시간이 넘었다 | "멈춘 까닭 보기" |
+| `ScheduleDayMissing`(critical) | 열렸어야 할 영업일 행이 없는 상태가 30분 이어진다(스케줄이 켜진 경우) | "일별 체인 스케줄", `PREPARED`로 남은 회차("중단된 마감") |
+| `SettlementCloseStuck`(critical) | 마감 회차가 1시간 넘게 `PREPARED`다 | "중단된 마감" |
+| `DepositOverdue`(warning) | `NOT_DEPOSITED`·`DEPOSIT_SHORT`의 `OPEN` 이슈가 있다 | "입금 단계 이슈와 대응" |
+| `MetricsSnapshotStale`(warning) | 상태 집계가 5분 넘게 갱신되지 않았거나, 한 번도 성공하지 못한 채 1분이 지났다. 그 묶음의 값과 알림은 믿을 수 없다 | 알림의 `group` 라벨, 앱 로그의 집계 실패, DB 상태 |
+| `AppDown`(critical) | Prometheus가 1분 넘게 앱의 지표를 수집하지 못한다. 이 동안 상태 지표와 그 알림은 사라진다 | 앱 프로세스와 로그, 관리 포트의 주소·포트 설정(리눅스면 위 "관리 포트와 주소") |
+
+알려진 한계는 [docs/spec/decisions.md](docs/spec/decisions.md)의 "Phase 5b 지표 결정"에 있다.
 
 ## 운영 API
 

@@ -133,7 +133,8 @@
 
 | 사유 | 조건 |
 |---|---|
-| `COMMUNICATION_ERROR` | 연결 실패, 타임아웃 등 전송 오류 |
+| `RESPONSE_TIMEOUT` | 응답을 기다리다 시간 초과(연결 타임아웃은 제외). Phase 5b에서 더함 |
+| `COMMUNICATION_ERROR` | 그 밖의 전송 오류(연결 실패, 연결 타임아웃, 응답 헤더를 받은 뒤 본문이 멈춘 경우 등) |
 | `UNEXPECTED_HTTP_STATUS` | 200이 아닌 모든 상태(3xx·4xx·5xx·201 등) |
 | `INVALID_CONTENT_TYPE` | Content-Type이 없거나 해석할 수 없거나 JSON이 아님 |
 | `INVALID_ENCODING` | 본문이 올바른 UTF-8이 아님(잘못된 바이트를 대체 문자로 바꾸지 않고 거부) |
@@ -185,7 +186,7 @@
 - **조회 사유 코드**: 조회 응답 검증은 승인 응답과 같은 엄격 규칙이며 사유 코드는 Task 4 표를 따른다. 조회에서는 `Unknown`이 아니라 `Failed(<사유>)`이고 미확정 유지다. 조회 전용으로 amount 관련 `INVALID_AMOUNT`, `INVALID_FIELD_TYPE`, NOT_FOUND 계열에 근거 필드가 있을 때 `CONFLICTING_RESULT_FIELDS`가 있다.
 - **작업 lease와 중복 조회 범위**: 작업자는 한 건씩 선점 → 조회(트랜잭션 밖) → 반영하고, `runOnce`는 `Propagation.NEVER`로 상위 트랜잭션 합류를 거부한다. lease가 유효하면 정상 경합에서 외부 조회는 작업당 한 번이다. 중복 조회는 (1) 작업자가 멈춰 lease가 자연 만료된 경우, (2) TX2 Unknown이 선점을 해제해 `now + 5s`부터 다시 선점되는 경우에만 허용한다. 조회는 새 승인을 만들지 않고 Mock 판정이 requestId 행 하나로 고정되며, 늦은 작업자의 결과는 반영 단계의 version·lease_owner 검사에서 버려진다. 기동 시 결제사 connect + read timeout 최댓값이 작업 lease 이상이면 WARN을 남긴다(기동 실패 아님). 한 실행 안에서 한 작업은 최대 한 번만 선점한다(이번 실행에서 선점한 작업 ID를 후보 선택 단계에서 제외). 반영이 실패한 작업은 재예약되지 않아 lease가 끝나면 다시 첫 후보가 되는데, 잠금 대기(InnoDB 기본 50초)가 lease(30초)보다 길면 같은 실행의 처리 한도를 그 작업이 모두 써서 다른 결제의 복구를 막았기 때문이다(Codex 최종 리뷰 M-1, 수정 전 한 실행에서 10회 선점 재현). 한계: 실행 단위 제외이므로 `max-tasks-per-run=1`이면 실행 사이의 공정성은 없고, 계속 실패하는 가장 오래된 작업이 다음 실행에서 먼저 재시도된다. 실패 작업의 재예약·격리는 2b에서 다룬다.
 - **lease 주기 재조회 한계**: 반영 트랜잭션이 매번 롤백되거나 반영 검사에서 계속 버려지는 PENDING 작업은 재예약되지 않아 5분 상한 백오프가 아니라 작업 lease가 끝날 때마다 다시 조회된다. 불변식 위반으로 폐기한 경우는 WARN을 남긴다. 이런 작업은 30분 알림으로 드러나고 운영 조치는 2b 운영 API에서 다룬다.
-- **알림 한계**: 30분 초과 알림은 선점 트랜잭션에서 `alerted_at`을 기록한 뒤 커밋 후 운영 로그 WARN 한 번이다. 기록 직후 로그를 쓰기 전에 프로세스가 종료되면 그 로그는 남지 않는다(다시 남기지 않는다). 지표 기반 감시는 Phase 5에서 보완한다. 로그에는 paymentId, attemptId, retryCount, 경과 시간, `last_outcome`만 넣는다.
+- **알림 한계**: 30분 초과 알림은 선점 트랜잭션에서 `alerted_at`을 기록한 뒤 커밋 후 운영 로그 WARN 한 번이다. 기록 직후 로그를 쓰기 전에 프로세스가 종료되면 그 로그는 남지 않는다(다시 남기지 않는다). 지표 기반 감시는 Phase 5에서 보완한다. (Phase 5b에서 해소: `payment.recovery.unresolved.long`과 알림 `UnresolvedOver30Minutes`.) 로그에는 paymentId, attemptId, retryCount, 경과 시간, `last_outcome`만 넣는다.
 - **M-6 FK 이월**: `idempotency_request.payment_id`, `orders.active_payment_id`의 FK는 2a에서 추가하지 않고 2b 이후로 넘긴다. 2a의 V3는 복구 스키마에 집중하며, FK 추가는 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향을 따로 확인해야 하기 때문이다.
 - **관리용 API**: Mock의 `POST /admin/reset`과 `PUT/DELETE /admin/clock`은 기본 꺼짐(404)이며 테스트 환경에서만 켠다. `GET /admin/stats`는 준비 확인용으로 항상 열려 있다.
 - **SQL 오류 로그와 민감값(최종 리뷰 반영)**: 원장 유일 제약(`source_ref`)이 위반되면 Hibernate가 `Duplicate entry 'A:<extTxId>'`를 남긴다. 작업자 경로에서는 반영 롤백 뒤 재예약이 없어 lease마다 반복된다. Hibernate 7은 이 로그를 클래스 이름(`SqlExceptionHelper`)이 아니라 카테고리 `org.hibernate.orm.jdbc.error`로 남기므로, `application.yml` 공통 섹션에서 이 카테고리를 끈다(멱등 키 중복 줄도 함께 사라진다). 대신 `SqlFailureSummary`가 원인 체인에서 제약 이름, SQLState, 벤더 오류 코드만 뽑는다(예외 메시지는 읽지 않는다). 다만 Hibernate의 MySQL 추출기는 제약 이름을 오류 메시지의 문자열 구간에서 잘라 내므로, 중복된 값 안에 `' for key '...` 같은 문자열이 있으면 그 값이 제약 이름으로 나온다(실제 MySQL에서 멱등 키 `x' for key 'SENTINEL-CN`으로 재현, Codex 최종 리뷰 M-2). 그래서 마이그레이션에 정의된 제약 이름과 정확히 일치하거나 그 제약의 테이블 접두사(`<table>.`)만 붙은 경우에만 정규 이름을 출력하고, 그 외는 `constraint=UNKNOWN`이다. 마이그레이션에 제약을 추가하면 허용 목록도 갱신해야 하며 대조 테스트가 이를 강제한다. 결제 서비스의 멱등 충돌 판정은 로그용 정규화와 무관하게 기존 방식을 유지한다. 이 요약은 결제 경로(`PaymentService.pay`)의 오류 로그와 작업자의 선점 실패·작업 처리 실패 로그에 붙는다. SQLWarning 카테고리 `org.hibernate.orm.jdbc.warn`는 이번 문제와 무관해 켜 둔다.
@@ -228,7 +229,7 @@
 
 - **잘못 확정된 건의 정정**: 결제사 기록 유실로 FAILED가 된 실제 승인 같은 건을 바로잡는 기능. 확정 원장은 수정하지 않고 별도 조정으로 기록한다는 I-06과 함께 설계해야 하며, 이런 건을 발견하는 Phase 4 대사에서 다시 본다.
 - **FK 없는 두 컬럼(M-6)**: `idempotency_request.payment_id`, `orders.active_payment_id`. FK 추가가 주문 잠금·결제 삽입 순서와 동시성 인수 테스트(T01·T02)에 미치는 영향 확인은 독립 과제이며 Phase 3 시작 전에 다시 본다. → Phase 3 Task 1에서 해소(아래 "Phase 3 포인트 결정").
-- **선점 실패 행 식별·적체 감시**: Phase 5.
+- **선점 실패 행 식별·적체 감시**: Phase 5. (적체와 연속 선점 실패의 감시는 Phase 5b에서 해소. 행 식별은 이월.)
 
 
 ### Phase 2c 라우팅 결정 (2026-12-20)
@@ -264,7 +265,7 @@
 **이월**
 
 - 취소 연결 실패의 NOT_SENT 판정(지금은 Unknown → 조회로 정리), `Retry-After` 헤더, 정책 관리 운영 API.
-- 결제사·채널별 승인율·지연 지표와 회로 상태 지표 → Phase 5.
+- 결제사·채널별 승인율·지연 지표와 회로 상태 지표 → Phase 5. (Phase 5b에서 해소.)
 - 분산 인스턴스의 회로 상태 공유, Redis 정책 캐시.
 - M-6 FK(`idempotency_request.payment_id`, `orders.active_payment_id`) → Phase 3 Task 1에서 해소(아래 "Phase 3 포인트 결정").
 - 정책 버전 불변을 DB로 강제(트리거) → 정책 관리 API와 함께. 이때 `restoreSeed`·`RoutePolicyCacheTest`의 시드 규칙 직접 편집도 고친다.
@@ -377,7 +378,7 @@
 - `point_ledger.action`·`ref_type` 컬럼의 정렬 규칙(지금은 테이블 기본값이라 대소문자를 구분하지 않음) → 다음 마이그레이션 후보.
 - V8이 위반 데이터에서 실패하는지 검증하는 마이그레이션 테스트.
 - 테스트 격리: 메서드 필터로 `ProviderReferenceGuardTest` 일부만 실행하면 SENDING 행이 남아 뒤 컨텍스트 기동이 실패할 수 있다(전체 실행은 통과).
-- 만료 배치와 만료 임박 예약 우선 조회, 예약 TTL 해제, 부분 취소와 환불 배분 순서, 포인트 지표(Phase 5). 설계 §9 그대로다.
+- 만료 배치와 만료 임박 예약 우선 조회, 예약 TTL 해제, 부분 취소와 환불 배분 순서, 포인트 지표(Phase 5). 설계 §9 그대로다. (포인트 지표는 Phase 5b에서 해소.)
 
 ### Phase 4a 정산 대사 결정 (2026-12-24)
 
@@ -637,7 +638,7 @@
 - 주말·공휴일 영업일 달력(지급 예정일은 달력일이다), 다중 가맹점·통화·계좌, 부분 취소.
 - 최종본이 앞서 받은 행을 빠뜨린 것을 찾는 것. 빠진 행들이 서로 상쇄되어 금액이 맞으면 4b의 이슈로 드러나지 않는다.
 - 거래 내역 파일의 자정 전제(4a 설계 5.3). 닫기는 매입 결과와 지급 예정에만 적용된다.
-- 지급 예정일 경과 미입금, 차이 금액, 이슈 평균 처리시간 지표(PDF p.17)와 10만 건 배치 측정 → Phase 5.
+- 지급 예정일 경과 미입금, 차이 금액, 이슈 평균 처리시간 지표(PDF p.17)와 10만 건 배치 측정 → Phase 5. (지표는 Phase 5b에서 해소. 10만 건 측정은 5c로 이월.)
 - 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API → 그 뒤의 별도 단계(사용자 결정).
 
 #### 설계 리뷰
@@ -836,7 +837,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 #### 이월
 
 - **Phase 4d**: 스케줄·비동기 실행, 결제사가 응답하지 않을 때 청구 작업을 멈추는 것, `LOADING`·`REJECTED` 파일의 해제 수단, `RunLostException`의 응답 코드. (4d에서 해소: 구현했다.)
-- 지표와 10만 건 배치 측정 → Phase 5.
+- 지표와 10만 건 배치 측정 → Phase 5. (지표는 Phase 5b에서 해소. 10만 건 측정은 5c로 이월.)
 - 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API → 그 뒤의 별도 단계(사용자 결정).
 
 #### 설계·계획 리뷰
@@ -1046,7 +1047,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 #### 알려진 한계(4d에서 고치지 않음)
 
-- 스케줄의 지표와 알림이 없다. 막힘과 `EXPIRED`는 조회 API와 WARN 로그로만 안다. `EXPIRED` 영업일을 스케줄로 되돌리거나 다음 시도를 앞당기는 명령도 없다.
+- 스케줄의 지표와 알림이 없다. 막힘과 `EXPIRED`는 조회 API와 WARN 로그로만 안다. `EXPIRED` 영업일을 스케줄로 되돌리거나 다음 시도를 앞당기는 명령도 없다. (지표와 알림은 Phase 5b에서 해소. 되돌리거나 앞당기는 명령은 여전히 없다.)
 - 업로드와 재검증은 동기로만 돈다. 비동기 실행은 취소할 수 없고, 앱이 내려가면 이어지지 않는다(`RUNNING`으로 남아 `leaseExpired`로 보이다가 다음 작업이 시작할 때 `ABANDONED`).
 - 달력이 없어 주말·공휴일에도 영업일마다 체인이 돈다.
 - 결제사 하나가 내려가 있으면 그 영업일의 시도마다 대사가 한 번씩 돈다(실패한 실행도 선행 조건에 걸린다). 실패가 이어지면 재시도 간격이 두 배씩 늘고, 간격은 `retry-max`를 넘지 않는다.
@@ -1074,7 +1075,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 #### 이월
 
-- 지표·알림과 10만 건 배치 측정 → Phase 5.
+- 지표·알림과 10만 건 배치 측정 → Phase 5. (지표·알림은 Phase 5b에서 해소. 10만 건 측정은 5c로 이월.)
 - 잘못 실패 처리된 승인의 환불, 이상 예약 해제, 보상 취소의 운영 조치 API → 그 뒤의 별도 단계(사용자 결정).
 
 #### 전체 확인
@@ -1174,3 +1175,85 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 구현의 전체 브랜치 검토: 병합을 막는 지적 없음(낮음 2건, 테스트 단언 보강으로 반영).
 - 구현의 Codex 리뷰: 1회차 FAIL(중간 2: 응답의 `no-store` 누락, MVC TRACE 로그의 비밀값. 낮음 1). 중간 둘은 고쳤고 낮음 하나(주문을 잠근 뒤 회원·채널 재검증)는 기각했다(이유: 한 행의 회원과 채널은 바뀌지 않는다는 것이 설계의 전제이고 바꾸는 코드가 없다. 주문 원천이 회원을 바꾸는 기능이 생기면 재검증을 더해야 한다). 2회차 PASS, 기각도 수용됐다.
 - 문서의 Codex 리뷰: 1회차 FAIL(중간 1: 거부 로그로 거래의 존재를 구분하는 설명, 낮음 2: POS 취소 로그의 추적 한계, `no-store`의 적용 범위). 모두 고쳤고 2회차 PASS.
+
+### Phase 5b 지표 결정 (2026-12-26)
+
+설계: `docs/superpowers/specs/2026-12-26-phase5b-metrics-design.md`. 계획: `docs/superpowers/plans/2026-12-26-phase5b-metrics.md`. PDF p.17의 모니터링 항목과 앞 단계가 Phase 5로 미룬 지표를 채운다(대응은 설계 5.9, 지표 목록은 README "지표와 알림 (Phase 5b)"). 새 실행 의존성은 `micrometer-registry-prometheus` 하나이고 Mock은 바꾸지 않았다.
+
+#### 사용자 결정
+
+| 정한 것 | 선택 | 배제한 것과 이유 |
+|---|---|---|
+| 범위 | 지표 + 로컬 대시보드 + 알림 규칙(외부 발송 제외) | 지표만: 추이를 볼 화면이 없다. 지표 + 대시보드: 미뤄 둔 "알림"이 남는다 |
+| 값을 얻는 곳 | 사건(비율·지연)은 코드에서, 상태(적체)는 앱의 주기적 SQL로 | 전부 주기적 SQL: 응답시간 분포를 구할 수 없고 거래가 쌓일수록 무거워진다. 상태 SQL을 외부 exporter로: 테이블·상태 이름이 앱 밖에 복제되고 컨테이너와 DB 계정이 는다. 앱 메모리에서 적체를 더하고 빼기: 재시작과 여러 인스턴스에서 틀려 후보에 넣지 않았다 |
+
+#### 세는 규칙
+
+- 결제 시도 하나는 `INITIAL`(결제사의 첫 응답 반영)을 최대 한 번, `RECOVERY`(복구 조회로 확정)를 최대 한 번 센다. 다른 경로가 이미 처리해 버려진 응답과 멱등 재생은 세지 않는다. `RECOVERY`는 확정됐을 때만 세고 재예약은 세지 않는다.
+- 트랜잭션의 `afterCommit`에서 센다. 롤백되면 세지 않는다. 기록 중의 예외는 기록하는 쪽에서 잡아 결제·취소·복구의 결과를 바꾸지 않는다.
+- 최초 승인율·거절율·미확정율은 `INITIAL`의 각 결과 ÷ `INITIAL` 전체, 최종 승인율은 `APPROVED`(두 phase) ÷ `UNKNOWN`을 뺀 전체, 장애 비율은 `INITIAL`의 (`UNKNOWN` + `NOT_SENT`) ÷ `INITIAL` 전체다. 거절은 장애가 아니다.
+- `payment.attempt.results`의 태그 조합은 기동할 때 0으로 만든다. 처음 생긴 장애가 한 수집 간격에 몰리면 `increase`가 그 증가를 보지 못하기 때문이다. 회로 전이와 선점 실패 누계도 같다.
+- `payment.gateway.calls`는 실제로 나간 HTTP 호출만 잰다(계측 래퍼를 회로 래퍼 안쪽에 둔다). 회로가 열려 부르지 않은 요청이 0ms로 섞이면 지연이 좋아 보인다.
+- 태그에는 앱이 정한 상수만 넣는다. 결제 ID, 주문 참조, 회원·단말·운영자 ID, 외부 거래 ID, 토큰, 결제사의 `declineCode`는 넣지 않는다.
+- 같은 DB나 서버를 본 값(SQL 집계, `mysql.row.lock.*`)은 인스턴스 사이에서 `max`, 각자 센 사건은 `sum`, 인스턴스마다 다른 상태(연속 선점 실패, 회로, Bulkhead, 커넥션 풀, 집계 성공 시각, 최근 대사 상태)는 `instance`별로 본다.
+- 건수의 기준은 DB 원장이다. 지표는 추이용이다.
+
+#### 타임아웃 구분, 노출, V14
+
+- 원인 체인에 연결 타임아웃이 아닌 `HttpTimeoutException`이 있으면 사유를 `RESPONSE_TIMEOUT`으로 한다. 판정(`Unknown`, `Failed`)과 회로 집계는 바꾸지 않았다.
+- 관리 포트는 `127.0.0.1:8081`이고 `health,info,prometheus`를 연다. 지표에는 인증이 없고 같은 호스트에서만 닿는 것이 경계다.
+- V14는 `reconciliation_issue.opened_at`을 더한다. `first_seen_at`은 기한 전 대기로 처음 본 시각일 수 있어 처리시간의 기준이 될 수 없다. 처리시간은 `resolved_at - opened_at`이고 다시 열린 이슈는 마지막으로 열린 때부터 잰다. 기존 행은 비워 두고 평균에서 뺀다(지어낸 시각을 넣으면 처리시간이 실제보다 짧아진다). **V14를 적용하기 전에 옛 버전 앱을 모두 내린다**(README "배포 순서").
+
+#### 알림
+
+알림 15개(규칙은 16개. `MetricsSnapshotStale`이 "성공하다 멈춤"과 "한 번도 성공 못 함" 두 규칙이다)를 `monitoring/prometheus/rules/payment-lab.rules.yml`에 두고 `promtool`의 규칙 테스트로 검증한다. 임계값과 지속 시간은 **실측 전의 가정**이며 Phase 5d에서 실측한 뒤 고친다. Alertmanager와 외부 발송은 두지 않았다.
+
+#### 설계서에 없던 것을 구현하며 정한 것
+
+- 상태 지표를 그리는 대시보드 패널은 앱이 내려가거나 집계가 성공한 적이 없으면 0이나 옛 값이 아니라 값 없음으로 보이게 했다. 값 하나를 보이는 패널은 instant 질의를 쓰고, 정산 이슈 수·금액 패널은 0을 정산 집계가 성공한 적이 있을 때만 그린다.
+- 실제 화면을 띄워 확인하며 고친 것: 평균 처리시간의 빈 값 문구를 "데이터 없음"으로(원인을 단정하지 않는다), 켜진 알림 수·마지막 대사 성공을 instant로, 최근 대사 상태가 빈 칸이던 것을 "데이터 없음"으로, 시각·상태 패널의 기본 임계값 색(빨강·초록)을 없앰, 값 없음이 초록(정상)으로 보이던 패널의 기본 색을 회색으로, 회로 상태의 줄 이름 순서를 바꿔 결제사가 잘리지 않게 함.
+
+#### 고친 기존 테스트
+
+설계 5.4가 정한 사유 코드 변경 말고는 기대값을 바꾸지 않았다.
+
+| 테스트 | 고친 것 | 이유 |
+|---|---|---|
+| `HttpPaymentGatewayTest`의 `plainHttpTimeoutIsUnknown`, `httpTimeoutWithConnectCauseIsUnknown`, `readTimeoutIsUnknown`, `cancelTimeoutIsUnknown` | 기대 사유 `COMMUNICATION_ERROR` → `RESPONSE_TIMEOUT` | 응답 타임아웃을 구분한다(5.4) |
+| `HttpSettlementGatewayTest`의 `non200AndTimeoutAndOversizedBodyAreUnknown`, `connectionFailureIsUnknownWithNoResponseButUnparsableBodyIsNot`(응답 없는 서버) | `Unknown("COMMUNICATION_ERROR", true)` → `Unknown("RESPONSE_TIMEOUT", true)` | 위와 같음 |
+| `GatewayConfigTest` | 컨텍스트에 `SimpleMeterRegistry` 빈 추가 | 게이트웨이 설정이 지표 저장소를 받는다 |
+| `RecoveryWorkerRegistrationTest`, `RecoveryParkingTest` | 생성자 인자 추가 | `RecoveryWorker`가 `ClaimMetrics`를 받는다 |
+| `IntegrationTest` | `payment.metrics.snapshot.enabled=false` | 테스트는 집계를 직접 부른다 |
+
+#### 알려진 한계(5b에서 고치지 않음)
+
+- 커밋과 `afterCommit` 사이에 프로세스가 죽으면 그 건은 카운터에 없다. 카운터는 재시작하면 0부터다.
+- `payment.gateway.calls`는 사유별로 미리 만들어 두지 않아, 어떤 사유가 처음 생긴 순간의 증가는 패널에 보이지 않는다(알림은 미리 만들어 둔 `payment.attempt.results`를 쓰므로 영향이 없다).
+- DB 락 누적 카운터(`mysql.row.lock.waits`, `mysql.row.lock.time`)는 첫 집계가 성공하기 전까지 0이라, 첫 집계가 실패한 채 수집되면 뒤에 그래프가 한 번 튈 수 있다(알림에는 쓰지 않는다).
+- 행 잠금 대기는 MySQL 서버 전체의 값이다. 어느 쿼리나 테이블인지 알 수 없고, 로컬에서는 Mock의 대기가 섞인다.
+- 앱이 꺼져 있으면 상태 지표와 그 알림도 없다(`AppDown`이 알린다). Prometheus가 꺼져 있으면 아무것도 알리지 않는다. 외부로 발송하지 않으므로 화면을 보지 않으면 알 수 없다.
+- 정산 이슈 지표는 대사가 커밋한 판정의 집계다. 대사가 밀리거나 도중에 실패하면 실제보다 늦다.
+- 선점을 막는 행의 식별은 하지 않는다. ID는 태그에 넣지 않으며 README의 적체 SQL로 첫 행을 찾는다.
+- 응답 본문을 받는 중의 타임아웃은 다른 통신 오류와 구분되지 않는다.
+- V14 전에 열린 이슈는 다시 열리기 전까지 평균 처리시간에 들어가지 않는다.
+- 지표 경로에 인증이 없다. 로컬 바인딩이 유일한 경계다. 리눅스 Docker Engine에서의 수집 설정은 확인하지 않았다.
+- 미해소 이슈와 포인트 계정의 합계는 행 수에 비례해 읽는다. 10만 건에서의 비용은 5c에서 잰다.
+- 대시보드 표시: 회로 상태 패널의 줄 이름 첫 글자와 "밀린 작업 수와 지연"의 범례 일부가 1800px 폭에서도 잘린다. 이슈가 없을 때 유형별 이슈 수·차이 금액의 0 선은 범례 이름이 비어 있다.
+
+#### 이월
+
+- 선점 실패 행의 식별, 알림의 외부 발송, 10만 건 배치 측정(5c), 결제 부하와 복구 시간 측정 및 알림 수치 조정(5d).
+
+#### 실제 실행 확인 (2026-12-26)
+
+별도 compose 프로젝트의 빈 볼륨(개발용 볼륨은 쓰지 않음)에서 `monitoring` 프로파일과 앱을 띄웠다(macOS, Docker Desktop). 수집 대상 `up`, 8080의 `/actuator/prometheus` 404, 승인·거절·응답 타임아웃을 섞은 18건 뒤 결제·결제사 패널에 값이 보이고 타임아웃이 `RESPONSE_TIMEOUT`으로 보였다. 타임아웃 3건은 복구가 승인으로 확정했고 원장 건수(성공 14, 거절 4)가 일치했다. 규칙 16개가 오류 없이 올라왔고, 앱을 내리면 `AppDown`이 켜지고 값 하나를 보이는 상태 패널은 값 없음이 됐다. 최근 대사 상태·마지막 성공 패널은 임시 DB에 대사 실행 행 하나를 직접 넣어 표시만 확인했다(대사를 실행한 것이 아니다).
+
+#### 전체 확인
+
+`./gradlew --offline --init-script <힙 2GB 초기화 스크립트> :mock-gateway:test --rerun :test --rerun`(2026-12-26): 앱 1669건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0.
+
+#### 설계·계획·구현 리뷰
+
+- 설계서 Codex 리뷰: 3회 모두 FAIL. 지적 15건(높음 1·중간 9·낮음 5)을 모두 반영했고 기각은 없다. 3회차 지적 3건의 수정은 다시 검증받지 않았다.
+- 구현 계획서 Codex 리뷰: FAIL, FAIL, PASS. 지적 21건(높음 4·중간 11·낮음 6)을 모두 반영했고 기각은 없다. 마지막 낮음 2건의 수정은 다시 검증받지 않았다.
+- 구현 리뷰(전체 브랜치 검토와 Codex 리뷰): 진행 전.

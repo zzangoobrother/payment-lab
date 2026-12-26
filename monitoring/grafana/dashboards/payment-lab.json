@@ -109,6 +109,8 @@
             "uid": "prometheus"
           },
           "expr": "count(ALERTS{alertstate=\"firing\"}) or vector(0)",
+          "instant": true,
+          "range": false,
           "legendFormat": "알림"
         }
       ]
@@ -133,9 +135,13 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
-                "value": null
-              },
+              "color": "gray",
+              "value": null
+            },
+            {
+              "color": "green",
+              "value": 0
+            },
               {
                 "color": "red",
                 "value": 1
@@ -193,9 +199,13 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
-                "value": null
-              },
+              "color": "gray",
+              "value": null
+            },
+            {
+              "color": "green",
+              "value": 0
+            },
               {
                 "color": "red",
                 "value": 1
@@ -253,9 +263,13 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
-                "value": null
-              },
+              "color": "gray",
+              "value": null
+            },
+            {
+              "color": "green",
+              "value": 0
+            },
               {
                 "color": "red",
                 "value": 1
@@ -689,7 +703,7 @@
             "uid": "prometheus"
           },
           "expr": "payment_gateway_circuit_state{provider=~\"$provider\"} == 1",
-          "legendFormat": "{{instance}} {{provider}} {{state}}"
+          "legendFormat": "결제사 {{provider}} {{state}} ({{instance}})"
         }
       ],
       "description": "인스턴스마다 따로 본다. 지금 상태인 줄만 값이 있다"
@@ -903,9 +917,13 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
-                "value": null
-              },
+              "color": "gray",
+              "value": null
+            },
+            {
+              "color": "green",
+              "value": 0
+            },
               {
                 "color": "red",
                 "value": 1
@@ -964,9 +982,13 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
-                "value": null
-              },
+              "color": "gray",
+              "value": null
+            },
+            {
+              "color": "green",
+              "value": 0
+            },
               {
                 "color": "red",
                 "value": 1
@@ -1025,9 +1047,13 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
-                "value": null
-              },
+              "color": "gray",
+              "value": null
+            },
+            {
+              "color": "green",
+              "value": 0
+            },
               {
                 "color": "red",
                 "value": 1
@@ -1107,7 +1133,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "s",
-          "noValue": "끝난 이슈 없음"
+          "noValue": "데이터 없음"
         },
         "overrides": []
       },
@@ -1123,7 +1149,7 @@
           "legendFormat": "{{issue_type}} {{status}}"
         }
       ],
-      "description": "최근 30일에 끝난 이슈의 평균. 끝난 이슈가 없으면 \"끝난 이슈 없음\"으로 보인다. 정산 집계가 성공한 적이 없거나 앱이 내려가 있어도 같게 보인다"
+      "description": "최근 30일에 끝난 이슈의 평균. 값이 없으면 \"데이터 없음\"으로 보인다. 끝난 이슈가 없는 경우, 정산 집계가 성공한 적이 없는 경우, 앱이 내려간 경우를 이 패널만으로는 구분하지 못한다"
     },
     {
       "id": 26,
@@ -1245,7 +1271,23 @@
         "h": 7
       },
       "fieldConfig": {
-        "defaults": {},
+        "defaults": {
+          "color": {
+          "mode": "fixed",
+          "fixedColor": "text"
+        },
+        "noValue": "데이터 없음",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "현재"
+                }
+              }
+            }
+          ]
+        },
         "overrides": []
       },
       "options": {
@@ -1256,7 +1298,7 @@
           "fields": "",
           "values": false
         },
-        "textMode": "name",
+        "textMode": "value_and_name",
         "graphMode": "none"
       },
       "targets": [
@@ -1272,7 +1314,7 @@
           "range": false
         }
       ],
-      "description": "인스턴스마다 따로 본다"
+      "description": "인스턴스마다 따로 본다. 대사가 한 번도 없었거나 앱이 내려가 있으면 \"데이터 없음\"이다"
     },
     {
       "id": 30,
@@ -1290,7 +1332,11 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "dateTimeAsIso"
+          "color": {
+          "mode": "fixed",
+          "fixedColor": "text"
+        },
+        "unit": "dateTimeAsIso"
         },
         "overrides": []
       },
@@ -1312,7 +1358,9 @@
             "uid": "prometheus"
           },
           "expr": "max(settlement_reconcile_last_success_seconds) * 1000",
-          "legendFormat": "시작 시각"
+          "legendFormat": "시작 시각",
+          "instant": true,
+          "range": false
         }
       ]
     },

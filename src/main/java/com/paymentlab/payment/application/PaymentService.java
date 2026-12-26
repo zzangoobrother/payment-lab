@@ -2,9 +2,13 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.AuthorizationRequest;
 import com.paymentlab.gateway.port.GatewayResult;
+import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.gateway.routing.ProviderCircuits;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
+import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.logging.SqlFailureSummary;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -29,14 +33,16 @@ public class PaymentService {
     private final PaymentGateway gateway;
     private final PaymentQuery query;
     private final ProviderCircuits circuits;
+    private final AttemptMetrics metrics;
 
     public PaymentService(PaymentPreparation preparation, PaymentCompletion completion, PaymentGateway gateway,
-            PaymentQuery query, ProviderCircuits circuits) {
+            PaymentQuery query, ProviderCircuits circuits, AttemptMetrics metrics) {
         this.circuits = circuits;
         this.preparation = preparation;
         this.completion = completion;
         this.gateway = gateway;
         this.query = query;
+        this.metrics = metrics;
     }
 
     @Transactional(propagation = Propagation.NEVER)
@@ -51,7 +57,7 @@ public class PaymentService {
             return new PayOutcome(query.view(prepared.paymentId()), true);
         }
         try {
-            callWithFailover(prepared);
+            callWithFailover(prepared, command.caller().channel());
         } catch (RuntimeException e) {
             // TX1은 이미 커밋됐다. 결제는 비최종(PROCESSING/SENDING)으로 남으므로 500 대신 현재 상태를 202로 돌려주고,
             // 복구는 Phase 2가 맡는다. 예외 메시지는 요청 값을 담을 수 있어 타입만 남긴다.
@@ -67,13 +73,13 @@ public class PaymentService {
      * 우회는 TX2'가 커밋된 뒤에만 다음 결제사를 부른다. 우회가 막히면(빈 결과) 호출을 멈추고 현재 상태로 응답한다.
      * 후보가 없으면 마지막 NotSent 결과로 결제를 FAILED로 확정한다.
      */
-    private void callWithFailover(PreparedPayment prepared) {
+    private void callWithFailover(PreparedPayment prepared, Channel channel) {
         long attemptId = prepared.attemptId();
         AuthorizationRequest request = prepared.request();
         List<String> remaining = prepared.remainingProviders();
         int next = 0;
         while (true) {
-            GatewayResult result = gateway.authorize(request);
+            GatewayResult result = authorize(request, channel);
             if (result instanceof GatewayResult.NotSent notSent) {
                 while (next < remaining.size() && circuits.isOpen(remaining.get(next))) {
                     next++;
@@ -94,6 +100,22 @@ public class PaymentService {
             completion.applyResult(attemptId, result);
             return;
         }
+    }
+
+    /**
+     * 승인을 호출하고 채널별 지연을 남긴다. 회로·Bulkhead가 막아 부르지 않은 건은 남기지 않는다.
+     * 예외로 끝난 호출은 실제로 불렀는지 알 수 없으므로 남기지 않고 그대로 던진다.
+     */
+    private GatewayResult authorize(AuthorizationRequest request, Channel channel) {
+        long start = System.nanoTime();
+        GatewayResult result = gateway.authorize(request);
+        boolean blocked = result instanceof GatewayResult.NotSent notSent
+                && (notSent.reason() == NotSentReason.CIRCUIT_OPEN || notSent.reason() == NotSentReason.BULKHEAD_FULL);
+        if (!blocked) {
+            metrics.called(request.provider(), channel, Operation.AUTHORIZE,
+                    Duration.ofNanos(System.nanoTime() - start));
+        }
+        return result;
     }
 
     private PreparedPayment prepare(PayCommand command) {

@@ -1,6 +1,8 @@
 package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.GatewayResult;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
+import com.paymentlab.payment.application.AttemptMeters.Result;
 import com.paymentlab.payment.domain.LegStatus;
 import com.paymentlab.payment.domain.NotSentReason;
 import com.paymentlab.payment.domain.Payment;
@@ -33,14 +35,16 @@ public class PaymentCompletion {
     private final RecoveryScheduling recovery;
     private final PaymentAttemptRepository attempts;
     private final Clock clock;
+    private final AttemptMetrics metrics;
 
     public PaymentCompletion(AttemptLocker locker, AttemptResultApplier applier, RecoveryScheduling recovery,
-            PaymentAttemptRepository attempts, Clock clock) {
+            PaymentAttemptRepository attempts, Clock clock, AttemptMetrics metrics) {
         this.locker = locker;
         this.applier = applier;
         this.recovery = recovery;
         this.attempts = attempts;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     /**
@@ -72,6 +76,7 @@ public class PaymentCompletion {
         }
 
         applier.closeForFailover(previous, toDomain(reason), now);
+        metrics.initialNotSent(payment, previous, Operation.AUTHORIZE, toDomain(reason));
         recovery.completeInquiry(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION, now);
 
         int attemptNo = attempts.maxAttemptNo(leg.id(), "AUTHORIZE") + 1;
@@ -102,21 +107,25 @@ public class PaymentCompletion {
         switch (result) {
             case GatewayResult.Approved approved -> {
                 applier.approve(payment, leg, attempt, approved.extTxId(), now);
+                metrics.initial(payment, attempt, Operation.AUTHORIZE, Result.APPROVED);
                 recovery.completeInquiry(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION, now);
             }
             case GatewayResult.Declined declined -> {
                 applier.decline(payment, leg, attempt, now);
+                metrics.initial(payment, attempt, Operation.AUTHORIZE, Result.DECLINED);
                 recovery.completeInquiry(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION, now);
             }
             case GatewayResult.NotSent notSent -> {
                 // 남은 후보가 없으므로 FAILED로 확정한다. 조회 작업도 같은 TX2에서 닫아 복구 대상에서 뺀다
                 applier.allRoutesNotSent(payment, leg, attempt, toDomain(notSent.reason()), now);
+                metrics.initialNotSent(payment, attempt, Operation.AUTHORIZE, toDomain(notSent.reason()));
                 recovery.completeInquiry(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION, now);
             }
             case GatewayResult.Unknown unknown -> {
                 // Attempt의 next_check_at과 작업의 next_run_at은 같은 값이어야 한다
                 Instant nextCheckAt = now.plus(FIRST_CHECK_DELAY);
                 applier.unresolved(payment, leg, attempt, nextCheckAt, now);
+                metrics.initial(payment, attempt, Operation.AUTHORIZE, Result.UNKNOWN);
                 recovery.scheduleInquiryAfterUnknown(attemptId, RecoveryScheduling.INQUIRE_AUTHORIZATION,
                         nextCheckAt, now);
             }

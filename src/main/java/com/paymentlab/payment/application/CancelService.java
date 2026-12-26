@@ -2,8 +2,10 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.PaymentGateway;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.shared.logging.SqlFailureSummary;
+import java.time.Duration;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,15 +29,17 @@ public class CancelService {
     private final PaymentGateway gateway;
     private final PaymentQuery query;
     private final CancelHooks hooks;
+    private final AttemptMetrics metrics;
 
     public CancelService(CancelPreparation preparation, CancelCompletion completion, PaymentGateway gateway,
             PaymentQuery query,
-            CancelHooks hooks) {
+            CancelHooks hooks, AttemptMetrics metrics) {
         this.preparation = preparation;
         this.completion = completion;
         this.gateway = gateway;
         this.query = query;
         this.hooks = hooks;
+        this.metrics = metrics;
     }
 
     @Transactional(propagation = Propagation.NEVER)
@@ -51,7 +55,11 @@ public class CancelService {
             applied = Optional.of(CancelResultKind.CANCELED);
         } else if (prepared.ownedByCaller()) {
             try {
+                // 예외로 끝난 호출은 지연을 남기지 않는다
+                long start = System.nanoTime();
                 CancelResult result = gateway.cancel(prepared.request());
+                metrics.called(prepared.request().provider(), command.caller().channel(), Operation.CANCEL,
+                        Duration.ofNanos(System.nanoTime() - start));
                 applied = completion.applyResult(prepared.cancelAttemptId(), result);
             } catch (RuntimeException e) {
                 // TX1은 이미 커밋됐다. 결제는 CANCELING(취소 Attempt는 SENDING)으로 남으므로 500 대신 202로 응답하고,

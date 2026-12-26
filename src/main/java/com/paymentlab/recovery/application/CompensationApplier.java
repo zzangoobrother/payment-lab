@@ -1,6 +1,9 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancelResult;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
+import com.paymentlab.payment.application.AttemptMeters.Result;
+import com.paymentlab.payment.application.AttemptMetrics;
 import com.paymentlab.payment.application.AttemptResultApplier;
 import com.paymentlab.payment.application.RecoveryScheduling;
 import com.paymentlab.payment.domain.Payment;
@@ -37,14 +40,16 @@ class CompensationApplier {
     private final AttemptResultApplier applier;
     private final RecoveryScheduling recovery;
     private final Clock clock;
+    private final AttemptMetrics metrics;
 
     CompensationApplier(RecoveryLocker locker, CompensationSendGuard guard, AttemptResultApplier applier,
-            RecoveryScheduling recovery, Clock clock) {
+            RecoveryScheduling recovery, Clock clock, AttemptMetrics metrics) {
         this.locker = locker;
         this.guard = guard;
         this.applier = applier;
         this.recovery = recovery;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -71,6 +76,7 @@ class CompensationApplier {
                     amountMismatch(payment, leg, attempt, task, now);
                 } else {
                     applier.compensated(payment, leg, attempt, canceled.cancelExtTxId(), now);
+                    metrics.initial(payment, attempt, Operation.COMPENSATION_CANCEL, Result.APPROVED);
                     task.complete(now);
                 }
             }
@@ -79,6 +85,7 @@ class CompensationApplier {
                     amountMismatch(payment, leg, attempt, task, now);
                 } else {
                     applier.compensationRejected(payment, leg, attempt, now);
+                    metrics.initial(payment, attempt, Operation.COMPENSATION_CANCEL, Result.DECLINED);
                     parkRejected(task, payment.id(), attempt.id(), now);
                 }
             }
@@ -103,6 +110,7 @@ class CompensationApplier {
             Instant now) {
         Instant nextCheckAt = now.plus(FIRST_CHECK_DELAY);
         applier.cancelUnresolved(payment, leg, attempt, nextCheckAt, now);
+        metrics.initial(payment, attempt, Operation.COMPENSATION_CANCEL, Result.UNKNOWN);
         task.complete(now);
         recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_CANCELLATION, nextCheckAt, now);
     }

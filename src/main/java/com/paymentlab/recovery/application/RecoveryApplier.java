@@ -1,6 +1,9 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.InquiryResult;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
+import com.paymentlab.payment.application.AttemptMeters.Result;
+import com.paymentlab.payment.application.AttemptMetrics;
 import com.paymentlab.payment.application.AttemptResultApplier;
 import com.paymentlab.payment.domain.GatewayContract;
 import com.paymentlab.payment.domain.LegStatus;
@@ -40,12 +43,15 @@ public class RecoveryApplier {
     private final AttemptResultApplier applier;
     private final RecoveryBackoff backoff;
     private final Clock clock;
+    private final AttemptMetrics metrics;
 
-    public RecoveryApplier(RecoveryLocker locker, AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock) {
+    public RecoveryApplier(RecoveryLocker locker, AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock,
+            AttemptMetrics metrics) {
         this.locker = locker;
         this.applier = applier;
         this.backoff = backoff;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -71,6 +77,7 @@ public class RecoveryApplier {
                     return Optional.empty();
                 }
                 applier.approve(payment, leg, attempt, approved.extTxId(), now);
+                metrics.recovered(payment, attempt, Operation.AUTHORIZE, Result.APPROVED, now);
                 task.complete(now);
             }
             case InquiryResult.Declined declined -> {
@@ -79,6 +86,7 @@ public class RecoveryApplier {
                     return Optional.empty();
                 }
                 applier.decline(payment, leg, attempt, now);
+                metrics.recovered(payment, attempt, Operation.AUTHORIZE, Result.DECLINED, now);
                 task.complete(now);
             }
             case InquiryResult.NotFoundFinal ignored -> {
@@ -88,6 +96,7 @@ public class RecoveryApplier {
                     return Optional.empty();
                 }
                 applier.notSent(payment, leg, attempt, now);
+                metrics.recovered(payment, attempt, Operation.AUTHORIZE, Result.NOT_SENT, now);
                 task.complete(now);
             }
             case InquiryResult.NotFound ignored ->

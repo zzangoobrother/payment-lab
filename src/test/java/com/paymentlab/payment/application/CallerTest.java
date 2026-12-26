@@ -36,6 +36,12 @@ class CallerTest {
     }
 
     @Test
+    void channelFollowsCallerKind() {
+        assertThat(new Caller.Member(1).channel()).isEqualTo(Channel.ONLINE);
+        assertThat(new Caller.Terminal("T-01").channel()).isEqualTo(Channel.POS);
+    }
+
+    @Test
     void invalidIdentityIsRejected() {
         for (long memberId : new long[] {0, -1}) {
             assertThatIllegalArgumentException().isThrownBy(() -> new Caller.Member(memberId));

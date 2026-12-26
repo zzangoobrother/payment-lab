@@ -321,7 +321,8 @@ class FactsReaderBatchTest extends IntegrationTest {
         long refused = result(loaded, "A", "AQ-3", card.entryId(), "PURCHASE", AMOUNT, "REJECTED", null);
         long transactions = file("TRANSACTIONS", "A", "LOADED");
         long record = transaction(transactions, card);
-        transaction(file("TRANSACTIONS", "A", "LOADING"), card("A"));
+        Card hiddenCard = card("A");
+        transaction(file("TRANSACTIONS", "A", "LOADING"), hiddenCard);
 
         assertThat(recordReader.loadedByRequestIds("A", List.of("ACQ-" + card.entryId()))
                 .get("ACQ-" + card.entryId())).extracting(AcquisitionRecordReader.Row::id)
@@ -331,7 +332,8 @@ class FactsReaderBatchTest extends IntegrationTest {
         assertThat(recordReader.loadedByIds(List.of(visible, hidden))).containsOnlyKeys(visible);
         assertThat(recordReader.loadedByExternalIds("A", List.of("AQ-1", "AQ-2", "aq-3")))
                 .containsOnlyKeys("AQ-1");
-        assertThat(transactionReader.loadedByRequestIds("A", "AUTH", List.of(card.requestId(), "PAY-3"))
+        assertThat(transactionReader.loadedByRequestIds("A", "AUTH",
+                List.of(card.requestId(), hiddenCard.requestId()))
                 .values().stream().flatMap(List::stream)).extracting(TransactionRecordReader.Row::id)
                 .containsExactly(record);
 

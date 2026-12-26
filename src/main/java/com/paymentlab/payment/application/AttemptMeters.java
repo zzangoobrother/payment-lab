@@ -57,27 +57,27 @@ public class AttemptMeters {
     }
 
     public void recordRecovery(String provider, Operation operation, Duration elapsed) {
-        Timer.builder(RECOVERY_DURATION)
-                .tags("provider", provider, "operation", operation.name())
-                .serviceLevelObjectives(RECOVERY_BOUNDARIES)
-                .register(registry)
-                .record(atLeastZero(elapsed));
+        recoveryTimer(provider, operation).record(atLeastZero(elapsed));
     }
 
     public void recordCall(String provider, Channel channel, Operation operation, Duration elapsed) {
-        Timer.builder(CALL)
-                .tags("provider", provider, "channel", channel.name(), "operation", operation.name())
-                .register(registry)
-                .record(atLeastZero(elapsed));
+        callTimer(provider, channel, operation).record(atLeastZero(elapsed));
     }
 
     /**
-     * 나올 수 있는 태그 조합을 0으로 만들어 둔다. 처음 생긴 장애가 한 수집 간격에 몰리면
-     * {@code increase}가 그 증가를 보지 못하기 때문이다.
+     * 나올 수 있는 카운터와 타이머의 태그 조합을 0으로 만들어 둔다. 처음 생긴 사건이 첫 수집 전이나 한 수집 간격에
+     * 몰리면 {@code increase}·{@code rate}가 그 증가를 보지 못하기 때문이다.
      */
     private void registerZero(Set<String> providers) {
         for (String provider : providers) {
+            for (Operation operation : Operation.values()) {
+                recoveryTimer(provider, operation);
+            }
             for (Channel channel : Channel.values()) {
+                // 보상 취소는 호출 타이머로 재지 않는다(설계 5.4)
+                for (Operation operation : List.of(Operation.AUTHORIZE, Operation.CANCEL)) {
+                    callTimer(provider, channel, operation);
+                }
                 for (Operation operation : Operation.values()) {
                     for (Phase phase : Phase.values()) {
                         for (Result result : Result.values()) {
@@ -89,6 +89,19 @@ public class AttemptMeters {
                 }
             }
         }
+    }
+
+    private Timer recoveryTimer(String provider, Operation operation) {
+        return Timer.builder(RECOVERY_DURATION)
+                .tags("provider", provider, "operation", operation.name())
+                .serviceLevelObjectives(RECOVERY_BOUNDARIES)
+                .register(registry);
+    }
+
+    private Timer callTimer(String provider, Channel channel, Operation operation) {
+        return Timer.builder(CALL)
+                .tags("provider", provider, "channel", channel.name(), "operation", operation.name())
+                .register(registry);
     }
 
     /** 설계 5.2의 조합 표. 빈 목록이면 나올 수 없는 조합이고, null 하나는 사유 없음이다. */

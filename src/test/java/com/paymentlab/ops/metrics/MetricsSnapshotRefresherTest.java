@@ -77,6 +77,7 @@ class MetricsSnapshotRefresherTest {
         assertThat(lastSuccess("first")).isEqualTo(now);
         assertThat(lastSuccess("last")).isEqualTo(now);
         assertThat(lastSuccess("middle")).isEqualTo(START.getEpochSecond());
+        Reference.reachabilityFence(refresher);
     }
 
     @Test
@@ -91,6 +92,7 @@ class MetricsSnapshotRefresherTest {
         assertThat(refreshed).containsExactly("last");
         assertThat(lastSuccess("first")).isZero();
         assertThat(lastSuccess("last")).isEqualTo(START.getEpochSecond());
+        Reference.reachabilityFence(refresher);
     }
 
     @Test
@@ -113,5 +115,6 @@ class MetricsSnapshotRefresherTest {
 
         assertThat(refreshed).containsExactly("fast");
         assertThat(lastSuccess("slow")).isZero();
+        Reference.reachabilityFence(refresher);
     }
 }

@@ -77,6 +77,20 @@ class MetricsEndpointTest extends IntegrationTest {
                 .contains("hikaricp_connections_acquire_seconds_bucket");
     }
 
+    /** 한 번도 쓰이지 않은 조합도 첫 수집부터 버킷이 있어야 첫 사건의 증가가 보인다. */
+    @Test
+    void unusedAttemptTimersAreExposedWithBuckets() throws Exception {
+        String scraped = scrape();
+
+        for (String name : new String[] {"payment_attempt_call_seconds", "payment_recovery_duration_seconds"}) {
+            assertThat(scraped.lines()
+                    .filter(line -> line.startsWith(name + "_bucket"))
+                    .filter(line -> line.contains("provider=\"B\"") && line.contains("operation=\"CANCEL\"")))
+                    .as(name)
+                    .isNotEmpty();
+        }
+    }
+
     private String scrape() throws IOException, InterruptedException {
         HttpResponse<String> response = get(managementPort, "/actuator/prometheus");
         assertThat(response.statusCode()).isEqualTo(200);

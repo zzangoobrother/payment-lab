@@ -8,6 +8,7 @@ import com.paymentlab.payment.application.AttemptMeters.Result;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.MeterProbe;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.distribution.CountAtBucket;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
@@ -48,9 +49,39 @@ class AttemptMetersTest {
         assertThat(counters).allSatisfy(counter -> assertThat(counter.count()).isZero());
     }
 
+    @Test
+    void registersTimersAtZero() {
+        List<String> recovery = new ArrayList<>();
+        List<String> call = new ArrayList<>();
+        for (String provider : List.of("A", "B")) {
+            for (String operation : List.of("AUTHORIZE", "CANCEL", "COMPENSATION_CANCEL")) {
+                recovery.add(provider + "/" + operation);
+            }
+            for (String channel : List.of("ONLINE", "POS")) {
+                call.add(provider + "/" + channel + "/AUTHORIZE");
+                call.add(provider + "/" + channel + "/CANCEL");
+            }
+        }
+        assertThat(recovery).hasSize(6);
+        assertThat(call).hasSize(8);
+
+        var recoveryTimers = registry.find("payment.recovery.duration").timers();
+        var callTimers = registry.find("payment.attempt.call").timers();
+
+        assertThat(recoveryTimers).extracting(timer -> key(timer, "provider", "operation"))
+                .containsExactlyInAnyOrderElementsOf(recovery);
+        assertThat(callTimers).extracting(timer -> key(timer, "provider", "channel", "operation"))
+                .containsExactlyInAnyOrderElementsOf(call);
+        assertThat(recoveryTimers).allSatisfy(timer -> assertThat(timer.count()).isZero());
+        assertThat(callTimers).allSatisfy(timer -> assertThat(timer.count()).isZero());
+    }
+
+    private static String key(Meter meter, String... tags) {
+        return String.join("/", Arrays.stream(tags).map(tag -> meter.getId().getTag(tag)).toList());
+    }
+
     private static String key(Counter counter) {
-        return String.join("/", Arrays.stream(new String[] {"provider", "channel", "operation", "phase", "result",
-                "reason"}).map(tag -> counter.getId().getTag(tag)).toList());
+        return key(counter, "provider", "channel", "operation", "phase", "result", "reason");
     }
 
     @Test

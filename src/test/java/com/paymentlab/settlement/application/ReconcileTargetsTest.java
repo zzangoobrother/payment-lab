@@ -22,6 +22,7 @@ import com.paymentlab.settlement.infrastructure.PayoutRecordRepository;
 import com.paymentlab.settlement.infrastructure.ProviderTransactionRecordRepository;
 import com.paymentlab.settlement.infrastructure.ReconcileTargetReader;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
+import com.paymentlab.settlement.infrastructure.SqlBatches;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
@@ -249,6 +250,36 @@ class ReconcileTargetsTest extends RecoveryScenarios {
                 new AuthKey("B", "CANCEL", "C-1"), keyOf(entry), keyOf(matchedEntry));
         assertThat(targets.orphanAcquisitionRecordIds()).containsExactlyInAnyOrder(unmatched, matched);
         assertThat(targets.importFileIds()).isEmpty();
+    }
+
+    @Test
+    void acquisitionIssueDoesNotFollowRequestOfAnotherProvider() {
+        long entry = oldSettledEntry("O-1");
+        long reconciled = insertFile("LOADED", TestTime.BASE_TIME);
+        // 청구는 A의 것인데 같은 요청 ID를 B가 돌려줬다
+        long wrongProvider = acquisition(reconciled, "B", "X-1", "ACQ-" + entry);
+        issue(IssueType.UNEXPECTED_ACQUISITION, SourceRef.of("ACQREC", "B", "X-1"), IssueStatus.OPEN);
+
+        ReconcileTargets targets = reader.collect(DAY, LAST_START);
+
+        assertThat(targets.orphanAcquisitionRecordIds()).containsExactly(wrongProvider);
+        assertThat(targets.entryIds()).isEmpty();
+    }
+
+    @Test
+    void depositReferencedByIssuesInDifferentBatchesIsCollectedOnce() {
+        long reconciled = insertFile("LOADED", TestTime.BASE_TIME);
+        long open = deposit(reconciled, "BT-1", "A:G-DEPOSIT");
+        issue(IssueType.UNMATCHED_DEPOSIT, SourceRef.of("DEPOSIT", "BANK-001", "BT-1"), IssueStatus.OPEN);
+        for (int i = 0; i < SqlBatches.SIZE; i++) {
+            issue(IssueType.UNMATCHED_DEPOSIT, SourceRef.of("DEPOSIT", "BANK-001", "BT-NONE-" + i), IssueStatus.OPEN);
+        }
+        // 같은 입금의 다른 유형 이슈가 다음 묶음에 든다
+        issue(IssueType.DEPOSIT_SHORT, SourceRef.of("DEPOSIT", "BANK-001", "BT-1"), IssueStatus.OPEN);
+
+        ReconcileTargets targets = reader.collect(DAY, LAST_START);
+
+        assertThat(targets.depositIds()).containsExactly(open);
     }
 
     @Test

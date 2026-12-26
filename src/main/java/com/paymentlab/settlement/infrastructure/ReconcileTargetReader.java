@@ -173,12 +173,12 @@ public class ReconcileTargetReader {
         return new Referenced(results, matching, found);
     }
 
-    /** 접두가 prefix인 단위의 둘째 요소 → 셋째 요소들. */
-    private static Map<String, List<String>> keysOf(List<List<String>> issueUnits, String prefix) {
+    /** 접두가 prefix인 단위의 둘째 요소 → 셋째 요소들. 중복은 없고 처음 나온 순서다. */
+    private static Map<String, Set<String>> keysOf(List<List<String>> issueUnits, String prefix) {
         return issueUnits.stream()
                 .filter(parts -> parts.getFirst().equals(prefix))
                 .collect(Collectors.groupingBy(parts -> parts.get(1),
-                        Collectors.mapping(parts -> parts.get(2), Collectors.toList())));
+                        Collectors.mapping(parts -> parts.get(2), Collectors.toCollection(LinkedHashSet::new))));
     }
 
     /** 열렸거나 수동 종결한 이슈의 source_ref가 가리키는 단위. FILE, RESERVATION은 각 재조정기가 스스로 다시 본다. */

@@ -90,7 +90,8 @@ class ReconcileStatementCountTest extends IntegrationTest {
     private void orphans(long acquisitions, int from, int count) {
         rows.together(() -> {
             for (int i = from; i < from + count; i++) {
-                rows.result(acquisitions, "A", "AQ-" + i, "ACQ-" + (900_000 + i), AMOUNT, "EXT-" + i, null);
+                rows.result(acquisitions, "A", "AQ-" + i, "ACQ-" + (900_000 + i), "PURCHASE", AMOUNT,
+                        "ACQUIRED", "EXT-" + i, null);
             }
             return null;
         });
@@ -102,8 +103,8 @@ class ReconcileStatementCountTest extends IntegrationTest {
 
     @Test
     void stageStatementsDoNotGrow() {
-        long transactions = rows.file("TRANSACTIONS", "A");
-        long acquisitions = rows.file("ACQUISITIONS", "A");
+        long transactions = rows.file("TRANSACTIONS", "A", "LOADED");
+        long acquisitions = rows.file("ACQUISITIONS", "A", "LOADED");
         cleanCards(transactions, acquisitions, 3);
         Sent few = reconcile();
         cleanCards(transactions, acquisitions, 27);
@@ -120,7 +121,7 @@ class ReconcileStatementCountTest extends IntegrationTest {
 
     @Test
     void orphanReadsDoNotGrow() {
-        long acquisitions = rows.file("ACQUISITIONS", "A");
+        long acquisitions = rows.file("ACQUISITIONS", "A", "LOADED");
         orphans(acquisitions, 0, 3);
         Sent few = reconcile();
         // 기존 ACQREC 이슈를 수집하는 두 번째 대사

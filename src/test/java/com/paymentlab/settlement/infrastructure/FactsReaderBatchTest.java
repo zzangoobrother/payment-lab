@@ -16,10 +16,10 @@ import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.Verdict;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.LedgerRows;
+import com.paymentlab.support.LedgerRows.Card;
 import com.paymentlab.support.StatementLog;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -27,18 +27,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.stream.IntStream;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Import;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
 
 /** 정산 판정의 입력을 묶어 읽기(5c 설계 5.1, 5.2). 원장은 SQL로 직접 넣는다. */
 @Import(StatementLog.class)
 class FactsReaderBatchTest extends IntegrationTest {
 
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
-    private static final long AMOUNT = 10_000;
+    private static final long AMOUNT = LedgerRows.AMOUNT;
 
     @Autowired
     StatementLog statements;
@@ -61,90 +61,23 @@ class FactsReaderBatchTest extends IntegrationTest {
     @Autowired
     PlatformTransactionManager transactionManager;
 
-    private int sequence;
+    private LedgerRows rows;
 
-    /** 카드 승인 원장 하나와 그 결제. */
-    private record Card(String provider, long legId, long entryId, String requestId, String extTxId) {
+    @BeforeEach
+    void setUpRows() {
+        rows = new LedgerRows(jdbcTemplate, transactionManager, testTime, DAY);
     }
 
-    private LocalDateTime now() {
-        return LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC);
+    /** 적재를 마친 파일. */
+    private long loadedFile(String type, String provider) {
+        return rows.file(type, provider, "LOADED");
     }
 
-    private long lastId() {
-        return jdbcTemplate.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
-    }
-
-    /** LAST_INSERT_ID는 연결마다라 삽입과 조회를 한 트랜잭션에 묶는다. */
-    private long insert(String sql, Object... args) {
-        return new TransactionTemplate(transactionManager).execute(status -> {
-            jdbcTemplate.update(sql, args);
-            return lastId();
-        });
-    }
-
-    private Card card(String provider) {
-        int no = ++sequence;
-        String requestId = "PAY-" + no;
-        long paymentId = insert("""
-                INSERT INTO payment (order_ref, channel, member_id, amount, currency, status, version, created_at,
-                    updated_at) VALUES (?, 'ONLINE', 1, ?, 'KRW', 'PAID', 0, ?, ?)""",
-                "O-" + no, AMOUNT, now(), now());
-        long legId = insert("""
-                INSERT INTO payment_leg (payment_id, method, amount, status, version)
-                VALUES (?, 'CARD', ?, 'PAID', 0)""", paymentId, AMOUNT);
-        long entryId = entry(provider, legId, "AUTHORIZE", requestId, "EXT-" + no);
-        return new Card(provider, legId, entryId, requestId, "EXT-" + no);
-    }
-
-    private long entry(String provider, long legId, String action, String requestId, String extTxId) {
-        long attemptId = insert("""
-                INSERT INTO payment_attempt (leg_id, operation, attempt_no, provider, merchant_request_id, ext_tx_id,
-                    amount, status, version, created_at, updated_at)
-                VALUES (?, ?, 1, ?, ?, ?, ?, 'SUCCEEDED', 0, ?, ?)""",
-                legId, action, provider, requestId, extTxId, AMOUNT, now(), now());
-        return insert("""
-                INSERT INTO payment_entry (leg_id, attempt_id, action, amount, source_ref, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)""", legId, attemptId, action, AMOUNT, "E-" + attemptId, now());
-    }
-
-    private long cancel(Card card) {
-        return entry(card.provider(), card.legId(), "CANCEL", "C-" + card.requestId(), "C-" + card.extTxId());
-    }
-
-    private void request(long entryId, String provider, String kind, String status) {
-        jdbcTemplate.update("""
-                INSERT INTO acquisition_request (request_id, payment_entry_id, kind, provider, merchant_id, amount,
-                    status, business_date, submit_count, version, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'M001', ?, ?, ?, 1, 0, ?, ?)""",
-                "ACQ-" + entryId, entryId, kind, provider, AMOUNT, status, DAY, now(), now());
-    }
-
-    private long file(String type, String provider, String status) {
-        return insert("""
-                INSERT INTO import_file (source_type, source, business_date, content_hash, content, row_count,
-                    inserted_count, duplicate_count, conflict_count, status, completeness, imported_by, created_at)
-                VALUES (?, ?, ?, ?, 'x', 1, 1, 0, 0, ?, 'FINAL', 'ops', ?)""",
-                type, provider, DAY, "H-" + ++sequence, status, now());
-    }
-
+    /** 원장의 승인 청구를 가리키는 매입 결과. ACQUIRED만 지급 그룹 G-1에 든다. */
     private long result(long fileId, String provider, String externalId, long entryId, String kind, long amount,
             String status, String originalExtTxId) {
-        return insert("""
-                INSERT INTO acquisition_record (provider, external_acquisition_id, request_id, kind, amount, status,
-                    acquired_at, business_date, preceded_submission, original_ext_tx_id, payout_group_id,
-                    import_file_id, line_no)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, 2)""",
-                provider, externalId, "ACQ-" + entryId, kind, amount, status, now(), DAY, originalExtTxId,
-                "ACQUIRED".equals(status) ? "G-1" : null, fileId);
-    }
-
-    private long transaction(long fileId, Card card) {
-        return insert("""
-                INSERT INTO provider_transaction_record (provider, kind, ext_tx_id, merchant_request_id, amount,
-                    occurred_at, business_date, import_file_id, line_no)
-                VALUES (?, 'AUTH', ?, ?, ?, ?, ?, ?, 2)""",
-                card.provider(), card.extTxId(), card.requestId(), AMOUNT, now(), DAY, fileId);
+        return rows.result(fileId, provider, externalId, LedgerRows.acquisitionRequestId(entryId), kind, amount,
+                status, originalExtTxId, "ACQUIRED".equals(status) ? "G-1" : null);
     }
 
     private static AuthKey keyOf(Card card) {
@@ -161,16 +94,16 @@ class FactsReaderBatchTest extends IntegrationTest {
 
     /** 승인 원장 count건. 청구, 매입 결과, 거래 내역이 모두 있다. */
     private List<Card> acquiredCards(int count) {
-        return new TransactionTemplate(transactionManager).execute(status -> {
-            long acquisitions = file("ACQUISITIONS", "A", "LOADED");
-            long transactions = file("TRANSACTIONS", "A", "LOADED");
+        return rows.together(() -> {
+            long acquisitions = loadedFile("ACQUISITIONS", "A");
+            long transactions = loadedFile("TRANSACTIONS", "A");
             List<Card> cards = new ArrayList<>();
             for (int i = 0; i < count; i++) {
-                Card card = card("A");
-                request(card.entryId(), "A", "PURCHASE", "ACCEPTED");
+                Card card = rows.card("A");
+                rows.request(card.entryId(), "A", "PURCHASE", "ACCEPTED");
                 result(acquisitions, "A", "AQ-" + card.entryId(), card.entryId(), "PURCHASE", AMOUNT, "ACQUIRED",
                         card.extTxId());
-                transaction(transactions, card);
+                rows.transaction(transactions, card, AMOUNT);
                 cards.add(card);
             }
             return cards;
@@ -199,39 +132,39 @@ class FactsReaderBatchTest extends IntegrationTest {
 
     @Test
     void batchEqualsOneByOne() {
-        long acquisitions = file("ACQUISITIONS", "A", "LOADED");
-        long acquisitionsB = file("ACQUISITIONS", "B", "LOADED");
-        long transactions = file("TRANSACTIONS", "A", "LOADED");
+        long acquisitions = loadedFile("ACQUISITIONS", "A");
+        long acquisitionsB = loadedFile("ACQUISITIONS", "B");
+        long transactions = loadedFile("TRANSACTIONS", "A");
 
-        Card approved = card("A");
-        request(approved.entryId(), "A", "PURCHASE", "ACCEPTED");
+        Card approved = rows.card("A");
+        rows.request(approved.entryId(), "A", "PURCHASE", "ACCEPTED");
         result(acquisitions, "A", "AQ-1", approved.entryId(), "PURCHASE", AMOUNT, "ACQUIRED", approved.extTxId());
-        transaction(transactions, approved);
+        rows.transaction(transactions, approved, AMOUNT);
 
-        Card canceled = card("B");
-        request(canceled.entryId(), "B", "PURCHASE", "ACCEPTED");
-        long cancelEntry = cancel(canceled);
-        request(cancelEntry, "B", "REFUND", "ACCEPTED");
+        Card canceled = rows.card("B");
+        rows.request(canceled.entryId(), "B", "PURCHASE", "ACCEPTED");
+        long cancelEntry = rows.cancel(canceled);
+        rows.request(cancelEntry, "B", "REFUND", "ACCEPTED");
         result(acquisitionsB, "B", "AQ-2", cancelEntry, "REFUND", AMOUNT, "ACQUIRED", canceled.extTxId());
 
-        Card noRequest = card("A");
+        Card noRequest = rows.card("A");
 
-        Card duplicate = card("A");
-        request(duplicate.entryId(), "A", "PURCHASE", "ACCEPTED");
+        Card duplicate = rows.card("A");
+        rows.request(duplicate.entryId(), "A", "PURCHASE", "ACCEPTED");
         result(acquisitions, "A", "AQ-3", duplicate.entryId(), "PURCHASE", AMOUNT, "ACQUIRED", duplicate.extTxId());
         result(acquisitions, "A", "AQ-4", duplicate.entryId(), "PURCHASE", AMOUNT, "ACQUIRED", duplicate.extTxId());
 
-        Card rejected = card("A");
-        request(rejected.entryId(), "A", "PURCHASE", "ACCEPTED");
+        Card rejected = rows.card("A");
+        rows.request(rejected.entryId(), "A", "PURCHASE", "ACCEPTED");
         result(acquisitions, "A", "AQ-5", rejected.entryId(), "PURCHASE", AMOUNT, "REJECTED", null);
 
-        Card kindMismatch = card("A");
-        request(kindMismatch.entryId(), "A", "PURCHASE", "ACCEPTED");
+        Card kindMismatch = rows.card("A");
+        rows.request(kindMismatch.entryId(), "A", "PURCHASE", "ACCEPTED");
         result(acquisitions, "A", "AQ-6", kindMismatch.entryId(), "REFUND", AMOUNT, "ACQUIRED",
                 kindMismatch.extTxId());
 
-        Card otherProvider = card("A");
-        request(otherProvider.entryId(), "A", "PURCHASE", "ACCEPTED");
+        Card otherProvider = rows.card("A");
+        rows.request(otherProvider.entryId(), "A", "PURCHASE", "ACCEPTED");
         result(acquisitionsB, "B", "AQ-7", otherProvider.entryId(), "PURCHASE", AMOUNT, "ACQUIRED",
                 otherProvider.extTxId());
 
@@ -319,7 +252,7 @@ class FactsReaderBatchTest extends IntegrationTest {
     @Test
     void payoutGroupsOfAllBatchesAreSortedByBytes() {
         List<Card> cards = acquiredCards(501);
-        jdbcTemplate.update("UPDATE import_file SET reconciled_at = ?", now());
+        jdbcTemplate.update("UPDATE import_file SET reconciled_at = ?", rows.now());
         // 첫 묶음의 그룹이 뒤 묶음의 그룹보다 바이트 순으로 뒤다. 대소문자를 무시하면 순서가 반대가 된다
         jdbcTemplate.update("UPDATE acquisition_record SET payout_group_id = 'g-a'");
         jdbcTemplate.update("UPDATE acquisition_record SET payout_group_id = 'G-b' WHERE request_id = ?",
@@ -335,9 +268,9 @@ class FactsReaderBatchTest extends IntegrationTest {
 
     @Test
     void resultsOfOneEntryKeepLoadOrder() {
-        long acquisitions = file("ACQUISITIONS", "A", "LOADED");
-        Card card = card("A");
-        request(card.entryId(), "A", "PURCHASE", "ACCEPTED");
+        long acquisitions = loadedFile("ACQUISITIONS", "A");
+        Card card = rows.card("A");
+        rows.request(card.entryId(), "A", "PURCHASE", "ACCEPTED");
         // 외부 ID의 순서와 적재 순서를 반대로 둔다
         long first = result(acquisitions, "A", "AQ-9", card.entryId(), "PURCHASE", AMOUNT + 1, "ACQUIRED",
                 card.extTxId());
@@ -352,16 +285,16 @@ class FactsReaderBatchTest extends IntegrationTest {
 
     @Test
     void recordReadersReturnOnlyLoadedRows() {
-        long loaded = file("ACQUISITIONS", "A", "LOADED");
-        long loading = file("ACQUISITIONS", "A", "LOADING");
-        Card card = card("A");
+        long loaded = loadedFile("ACQUISITIONS", "A");
+        long loading = rows.file("ACQUISITIONS", "A", "LOADING");
+        Card card = rows.card("A");
         long visible = result(loaded, "A", "AQ-1", card.entryId(), "PURCHASE", AMOUNT, "ACQUIRED", card.extTxId());
         long hidden = result(loading, "A", "AQ-2", card.entryId(), "PURCHASE", AMOUNT, "ACQUIRED", card.extTxId());
         long refused = result(loaded, "A", "AQ-3", card.entryId(), "PURCHASE", AMOUNT, "REJECTED", null);
-        long transactions = file("TRANSACTIONS", "A", "LOADED");
-        long record = transaction(transactions, card);
-        Card hiddenCard = card("A");
-        transaction(file("TRANSACTIONS", "A", "LOADING"), hiddenCard);
+        long transactions = loadedFile("TRANSACTIONS", "A");
+        long record = rows.transaction(transactions, card, AMOUNT);
+        Card hiddenCard = rows.card("A");
+        rows.transaction(rows.file("TRANSACTIONS", "A", "LOADING"), hiddenCard, AMOUNT);
 
         assertThat(recordReader.loadedByRequestIds("A", List.of("ACQ-" + card.entryId()))
                 .get("ACQ-" + card.entryId())).extracting(AcquisitionRecordReader.Row::id)
@@ -387,7 +320,7 @@ class FactsReaderBatchTest extends IntegrationTest {
 
     @Test
     void missingEntryFails() {
-        Card card = card("A");
+        Card card = rows.card("A");
 
         // @Repository의 예외 변환이 감싸므로 원인을 본다. 묶어 읽기 전에도 같았다
         assertThatThrownBy(() -> acquisitionFacts.readAll(List.of(card.entryId(), 999_999L), DAY))
@@ -398,7 +331,7 @@ class FactsReaderBatchTest extends IntegrationTest {
     @Test
     void providerIsComparedByBytes() {
         // 결제 테이블의 provider는 대소문자를 구분하지 않는 정렬이다
-        Card card = card("a");
+        Card card = rows.card("a");
         AuthKey upper = new AuthKey("A", "AUTH", card.requestId());
         AuthKey lower = new AuthKey("a", "AUTH", card.requestId());
 
@@ -410,11 +343,11 @@ class FactsReaderBatchTest extends IntegrationTest {
 
     @Test
     void multiRowInsertKeepsRowOrderAcrossBatches() {
-        List<Object[]> rows = IntStream.range(0, 501)
-                .mapToObj(i -> new Object[] {"R-" + i, "ONLINE", 1, 1_000, null, now()}).toList();
+        List<Object[]> orders = IntStream.range(0, 501)
+                .mapToObj(i -> new Object[] {"R-" + i, "ONLINE", 1, 1_000, null, rows.now()}).toList();
 
         List<String> sent = statements.capture(() -> SqlBatches.insert(jdbcTemplate, "orders",
-                List.of("order_ref", "channel", "member_id", "amount", "active_payment_id", "created_at"), rows));
+                List.of("order_ref", "channel", "member_id", "amount", "active_payment_id", "created_at"), orders));
 
         assertThat(sent).hasSize(2);
         assertThat(jdbcTemplate.queryForList("SELECT order_ref FROM orders ORDER BY id", String.class))

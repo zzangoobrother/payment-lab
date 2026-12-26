@@ -74,7 +74,7 @@ class ReconcileBatchTest extends IntegrationTest {
     /** 거래 내역은 맞고 청구가 없어, 원장마다 매입 단계의 NOT_ACQUIRED 하나만 생기는 원장. */
     private List<Card> unrequestedCards(int count) {
         return rows.together(() -> {
-            long transactions = rows.file("TRANSACTIONS", "A");
+            long transactions = rows.file("TRANSACTIONS", "A", "LOADED");
             return IntStream.range(0, count).mapToObj(i -> {
                 Card card = rows.card("A");
                 rows.transaction(transactions, card, AMOUNT);
@@ -150,8 +150,8 @@ class ReconcileBatchTest extends IntegrationTest {
     @Test
     void chunkSizeDoesNotChangeResult() {
         rows.together(() -> {
-            long transactions = rows.file("TRANSACTIONS", "A");
-            long acquisitions = rows.file("ACQUISITIONS", "A");
+            long transactions = rows.file("TRANSACTIONS", "A", "LOADED");
+            long acquisitions = rows.file("ACQUISITIONS", "A", "LOADED");
             // 불일치 없음
             Card clean = rows.card("A");
             rows.transaction(transactions, clean, AMOUNT);
@@ -172,11 +172,14 @@ class ReconcileBatchTest extends IntegrationTest {
             Card duplicate = rows.card("A");
             rows.transaction(transactions, duplicate, AMOUNT);
             rows.acquired(acquisitions, duplicate, AMOUNT, null);
-            rows.result(acquisitions, "A", "AQ-DUP", "ACQ-" + duplicate.entryId(), AMOUNT, duplicate.extTxId(), null);
+            rows.result(acquisitions, "A", "AQ-DUP", "ACQ-" + duplicate.entryId(), "PURCHASE", AMOUNT,
+                    "ACQUIRED", duplicate.extTxId(), null);
             // 청구도 거래 내역도 없는 원장, 대응 청구 없는 결과
             rows.card("A");
-            rows.result(acquisitions, "A", "AQ-ORPHAN-1", "ACQ-999998", AMOUNT, "EXT-X", null);
-            rows.result(acquisitions, "A", "AQ-ORPHAN-2", "ACQ-999999", AMOUNT, "EXT-Y", null);
+            rows.result(acquisitions, "A", "AQ-ORPHAN-1", "ACQ-999998", "PURCHASE", AMOUNT,
+                    "ACQUIRED", "EXT-X", null);
+            rows.result(acquisitions, "A", "AQ-ORPHAN-2", "ACQ-999999", "PURCHASE", AMOUNT,
+                    "ACQUIRED", "EXT-Y", null);
             return null;
         });
 

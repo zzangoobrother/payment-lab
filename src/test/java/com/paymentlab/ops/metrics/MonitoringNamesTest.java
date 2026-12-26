@@ -49,7 +49,7 @@ import tools.jackson.databind.json.JsonMapper;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class MonitoringNamesTest extends IntegrationTest {
 
-    private static final Path RULES = Path.of("monitoring/prometheus/rules/payment-lab.yml");
+    private static final Path RULES = Path.of("monitoring/prometheus/rules/payment-lab.rules.yml");
     private static final Path DASHBOARD = Path.of("monitoring/grafana/dashboards/payment-lab.json");
 
     /** 앱이 내는 지표의 접두사. */

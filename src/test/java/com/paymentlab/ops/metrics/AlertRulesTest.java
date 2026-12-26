@@ -22,7 +22,7 @@ class AlertRulesTest {
     @Test
     void configAndRulesPassPromtool() {
         promtool("check", "config", DIR + "/prometheus.yml");
-        promtool("check", "rules", DIR + "/rules/payment-lab.yml");
+        promtool("check", "rules", DIR + "/rules/payment-lab.rules.yml");
         promtool("test", "rules", DIR + "/tests/payment-lab.test.yml");
     }
 

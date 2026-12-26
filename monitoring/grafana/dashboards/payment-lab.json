@@ -167,7 +167,9 @@
             "uid": "prometheus"
           },
           "expr": "sum(max by (task_type) (payment_recovery_unresolved_long))",
-          "legendFormat": "건"
+          "legendFormat": "건",
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -225,7 +227,9 @@
             "uid": "prometheus"
           },
           "expr": "sum(max by (task_type) (payment_recovery_tasks{state=\"PARKED\"}))",
-          "legendFormat": "건"
+          "legendFormat": "건",
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -283,7 +287,9 @@
             "uid": "prometheus"
           },
           "expr": "sum by (instance) (payment_gateway_circuit_state{state=~\"OPEN|FORCED_OPEN\",provider=~\"$provider\"})",
-          "legendFormat": "{{instance}}"
+          "legendFormat": "{{instance}}",
+          "instant": true,
+          "range": false
         }
       ],
       "description": "인스턴스마다 따로 본다"
@@ -930,11 +936,13 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(max by (issue_type, provider) (settlement_issues{issue_type=\"NOT_ACQUIRED\",status=\"OPEN\",provider=~\"$provider\"})) or vector(0)",
-          "legendFormat": "건"
+          "expr": "sum(max by (issue_type, provider) (settlement_issues{issue_type=\"NOT_ACQUIRED\",status=\"OPEN\",provider=~\"$provider\"})) or (0 * max(payment_metrics_snapshot_last_success_seconds{group=\"settlement\"} > 0))",
+          "legendFormat": "건",
+          "instant": true,
+          "range": false
         }
       ],
-      "description": "원장 영업일 + 매입 기한이 지나도 매입되지 않은 OPEN 이슈. 늦은 매입과 더하지 않는다"
+      "description": "원장 영업일 + 매입 기한이 지나도 매입되지 않은 OPEN 이슈. 늦은 매입과 더하지 않는다. 정산 집계가 성공한 적이 없거나 앱이 내려가 있으면 No data다"
     },
     {
       "id": 23,
@@ -989,11 +997,13 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(max by (issue_type, provider) (settlement_issues{issue_type=\"ACQUISITION_LATE\",status=\"OPEN\",provider=~\"$provider\"})) or vector(0)",
-          "legendFormat": "건"
+          "expr": "sum(max by (issue_type, provider) (settlement_issues{issue_type=\"ACQUISITION_LATE\",status=\"OPEN\",provider=~\"$provider\"})) or (0 * max(payment_metrics_snapshot_last_success_seconds{group=\"settlement\"} > 0))",
+          "legendFormat": "건",
+          "instant": true,
+          "range": false
         }
       ],
-      "description": "원장 영업일보다 뒤의 영업일에 매입된 OPEN 이슈"
+      "description": "원장 영업일보다 뒤의 영업일에 매입된 OPEN 이슈. 정산 집계가 성공한 적이 없거나 앱이 내려가 있으면 No data다"
     },
     {
       "id": 24,
@@ -1061,8 +1071,10 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(max by (issue_type, provider) (settlement_issues{issue_type=~\"NOT_DEPOSITED|DEPOSIT_SHORT\",status=\"OPEN\",provider=~\"$provider\"})) or vector(0)",
-          "legendFormat": "건수"
+          "expr": "sum(max by (issue_type, provider) (settlement_issues{issue_type=~\"NOT_DEPOSITED|DEPOSIT_SHORT\",status=\"OPEN\",provider=~\"$provider\"})) or (0 * max(payment_metrics_snapshot_last_success_seconds{group=\"settlement\"} > 0))",
+          "legendFormat": "건수",
+          "instant": true,
+          "range": false
         },
         {
           "refId": "B",
@@ -1070,10 +1082,13 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(max by (issue_type, provider) (settlement_issue_difference{issue_type=~\"NOT_DEPOSITED|DEPOSIT_SHORT\",provider=~\"$provider\"})) or vector(0)",
-          "legendFormat": "금액"
+          "expr": "sum(max by (issue_type, provider) (settlement_issue_difference{issue_type=~\"NOT_DEPOSITED|DEPOSIT_SHORT\",provider=~\"$provider\"})) or (0 * max(payment_metrics_snapshot_last_success_seconds{group=\"settlement\"} > 0))",
+          "legendFormat": "금액",
+          "instant": true,
+          "range": false
         }
-      ]
+      ],
+      "description": "정산 집계가 성공한 적이 없거나 앱이 내려가 있으면 No data다"
     },
     {
       "id": 25,
@@ -1091,7 +1106,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s"
+          "unit": "s",
+          "noValue": "끝난 이슈 없음"
         },
         "overrides": []
       },
@@ -1103,11 +1119,11 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (issue_type, status) (settlement_issue_resolution_avg_seconds) or vector(0)",
+          "expr": "max by (issue_type, status) (settlement_issue_resolution_avg_seconds)",
           "legendFormat": "{{issue_type}} {{status}}"
         }
       ],
-      "description": "최근 30일에 끝난 이슈. 끝난 이슈가 없으면 0인 줄만 보인다"
+      "description": "최근 30일에 끝난 이슈의 평균. 끝난 이슈가 없으면 \"끝난 이슈 없음\"으로 보인다. 정산 집계가 성공한 적이 없거나 앱이 내려가 있어도 같게 보인다"
     },
     {
       "id": 26,
@@ -1135,7 +1151,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (issue_type, provider, status) (settlement_issues{provider=~\"$provider\"}) or vector(0)",
+          "expr": "max by (issue_type, provider, status) (settlement_issues{provider=~\"$provider\"}) or on() (0 * max(payment_metrics_snapshot_last_success_seconds{group=\"settlement\"} > 0))",
           "legendFormat": "{{issue_type}} {{provider}} {{status}}"
         }
       ],
@@ -1169,7 +1185,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (issue_type, provider) (settlement_issue_difference{provider=~\"$provider\"}) or vector(0)",
+          "expr": "max by (issue_type, provider) (settlement_issue_difference{provider=~\"$provider\"}) or on() (0 * max(payment_metrics_snapshot_last_success_seconds{group=\"settlement\"} > 0))",
           "legendFormat": "{{issue_type}} {{provider}}"
         }
       ]
@@ -1251,7 +1267,9 @@
             "uid": "prometheus"
           },
           "expr": "settlement_reconcile_latest == 1",
-          "legendFormat": "{{instance}} {{status}}"
+          "legendFormat": "{{instance}} {{status}}",
+          "instant": true,
+          "range": false
         }
       ],
       "description": "인스턴스마다 따로 본다"
@@ -1496,8 +1514,27 @@
         "h": 8
       },
       "fieldConfig": {
-        "defaults": {},
-        "overrides": []
+        "defaults": {
+          "unit": "cps"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
       },
       "options": {},
       "targets": [

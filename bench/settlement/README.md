@@ -1,0 +1,88 @@
+# 정산 배치 측정 도구
+
+정산 배치 ②~⑥(과 ①)을 별도 compose에서 실제 앱 jar로 돌려 시간·SQL 문장 수·lease 간격을 재고, 두 jar의 결과가 같은지 비교한다. 설계는 `docs/superpowers/specs/2026-12-26-phase5c-batch-100k-design.md` 6장이다.
+
+필요한 것은 Docker, Python 3(표준 라이브러리만), Java 21이다(macOS의 `/usr/libexec/java_home -v 21`로 찾는다). 앱 코드와 Gradle 빌드에는 들어가지 않는다.
+
+## 실행법
+
+저장소 루트에서 실행한다.
+
+```bash
+B=bench/settlement/bench.py
+python3 $B up
+python3 $B prepare normal --rows 4000 --jar bench/settlement/work/base.jar
+python3 $B replay normal --rows 4000 --jar bench/settlement/work/base.jar --label base-normal
+# 비교할 jar로 같은 덤프를 다시 돌린다
+python3 $B replay normal --rows 4000 --jar build/libs/payment-lab-0.0.1-SNAPSHOT.jar --label new-normal
+python3 $B compare base-normal new-normal
+python3 $B down
+```
+
+`compare`는 다르면 첫 차이 20개를 보이고 1로 끝난다. `normal`과 `mismatch`의 `replay`와 `kill-test`는 검산(B-3)도 해서 어긋나면 1로 끝난다.
+
+개선 전 jar(`work/base.jar`)는 `6a26c2d`를 worktree로 꺼내 `./gradlew --offline bootJar`로 만든다.
+
+```bash
+git worktree add /tmp/base 6a26c2d
+(cd /tmp/base && ./gradlew --offline bootJar)
+mkdir -p bench/settlement/work && cp /tmp/base/build/libs/payment-lab-0.0.1-SNAPSHOT.jar bench/settlement/work/base.jar
+git worktree remove --force /tmp/base
+```
+
+## 명령
+
+`--rows`는 카드 원장 수이고 200의 배수다(`two-day`는 4000 고정). `INPUT`은 `normal`, `two-day`, `mismatch`다.
+
+| 명령 | 하는 일 |
+|---|---|
+| `up` / `down` | `paylab-bench`를 띄운다 / 컨테이너와 그 볼륨을 지운다 |
+| `prepare INPUT --rows N --jar J [--fast]` | 입력을 만들어 ① 전(`INPUT-N-before`)과 뒤(`INPUT-N-after`)를 덤프한다. `mismatch`는 그날의 `normal-N-after`가 있어야 하고 `after`만 만든다. `--fast`는 `normal`의 ①을 SQL로 채운다 |
+| `replay INPUT --rows N --jar J --label L [--lease 10m]` | `after`를 되돌려 ②~⑥. 4천 건 이하는 ⑤를 두 번 돌린다 |
+| `create-only INPUT --rows N --jar J --label L` | `before`를 되돌려 Mock을 멈추고 ①(B-4a). `normal`과 `two-day`만 `before`가 있다 |
+| `compare L1 L2 [--without-runs]` | 두 캡처 비교. `--without-runs`는 실행 기록을 뺀다 |
+| `kill-test INPUT --rows N --jar J --stage 4\|5\|6 --label L` | 그 단계 도중에 `SIGKILL`하고 lease 1분이 지난 뒤 끝까지 돌린다(B-6, B-6a). ⑥은 마감 청크를 1로 준다. 죽이기 전에 단계가 끝나면 실패다. 비교할 때는 `--without-runs`를 쓴다 |
+| `issue-heavy --rows N --jar J --label L` | `normal-N-after`로 수동 종결 이슈가 최대 1만 건인 대사, B의 파일이 없는 대사와 풀리는 대사를 잰다(B-13) |
+
+## 걸리는 시간
+
+4천 건, 개선 전 jar, Apple M2 Pro에서 잰 것이다. 건수가 늘거나 jar가 다르면 달라진다.
+
+| 명령 | 걸린 시간 |
+|---|---|
+| `up` | 이미지와 컨테이너가 없으면 빌드를 포함해 몇 분(정확히 재지 않았다) |
+| `prepare normal` | 약 50초(①을 실제로 돌린다) |
+| `prepare mismatch` | 약 5초 |
+| `prepare two-day` | 약 70초 |
+| `replay normal` | 약 3분 10초(②~⑥ 합계 176~180초) |
+| `replay mismatch` | 약 2분 55초(②~⑥ 합계 164~165초) |
+| `replay two-day` | 약 2분(②~⑥ 합계 109~112초) |
+| `create-only` | 약 15초 |
+| `compare` | 1초 미만 |
+| `kill-test` | 약 4분(`replay` 시간에 lease 1분 대기를 더한 것) |
+| `issue-heavy` | 4천 건으로는 재지 않았다. 400건은 약 40초. 10만 건은 재지 않았다 |
+
+B-4 비교 기준을 처음부터 만드는 전체(입력 셋의 `prepare`, `replay` 두 번씩, `create-only` 두 번씩)는 약 20분이다.
+
+## 만들고 지우는 것
+
+- compose 프로젝트 `paylab-bench`(컨테이너, 볼륨 `paylab-bench_bench-data`, Mock 이미지). 포트는 MySQL 13306, Mock 18091·18092, 앱 18080, 관리 18081이다. 개발용 compose의 컨테이너·볼륨·포트는 쓰지 않는다.
+- `down`은 컨테이너와 볼륨을 지운다. 이미지는 남는다.
+- `work/`(커밋하지 않는다): `base.jar`, `dumps/`(SQL 덤프와 그 정보), `captures/`(비교 대상), `results/`(단계별 측정과 환경), `app.log`, `gc.log`, `lock`.
+- 앱은 명령마다 직접 띄우고 끝낼 때 내린다. 측정하는 동안 `caffeinate`로 잠들지 않게 한다.
+- `prepare`는 `paylab-bench`의 세 DB를 비우고, 덤프 복원은 그 DB를 지우고 다시 만든다.
+
+## 제한
+
+- **자정:** 앱과 Mock이 실제 시계를 쓴다. 한국 시간 21:00부터는 측정(`prepare`, `replay`, `create-only`, `kill-test`, `issue-heavy`)을 시작하지 않고, 도중에 날짜가 바뀌면 무효로 끝낸다.
+- **덤프는 만든 날에만** 되돌릴 수 있다. 날짜가 바뀌면 `prepare`부터 다시 한다. 캡처 비교의 기준(`base-*`)도 같은 날의 덤프에서 나온 것끼리만 맞는다.
+- 한 번에 측정 하나만 돈다(`work/lock`). `compare`는 파일만 읽으므로 잠그지 않는다. 측정하는 동안 Gradle 테스트를 돌리지 않는다.
+- 두 jar의 비교는 같은 `after` 덤프의 `replay` 둘로 한다. jar마다 ①을 돌리면 Mock이 만드는 ID가 달라진다.
+- lease 간격과 마감 준비 시간은 0.5초마다 본 값에 가장 긴 관측 간격을 더한 것이다. 준비 중인 회차를 한 번도 못 보면 준비 시간은 비운다.
+- 시간은 개발용 노트북의 값이며 운영 성능을 뜻하지 않는다.
+
+## 단위 테스트
+
+```bash
+cd bench/settlement && python3 -m unittest -v
+```

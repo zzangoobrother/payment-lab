@@ -12,3 +12,7 @@ out/
 
 # macOS
 .DS_Store
+
+# 정산 배치 측정의 작업 파일(jar, 덤프, 캡처, 결과)
+bench/settlement/work/
+__pycache__/

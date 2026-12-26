@@ -1,0 +1,281 @@
+"""비교 대상 캡처(설계 6.1), 두 캡처의 비교, SQL 검산(B-3)."""
+import json
+
+import environment
+import seed
+
+CAPTURES = environment.WORK / 'captures'
+SHOWN = 20
+
+# source_ref와 해소 근거의 접두 가운데 업무 키로 되어 있거나, 결제 쪽 ID라 같은 덤프에서는 같은 것
+UNCHANGED_PREFIXES = {'ENTRY', 'ACQREQ', 'RESERVATION', 'AUTH', 'CANCEL', 'ACQREC', 'PAYOUT', 'DEPOSIT', 'FILE'}
+# 정산 테이블의 자동 증가 ID가 든 접두. 그 행의 업무 키로 바꾼다
+ID_PREFIXES = {'TXREC', 'ACQREC_ID', 'PAYOUT_ID', 'IMPORT_FILE', 'CLOSURE'}
+
+
+def normalize_ref(ref, ids):
+    """값 안의 자동 증가 ID를 그 행의 업무 키로 바꾼다. ids는 접두 -> {ID -> 업무 키}다."""
+    if ref is None:
+        return None
+    prefix, _, rest = ref.partition(':')
+    if prefix in UNCHANGED_PREFIXES:
+        return ref
+    if prefix in ID_PREFIXES:
+        return f'{prefix}:{ids[prefix][int(rest)]}'
+    if prefix == 'SRC':
+        # SRC:…:{파일 ID}:{줄}
+        head, file_id, line = ref.rsplit(':', 2)
+        return f"{head}:{ids['IMPORT_FILE'][int(file_id)]}:{line}"
+    raise ValueError(f'모르는 접두입니다: {ref}')
+
+
+# ---- 캡처 ----
+
+def rows(text):
+    """머리행을 켠 조회. 행마다 {컬럼: 값} 하나다. NULL은 None이다."""
+    result = environment.sql_with_header(text)
+    if not result:
+        return []
+    header = result[0]
+    return [{name: None if value == 'NULL' else value for name, value in zip(header, row)} for row in result[1:]]
+
+
+def keyed(items, key):
+    table = {}
+    for item in items:
+        name = key(item)
+        if name in table:
+            raise SystemExit(f'비교 키가 겹칩니다: {name}')
+        table[name] = {column: value for column, value in item.items() if column != 'id'}
+    return table
+
+
+def slash(*parts):
+    return '/'.join(str(part) for part in parts)
+
+
+def id_keys():
+    """자동 증가 ID -> 업무 키."""
+    def mapping(query):
+        return {int(row['id']): row['k'] for row in rows(query)}
+
+    ids = {
+        'TXREC': mapping("SELECT id, CONCAT_WS('/', provider, kind, ext_tx_id) k FROM provider_transaction_record"),
+        'ACQREC_ID': mapping("SELECT id, CONCAT_WS('/', provider, external_acquisition_id) k FROM acquisition_record"),
+        'PAYOUT_ID': mapping("SELECT id, CONCAT_WS('/', provider, payout_group_id) k FROM payout_record"),
+        'IMPORT_FILE': mapping(
+            "SELECT id, CONCAT_WS('/', source_type, source, business_date, content_hash) k FROM import_file"),
+    }
+    ids['CLOSURE'] = {
+        int(row['id']): slash(row['stage'], normalize_ref(row['source_ref'], ids), row['issue_type'])
+        for row in rows('SELECT c.id, i.stage, i.source_ref, i.issue_type FROM issue_closure c '
+                        'JOIN reconciliation_issue i ON i.id = c.issue_id')}
+    return ids
+
+
+def job_runs():
+    runs = rows('SELECT job_type, business_date, scope, status, summary, failure_code FROM settlement_job_run '
+                'ORDER BY id')
+    for run in runs:
+        summary = json.loads(run['summary'].replace('\\\\', '\\')) if run['summary'] else {}
+        run['summary'] = {k: v for k, v in summary.items() if k not in ('settlementRunId', 'importFileId')}
+    return {f'{index:04d}': run for index, run in enumerate(runs, 1)}
+
+
+def capture_tables():
+    ids = id_keys()
+    tables = {}
+
+    requests = rows('SELECT request_id, payment_entry_id, kind, provider, merchant_id, amount, status, reject_code, '
+                    'business_date, submit_count, submitted_at IS NOT NULL submitted, version '
+                    'FROM acquisition_request ORDER BY id')
+    for order, row in enumerate(requests, 1):
+        row['creation_order'] = order
+    tables['acquisition_request'] = keyed(requests, lambda r: r['request_id'])
+
+    issues = rows('SELECT stage, source_ref, issue_type, status, expected_amount, actual_amount, difference, '
+                  'provider, payment_id, business_date, detail, resolution_ref, opened_at IS NOT NULL opened, '
+                  'resolved_at IS NOT NULL resolved FROM reconciliation_issue')
+    for row in issues:
+        row['source_ref'] = normalize_ref(row['source_ref'], ids)
+        row['resolution_ref'] = normalize_ref(row['resolution_ref'], ids)
+    tables['reconciliation_issue'] = keyed(issues, lambda r: slash(r['stage'], r['source_ref'], r['issue_type']))
+
+    closures = rows('SELECT c.id, c.expected_amount, c.actual_amount, c.reason, a.adjustment_ref, c.closed_by '
+                    'FROM issue_closure c LEFT JOIN settlement_adjustment a ON a.id = c.adjustment_id ORDER BY c.id')
+    tables['issue_closure'] = keyed(closures, lambda r: ids['CLOSURE'][int(r['id'])])
+
+    tables['settlement_adjustment'] = keyed(rows(
+        'SELECT a.adjustment_ref, i.source_ref target_item, l.external_acquisition_id target_line, a.amount, '
+        'a.reason, a.created_by FROM settlement_adjustment a JOIN settlement_item i ON i.id = a.target_item_id '
+        'LEFT JOIN settlement_item_line l ON l.id = a.target_line_id'), lambda r: r['adjustment_ref'])
+
+    tables['settlement_run'] = keyed(rows(
+        'SELECT business_date, revision, status, policy_version, snapshot_hash, item_count, prepared_by, '
+        'prepare_reason, closed_at IS NOT NULL closed, aborted_by, abort_reason FROM settlement_run'),
+        lambda r: slash(r['business_date'], r['revision']))
+
+    tables['settlement_run_target'] = keyed(rows(
+        'SELECT r.business_date, r.revision, t.source_ref, t.kind, t.disposition, t.exclusion_reason, t.provider, '
+        't.payout_group_id, a.adjustment_ref, t.open_issue_count, t.closed_issue_count, t.processed '
+        'FROM settlement_run_target t JOIN settlement_run r ON r.id = t.run_id '
+        'LEFT JOIN settlement_adjustment a ON a.id = t.adjustment_id'),
+        lambda r: slash(r['business_date'], r['revision'], r['source_ref']))
+
+    item_columns = ('kind', 'source_ref', 'provider', 'payout_group_id', 'expected_date', 'payout_status',
+                    'purchase_sum', 'refund_sum', 'our_net', 'policy_version', 'fee_rate', 'our_fee', 'payout_net',
+                    'payout_fee', 'payout_gross', 'expected_deposit', 'closed_issue_count', 'adjustment_ref',
+                    'external_acquisition_id', 'amount', 'reason')
+    tables['settlement_item'] = keyed(rows(
+        f"SELECT r.business_date, r.revision, {', '.join('i.' + c for c in item_columns)} "
+        'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id'), lambda r: r['source_ref'])
+
+    tables['settlement_item_line'] = keyed(rows(
+        'SELECT i.source_ref, l.external_acquisition_id, l.request_id, l.kind, l.result_amount, l.request_amount, '
+        'l.payment_entry_id, l.payment_id, l.counted, l.exclusion, a.provider record_provider, '
+        'a.external_acquisition_id record_key FROM settlement_item_line l '
+        'JOIN settlement_item i ON i.id = l.item_id '
+        'JOIN acquisition_record a ON a.id = l.acquisition_record_id'),
+        lambda r: slash(r['source_ref'], r['external_acquisition_id']))
+
+    tables['import_file'] = keyed(rows(
+        'SELECT source_type, source, business_date, content_hash, row_count, inserted_count, duplicate_count, '
+        'conflict_count, status, reject_reason, completeness, imported_by, reconciled_at IS NOT NULL reconciled, '
+        'downloaded_at IS NOT NULL downloaded FROM import_file'),
+        lambda r: slash(r['source_type'], r['source'], r['business_date'], r['content_hash']))
+
+    for table, columns, key in (
+            ('provider_transaction_record',
+             'provider, kind, ext_tx_id, merchant_request_id, original_ext_tx_id, amount, occurred_at, business_date',
+             ('provider', 'kind', 'ext_tx_id')),
+            ('acquisition_record',
+             'provider, external_acquisition_id, request_id, kind, amount, status, reject_code, acquired_at, '
+             'business_date, preceded_submission, original_ext_tx_id, payout_group_id',
+             ('provider', 'external_acquisition_id')),
+            ('payout_record',
+             'provider, payout_group_id, merchant_id, business_date, expected_date, net_amount, fee_amount, currency, '
+             'status', ('provider', 'payout_group_id')),
+            ('deposit_record', 'bank_account_ref, bank_transaction_id, payout_ref, actual_date, amount',
+             ('bank_account_ref', 'bank_transaction_id'))):
+        records = rows(f'SELECT {columns}, line_no, import_file_id FROM {table}')
+        for row in records:
+            row['import_file_id'] = ids['IMPORT_FILE'][int(row['import_file_id'])]
+        tables[table] = keyed(records, lambda r, key=key: slash(*(r[c] for c in key)))
+
+    tables['settlement_policy_version'] = keyed(rows(
+        'SELECT version, effective_from, reconciled_at IS NOT NULL reconciled FROM settlement_policy_version'),
+        lambda r: r['version'])
+
+    tables['settlement_job_run'] = job_runs()
+    return tables
+
+
+def save(label, **meta):
+    CAPTURES.mkdir(parents=True, exist_ok=True)
+    tables = capture_tables()
+    (CAPTURES / f'{label}.json').write_text(json.dumps({'meta': meta, 'tables': tables}, ensure_ascii=False))
+    print('캡처 ' + label + ': ' + ', '.join(f'{name} {len(table)}' for name, table in tables.items() if table))
+
+
+# ---- 비교 ----
+
+def differences(left, right, skip=()):
+    """두 캡처의 다른 점. 표와 키 순서로 정렬한다."""
+    found = []
+    for table in sorted(set(left['tables']) | set(right['tables'])):
+        if table in skip:
+            continue
+        a = left['tables'].get(table, {})
+        b = right['tables'].get(table, {})
+        for key in sorted(set(a) | set(b)):
+            if key not in b:
+                found.append(f'[{table}] {key}: 오른쪽에 없음')
+            elif key not in a:
+                found.append(f'[{table}] {key}: 왼쪽에 없음')
+            elif a[key] != b[key]:
+                changed = ', '.join(f'{column} {a[key].get(column)!r} != {b[key].get(column)!r}'
+                                    for column in sorted(set(a[key]) | set(b[key]))
+                                    if a[key].get(column) != b[key].get(column))
+                found.append(f'[{table}] {key}: {changed}')
+    return found
+
+
+def compare(left, right, without_runs=False):
+    """다르면 첫 차이 20개를 보이고 1을 돌려준다."""
+    loaded = [json.loads((CAPTURES / f'{label}.json').read_text()) for label in (left, right)]
+    found = differences(*loaded, skip=('settlement_job_run',) if without_runs else ())
+    if not found:
+        compared = sum(len(table) for name, table in loaded[0]['tables'].items()
+                       if not (without_runs and name == 'settlement_job_run'))
+        print(f'차이 없음: {left} == {right} ({compared}행)')
+        return 0
+    print(f'차이 {len(found)}건: {left} != {right}')
+    for line in found[:SHOWN]:
+        print('  ' + line)
+    return 1
+
+
+# ---- 검산 ----
+
+def expected_issues(input_name, row_count):
+    """입력에서 규칙으로 정해지는 미해소 이슈 수. (유형, 상태) -> 건수."""
+    expected = {('NOT_DEPOSITED', 'WAITING'): 2}
+    if input_name == 'mismatch':
+        per_type = row_count // 200
+        for kind in seed.MISMATCH_TYPES:
+            expected[(kind, 'WAITING' if kind == 'NOT_ACQUIRED' else 'OPEN')] = per_type
+        expected[('PAYOUT_GROSS_MISMATCH', 'OPEN')] = 1
+    return expected
+
+
+def audit(input_name, row_count):
+    """앱을 거치지 않은 SQL 검산. 어긋난 것의 설명 목록을 돌려준다."""
+    failures = []
+
+    def check(name, actual, expected):
+        if actual != expected:
+            failures.append(f'{name}: 기대 {expected}, 실제 {actual}')
+
+    def number(query):
+        return int(environment.scalar(query))
+
+    def pairs(query):
+        return {tuple(row[:-1]): int(row[-1]) for row in environment.sql(query)}
+
+    pays, cancels = seed.normal_counts(row_count)
+    accepted = pays - cancels
+    check('① 카드 원장', number('SELECT COUNT(*) FROM payment_entry WHERE attempt_id IS NOT NULL'), row_count)
+    check('① 청구', number('SELECT COUNT(*) FROM acquisition_request'), row_count)
+    check('② 청구 상태', pairs('SELECT status, COUNT(*) FROM acquisition_request GROUP BY status'),
+          {('NETTED',): 2 * cancels, ('ACCEPTED',): accepted})
+    if input_name == 'normal':
+        check('② 매입 결과', number("SELECT COUNT(*) FROM acquisition_record WHERE status = 'ACQUIRED'"), accepted)
+        check('② 확정 행', number('SELECT COUNT(*) FROM settlement_item_line'), accepted)
+    check('② 확정 행의 매입 ID 중복', number(
+        'SELECT COUNT(*) FROM (SELECT i.provider, l.external_acquisition_id FROM settlement_item_line l '
+        'JOIN settlement_item i ON i.id = l.item_id GROUP BY 1, 2 HAVING COUNT(*) > 1) d'), 0)
+    check('② 확정 행의 원장 중복', number(
+        'SELECT COUNT(*) FROM (SELECT payment_entry_id FROM settlement_item_line WHERE payment_entry_id IS NOT NULL '
+        'GROUP BY payment_entry_id HAVING COUNT(*) > 1) d'), 0)
+
+    ledger = pairs(
+        'SELECT a.provider, SUM(e.amount) FROM payment_entry e JOIN payment_attempt a ON a.id = e.attempt_id '
+        "WHERE e.action = 'AUTHORIZE' AND NOT EXISTS (SELECT 1 FROM payment_entry c WHERE c.leg_id = e.leg_id "
+        "AND c.action = 'CANCEL') GROUP BY a.provider")
+    if input_name == 'mismatch':
+        ledger.pop(('B',), None)
+    check('③ 항목의 매입 합계', pairs(
+        "SELECT provider, SUM(purchase_sum) FROM settlement_item WHERE kind = 'GROUP' GROUP BY provider"), ledger)
+
+    check('④ 미해소 이슈', pairs(
+        "SELECT issue_type, status, COUNT(*) FROM reconciliation_issue WHERE status IN ('WAITING', 'OPEN') "
+        'GROUP BY issue_type, status'), expected_issues(input_name, row_count))
+
+    check('⑤ 회차 상태', pairs('SELECT status, COUNT(*) FROM settlement_run GROUP BY status'), {('CLOSED',): 1})
+    check('⑤ 미처리 대상', number(
+        "SELECT COUNT(*) FROM settlement_run_target WHERE disposition = 'INCLUDED' AND NOT processed"), 0)
+    targets = {tuple(row) for row in environment.sql(
+        "SELECT provider, disposition, IFNULL(exclusion_reason, '-') FROM settlement_run_target")}
+    check('⑤ 대상', targets, {('A', 'INCLUDED', '-'),
+                            ('B', 'EXCLUDED', 'OPEN_ISSUE') if input_name == 'mismatch' else ('B', 'INCLUDED', '-')})
+    return failures

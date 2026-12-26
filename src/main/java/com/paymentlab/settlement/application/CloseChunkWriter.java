@@ -13,6 +13,7 @@ import com.paymentlab.settlement.infrastructure.FeePolicyReader;
 import com.paymentlab.settlement.infrastructure.PayoutGroupFactsReader;
 import com.paymentlab.settlement.infrastructure.SettlementAdjustmentRepository;
 import com.paymentlab.settlement.infrastructure.SettlementItemLineRepository;
+import com.paymentlab.settlement.infrastructure.SettlementItemLineWriter;
 import com.paymentlab.settlement.infrastructure.SettlementItemRepository;
 import com.paymentlab.settlement.infrastructure.SettlementRunRepository;
 import com.paymentlab.settlement.infrastructure.SettlementRunTargetRepository;
@@ -34,6 +35,7 @@ public class CloseChunkWriter {
     private final SettlementRunTargetRepository targets;
     private final SettlementItemRepository items;
     private final SettlementItemLineRepository lines;
+    private final SettlementItemLineWriter lineWriter;
     private final SettlementAdjustmentRepository adjustments;
     private final FeePolicyReader feePolicies;
     private final PayoutGroupFactsReader payoutGroupFacts;
@@ -44,14 +46,15 @@ public class CloseChunkWriter {
 
     public CloseChunkWriter(RunGuard guard, SettlementRunRepository runs, SettlementRunTargetRepository targets,
             SettlementItemRepository items, SettlementItemLineRepository lines,
-            SettlementAdjustmentRepository adjustments, FeePolicyReader feePolicies,
-            PayoutGroupFactsReader payoutGroupFacts, SettlementProperties properties, BusinessCalendar calendar,
-            Clock clock, SettlementHooks hooks) {
+            SettlementItemLineWriter lineWriter, SettlementAdjustmentRepository adjustments,
+            FeePolicyReader feePolicies, PayoutGroupFactsReader payoutGroupFacts, SettlementProperties properties,
+            BusinessCalendar calendar, Clock clock, SettlementHooks hooks) {
         this.guard = guard;
         this.runs = runs;
         this.targets = targets;
         this.items = items;
         this.lines = lines;
+        this.lineWriter = lineWriter;
         this.adjustments = adjustments;
         this.feePolicies = feePolicies;
         this.payoutGroupFacts = payoutGroupFacts;
@@ -83,6 +86,8 @@ public class CloseChunkWriter {
             target.markProcessed();
         }
         hooks.beforeCloseChunkCommit(settlementRunId, chunkIndex);
+        // 트랜잭션이 lease보다 길었어도 커밋한 뒤에 만료로 보이지 않게 마지막에 다시 잡는다
+        guard.renewLease(run);
         return chunk.size();
     }
 
@@ -103,7 +108,7 @@ public class CloseChunkWriter {
                         payout.feeAmount(), amounts.payoutGross(), amounts.expectedDeposit(),
                         target.closedIssueCount()),
                 clock.instant()));
-        detail.members().forEach(member -> lines.save(line(item.id(), member)));
+        lineWriter.insertAll(item.id(), detail.members().stream().map(CloseChunkWriter::line).toList());
     }
 
     /** 준비 단계가 거른 상태이므로 여기서 만나면 그 뒤에 입력이 바뀐 것이다. */
@@ -111,11 +116,10 @@ public class CloseChunkWriter {
         return new IllegalStateException("준비한 뒤 지급 그룹의 입력이 바뀌었습니다: " + target.sourceRef());
     }
 
-    private static SettlementItemLine line(long itemId, Member member) {
-        return SettlementItemLine.of(itemId, new SettlementItemLine.Values(member.externalAcquisitionId(),
-                member.requestId(), member.kind(), member.resultAmount(), member.requestAmount(), member.entryId(),
-                member.paymentId(), member.counted(),
-                member.exclusion() == null ? null : member.exclusion().name(), member.recordId()));
+    private static SettlementItemLine.Values line(Member member) {
+        return new SettlementItemLine.Values(member.externalAcquisitionId(), member.requestId(), member.kind(),
+                member.resultAmount(), member.requestAmount(), member.entryId(), member.paymentId(),
+                member.counted(), member.exclusion() == null ? null : member.exclusion().name(), member.recordId());
     }
 
     private void writeAdjustment(long settlementRunId, SettlementRunTarget target) {

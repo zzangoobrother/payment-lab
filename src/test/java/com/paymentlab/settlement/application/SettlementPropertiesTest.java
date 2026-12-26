@@ -149,9 +149,20 @@ class SettlementPropertiesTest {
     }
 
     @Test
-    void closeChunkSizeDefaultsTo20AndRejectsZero() {
+    void closeChunkSizeIsBoundAndShortConstructorUsesTheSameDefault() {
+        runner.withPropertyValues("settlement.close.chunk-size=7")
+                .run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
+                        .isEqualTo(7));
+        SettlementProperties properties = new SettlementProperties(ZoneId.of("Asia/Seoul"), "M001", "BANK-001", 1, 1,
+                new SettlementProperties.Import(500, DataSize.ofMegabytes(20)),
+                new SettlementProperties.Job(Duration.ofMinutes(10)));
+        assertThat(properties.close().chunkSize()).isEqualTo(1);
+    }
+
+    @Test
+    void closeChunkSizeDefaultsTo1AndRejectsZero() {
         runner.run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
-                .isEqualTo(20));
+                .isEqualTo(1));
         runner.withPropertyValues("settlement.close.chunk-size=1")
                 .run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
                         .isEqualTo(1));

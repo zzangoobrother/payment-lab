@@ -148,6 +148,19 @@ class PayoutGroupBatchTest extends IntegrationTest {
     }
 
     @Test
+    void requestOfAnotherProviderDoesNotMatch() {
+        Card other = rows.card("B");
+        rows.request(other.entryId(), "B", "PURCHASE", "ACCEPTED");
+        rows.result(acquisitions, "A", "AQ-CROSS", LedgerRows.acquisitionRequestId(other.entryId()), "PURCHASE",
+                AMOUNT, "ACQUIRED", null, "G-1");
+
+        Member member = detail().members().getFirst();
+
+        assertThat(member.entryId()).isNull();
+        assertThat(member.exclusion()).isEqualTo(AcquisitionRules.Exclusion.NO_REQUEST);
+    }
+
+    @Test
     void statementCountDoesNotGrow() {
         members(3);
         orphans(0, 3);

@@ -64,7 +64,7 @@ public record SettlementProperties(
     public SettlementProperties(ZoneId businessZone, String merchantId, String bankAccountRef,
             int acquisitionDueDays, int pendingDueDays, Import importFile, Job job) {
         this(businessZone, merchantId, bankAccountRef, acquisitionDueDays, pendingDueDays, importFile, job,
-                new Close(20), new Submit(5), Schedule.disabled(),
+                new Close(1), new Submit(5), Schedule.disabled(),
                 new Reconcile(500));
     }
 
@@ -109,8 +109,8 @@ public record SettlementProperties(
         }
     }
 
-    /** @param chunkSize 마감 청크 트랜잭션 하나가 처리하는 대상 수 */
-    public record Close(@DefaultValue("20") int chunkSize) {
+    /** @param chunkSize 마감 청크 트랜잭션 하나가 처리하는 대상(그룹과 조정) 수. 그룹의 구성 거래는 나누지 않는다 */
+    public record Close(@DefaultValue("1") int chunkSize) {
 
         public Close {
             if (chunkSize < 1) {

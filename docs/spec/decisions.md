@@ -1252,7 +1252,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 #### 전체 확인
 
-`./gradlew --offline --init-script <힙 2GB 초기화 스크립트> :mock-gateway:test --rerun :test --rerun`(2026-12-26): 앱 1669건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0.
+`./gradlew --offline --init-script <힙 2GB 초기화 스크립트> :mock-gateway:test --rerun :test --rerun`(2026-12-26): 앱 1676건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0.
 
 #### 설계·계획·구현 리뷰
 

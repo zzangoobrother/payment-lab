@@ -62,7 +62,7 @@ git worktree remove --force /tmp/base
 | `create-only` | 약 15초 |
 | `compare` | 1초 미만 |
 | `kill-test` | 약 4분(`replay` 시간에 lease 1분 대기를 더한 것) |
-| `issue-heavy` | 4천 건으로는 재지 않았다. 400건은 약 40초. 10만 건은 재지 않았다 |
+| `issue-heavy` | 4천 건으로는 재지 않았다. 400건은 약 40초. 10만 건은 명령 전체가 아니라 대사 시간만 적었다([측정 결과](../../docs/performance/phase5c-settlement-batch.md)의 B-13) |
 
 B-4 비교 기준을 처음부터 만드는 전체(입력 셋의 `prepare`, `replay` 두 번씩, `create-only` 두 번씩)는 약 20분이다.
 

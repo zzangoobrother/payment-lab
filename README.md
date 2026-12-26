@@ -18,6 +18,8 @@ Phase 5a에서 결제 API의 호출자 신원, 거래 소유권 검사, 회원�
 
 Phase 5b에서 Prometheus 지표, 로컬 Grafana 대시보드, 알림 규칙을 구현했다(아래 "지표와 알림 (Phase 5b)").
 
+Phase 5c에서 정산 배치를 500건 묶음으로 바꿔 카드 원장 10만 건을 측정했다([측정 결과](docs/performance/phase5c-settlement-batch.md). 개발용 노트북의 값이며 운영 성능이 아니다). 측정 도구는 [bench/settlement](bench/settlement/README.md)에 있다.
+
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
 - Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
@@ -28,6 +30,7 @@ Phase 5b에서 Prometheus 지표, 로컬 Grafana 대시보드, 알림 규칙을 
 - Phase 4d 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4d-schedule-async.md)
 - Phase 5a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5a-ownership.md)
 - Phase 5b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5b-metrics-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5b-metrics.md)
+- Phase 5c 설계·구현 계획·측정 결과: [설계](docs/superpowers/specs/2026-12-26-phase5c-batch-100k-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5c-batch-100k.md), [측정 결과](docs/performance/phase5c-settlement-batch.md)
 
 ## 사전 요구사항
 
@@ -646,6 +649,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | ⑤ | `RECONCILE` | 생략 | 승인 → 매입 → 입금 → 파일 도착 → 내부 점검 |
 | ⑥ | `CLOSE_SETTLEMENT` | 보내면 400 | 검증된 지급 그룹을 D의 다음 회차로 확정한다. 대기 중인 조정도 들어간다. 오늘 영업일은 400이다 |
 
+- ⑤는 이슈를 `settlement.reconcile.chunk-size`(기본 500) 단위의 묶음마다 커밋한다(입금·파일 도착·내부 점검은 단위마다). 중간에 실패하면 그 묶음만 롤백되고 앞서 커밋한 이슈는 남는다. 파일과 정책은 반영됐다고 표시하지 않으므로 같은 영업일로 ⑤를 다시 실행한다.
 - ⑥은 ⑤ 뒤에 실행한다. 확정할 것이 없으면 회차를 만들지 않고 성공한다. 몇 번이든 실행할 수 있다.
 그 뒤 입금일마다 은행 입금 파일을 업로드하고, 이후 영업일의 `RECONCILE`이 새 원천과 열린 이슈를 다시 평가한다.
 
@@ -1165,6 +1169,7 @@ TRAILER,1,206750
 | `settlement.import.chunk-size` | `500` | 적재 트랜잭션당 행 수 |
 | `settlement.import.max-file-bytes` | `20MB` | 파일 크기 상한 |
 | `settlement.job.lease` | `10m` | 실행 lease |
+| `settlement.reconcile.chunk-size` | `500` | 대사가 한 트랜잭션으로 이슈를 쓰는 단위 수(승인·매입 단계). 1 이상. 커밋 단위와 한 번에 판정할 대상 수를 정한다. 500보다 크게 줘도 거래와 기존 이슈의 묶음 조회는 최대 500건씩 나누고, 이슈의 저장과 변경은 이 값과 관계없이 건별이다. 판정에는 영향이 없다 |
 | `settlement.job.async-threads` | `2` | 비동기 실행기의 스레드 수. 1 이상 |
 | `settlement.submit.halt-after-unresponsive` | `5` | ①을 멈추는 연속 무응답 건수. 1 이상. 응답 없는 청구가 이 건수 이상 계속 남으면 ①이 매번 `FAILED`라 그 결제사의 ③이 날마다 기한(`settlement.schedule.submit-wait`)까지 밀린다. 그 건수보다 이 값을 크게 올려 다시 띄우면 ①이 성공으로 끝난다 |
 | `settlement.schedule.enabled` | `false` | 일별 체인 스케줄 사용 여부 |
@@ -1175,7 +1180,7 @@ TRAILER,1,206750
 | `settlement.schedule.lookback-days` | `7` | 따라잡기 상한. 1 이상. 일광절약시간이 있는 `business-zone`에서는 `submit-wait`를 `lookback-days`일보다 1시간 넘게 짧게 둔다 |
 | `settlement.schedule.retry-min` / `retry-max` | `1m` / `1h` | 다시 보는 간격. 양수이고 `retry-min ≤ retry-max` |
 | `settlement.schedule.lease` | `10m` | 주기 lease. 양수 |
-| `settlement.close.chunk-size` | `20` | 마감 청크 트랜잭션 하나가 처리하는 대상 수. 1 이상이고 아니면 기동에 실패한다. 결과(해시)에는 영향이 없다 |
+| `settlement.close.chunk-size` | `1` | 마감 청크 트랜잭션 하나가 처리하는 대상 수. 1 이상이고 아니면 기동에 실패한다. 결과(해시)에는 영향이 없다 |
 | `settlement.gateway.connect-timeout` | `300ms` | 청구 전송·파일 내려받기 연결 timeout(기본은 승인용 기본값과 같다) |
 | `settlement.gateway.read-timeout` | `2s` | 응답 timeout. 파일 본문 읽기에도 걸리므로 큰 파일에서는 늘려야 할 수 있다 |
 

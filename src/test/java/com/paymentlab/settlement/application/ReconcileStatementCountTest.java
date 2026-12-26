@@ -2,8 +2,11 @@ package com.paymentlab.settlement.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.paymentlab.settlement.batch.ReconcileJob;
 import com.paymentlab.settlement.domain.BusinessCalendar;
+import com.paymentlab.settlement.domain.FeePolicy;
 import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.infrastructure.FeePolicyReader;
 import com.paymentlab.settlement.infrastructure.ReconcileTargetReader;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerRows;
@@ -44,6 +47,10 @@ class ReconcileStatementCountTest extends IntegrationTest {
     StatementLog statements;
     @Autowired
     PlatformTransactionManager transactionManager;
+    @Autowired
+    ReconcileJob job;
+    @Autowired
+    FeePolicyReader feePolicies;
 
     private LedgerRows rows;
 
@@ -61,6 +68,40 @@ class ReconcileStatementCountTest extends IntegrationTest {
             all.addAll(acquisition);
             return all.stream().filter(sql -> sql.strip().toLowerCase(Locale.ROOT).startsWith("select")).toList();
         }
+    }
+
+    /** 지급 그룹 하나(G-1)에 원장 count건이 있고 원천, 지급 예정, 입금이 모두 맞는 입력으로 대사 작업을 돌린다. */
+    private List<String> wholeJob(int count) {
+        cleanCards(rows.file("TRANSACTIONS", "A", "LOADED"), rows.file("ACQUISITIONS", "A", "LOADED"), count);
+        long gross = count * AMOUNT;
+        long fee = FeePolicy.feeOf(gross, feePolicies.applicableOn(DAY).rateOf("A").orElseThrow());
+        rows.payout(rows.file("PAYOUTS", "A", "LOADED"), "A", "G-1", gross - fee, fee);
+        rows.deposit(rows.file("DEPOSITS", "BANK-001", "LOADED"), "A", "G-1", gross - fee);
+        // 두 실행 모두 반영하지 않은 정책이 있는 상태에서 시작해 정책 때문에 보내는 문장이 같게 한다
+        jdbcTemplate.update("UPDATE settlement_policy_version SET reconciled_at = NULL");
+        // 원장이 없는 결제사 B의 파일도 있어야 원천 도착 이슈가 생기지 않는다
+        for (String type : List.of("TRANSACTIONS", "ACQUISITIONS", "PAYOUTS")) {
+            rows.file(type, "B", "LOADED");
+        }
+        List<String> sent = statements.capture(() -> job.run(DAY, "ops", "테스트"));
+        assertThat(issueCount()).isZero();
+        return sent;
+    }
+
+    @Test
+    void wholeJobDoesNotGrow() {
+        List<String> few = wholeJob(3);
+        // 두 실행이 같은 처음 상태(원장 없음, 지난 대사 없음)에서 시작하게 한다
+        for (String table : List.of("deposit_record", "payout_record", "acquisition_record",
+                "provider_transaction_record", "import_file", "acquisition_request", "settlement_job_run",
+                "payment_entry", "payment_attempt", "payment_leg", "payment")) {
+            jdbcTemplate.execute("DELETE FROM " + table);
+        }
+        setUpRows();
+        List<String> many = wholeJob(30);
+
+        assertThat(few).isNotEmpty();
+        assertThat(many).hasSameSizeAs(few);
     }
 
     private Sent reconcile() {

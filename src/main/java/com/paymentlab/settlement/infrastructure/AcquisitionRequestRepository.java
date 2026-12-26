@@ -3,7 +3,6 @@ package com.paymentlab.settlement.infrastructure;
 import com.paymentlab.settlement.domain.AcquisitionRequest;
 import jakarta.persistence.LockModeType;
 import java.time.LocalDate;
-import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -14,8 +13,6 @@ import org.springframework.data.repository.query.Param;
 public interface AcquisitionRequestRepository extends JpaRepository<AcquisitionRequest, Long> {
 
     Optional<AcquisitionRequest> findByPaymentEntryId(long paymentEntryId);
-
-    List<AcquisitionRequest> findByRequestIdIn(Collection<String> requestIds);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select r from AcquisitionRequest r where r.id = :id")

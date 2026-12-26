@@ -12,17 +12,25 @@ import com.paymentlab.settlement.domain.IssueType;
 import com.paymentlab.settlement.domain.ReconciliationIssue;
 import com.paymentlab.settlement.domain.SourceRef;
 import com.paymentlab.settlement.domain.Verdict;
+import com.paymentlab.support.LedgerRows;
+import com.paymentlab.support.LedgerRows.Card;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.StatementLog;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
+import org.springframework.transaction.PlatformTransactionManager;
 
 /** 지급 그룹에 딸린 이슈의 네 묶음(4c 설계 5.3). */
+@Import(StatementLog.class)
 class GroupIssueReaderTest extends RecoveryScenarios {
 
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
@@ -31,6 +39,10 @@ class GroupIssueReaderTest extends RecoveryScenarios {
     GroupIssueReader reader;
     @Autowired
     ReconciliationIssueRepository issues;
+    @Autowired
+    StatementLog statements;
+    @Autowired
+    PlatformTransactionManager transactionManager;
 
     private long save(IssueStage stage, String sourceRef, IssueType type) {
         return issues.save(issue(stage, sourceRef, type)).id();
@@ -161,5 +173,70 @@ class GroupIssueReaderTest extends RecoveryScenarios {
         save(IssueStage.DEPOSIT, SourceRef.of("SRC", "PAYOUTS", "A", "HX%", 7, 3), IssueType.SOURCE_CONFLICT);
         save(IssueStage.DEPOSIT, SourceRef.of("SRC", "PAYOUTS", "A", "H_%25", 7, 3), IssueType.SOURCE_CONFLICT);
         assertThat(attachedIds("H_%")).containsExactly(odd);
+    }
+
+    private long saveConflict(IssueStage stage, Object... key) {
+        List<Object> parts = new ArrayList<>(List.of(key));
+        // 파일 ID와 줄 번호
+        parts.add(7);
+        parts.add(3);
+        return save(stage, SourceRef.of("SRC", parts.toArray()), IssueType.SOURCE_CONFLICT);
+    }
+
+    @Test
+    void conflictKeysAreMatchedExactly() {
+        List<String> externalIds = List.of("X1", "X10", "X1%", "X:1", "X_1");
+        Map<String, Long> saved = new LinkedHashMap<>();
+        externalIds.forEach(externalId -> saved.put(externalId,
+                saveConflict(IssueStage.ACQUISITION, "ACQUISITIONS", "A", externalId)));
+
+        for (String externalId : externalIds) {
+            assertThat(attachedIds("G-1", member(1, externalId, null))).as(externalId)
+                    .containsExactly(saved.get(externalId));
+        }
+    }
+
+    @Test
+    void otherProvidersConflictsAreIgnored() {
+        long own = saveConflict(IssueStage.ACQUISITION, "ACQUISITIONS", "A", "EXT-1");
+        saveConflict(IssueStage.ACQUISITION, "ACQUISITIONS", "AB", "EXT-1");
+        saveConflict(IssueStage.DEPOSIT, "PAYOUTS", "AB", "G-1");
+
+        assertThat(attachedIds("G-1", member(1, "EXT-1", null))).containsExactly(own);
+    }
+
+    @Test
+    void conflictsAreReadOncePerSourceType() {
+        LedgerRows rows = new LedgerRows(jdbcTemplate, transactionManager, testTime, DAY);
+        long fileId = rows.file("TRANSACTIONS", "A", "LOADED");
+        List<Card> cards = new ArrayList<>();
+        Member[] members = new Member[30];
+        for (int i = 0; i < members.length; i++) {
+            Card card = rows.card("A");
+            rows.transaction(fileId, card, LedgerRows.AMOUNT);
+            cards.add(card);
+            members[i] = member(i + 1, "AQ-" + i, card.entryId());
+        }
+        List<String> without = statements.capture(() -> attached("G-1", members));
+
+        List<Long> expected = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            expected.add(saveConflict(IssueStage.ACQUISITION, "ACQUISITIONS", "A", "AQ-" + i));
+            saveConflict(IssueStage.ACQUISITION, "ACQUISITIONS", "A", "OTHER-" + i);
+        }
+        expected.add(saveConflict(IssueStage.AUTHORIZATION, "TRANSACTIONS", "A", "AUTH",
+                cards.getLast().extTxId()));
+        List<Long> found = new ArrayList<>();
+        List<String> with = statements.capture(() -> found.addAll(attachedIds("G-1", members)));
+
+        assertThat(found).containsExactlyElementsOf(expected);
+        // 거래 내역, 매입 결과, 지급 예정 하나씩이다
+        assertThat(conflictReads(without)).hasSize(3);
+        assertThat(conflictReads(with)).hasSize(3);
+        assertThat(with).hasSameSizeAs(without);
+    }
+
+    private static List<String> conflictReads(List<String> sqls) {
+        return sqls.stream().filter(sql -> sql.contains("issue_type = ?")).toList();
     }
 }

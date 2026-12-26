@@ -8,8 +8,6 @@ import com.paymentlab.settlement.application.PayoutGroupFacts;
 import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.SettlementProperties;
 import com.paymentlab.settlement.domain.AcquisitionKind;
-import com.paymentlab.settlement.domain.AcquisitionRecord;
-import com.paymentlab.settlement.domain.AcquisitionRequest;
 import com.paymentlab.settlement.domain.Completeness;
 import com.paymentlab.settlement.domain.DepositRecord;
 import com.paymentlab.settlement.domain.FeePolicy;
@@ -18,6 +16,7 @@ import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.settlement.domain.SourceType;
 import java.math.BigInteger;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -35,16 +34,16 @@ import org.springframework.transaction.annotation.Transactional;
 public class PayoutGroupFactsReader {
 
     private final PayoutRecordRepository payouts;
-    private final AcquisitionRecordRepository acquisitions;
-    private final AcquisitionRequestRepository requests;
+    private final AcquisitionRecordReader acquisitions;
+    private final AcquisitionRequestReader requests;
     private final DepositRecordRepository deposits;
     private final ImportFileRepository files;
     private final AcquisitionFactsReader acquisitionFacts;
     private final GroupPolicyResolver groupPolicies;
     private final SettlementProperties properties;
 
-    public PayoutGroupFactsReader(PayoutRecordRepository payouts, AcquisitionRecordRepository acquisitions,
-            AcquisitionRequestRepository requests, DepositRecordRepository deposits, ImportFileRepository files,
+    public PayoutGroupFactsReader(PayoutRecordRepository payouts, AcquisitionRecordReader acquisitions,
+            AcquisitionRequestReader requests, DepositRecordRepository deposits, ImportFileRepository files,
             AcquisitionFactsReader acquisitionFacts, GroupPolicyResolver groupPolicies,
             SettlementProperties properties) {
         this.payouts = payouts;
@@ -72,21 +71,21 @@ public class PayoutGroupFactsReader {
 
     private Optional<Source> source(PayoutGroupKey key) {
         PayoutRecord payout = payouts.findLoadedByKey(key.provider(), key.payoutGroupId()).orElse(null);
-        List<AcquisitionRecord> results =
-                acquisitions.findLoadedAcquiredByProviderAndPayoutGroupId(key.provider(), key.payoutGroupId());
+        List<AcquisitionRecordReader.Row> results =
+                acquisitions.loadedAcquiredOfGroup(key.provider(), key.payoutGroupId());
         if (payout == null && results.isEmpty()) {
             return Optional.empty();
         }
         SortedSet<LocalDate> dates = Stream
                 .concat(Stream.ofNullable(payout).map(PayoutRecord::businessDate),
-                        results.stream().map(AcquisitionRecord::businessDate))
+                        results.stream().map(AcquisitionRecordReader.Row::businessDate))
                 .collect(Collectors.toCollection(TreeSet::new));
         return Optional.of(new Source(payout, results, dates));
     }
 
     private PayoutGroupDetail assemble(PayoutGroupKey key, LocalDate today, Source source, FeePolicy policy) {
         PayoutRecord payout = source.payout();
-        List<AcquisitionRecord> results = source.results();
+        List<AcquisitionRecordReader.Row> results = source.results();
         SortedSet<LocalDate> dates = source.dates();
         List<Member> members = members(key.provider(), results, today);
         List<DepositRecord> received =
@@ -104,7 +103,7 @@ public class PayoutGroupFactsReader {
     }
 
     /** 저장된 지급 예정과 매입 결과, 그 매입 영업일들. */
-    private record Source(PayoutRecord payout, List<AcquisitionRecord> results, SortedSet<LocalDate> dates) {
+    private record Source(PayoutRecord payout, List<AcquisitionRecordReader.Row> results, SortedSet<LocalDate> dates) {
 
         /** 정책을 고를 매입 영업일. 지급 예정이 있으면 그 영업일, 없으면 가장 이른 매입 영업일이다. */
         LocalDate acquisitionDate() {
@@ -112,25 +111,36 @@ public class PayoutGroupFactsReader {
         }
     }
 
-    private List<Member> members(String provider, List<AcquisitionRecord> results, LocalDate today) {
-        if (results.isEmpty()) {
-            return List.of();
+    /**
+     * 결과 500건마다 청구와 매입 단위를 묶어 읽는다. 그룹이 커도 되고 쓰기 트랜잭션 안에서도 부르므로 구성 거래의
+     * 행은 엔티티가 아니라 값으로 읽는다(5c 설계 5.1, 5.2).
+     */
+    private List<Member> members(String provider, List<AcquisitionRecordReader.Row> results, LocalDate today) {
+        List<Member> members = new ArrayList<>(results.size());
+        for (List<AcquisitionRecordReader.Row> batch : SqlBatches.split(results)) {
+            Map<String, AcquisitionRequestReader.Row> matching = requests
+                    .byRequestIds(batch.stream().map(AcquisitionRecordReader.Row::requestId).toList())
+                    .values().stream()
+                    .filter(request -> request.provider().equals(provider))
+                    .collect(Collectors.toMap(AcquisitionRequestReader.Row::requestId, Function.identity()));
+            Map<Long, AcquisitionFacts> facts = acquisitionFacts.readAll(
+                    matching.values().stream().map(AcquisitionRequestReader.Row::paymentEntryId).toList(), today);
+            batch.forEach(result -> {
+                AcquisitionRequestReader.Row request = matching.get(result.requestId());
+                members.add(member(result, request,
+                        request == null ? null : facts.get(request.paymentEntryId())));
+            });
         }
-        Map<String, AcquisitionRequest> matching = requests
-                .findByRequestIdIn(results.stream().map(AcquisitionRecord::requestId).distinct().toList()).stream()
-                .filter(request -> request.provider().equals(provider))
-                .collect(Collectors.toMap(AcquisitionRequest::requestId, Function.identity()));
-        return results.stream().map(result -> member(result, matching.get(result.requestId()), today)).toList();
+        return Collections.unmodifiableList(members);
     }
 
     /** 대응 청구가 있으면 그 원장의 매입 대사와 같은 입력으로 인정 결과인지 정한다. */
-    private Member member(AcquisitionRecord result, AcquisitionRequest request, LocalDate today) {
+    private static Member member(AcquisitionRecordReader.Row result, AcquisitionRequestReader.Row request,
+            AcquisitionFacts facts) {
         if (request == null) {
             return new Member(result.id(), result.externalAcquisitionId(), result.requestId(), result.kind().name(),
                     result.amount().value(), null, null, null, false, AcquisitionRules.Exclusion.NO_REQUEST);
         }
-        AcquisitionFacts facts = acquisitionFacts.readAll(List.of(request.paymentEntryId()), today)
-                .get(request.paymentEntryId());
         AcquisitionRules.Exclusion exclusion = AcquisitionRules.exclusionOf(facts, result.id()).orElse(null);
         return new Member(result.id(), result.externalAcquisitionId(), result.requestId(), result.kind().name(),
                 result.amount().value(), request.paymentEntryId(), facts.paymentId(), request.amount().value(),

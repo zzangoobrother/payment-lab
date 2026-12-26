@@ -1,5 +1,6 @@
 package com.paymentlab.support;
 
+import com.paymentlab.settlement.domain.PayoutRef;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -140,6 +141,24 @@ public class LedgerRows {
         request(card.entryId(), card.provider(), "PURCHASE", "ACCEPTED");
         result(fileId, card.provider(), "AQ-" + card.entryId(), acquisitionRequestId(card.entryId()), "PURCHASE",
                 amount, "ACQUIRED", card.extTxId(), payoutGroupId);
+    }
+
+    /** 매입 영업일이 day인 SCHEDULED 지급 예정. 다음 날 입금 예정이다. */
+    public void payout(long fileId, String provider, String payoutGroupId, long net, long fee) {
+        jdbc.update("""
+                INSERT INTO payout_record (provider, payout_group_id, merchant_id, business_date, expected_date,
+                    net_amount, fee_amount, currency, status, import_file_id, line_no)
+                VALUES (?, ?, 'M001', ?, ?, ?, ?, 'KRW', 'SCHEDULED', ?, 2)""",
+                provider, payoutGroupId, day, day.plusDays(1), net, fee, fileId);
+    }
+
+    /** 그 지급 그룹을 가리키는 은행 입금. */
+    public void deposit(long fileId, String provider, String payoutGroupId, long amount) {
+        jdbc.update("""
+                INSERT INTO deposit_record (bank_account_ref, bank_transaction_id, payout_ref, actual_date, amount,
+                    import_file_id, line_no)
+                VALUES ('BANK-001', ?, ?, ?, ?, ?, 2)""",
+                "BT-" + ++sequence, PayoutRef.of(provider, payoutGroupId), day, amount, fileId);
     }
 
     /** 결제사 거래 내역의 승인 행. 금액이 {@link #AMOUNT}면 승인 대사에 불일치가 없다. */

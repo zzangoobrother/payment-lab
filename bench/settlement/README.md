@@ -19,7 +19,9 @@ python3 $B compare base-normal new-normal
 python3 $B down
 ```
 
-`compare`는 다르면 첫 차이 20개를 보이고 1로 끝난다. `normal`과 `mismatch`의 `replay`와 `kill-test`는 검산(B-3)도 해서 어긋나면 1로 끝난다.
+`compare`는 다르면 첫 차이 20개를 보이고 1로 끝난다. 확정 행은 항목 안의, 거래·매입 레코드는 파일 안의 저장 순서도 비교한다. 두 캡처의 입력, 건수, 영업일이 다르면 비교하지 않고 1로 끝난다.
+
+측정 명령은 시작할 때 같은 `--label`의 옛 캡처와 결과를 지우고 성공했을 때만 새로 남긴다(검산 실패, 날짜 변경, 중단이면 남지 않는다). 실패하거나 중단된 덤프도 남지 않고, `prepare`는 시작할 때 만들려는 이름의 옛 덤프를 지운다. `normal`과 `mismatch`의 `replay`와 `kill-test`는 검산(B-3)도 해서 어긋나면 1로 끝난다.
 
 개선 전 jar(`work/base.jar`)는 `6a26c2d`를 worktree로 꺼내 `./gradlew --offline bootJar`로 만든다.
 

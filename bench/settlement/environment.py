@@ -165,13 +165,26 @@ def analyze():
 
 # ---- 덤프 ----
 
+def discard_dump(name):
+    """정보 파일부터 지운다. 정보 파일이 없는 덤프는 없는 덤프다."""
+    for suffix in ('.json', '.sql', '.sql.tmp'):
+        (DUMPS / f'{name}{suffix}').unlink(missing_ok=True)
+
+
 def dump(name, day, **meta):
+    """임시 파일에 받아 끝난 뒤에 이름을 바꾼다. 실패하거나 중단되면 그 이름의 덤프는 남지 않는다."""
     DUMPS.mkdir(parents=True, exist_ok=True)
     command = mysql_command('mysqldump', '-uroot', '--single-transaction', '--hex-blob', '--no-tablespaces', '--set-gtid-purged=OFF',
                             '--default-character-set=utf8mb4', '--add-drop-database', '--databases', *DATABASES)
-    with open(DUMPS / f'{name}.sql', 'wb') as out:
-        if subprocess.run(command, stdout=out).returncode:
-            raise SystemExit(f'덤프 실패: {name}')
+    discard_dump(name)
+    partial = DUMPS / f'{name}.sql.tmp'
+    try:
+        with open(partial, 'wb') as out:
+            if subprocess.run(command, stdout=out).returncode:
+                raise SystemExit(f'덤프 실패: {name}')
+        partial.rename(DUMPS / f'{name}.sql')
+    finally:
+        partial.unlink(missing_ok=True)
     info = {'made': day.started, 'day': day.business_date, **meta}
     (DUMPS / f'{name}.json').write_text(json.dumps(info, ensure_ascii=False))
 

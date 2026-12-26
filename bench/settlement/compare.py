@@ -54,6 +54,22 @@ def slash(*parts):
     return '/'.join(str(part) for part in parts)
 
 
+def number_within(items, group, column):
+    """저장(ID) 순서대로 받은 행에 group 안의 순서를 column 값으로 붙인다. ID 자체는 비교하지 않기 때문이다."""
+    counts = {}
+    numbered = []
+    for item in items:
+        counts[item[group]] = counts.get(item[group], 0) + 1
+        numbered.append(dict(item, **{column: counts[item[group]]}))
+    return numbered
+
+
+def line_table(lines):
+    """확정 행. 내용과 함께 항목 안의 순서도 같아야 한다(설계 5.5)."""
+    return keyed(number_within(lines, 'source_ref', 'line_order'),
+                 lambda r: slash(r['source_ref'], r['external_acquisition_id']))
+
+
 def id_keys():
     """자동 증가 ID -> 업무 키."""
     def mapping(query):
@@ -130,13 +146,12 @@ def capture_tables():
         f"SELECT r.business_date, r.revision, {', '.join('i.' + c for c in item_columns)} "
         'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id'), lambda r: r['source_ref'])
 
-    tables['settlement_item_line'] = keyed(rows(
+    tables['settlement_item_line'] = line_table(rows(
         'SELECT i.source_ref, l.external_acquisition_id, l.request_id, l.kind, l.result_amount, l.request_amount, '
         'l.payment_entry_id, l.payment_id, l.counted, l.exclusion, a.provider record_provider, '
         'a.external_acquisition_id record_key FROM settlement_item_line l '
         'JOIN settlement_item i ON i.id = l.item_id '
-        'JOIN acquisition_record a ON a.id = l.acquisition_record_id'),
-        lambda r: slash(r['source_ref'], r['external_acquisition_id']))
+        'JOIN acquisition_record a ON a.id = l.acquisition_record_id ORDER BY l.id'))
 
     tables['import_file'] = keyed(rows(
         'SELECT source_type, source, business_date, content_hash, row_count, inserted_count, duplicate_count, '
@@ -157,9 +172,12 @@ def capture_tables():
              'status', ('provider', 'payout_group_id')),
             ('deposit_record', 'bank_account_ref, bank_transaction_id, payout_ref, actual_date, amount',
              ('bank_account_ref', 'bank_transaction_id'))):
-        records = rows(f'SELECT {columns}, line_no, import_file_id FROM {table}')
+        records = rows(f'SELECT {columns}, line_no, import_file_id FROM {table} ORDER BY id')
         for row in records:
             row['import_file_id'] = ids['IMPORT_FILE'][int(row['import_file_id'])]
+        # 중복 매입은 ID가 앞선 결과를 인정하므로 파일 안의 생성 순서가 순매입액을 바꿀 수 있다(설계 5.1, 5.7)
+        if table in ('acquisition_record', 'provider_transaction_record'):
+            records = number_within(records, 'import_file_id', 'record_order')
         tables[table] = keyed(records, lambda r, key=key: slash(*(r[c] for c in key)))
 
     tables['settlement_policy_version'] = keyed(rows(
@@ -201,8 +219,14 @@ def differences(left, right, skip=()):
 
 
 def compare(left, right, without_runs=False):
-    """다르면 첫 차이 20개를 보이고 1을 돌려준다."""
+    """다르면 첫 차이 20개를 보이고 1을 돌려준다. 입력, 건수, 영업일이 다르면 비교하지 않고 1이다."""
     loaded = [json.loads((CAPTURES / f'{label}.json').read_text()) for label in (left, right)]
+    metas = [capture.get('meta', {}) for capture in loaded]
+    mismatched = [key for key in ('input', 'rows', 'day') if metas[0].get(key) != metas[1].get(key)]
+    if mismatched:
+        print(f'비교할 수 없음: {left}와 {right}의 ' + ', '.join(
+            f'{key}가 다릅니다({metas[0].get(key)} != {metas[1].get(key)})' for key in mismatched))
+        return 1
     found = differences(*loaded, skip=('settlement_job_run',) if without_runs else ())
     if not found:
         compared = sum(len(table) for name, table in loaded[0]['tables'].items()

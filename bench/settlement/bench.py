@@ -52,6 +52,12 @@ def check_rows(args):
 
 # ---- 명령 ----
 
+def discard_outputs(label):
+    """그 label의 캡처와 결과를 지운다. 지난 측정의 것으로 비교하지 않게 한다."""
+    for directory in (compare.CAPTURES, stages.RESULTS):
+        (directory / f'{label}.json').unlink(missing_ok=True)
+
+
 def prepare(args, day):
     name = f'{args.input}-{args.rows}'
     business_date = day.business_date
@@ -60,12 +66,16 @@ def prepare(args, day):
         raise SystemExit('--fast는 normal만 됩니다')
 
     if args.input == 'mismatch':
-        environment.restore(f'normal-{args.rows}-after')
+        environment.discard_dump(f'{name}-after')
+        # ①을 SQL로 채운 덤프에서 만들면 그 사실을 이어받는다
+        meta['fast'] = environment.restore(f'normal-{args.rows}-after')['fast']
         seed.break_provider_b(args.rows)
         environment.analyze()
         environment.dump(f'{name}-after', day, **meta)
         return 0
 
+    for suffix in ('before', 'after'):
+        environment.discard_dump(f'{name}-{suffix}')
     seed.reset()
     # 앱이 뜨면서 빈 payment_lab을 마이그레이션한다
     with environment.App(args.jar):
@@ -99,13 +109,14 @@ def replay(args, day):
     with environment.App(args.jar, args.lease):
         env = environment.describe(args.jar)
         results = stages.replay(args.input, args.rows, day, info['day'])
-    meta = {'input': args.input, 'rows': args.rows, 'day': info['day'],
-            'fast': info['fast'], 'lease': args.lease, 'env': env}
-    stages.save_results(args.label, results, **meta)
-    compare.save(args.label, input=args.input, rows=args.rows, day=info['day'])
     total = sum(r['sec'] for r in results)
     print(f'②~⑥ 합계 {total:.2f}s')
-    return report_audit(args)
+    code = report_audit(args)
+    if code == 0:
+        stages.save_results(args.label, results, input=args.input, rows=args.rows, day=info['day'],
+                            fast=info['fast'], lease=args.lease, env=env)
+        compare.save(args.label, input=args.input, rows=args.rows, day=info['day'])
+    return code
 
 
 def report_audit(args):
@@ -143,8 +154,10 @@ def kill_test(args, day):
     extra = ['--settlement.close.chunk-size=1'] if args.stage == 6 else []
     stages.kill_test(args.input, args.rows, day, info['day'], args.stage,
                      lambda: environment.App(args.jar, '1m', extra))
-    compare.save(args.label, input=args.input, rows=args.rows, day=info['day'])
-    return report_audit(args)
+    code = report_audit(args)
+    if code == 0:
+        compare.save(args.label, input=args.input, rows=args.rows, day=info['day'])
+    return code
 
 
 def issue_heavy(args, day):
@@ -154,12 +167,30 @@ def issue_heavy(args, day):
         with environment.App(args.jar):
             env = environment.describe(args.jar)
             results += scenario(args.rows, day, info['day'])
-    stages.save_results(args.label, results, rows=args.rows, day=info['day'], env=env)
+    stages.save_results(args.label, results, rows=args.rows, day=info['day'], fast=info['fast'], env=env)
     return 0
 
 
 MEASUREMENTS = {'prepare': prepare, 'replay': replay, 'create-only': create_only, 'kill-test': kill_test,
                 'issue-heavy': issue_heavy}
+
+
+def measurement(args):
+    """성공한 측정만 그 label의 캡처와 결과를 남긴다."""
+    label = getattr(args, 'label', None)
+    if label:
+        discard_outputs(label)
+    succeeded = False
+    try:
+        check_rows(args)
+        day = environment.Day()
+        code = MEASUREMENTS[args.command](args, day)
+        day.check()
+        succeeded = code == 0
+        return code
+    finally:
+        if label and not succeeded:
+            discard_outputs(label)
 
 
 def main(argv=None):
@@ -175,9 +206,7 @@ def main(argv=None):
         if args.command == 'down':
             environment.down()
             return 0
-        check_rows(args)
-        day = environment.Day()
-        return MEASUREMENTS[args.command](args, day)
+        return measurement(args)
     finally:
         held.close()
 

@@ -65,9 +65,10 @@ public class HttpSettlementGateway implements SettlementGateway {
             }
             return result;
         } catch (RestClientException e) {
+            String reason = HttpPaymentGateway.communicationReason(e);
             log.warn("매입 청구 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
-                    submission.requestId(), HttpPaymentGateway.REASON_COMMUNICATION, e.getClass().getSimpleName());
-            return new AcquisitionSubmitResult.Unknown(HttpPaymentGateway.REASON_COMMUNICATION, true);
+                    submission.requestId(), reason, e.getClass().getSimpleName());
+            return new AcquisitionSubmitResult.Unknown(reason, true);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     submission.requestId(), e.getClass().getSimpleName());
@@ -92,10 +93,11 @@ public class HttpSettlementGateway implements SettlementGateway {
             }
             return result;
         } catch (RestClientException e) {
+            String reason = HttpPaymentGateway.communicationReason(e);
             log.warn("원천 파일 내려받기 실패 provider={} type={} businessDate={} reason={} exception={}",
-                    provider, fileType, businessDate, HttpPaymentGateway.REASON_COMMUNICATION,
+                    provider, fileType, businessDate, reason,
                     e.getClass().getSimpleName());
-            return new SettlementFileResult.Unavailable(HttpPaymentGateway.REASON_COMMUNICATION);
+            return new SettlementFileResult.Unavailable(reason);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 provider={} exception={}", provider, e.getClass().getSimpleName());
             throw e;

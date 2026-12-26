@@ -285,7 +285,7 @@ def with_shifted_time(content):
     def change(data):
         matched = [row for row in data if row['merchantRequestId'] == wanted]
         _require(len(matched), 1)
-        shifted = datetime.fromisoformat(matched[0]['occurredAt']) + timedelta(seconds=1)
+        shifted = datetime.fromisoformat(matched[0]['occurredAt'].replace('Z', '+00:00')) + timedelta(seconds=1)
         matched[0]['occurredAt'] = shifted.isoformat().replace('+00:00', 'Z')
         return data
 

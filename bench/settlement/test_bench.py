@@ -12,6 +12,7 @@ from unittest import mock
 import bench
 import compare
 import environment
+import seed
 import stages
 
 
@@ -255,6 +256,25 @@ class AppTest(unittest.TestCase):
         self.assertIn('--server.address=127.0.0.1', popen.call_args.args[0])
 
 
+class SeedTest(unittest.TestCase):
+
+    def test_shifted_time_reads_z_suffix(self):
+        content = ('h\nmerchantRequestId,occurredAt,amount\n'
+                   f'{seed.uid("r", seed.CONFLICT_SEQUENCE)},2026-12-25T00:00:01Z,5\nTRAILER,1,5\n').encode()
+
+        class Old(datetime):
+            """Python 3.10 이하처럼 Z를 읽지 못한다."""
+
+            @classmethod
+            def fromisoformat(cls, value):
+                if value.endswith('Z'):
+                    raise ValueError(value)
+                return datetime.fromisoformat(value)
+
+        with mock.patch.object(seed, 'datetime', Old):
+            self.assertIn(b'2026-12-25T00:00:02Z', seed.with_shifted_time(content))
+
+
 class CaptureRowsTest(unittest.TestCase):
 
     def test_null_and_null_string_differ(self):
@@ -281,6 +301,8 @@ z</field>
         def fake(order):
             def rows(query):
                 queries.append(query)
+                if 'COUNT(*)' in query:
+                    return [row_counts(settlement_run_target=2, settlement_item=2)]
                 for table, alias in (('settlement_run_target t', 't'), ('settlement_item i', 'i')):
                     if f'FROM {table} JOIN settlement_run r' in query:
                         return [{'business_date': 'd', 'revision': '1', 'source_ref': ref} for ref in order]
@@ -296,6 +318,84 @@ z</field>
         self.assertIn('target_order', ' '.join(found))
         for alias in ('t', 'i'):
             self.assertTrue(any(query.endswith(f'ORDER BY {alias}.id') for query in queries), alias)
+
+
+def row_counts(**counts):
+    return {table: str(counts.get(table, 0)) for table in compare.CAPTURED_TABLES}
+
+
+class CaptureCompletenessTest(unittest.TestCase):
+    """행이 조용히 빠지거나 가리키는 행이 없으면 캡처를 만들지 않는다."""
+
+    def capture(self, marker, row, counts):
+        def rows(query):
+            if 'COUNT(*)' in query:
+                return [row_counts(**counts)]
+            return [dict(row)] if marker in query else []
+
+        with mock.patch.object(compare, 'rows', rows):
+            return compare.capture_tables()
+
+    def test_line_without_acquisition_record_fails(self):
+        line = {'source_ref': 's', 'external_acquisition_id': 'e', 'missing_record': '1'}
+        with self.assertRaisesRegex(SystemExit, '매입 결과'):
+            self.capture('FROM settlement_item_line l', line, {'settlement_item_line': 1})
+        line['missing_record'] = '0'
+        tables = self.capture('FROM settlement_item_line l', line, {'settlement_item_line': 1})
+        self.assertNotIn('missing_record', tables['settlement_item_line']['s/e'])
+
+    def test_target_without_adjustment_fails(self):
+        target = {'business_date': 'd', 'revision': '1', 'source_ref': 's', 'missing_adjustment': '1'}
+        with self.assertRaisesRegex(SystemExit, '조정'):
+            self.capture('FROM settlement_run_target t', target, {'settlement_run_target': 1})
+
+    def test_fewer_rows_than_table_fails(self):
+        with self.assertRaisesRegex(SystemExit, 'settlement_adjustment'):
+            self.capture('없는 조회', {}, {'settlement_adjustment': 1})
+
+    def test_line_query_keeps_every_row(self):
+        queries = []
+        with mock.patch.object(compare, 'rows', lambda q: queries.append(q) or (
+                [row_counts()] if 'COUNT(*)' in q else [])):
+            compare.capture_tables()
+        line = next(q for q in queries if 'FROM settlement_item_line l' in q)
+        self.assertIn('LEFT JOIN acquisition_record a', line)
+        self.assertNotIn(' JOIN ', line.replace('LEFT JOIN', ''))
+
+
+class LineLinkAuditTest(unittest.TestCase):
+    """마감 행의 원장 연결(해시에 없는 payment_entry_id 포함)."""
+
+    def audit(self, input_name, total, unlinked, matched):
+        queries = []
+
+        def scalar(query, db='payment_lab'):
+            queries.append(query)
+            if 'payment_entry_id IS NULL' in query:
+                return str(unlinked)
+            if 'JOIN payment_leg g' in query:
+                return str(matched)
+            if query.startswith('SELECT COUNT(*) FROM settlement_item_line'):
+                return str(total)
+            return '0'
+
+        with mock.patch.object(environment, 'sql', return_value=[]), \
+                mock.patch.object(environment, 'scalar', scalar):
+            return ' / '.join(compare.audit(input_name, 400)), queries
+
+    def test_audit_checks_line_links(self):
+        clean, _ = self.audit('normal', 368, 0, 368)
+        self.assertNotIn('원장 연결', clean)
+        self.assertIn('원장 미연결', self.audit('normal', 368, 1, 368)[0])
+        self.assertIn('원장 연결 일치', self.audit('normal', 368, 0, 367)[0])
+
+    def test_mismatch_checks_provider_a_lines(self):
+        found, queries = self.audit('mismatch', 180, 0, 179)
+        self.assertIn('원장 연결 일치', found)
+        linked = [q for q in queries if 'JOIN payment_leg g' in q or 'payment_entry_id IS NULL' in q]
+        self.assertEqual(2, len(linked))
+        for query in linked:
+            self.assertIn("i.provider = 'A'", query)
 
 
 class AuditTest(unittest.TestCase):
@@ -326,13 +426,17 @@ class MeasurementOutputTest(unittest.TestCase):
 
     def test_creation_time_is_start_to_first_lease_change(self):
         sampler = stages.Sampler.__new__(stages.Sampler)
-        sampler.samples = [(0.0, '-', 0), (0.5, 'a', 0), (1.0, 'a', 0), (1.5, 'b', 0), (2.0, 'c', 0)]
+        sampler.samples = [(0.0, '-', 0, 0), (0.5, 'a', 0, 0), (1.0, 'a', 0, 0), (1.5, 'b', 0, 1), (2.0, 'c', 0, 1)]
         sampler.stopped = mock.Mock()
         sampler.session = mock.Mock()
         sampler.join = mock.Mock()
         self.assertAlmostEqual(1.5 + 0.5, sampler.finish(0.0, 2.2)['create_sec'])
-        sampler.samples = [(0.5, 'a', 0)]
-        self.assertIsNone(sampler.finish(0.0, 1.0)['create_sec'])
+        # 생성이 첫 유효 표본 전에 끝나면 그 표본이 생성 시간이다. 뒤의 전송 lease 변경을 보지 않는다
+        sampler.samples = [(0.0, '-', 0, 0), (0.5, 'a', 0, 1), (1.0, 'b', 0, 1)]
+        self.assertAlmostEqual(0.5 + 0.5, sampler.finish(0.0, 1.2)['create_sec'])
+        # 요약에 생성 건수가 보이지 않으면 lease가 바뀌어도 비운다
+        sampler.samples = [(0.5, 'a', 0, 0), (1.0, 'b', 0, 0)]
+        self.assertIsNone(sampler.finish(0.0, 1.2)['create_sec'])
 
     @contextlib.contextmanager
     def environment(self, unknown=0):
@@ -365,20 +469,23 @@ class MeasurementOutputTest(unittest.TestCase):
     def test_prepare_saves_submit_measurement_per_provider(self):
         with self.environment() as results:
             self.assertEqual(0, bench.main(self.PREPARE))
-            saved = json.loads((results / 'prepare-normal-400.json').read_text())
+            saved = json.loads((results / 'prepare' / 'normal-400.json').read_text())
         self.assertEqual(['submit-A', 'submit-B'], [stage['stage'] for stage in saved['stages']])
         self.assertEqual({'jar_sha256': 'h'}, saved['env'])
 
     def test_failed_or_fast_prepare_leaves_no_old_result(self):
         for argv, unknown, fails in ((self.PREPARE, 1, True), (self.PREPARE + ['--fast'], 0, False)):
             with self.environment(unknown) as results:
-                (results / 'prepare-normal-400.json').write_text('{}')
+                (results / 'prepare').mkdir()
+                (results / 'prepare' / 'normal-400.json').write_text('{}')
+                (results / 'prepare-normal-400.json').write_text('label 결과')
                 if fails:
                     with self.assertRaises(SystemExit):
                         bench.main(argv)
                 else:
                     self.assertEqual(0, bench.main(argv))
-                self.assertEqual([], list(results.iterdir()), argv)
+                self.assertEqual([], list((results / 'prepare').iterdir()), argv)
+                self.assertTrue((results / 'prepare-normal-400.json').exists(), argv)
 
     def test_create_only_saves_result_and_jar_hash(self):
         with self.environment() as results, mock.patch.object(compare, 'save') as save:

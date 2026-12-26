@@ -66,7 +66,7 @@ def check_rows(args):
 def outputs(args):
     """이 명령이 남기는 파일. prepare는 결과만, 나머지는 label의 캡처와 결과다."""
     if args.command == 'prepare':
-        return [stages.RESULTS / f'prepare-{args.input}-{args.rows}.json']
+        return [stages.RESULTS / 'prepare' / f'{args.input}-{args.rows}.json']
     return [directory / f'{args.label}.json' for directory in (compare.CAPTURES, stages.RESULTS)]
 
 
@@ -133,7 +133,8 @@ def prepare(args, day):
         environment.analyze()
         environment.dump(f'{dump_name}-after', day, **meta)
         if submitted:
-            stages.save_results(f'prepare-{dump_name}', submitted, input=args.input, rows=args.rows,
+            # label의 결과와 이름이 겹치지 않게 폴더를 나눈다
+            stages.save_results(f'prepare/{dump_name}', submitted, input=args.input, rows=args.rows,
                                 day=business_date, env=env)
     day.check()
     return 0

@@ -105,10 +105,12 @@ class Session:
 
 
 class Sampler(threading.Thread):
-    """실행 중인 행의 lease_until과 PREPARED 회차를 0.5초마다 본다."""
+    """실행 중인 행의 lease_until, PREPARED 회차, 요약의 청구 생성 건수를 0.5초마다 본다."""
 
     QUERY = ("SELECT IFNULL((SELECT MAX(lease_until) FROM settlement_job_run WHERE status = 'RUNNING'), '-'), "
-             "(SELECT COUNT(*) FROM settlement_run WHERE status = 'PREPARED')")
+             "(SELECT COUNT(*) FROM settlement_run WHERE status = 'PREPARED'), "
+             "(SELECT COUNT(*) FROM settlement_job_run WHERE status = 'RUNNING' AND (summary LIKE '%\"created\"%' "
+             "OR summary LIKE '%\"netted\"%' OR summary LIKE '%\"deferred\"%'))")
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -119,8 +121,8 @@ class Sampler(threading.Thread):
     def run(self):
         while not self.stopped.is_set():
             started = time.monotonic()
-            lease, prepared = self.session.row(self.QUERY)
-            self.samples.append((time.monotonic(), lease, int(prepared)))
+            lease, prepared, created = self.session.row(self.QUERY)
+            self.samples.append((time.monotonic(), lease, int(prepared), int(created)))
             self.stopped.wait(max(0, SAMPLE_SECONDS - (time.monotonic() - started)))
 
     def finish(self, start, end):
@@ -130,7 +132,7 @@ class Sampler(threading.Thread):
         self.session.close()
         samples = [sample for sample in self.samples if start <= sample[0] <= end]
         changes, previous = [start, end], None
-        for at, lease, _ in samples:
+        for at, lease, _, _ in samples:
             if lease == '-':
                 continue
             if previous is not None and lease != previous:
@@ -138,11 +140,12 @@ class Sampler(threading.Thread):
             previous = lease
         observed = [start] + [sample[0] for sample in samples] + [end]
         observation = lease_gap(observed, [])
-        prepared = next((at for at, _, count in samples if count), None)
-        # 첫 lease 변경은 ①의 청구 생성 커밋이다(실행 시작 -> 생성 커밋)
-        renewed = changes[2:]
+        prepared = next((at for at, _, count, _ in samples if count), None)
+        # 생성 건수는 청구 생성 트랜잭션이 커밋해야 보인다(실행 시작 -> 생성 커밋).
+        # lease 변경으로 보면 생성이 첫 표본 전에 끝났을 때 전송의 갱신을 생성으로 읽는다
+        created = next((at for at, _, _, count in samples if count), None)
         return {'lease_gap': lease_gap(observed, changes), 'observation_gap': observation,
-                'create_sec': renewed[0] - start + observation if renewed else None,
+                'create_sec': None if created is None else created - start + observation,
                 'ready_sec': None if prepared is None else prepared - start + observation}
 
 
@@ -188,8 +191,9 @@ def measure(name, actions, row_count, day):
 
 
 def save_results(label, stages, **meta):
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / f'{label}.json').write_text(json.dumps({'label': label, **meta, 'stages': stages}, ensure_ascii=False, indent=1))
+    path = RESULTS / f'{label}.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'label': label, **meta, 'stages': stages}, ensure_ascii=False, indent=1))
 
 
 # ---- 시나리오 ----

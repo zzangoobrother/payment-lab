@@ -6,6 +6,11 @@ import seed
 
 CAPTURES = environment.WORK / 'captures'
 SHOWN = 20
+# 캡처하는 표. 표마다 한 행도 빠지지 않아야 한다
+CAPTURED_TABLES = (
+    'acquisition_request', 'reconciliation_issue', 'issue_closure', 'settlement_adjustment', 'settlement_run',
+    'settlement_run_target', 'settlement_item', 'settlement_item_line', 'import_file', 'provider_transaction_record',
+    'acquisition_record', 'payout_record', 'deposit_record', 'settlement_policy_version', 'settlement_job_run')
 
 # source_ref와 해소 근거의 접두 가운데 업무 키로 되어 있거나, 결제 쪽 ID라 같은 덤프에서는 같은 것
 UNCHANGED_PREFIXES = {'ENTRY', 'ACQREQ', 'RESERVATION', 'AUTH', 'CANCEL', 'ACQREC', 'PAYOUT', 'DEPOSIT', 'FILE'}
@@ -48,6 +53,22 @@ def keyed(items, key):
 
 def slash(*parts):
     return '/'.join(str(part) for part in parts)
+
+
+def require_references(items, column, what):
+    """외래 키가 없는 참조가 가리키는 행이 없으면 캡처하지 않는다. 확인에 쓴 column은 뺀다."""
+    broken = [item for item in items if item.pop(column, '0') == '1']
+    if broken:
+        raise SystemExit(f'캡처 실패: {what}. {len(broken)}행, 첫 행 {broken[0]}')
+    return items
+
+
+def require_complete(tables):
+    """조인에서 조용히 빠진 행이 없는지 표의 행 수와 대조한다."""
+    counted = rows('SELECT ' + ', '.join(f'(SELECT COUNT(*) FROM {t}) {t}' for t in CAPTURED_TABLES))[0]
+    short = [f'{t} {len(tables[t])}/{counted[t]}' for t in CAPTURED_TABLES if len(tables[t]) != int(counted[t])]
+    if short:
+        raise SystemExit('캡처 실패: 표의 행 수와 다릅니다(캡처/표): ' + ', '.join(short))
 
 
 def number_within(items, group, column):
@@ -131,11 +152,12 @@ def capture_tables():
 
     # 회차 안의 저장 순서를 함께 비교한다(ID 자체는 비교하지 않는다)
     run_columns = ('business_date', 'revision')
-    tables['settlement_run_target'] = keyed(number_within(rows(
+    tables['settlement_run_target'] = keyed(number_within(require_references(rows(
         'SELECT r.business_date, r.revision, t.source_ref, t.kind, t.disposition, t.exclusion_reason, t.provider, '
-        't.payout_group_id, a.adjustment_ref, t.open_issue_count, t.closed_issue_count, t.processed '
+        't.payout_group_id, a.adjustment_ref, t.open_issue_count, t.closed_issue_count, t.processed, '
+        't.adjustment_id IS NOT NULL AND a.id IS NULL missing_adjustment '
         'FROM settlement_run_target t JOIN settlement_run r ON r.id = t.run_id '
-        'LEFT JOIN settlement_adjustment a ON a.id = t.adjustment_id ORDER BY t.id'), run_columns, 'target_order'),
+        'LEFT JOIN settlement_adjustment a ON a.id = t.adjustment_id ORDER BY t.id'), 'missing_adjustment', '회차 대상이 가리키는 조정이 없습니다'), run_columns, 'target_order'),
         lambda r: slash(r['business_date'], r['revision'], r['source_ref']))
 
     item_columns = ('kind', 'source_ref', 'provider', 'payout_group_id', 'expected_date', 'payout_status',
@@ -147,12 +169,14 @@ def capture_tables():
         'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id ORDER BY i.id'), run_columns, 'item_order'),
         lambda r: r['source_ref'])
 
-    tables['settlement_item_line'] = line_table(rows(
+    # acquisition_record_id에는 외래 키가 없다. 내부 조인이면 없는 결과를 가리키는 행이 캡처에서 사라진다
+    tables['settlement_item_line'] = line_table(require_references(rows(
         'SELECT i.source_ref, l.external_acquisition_id, l.request_id, l.kind, l.result_amount, l.request_amount, '
         'l.payment_entry_id, l.payment_id, l.counted, l.exclusion, a.provider record_provider, '
-        'a.external_acquisition_id record_key FROM settlement_item_line l '
-        'JOIN settlement_item i ON i.id = l.item_id '
-        'JOIN acquisition_record a ON a.id = l.acquisition_record_id ORDER BY l.id'))
+        'a.external_acquisition_id record_key, a.id IS NULL missing_record FROM settlement_item_line l '
+        'LEFT JOIN settlement_item i ON i.id = l.item_id '
+        'LEFT JOIN acquisition_record a ON a.id = l.acquisition_record_id ORDER BY l.id'),
+        'missing_record', '마감 행이 가리키는 매입 결과가 없습니다'))
 
     tables['import_file'] = keyed(rows(
         'SELECT source_type, source, business_date, content_hash, row_count, inserted_count, duplicate_count, '
@@ -186,6 +210,7 @@ def capture_tables():
         lambda r: r['version'])
 
     tables['settlement_job_run'] = job_runs()
+    require_complete(tables)
     return tables
 
 
@@ -283,6 +308,21 @@ def audit(input_name, row_count):
     check('② 확정 행의 원장 중복', number(
         'SELECT COUNT(*) FROM (SELECT payment_entry_id FROM settlement_item_line WHERE payment_entry_id IS NOT NULL '
         'GROUP BY payment_entry_id HAVING COUNT(*) > 1) d'), 0)
+
+    # 마감 행의 원장 연결. payment_entry_id는 해시에 없어 비었거나 다른 원장을 가리켜도 해시가 같다
+    scope = " AND i.provider = 'A'" if input_name == 'mismatch' else ''
+    lines = 'SELECT COUNT(*) FROM settlement_item_line l JOIN settlement_item i ON i.id = l.item_id'
+    check('② 확정 행의 원장 미연결', number(f'{lines} WHERE l.payment_entry_id IS NULL{scope}'), 0)
+    check('② 확정 행의 원장 연결 일치', number(
+        f'{lines} '
+        'JOIN acquisition_record a ON a.id = l.acquisition_record_id AND a.provider = i.provider '
+        'AND a.external_acquisition_id = l.external_acquisition_id AND a.request_id = l.request_id '
+        'AND a.amount = l.result_amount '
+        'JOIN acquisition_request r ON r.provider = a.provider AND r.request_id = a.request_id '
+        'AND r.amount = l.request_amount AND r.payment_entry_id = l.payment_entry_id '
+        'JOIN payment_entry e ON e.id = r.payment_entry_id AND e.amount = r.amount '
+        f'JOIN payment_leg g ON g.id = e.leg_id AND g.payment_id = l.payment_id WHERE TRUE{scope}'),
+        number(f'{lines} WHERE TRUE{scope}'))
 
     ledger = pairs(
         'SELECT a.provider, SUM(e.amount) FROM payment_entry e JOIN payment_attempt a ON a.id = e.attempt_id '

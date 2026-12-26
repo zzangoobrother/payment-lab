@@ -1,0 +1,713 @@
+# 규칙마다 켜지는 경우와 켜지지 않는 경우를 둔다. 켜지지 않는 경우는 되도록 임계값 바로 아래로 잡는다.
+# 시작 시각이 0이면 time()을 쓰는 규칙이 맞지 않아 테스트마다 start_timestamp를 준다(1767225600).
+# 입력 시계열이 끝난 뒤를 평가하면 결과가 어긋나므로 모든 시계열을 평가 시각보다 길게 둔다.
+rule_files:
+  - ../rules/payment-lab.yml
+
+evaluation_interval: 15s
+
+tests:
+  # 거절만 많으면 장애 비율 알림이 켜지지 않는다(5분 동안 승인 10, 거절 90)
+  - name: '거절만 많으면 장애 비율 알림이 켜지지 않는다(5분 동안 승인 10, 거절 90)'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0+0.5x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="DECLINED",reason="NONE"}'
+        values: '0+4.5x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="UNKNOWN",reason="NONE"}'
+        values: '0x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="NOT_SENT",reason="CONNECT_FAILED"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts: []
+
+  # 0이던 UNKNOWN이 한 수집 간격에 몰려 생기면 켜진다
+  - name: '0이던 UNKNOWN이 한 수집 간격에 몰려 생기면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0+1x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="UNKNOWN",reason="NONE"}'
+        values: '0x10 10x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              provider: 'A'
+            exp_annotations: &AuthorizationFailureRatioHigh
+              summary: '결제사의 승인 장애 비율(미확정과 미전송)이 20%를 넘습니다'
+              runbook: 'README "지표와 알림 (Phase 5b)" 절'
+
+  # 20건 미만이면 켜지지 않는다(10건 중 5건 UNKNOWN)
+  - name: '20건 미만이면 켜지지 않는다(10건 중 5건 UNKNOWN)'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0x4 5x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="UNKNOWN",reason="NONE"}'
+        values: '0x4 5x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts: []
+
+  # 19건이면 켜지지 않는다(그중 10건 UNKNOWN)
+  - name: '19건이면 켜지지 않는다(그중 10건 UNKNOWN)'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0x4 9x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="UNKNOWN",reason="NONE"}'
+        values: '0x4 10x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts: []
+
+  # 비율이 정확히 20%면 켜지지 않는다(20건 중 4건)
+  - name: '비율이 정확히 20%면 켜지지 않는다(20건 중 4건)'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0x4 16x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="UNKNOWN",reason="NONE"}'
+        values: '0x4 4x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts: []
+
+  # 20건 중 5건이 미전송이면 켜지고, 결제사별로 따로 판정한다
+  - name: '20건 중 5건이 미전송이면 켜지고, 결제사별로 따로 판정한다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0x4 15x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="NOT_SENT",reason="CIRCUIT_OPEN"}'
+        values: '0x4 5x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="B",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0x4 100x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              provider: 'A'
+            exp_annotations: *AuthorizationFailureRatioHigh
+
+  # 복구 단계와 취소의 결과는 장애 비율에 넣지 않는다
+  - name: '복구 단계와 취소의 결과는 장애 비율에 넣지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="INITIAL",result="APPROVED",reason="NONE"}'
+        values: '0x4 20x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="AUTHORIZE",phase="RECOVERY",result="NOT_SENT",reason="CONFIRMED_NOT_PROCESSED"}'
+        values: '0x4 20x40'
+      - series: 'payment_attempt_results_total{instance="a",provider="A",channel="ONLINE",operation="CANCEL",phase="INITIAL",result="UNKNOWN",reason="NONE"}'
+        values: '0x4 20x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AuthorizationFailureRatioHigh
+        exp_alerts: []
+
+  # 30분 넘은 미확정이 있으면 켜지고, 인스턴스가 같은 DB를 본 값은 하나로 합친다
+  - name: '30분 넘은 미확정이 있으면 켜지고, 인스턴스가 같은 DB를 본 값은 하나로 합친다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_unresolved_long{instance="a",task_type="INQUIRE_AUTHORIZATION"}'
+        values: '1x20'
+      - series: 'payment_recovery_unresolved_long{instance="b",task_type="INQUIRE_AUTHORIZATION"}'
+        values: '1x20'
+      - series: 'payment_recovery_unresolved_long{instance="a",task_type="INQUIRE_CANCELLATION"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: UnresolvedOver30Minutes
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+              task_type: 'INQUIRE_AUTHORIZATION'
+            exp_annotations: &UnresolvedOver30Minutes
+              summary: '30분 넘게 미확정인 결제 시도가 있습니다'
+              runbook: 'README "지표와 알림 (Phase 5b)" 절'
+
+  # 30분 넘은 미확정이 없으면 켜지지 않는다(30분 안의 미확정은 있다)
+  - name: '30분 넘은 미확정이 없으면 켜지지 않는다(30분 안의 미확정은 있다)'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_unresolved_long{instance="a",task_type="INQUIRE_AUTHORIZATION"}'
+        values: '0x20'
+      - series: 'payment_recovery_unresolved_age_max_seconds{instance="a",task_type="INQUIRE_AUTHORIZATION"}'
+        values: '1799x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: UnresolvedOver30Minutes
+        exp_alerts: []
+
+  # 60초 넘게 밀린 상태가 2분 지속되면 켜진다
+  - name: '60초 넘게 밀린 상태가 2분 지속되면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_overdue_age_max_seconds{instance="a",task_type="INQUIRE_AUTHORIZATION"}'
+        values: '61x20'
+    alert_rule_test:
+      - eval_time: 1m45s
+        alertname: RecoveryStuck
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: RecoveryStuck
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+              task_type: 'INQUIRE_AUTHORIZATION'
+            exp_annotations: &RecoveryStuck
+              summary: '실행 시각이 지난 복구 작업이 처리되지 않고 밀려 있습니다'
+              runbook: 'README "복구 작업 점검" 절'
+
+  # 딱 60초 밀린 것으로는 켜지지 않는다
+  - name: '딱 60초 밀린 것으로는 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_overdue_age_max_seconds{instance="a",task_type="INQUIRE_AUTHORIZATION"}'
+        values: '60x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RecoveryStuck
+        exp_alerts: []
+
+  # A가 40초, 이어서 B가 40초 연속 실패해도 켜지지 않는다
+  - name: 'A가 40초, 이어서 B가 40초 연속 실패해도 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a"}'
+        values: '3 3 3 0x17'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="b"}'
+        values: '0 0 0 3 3 3 0x14'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RecoveryClaimFailing
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: RecoveryClaimFailing
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: RecoveryClaimFailing
+        exp_alerts: []
+
+  # A의 연속 실패가 75초 지속되면 A만 켜진다
+  - name: 'A의 연속 실패가 75초 지속되면 A만 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a"}'
+        values: '3x20'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="b"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m15s
+        alertname: RecoveryClaimFailing
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+              instance: 'a'
+            exp_annotations: &RecoveryClaimFailing
+              summary: '복구 작업 선점이 연속으로 실패합니다'
+              runbook: 'README "복구 작업 점검" 절'
+
+  # 연속 실패가 2에 머물면 켜지지 않는다
+  - name: '연속 실패가 2에 머물면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a"}'
+        values: '2x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RecoveryClaimFailing
+        exp_alerts: []
+
+  # 격리된 작업이 있으면 켜진다
+  - name: '격리된 작업이 있으면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_tasks{instance="a",task_type="SEND_COMPENSATION_CANCEL",state="PARKED"}'
+        values: '1x20'
+      - series: 'payment_recovery_tasks{instance="a",task_type="SEND_COMPENSATION_CANCEL",state="PENDING"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RecoveryTaskParked
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              task_type: 'SEND_COMPENSATION_CANCEL'
+            exp_annotations: &RecoveryTaskParked
+              summary: '격리(PARKED)된 복구 작업이 있습니다'
+              runbook: 'README "격리(PARKED) 작업 점검 절차" 절'
+
+  # 대기 작업만 있으면 켜지지 않는다
+  - name: '대기 작업만 있으면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_tasks{instance="a",task_type="SEND_COMPENSATION_CANCEL",state="PARKED"}'
+        values: '0x20'
+      - series: 'payment_recovery_tasks{instance="a",task_type="SEND_COMPENSATION_CANCEL",state="PENDING"}'
+        values: '5x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RecoveryTaskParked
+        exp_alerts: []
+
+  # 두 수집 사이에 열렸다가 HALF_OPEN이 돼도 전이 횟수로 켜진다
+  - name: '두 수집 사이에 열렸다가 HALF_OPEN이 돼도 전이 횟수로 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_gateway_circuit_transitions_total{instance="a",provider="A",to="OPEN"}'
+        values: '0 0 0 1x40'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="OPEN"}'
+        values: '0x44'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="HALF_OPEN"}'
+        values: '0 0 0 1x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CircuitOpened
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              instance: 'a'
+              provider: 'A'
+            exp_annotations: &CircuitOpened
+              summary: '결제사 회로가 열렸습니다'
+              runbook: 'README "Circuit Breaker와 Bulkhead" 절'
+      - eval_time: 6m
+        alertname: CircuitOpened
+        exp_alerts: []
+
+  # 전이가 오래전이어도 지금 OPEN이면 켜진다
+  - name: '전이가 오래전이어도 지금 OPEN이면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_gateway_circuit_transitions_total{instance="a",provider="A",to="OPEN"}'
+        values: '1x40'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="OPEN"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CircuitOpened
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              instance: 'a'
+              provider: 'A'
+            exp_annotations: *CircuitOpened
+
+  # 강제로 연 회로도 켜진다
+  - name: '강제로 연 회로도 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_gateway_circuit_transitions_total{instance="a",provider="A",to="OPEN"}'
+        values: '0x40'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="FORCED_OPEN"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CircuitOpened
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              instance: 'a'
+              provider: 'A'
+            exp_annotations: *CircuitOpened
+
+  # 예전에 열렸고 지금은 HALF_OPEN이며 최근에 닫힘 전이만 있으면 켜지지 않는다
+  - name: '예전에 열렸고 지금은 HALF_OPEN이며 최근에 닫힘 전이만 있으면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_gateway_circuit_transitions_total{instance="a",provider="A",to="OPEN"}'
+        values: '2x40'
+      - series: 'payment_gateway_circuit_transitions_total{instance="a",provider="A",to="CLOSED"}'
+        values: '0 0 0 1x40'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="OPEN"}'
+        values: '0x44'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="HALF_OPEN"}'
+        values: '1x40'
+      - series: 'payment_gateway_circuit_state{instance="a",provider="A",state="CLOSED"}'
+        values: '0x44'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CircuitOpened
+        exp_alerts: []
+
+  # 요청의 94%만 500ms 안이면 p95가 넘어 5분 뒤 켜진다
+  - name: '요청의 94%만 500ms 안이면 p95가 넘어 5분 뒤 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="0.5"}'
+        values: '0+94x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="1.0"}'
+        values: '0+100x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="+Inf"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - eval_time: 4m45s
+        alertname: PaymentApiSlow
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PaymentApiSlow
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+            exp_annotations: &PaymentApiSlow
+              summary: '결제 API의 p95 응답시간이 500ms를 넘습니다'
+              runbook: 'README "지표와 알림 (Phase 5b)" 절'
+
+  # 요청의 96%가 500ms 안이면 켜지지 않는다
+  - name: '요청의 96%가 500ms 안이면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="0.5"}'
+        values: '0+96x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="1.0"}'
+        values: '0+100x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="+Inf"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: PaymentApiSlow
+        exp_alerts: []
+
+  # 취소 경로가 느린 것은 결제 생성 알림에 넣지 않는다
+  - name: '취소 경로가 느린 것은 결제 생성 알림에 넣지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="0.5"}'
+        values: '0+100x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="1.0"}'
+        values: '0+100x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments",le="+Inf"}'
+        values: '0+100x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments/{id}/cancel",le="0.5"}'
+        values: '0+0x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments/{id}/cancel",le="1.0"}'
+        values: '0+100x60'
+      - series: 'http_server_requests_seconds_bucket{instance="a",method="POST",uri="/v1/payments/{id}/cancel",le="+Inf"}'
+        values: '0+100x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: PaymentApiSlow
+        exp_alerts: []
+
+  # 커넥션 대기가 1분 지속되면 켜진다
+  - name: '커넥션 대기가 1분 지속되면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'hikaricp_connections_pending{instance="a",pool="HikariPool-1"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: ConnectionPoolExhausted
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ConnectionPoolExhausted
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              instance: 'a'
+              pool: 'HikariPool-1'
+            exp_annotations: &ConnectionPoolExhausted
+              summary: 'DB 커넥션을 기다리는 요청이 있습니다'
+              runbook: 'README "지표와 알림 (Phase 5b)" 절'
+
+  # 대기가 45초 만에 풀리면 켜지지 않는다
+  - name: '대기가 45초 만에 풀리면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'hikaricp_connections_pending{instance="a",pool="HikariPool-1"}'
+        values: '1 1 1 1 0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ConnectionPoolExhausted
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ConnectionPoolExhausted
+        exp_alerts: []
+
+  # 최근 만료된 영업일이 있으면 켜진다
+  - name: '최근 만료된 영업일이 있으면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_schedule_expired_recent{instance="a"}'
+        values: '1x20'
+      - series: 'settlement_schedule_expired_recent{instance="b"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ScheduleDayExpired
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+            exp_annotations: &ScheduleDayExpired
+              summary: '최근에 만료(EXPIRED)된 정산 영업일이 있습니다'
+              runbook: 'README "`EXPIRED`가 된 영업일" 절'
+
+  # 최근 만료가 없으면 총 만료 수가 있어도 켜지지 않는다
+  - name: '최근 만료가 없으면 총 만료 수가 있어도 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_schedule_expired_recent{instance="a"}'
+        values: '0x20'
+      - series: 'settlement_schedule_days{instance="a",status="EXPIRED"}'
+        values: '4x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ScheduleDayExpired
+        exp_alerts: []
+
+  # 48시간을 넘긴 영업일이 있으면 켜진다
+  - name: '48시간을 넘긴 영업일이 있으면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_schedule_open_age_max_seconds{instance="a"}'
+        values: '172801x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ScheduleDayStuck
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+            exp_annotations: &ScheduleDayStuck
+              summary: '끝나지 않은 정산 영업일이 48시간을 넘었습니다'
+              runbook: 'README "멈춘 까닭 보기" 절'
+
+  # 딱 48시간이면 켜지지 않는다
+  - name: '딱 48시간이면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_schedule_open_age_max_seconds{instance="a"}'
+        values: '172800x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ScheduleDayStuck
+        exp_alerts: []
+
+  # 행이 없는 영업일이 30분 지속되면 켜지고, 스케줄을 끈 인스턴스의 0은 무시한다
+  - name: '행이 없는 영업일이 30분 지속되면 켜지고, 스케줄을 끈 인스턴스의 0은 무시한다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_schedule_missing_days{instance="a"}'
+        values: '1x130'
+      - series: 'settlement_schedule_missing_days{instance="b"}'
+        values: '0x130'
+    alert_rule_test:
+      - eval_time: 29m45s
+        alertname: ScheduleDayMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ScheduleDayMissing
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+            exp_annotations: &ScheduleDayMissing
+              summary: '열렸어야 할 정산 영업일 행이 없습니다'
+              runbook: 'README "일별 체인 스케줄" 절'
+
+  # 29분 45초 만에 행이 열리면 켜지지 않는다
+  - name: '29분 45초 만에 행이 열리면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_schedule_missing_days{instance="a"}'
+        values: '1x119 0x20'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ScheduleDayMissing
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: ScheduleDayMissing
+        exp_alerts: []
+
+  # PREPARED 회차가 1시간을 넘기면 켜진다
+  - name: 'PREPARED 회차가 1시간을 넘기면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_close_prepared_age_seconds{instance="a"}'
+        values: '3601x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SettlementCloseStuck
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+            exp_annotations: &SettlementCloseStuck
+              summary: '마감 회차가 1시간 넘게 PREPARED로 남아 있습니다'
+              runbook: 'README "중단된 마감" 절'
+
+  # 딱 1시간이면 켜지지 않는다
+  - name: '딱 1시간이면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_close_prepared_age_seconds{instance="a"}'
+        values: '3600x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SettlementCloseStuck
+        exp_alerts: []
+
+  # 미입금·입금 부족의 OPEN 이슈가 있으면 켜진다
+  - name: '미입금·입금 부족의 OPEN 이슈가 있으면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_issues{instance="a",issue_type="NOT_DEPOSITED",status="OPEN",provider="A",handling="INVESTIGATE"}'
+        values: '1x20'
+      - series: 'settlement_issues{instance="a",issue_type="DEPOSIT_SHORT",status="OPEN",provider="B",handling="INVESTIGATE"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DepositOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              issue_type: 'NOT_DEPOSITED'
+              provider: 'A'
+            exp_annotations: &DepositOverdue
+              summary: '지급 예정일이 지난 미입금 이슈가 있습니다'
+              runbook: 'README "입금 단계 이슈와 대응" 절'
+          - exp_labels:
+              severity: 'warning'
+              issue_type: 'DEPOSIT_SHORT'
+              provider: 'B'
+            exp_annotations: *DepositOverdue
+
+  # WAITING인 미입금과 다른 유형의 OPEN 이슈로는 켜지지 않는다
+  - name: 'WAITING인 미입금과 다른 유형의 OPEN 이슈로는 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'settlement_issues{instance="a",issue_type="NOT_DEPOSITED",status="WAITING",provider="A",handling="INVESTIGATE"}'
+        values: '3x20'
+      - series: 'settlement_issues{instance="a",issue_type="AMOUNT_MISMATCH",status="OPEN",provider="A",handling="INVESTIGATE"}'
+        values: '3x20'
+      - series: 'settlement_issues{instance="a",issue_type="DEPOSIT_SHORT",status="OPEN",provider="A",handling="INVESTIGATE"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DepositOverdue
+        exp_alerts: []
+
+  # 기동 뒤 한 번도 성공하지 못하면 1분 뒤 켜진다
+  - name: '기동 뒤 한 번도 성공하지 못하면 1분 뒤 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_metrics_snapshot_last_success_seconds{instance="a",group="settlement"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: MetricsSnapshotStale
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: MetricsSnapshotStale
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              instance: 'a'
+              group: 'settlement'
+            exp_annotations: &MetricsSnapshotStale
+              summary: '상태 집계가 갱신되지 않아 지표가 옛 값일 수 있습니다'
+              runbook: 'README "지표와 알림 (Phase 5b)" 절'
+
+  # 성공하다 멈추면 유예 없이 5분을 넘기는 즉시 켜진다
+  - name: '성공하다 멈추면 유예 없이 5분을 넘기는 즉시 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_metrics_snapshot_last_success_seconds{instance="a",group="settlement"}'
+        values: '1767225600+0x40'
+    alert_rule_test:
+      - eval_time: 4m45s
+        alertname: MetricsSnapshotStale
+        exp_alerts: []
+      - eval_time: 5m15s
+        alertname: MetricsSnapshotStale
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+              instance: 'a'
+              group: 'settlement'
+            exp_annotations: *MetricsSnapshotStale
+
+  # 수집 실패가 1분 지속되면 켜진다
+  - name: '수집 실패가 1분 지속되면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'up{job="payment-lab",instance="host.docker.internal:8081"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: AppDown
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: AppDown
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+              job: 'payment-lab'
+              instance: 'host.docker.internal:8081'
+            exp_annotations: &AppDown
+              summary: 'Prometheus가 앱의 지표를 수집하지 못합니다'
+              runbook: 'README "지표와 알림 (Phase 5b)" 절'
+
+  # 45초 만에 살아나면 켜지지 않고, 다른 job은 보지 않는다
+  - name: '45초 만에 살아나면 켜지지 않고, 다른 job은 보지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'up{job="payment-lab",instance="host.docker.internal:8081"}'
+        values: '0 0 0 0 1x20'
+      - series: 'up{job="prometheus",instance="localhost:9090"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AppDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: AppDown
+        exp_alerts: []

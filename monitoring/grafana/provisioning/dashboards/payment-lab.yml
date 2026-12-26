@@ -1,0 +1,10 @@
+apiVersion: 1
+
+providers:
+  - name: payment-lab
+    type: file
+    # 화면에서 고치거나 지울 수 없게 한다. 고칠 때는 저장소의 JSON을 바꾼다
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

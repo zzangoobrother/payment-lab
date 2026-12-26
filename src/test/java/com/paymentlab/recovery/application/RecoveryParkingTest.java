@@ -19,6 +19,7 @@ import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.RecoveryScenarios;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -557,7 +558,8 @@ class RecoveryParkingTest extends RecoveryScenarios {
         testTime.advance(Duration.ofSeconds(10));
         RecoveryProperties one = new RecoveryProperties(properties.enabled(), properties.pollInterval(), 1,
                 properties.taskLease(), properties.alertAfter(), properties.maxApplyFailures());
-        RecoveryWorker singleWorker = new RecoveryWorker(claimer, handlers, one, failureRecorder);
+        RecoveryWorker singleWorker = new RecoveryWorker(claimer, handlers, one, failureRecorder,
+                new ClaimMetrics(new SimpleMeterRegistry()));
 
         // 첫 실행: 가장 오래된 A가 선점돼 실패하고 5초 뒤로 재예약된다
         assertThat(singleWorker.runOnce(OWNER)).isEqualTo(1);

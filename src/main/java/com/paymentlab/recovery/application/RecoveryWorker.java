@@ -30,15 +30,17 @@ public class RecoveryWorker {
     private final Map<String, RecoveryHandler<?>> handlers;
     private final RecoveryProperties properties;
     private final RecoveryFailureRecorder failureRecorder;
+    private final ClaimMetrics claimMetrics;
 
     public RecoveryWorker(RecoveryClaimer claimer, List<RecoveryHandler<?>> handlers,
-            RecoveryProperties properties, RecoveryFailureRecorder failureRecorder) {
+            RecoveryProperties properties, RecoveryFailureRecorder failureRecorder, ClaimMetrics claimMetrics) {
         this.claimer = claimer;
         // 같은 작업 유형의 처리기가 둘 이상이면 기동 시점에 IllegalStateException으로 실패한다
         this.handlers = handlers.stream()
                 .collect(Collectors.toUnmodifiableMap(RecoveryHandler::taskType, Function.identity()));
         this.properties = properties;
         this.failureRecorder = failureRecorder;
+        this.claimMetrics = claimMetrics;
     }
 
     /**
@@ -63,8 +65,10 @@ public class RecoveryWorker {
             } catch (RuntimeException e) {
                 log.error("복구 작업 선점 실패, 이번 실행을 마칩니다: exception={}{}", e.getClass().getSimpleName(),
                         SqlFailureSummary.of(e));
+                claimMetrics.failed();
                 return claimedCount;
             }
+            claimMetrics.succeeded();
             if (next.isEmpty()) {
                 break;
             }

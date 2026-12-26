@@ -6,11 +6,13 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 
+import com.paymentlab.settlement.application.AcquisitionRequestCreator;
 import com.paymentlab.settlement.application.CloseEvaluator;
 import com.paymentlab.settlement.application.ClosePreparer;
 import com.paymentlab.settlement.application.IssueCloseService;
 import com.paymentlab.settlement.application.JobRequest;
 import com.paymentlab.settlement.application.JobRunSummary;
+import com.paymentlab.settlement.application.RunGuard;
 import com.paymentlab.settlement.application.SettlementHooks;
 import com.paymentlab.settlement.application.SettlementJobRunner;
 import com.paymentlab.settlement.application.SettlementProperties;
@@ -39,12 +41,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
- * 준비와 청크 트랜잭션이 lease보다 길어도 살아 있는 마감이 중단 처리되지 않는다(5c 설계 5.6).
+ * 마감의 준비와 청크 트랜잭션, 청구 생성 트랜잭션이 lease보다 길어도 살아 있는 실행이 중단 처리되지 않는다(5c 설계 5.6).
  * <p>
- * 경쟁 명령은 수동 종결이다. 만료 실행의 중단 처리를 그대로 커밋하기 때문이다. 종결이 잠금에서 멈춘 것을 확인한 뒤
+ * 마감의 경쟁 명령은 수동 종결이다. 만료 실행의 중단 처리를 그대로 커밋하기 때문이다. 종결이 잠금에서 멈춘 것을 확인한 뒤
  * 마감을 진행시키고, 마감의 트랜잭션이 커밋되면 종결이 끝나기를 기다려 순서를 고정한다.
  */
 class LongTransactionLeaseTest extends IntegrationTest {
@@ -73,6 +76,10 @@ class LongTransactionLeaseTest extends IntegrationTest {
     SettlementHooks hooks;
     @MockitoSpyBean
     CloseEvaluator evaluator;
+    @Autowired
+    AcquisitionRequestCreator creator;
+    @MockitoSpyBean
+    RunGuard guard;
 
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
     /** 마감의 트랜잭션 중에 시작한 수동 종결. */
@@ -182,5 +189,40 @@ class LongTransactionLeaseTest extends IntegrationTest {
 
         assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
         assertCloseSurvived(issueId);
+    }
+
+    /**
+     * 경쟁 명령은 배타가 아닌 작업의 시작이다. 만료로 보이는 청구 실행의 행 잠금을 기다리다가, 생성이 커밋되면 다시
+     * 읽은 lease로 만료를 판단한다.
+     */
+    @Test
+    void requestCreationOutlivingItsLeaseStaysRunning() {
+        new LedgerRows(jdbcTemplate, transactionManager, testTime, DAY).card("A");
+        AtomicReference<Future<JobRunSummary>> other = new AtomicReference<>();
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            // 처음 부르는 곳이 생성 트랜잭션이다. 뒤의 호출은 두 실행의 종료다
+            if (other.get() == null) {
+                testTime.advance(properties.job().lease().plusMinutes(1));
+                JobRequest importing = new JobRequest(JobType.IMPORT_PAYOUTS, DAY, "A", "ops", "테스트");
+                other.set(pool.submit(() -> runner.run(importing, run -> { })));
+                LockWaits.await("settlement_job_run", 1);
+            }
+            return null;
+        // 트랜잭션 프록시를 거쳐 스텁하면 MANDATORY에 걸리므로 안쪽의 스파이에 건다
+        }).when(AopTestUtils.<RunGuard>getUltimateTargetObject(guard)).saveProgress(any());
+        JobRequest request = new JobRequest(JobType.SUBMIT_ACQUISITION, DAY, "A", "ops", "테스트");
+
+        JobRunSummary summary = runner.run(request, run -> {
+            creator.create("A", DAY, run);
+            try {
+                assertThat(other.get().get(10, TimeUnit.SECONDS).status()).isEqualTo(JobRunStatus.SUCCEEDED);
+            } catch (Exception e) {
+                throw new AssertionError("다른 작업이 끝나지 않았다", e);
+            }
+        });
+
+        assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
+        assertThat(summary.counts()).containsEntry("created", 1L);
     }
 }

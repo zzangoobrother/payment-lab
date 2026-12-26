@@ -57,11 +57,6 @@ public class CardLedgerReader {
         return findCancelEntryId(legId).isPresent();
     }
 
-    /** Leg의 카드 승인 원장 ID. */
-    public Optional<Long> findAuthorizationEntryId(long legId) {
-        return Optional.ofNullable(findAuthorizationEntryIds(List.of(legId)).get(legId));
-    }
-
     /** Leg의 카드 취소 원장 ID. */
     public Optional<Long> findCancelEntryId(long legId) {
         return Optional.ofNullable(findCancelEntryIds(List.of(legId)).get(legId));

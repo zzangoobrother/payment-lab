@@ -35,12 +35,18 @@ import org.testcontainers.mysql.MySQLContainer;
         TestPoints.class, TestFeePolicies.class})
 // 통합 테스트에서는 스케줄러가 DB를 폴링하지 않도록 끄고, 필요한 테스트가 runOnce를 직접 부른다
 @TestPropertySource(properties = {"payment.recovery.enabled=false", "payment.ops.token=" + IntegrationTest.OPS_TOKEN,
+        "payment.client.online-token=" + IntegrationTest.ONLINE_TOKEN,
+        "payment.client.pos-token=" + IntegrationTest.POS_TOKEN,
         // 테스트 중 배경 갱신이 끼어들지 않게 한다. 정책을 바꾸는 테스트는 reload()를 직접 부른다
         "payment.routing.refresh-interval=1h"})
 public abstract class IntegrationTest {
 
     /** 운영 API 테스트가 쓰는 토큰. */
     public static final String OPS_TOKEN = "test-ops-token";
+
+    /** 결제 API 테스트가 쓰는 채널별 비밀값. */
+    public static final String ONLINE_TOKEN = "test-online-token";
+    public static final String POS_TOKEN = "test-pos-token";
 
     private static final int MOCK_GATEWAY_PORT = 8090;
 

@@ -21,6 +21,7 @@ import com.paymentlab.recovery.infrastructure.RecoveryTaskRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -78,7 +79,7 @@ class CompensationStartTest extends RecoveryScenarios {
     }
 
     private ResultActions requestPay(String orderRef, String idempotencyKey) throws Exception {
-        return mockMvc.perform(post("/v1/payments")
+        return mockMvc.perform(post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
                 .header("Idempotency-Key", idempotencyKey)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
@@ -201,7 +202,8 @@ class CompensationStartTest extends RecoveryScenarios {
 
         // 비최종이라 재요청은 202이고, 취소할 수 없다
         requestPay("P-6").andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("RECOVERING"));
-        mockMvc.perform(post("/v1/payments/{id}/cancel", paymentId()).header("Idempotency-Key", "C-P-6"))
+        mockMvc.perform(post("/v1/payments/{id}/cancel", paymentId()).with(TestCallers.as(TestCallers.MEMBER))
+                .header("Idempotency-Key", "C-P-6"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("PAYMENT_NOT_CANCELABLE"));
         // 주문의 활성 결제로 남아 새 키로도 결제할 수 없다

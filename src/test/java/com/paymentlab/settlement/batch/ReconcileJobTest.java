@@ -36,6 +36,7 @@ import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -123,7 +124,7 @@ class ReconcileJobTest extends RecoveryScenarios {
             jdbcTemplate.update("DELETE FROM point_reservation_lot");
             return new GatewayResult.Declined("test");
         }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(new PayCommand("K-X", "O-X", Channel.ONLINE,
+        long paymentId = paymentService.pay(new PayCommand(TestCallers.MEMBER, "K-X", "O-X", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(AMOUNT)),
                         new LegSpec(PaymentMethod.POINT, Money.won(20_000))), "mock-approve")).view().paymentId();
         assertThat(jdbcTemplate.queryForObject("SELECT status FROM point_reservation", String.class))

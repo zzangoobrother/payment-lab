@@ -24,6 +24,7 @@ import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestTime;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -90,7 +91,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     }
 
     private static PayCommand command(String key, String orderRef, long amount, String token) {
-        return new PayCommand(key, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, key, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(amount))), token);
     }
 
@@ -345,7 +346,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
             try {
                 executor.submit(() -> jdbcTemplate.update("""
                         INSERT INTO idempotency_request (client_scope, operation, idem_key, payload_hash,
-                            payment_id, created_at) VALUES ('ONLINE', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
+                            payment_id, created_at) VALUES ('ONLINE:1', 'CREATE_PAYMENT', 'K-1', ?, ?, NOW(6))""",
                         "0".repeat(64), firstPaymentId)).get(10, TimeUnit.SECONDS);
             } finally {
                 executor.shutdownNow();
@@ -687,7 +688,7 @@ class PaymentServiceIntegrationTest extends IntegrationTest {
     @Test
     void pointOnlyWithoutAccountIsInsufficientPoints() {
         testOrders.create(ORDER_REF, Channel.ONLINE, 80_000);
-        PayCommand pointOnly = new PayCommand("K-1", ORDER_REF, Channel.ONLINE,
+        PayCommand pointOnly = new PayCommand(TestCallers.MEMBER, "K-1", ORDER_REF, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.POINT, Money.won(80_000))), null);
 
         assertThatThrownBy(() -> paymentService.pay(pointOnly))

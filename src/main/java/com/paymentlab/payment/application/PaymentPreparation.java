@@ -3,6 +3,7 @@ package com.paymentlab.payment.application;
 import com.paymentlab.gateway.port.AuthorizationRequest;
 import com.paymentlab.gateway.routing.RouteDecision;
 import com.paymentlab.gateway.routing.Router;
+import com.paymentlab.order.OrderOwner;
 import com.paymentlab.order.OrderStub;
 import com.paymentlab.order.OrderStubRepository;
 import com.paymentlab.payment.domain.CardLedgerEvidence;
@@ -59,12 +60,13 @@ public class PaymentPreparation {
     private final PointReservationService points;
     private final PaymentEntryRepository entries;
     private final PointLegSettlement pointLegs;
+    private final PayHooks hooks;
     private final Clock clock;
 
     public PaymentPreparation(OrderStubRepository orders, PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
             Router router, RecoveryScheduling recovery, PointReservationService points,
-            PaymentEntryRepository entries, PointLegSettlement pointLegs, Clock clock) {
+            PaymentEntryRepository entries, PointLegSettlement pointLegs, PayHooks hooks, Clock clock) {
         this.orders = orders;
         this.payments = payments;
         this.legs = legs;
@@ -75,21 +77,38 @@ public class PaymentPreparation {
         this.points = points;
         this.entries = entries;
         this.pointLegs = pointLegs;
+        this.hooks = hooks;
         this.clock = clock;
     }
 
     /**
-     * 주문 행 잠금 → 멱등 조회 → 검증 → 활성 결제 검사 → 라우팅 → 저장 → 포인트 예약 순서로 진행한다.
+     * 채널 검사 → 소유권 검사 → 주문 행 잠금 → 멱등 조회 → 검증 → 활성 결제 검사 → 라우팅 → 저장 → 포인트 예약
+     * 순서로 진행한다.
+     * 소유권은 잠금 없는 스칼라 조회로 판정해 남의 요청이 주인의 잠금을 기다리지 않게 하고, 잠금은 검사한 주문 ID로 건다.
+     * 잠금 전에는 주문 엔티티를 읽지 않는다. 잠금 쿼리가 최초 로딩이어야 잠금 시점의 활성 결제를 읽는다.
      * 이 순서가 동시 요청 직렬화의 근거이며, 재생·검증 오류가 결제사 없음(503)보다 먼저 판정된다.
      * 예약은 라우팅 뒤에 둔다. 결제사가 없으면 포인트 행을 잠그지 않고 끝낸다.
      * authToken 유무만은 요청 형식 검사라서 주문 조회보다 먼저 판정한다.
+     * 호출자의 거래가 아니면 없는 주문과 같은 오류를 낸다.
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public PreparedPayment prepareAndClaim(PayCommand command) {
         requireAuthTokenForCard(command);
-        OrderStub order = orders.findForUpdate(command.channel(), command.orderRef())
-                .orElseThrow(() -> new PaymentException(PaymentErrorCode.ORDER_NOT_FOUND,
-                        "주문을 찾을 수 없습니다: " + command.orderRef()));
+        Caller caller = command.caller();
+        if (!caller.handles(command.channel())) {
+            // 주문을 조회하지 않았으므로 대상 ID가 없다
+            CallerLog.denied("PAY", caller, null);
+            throw orderNotFound(command);
+        }
+        OrderOwner owner = orders.findOwner(command.channel(), command.orderRef())
+                .orElseThrow(() -> orderNotFound(command));
+        if (!caller.owns(owner.channel(), owner.memberId())) {
+            CallerLog.denied("PAY", caller, owner.orderId());
+            throw orderNotFound(command);
+        }
+        hooks.afterOwnershipCheck(owner.orderId());
+        OrderStub order = orders.findForUpdateById(owner.orderId())
+                .orElseThrow(() -> orderNotFound(command));
 
         String payloadHash = PayloadHasher.hash(command.orderRef(), command.channel(), command.legs(),
                 command.cardGroup());
@@ -178,7 +197,7 @@ public class PaymentPreparation {
     private void linkOrderAndSaveIdempotencyRow(PayCommand command, OrderStub order, Payment payment,
             String payloadHash, Instant now) {
         order.assignActivePayment(payment.id());
-        idempotencyRequests.save(IdempotencyRequest.of(command.channel().name(), OPERATION_CREATE_PAYMENT,
+        idempotencyRequests.save(IdempotencyRequest.of(command.caller().idempotencyScope(), OPERATION_CREATE_PAYMENT,
                 command.idempotencyKey(), payloadHash, payment.id(), now));
         // 유일 제약 위반을 커밋 전에, 이 메서드 안에서 드러내기 위해 flush한다
         idempotencyRequests.flush();
@@ -195,7 +214,7 @@ public class PaymentPreparation {
 
     private Optional<IdempotencyRequest> findIdempotencyRow(PayCommand command) {
         return idempotencyRequests.findByClientScopeAndOperationAndIdemKey(
-                command.channel().name(), OPERATION_CREATE_PAYMENT, command.idempotencyKey());
+                command.caller().idempotencyScope(), OPERATION_CREATE_PAYMENT, command.idempotencyKey());
     }
 
     private PreparedPayment replay(IdempotencyRequest row, String payloadHash) {
@@ -204,6 +223,11 @@ public class PaymentPreparation {
                     "같은 멱등 키가 다른 요청 내용으로 사용되었습니다");
         }
         return PreparedPayment.replayOf(row.paymentId());
+    }
+
+    private static PaymentException orderNotFound(PayCommand command) {
+        return new PaymentException(PaymentErrorCode.ORDER_NOT_FOUND,
+                "주문을 찾을 수 없습니다: " + command.orderRef());
     }
 
     private static void requireAuthTokenForCard(PayCommand command) {

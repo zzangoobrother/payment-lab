@@ -34,6 +34,7 @@ import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -115,7 +116,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     }
 
     private void cancel(long paymentId) {
-        cancelService.cancel(new CancelCommand("C-" + paymentId, paymentId));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + paymentId, paymentId));
         assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
     }
 
@@ -487,7 +488,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     void q7_compositeAndCompensatedPaymentsRequestOnlyCardEntries() throws Exception {
         testPoints.earn(MEMBER_ID, 100_000, testTime.now().plus(Duration.ofDays(30)));
         testOrders.create("O-P", Channel.ONLINE, 8_000);
-        paymentService.pay(new PayCommand("PAY-O-P", "O-P", Channel.ONLINE,
+        paymentService.pay(new PayCommand(TestCallers.MEMBER, "PAY-O-P", "O-P", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.POINT, Money.won(8_000))), null));
         long composite = payComposite("O-C");
         long compensated = compensatedPayment("O-X");
@@ -1562,7 +1563,7 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
     }
 
     private static PayCommand composite(String orderRef) {
-        return new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, "PAY-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000)),
                         new LegSpec(PaymentMethod.POINT, Money.won(20_000))),
                 "mock-approve");

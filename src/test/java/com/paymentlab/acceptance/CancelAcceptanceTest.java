@@ -14,6 +14,7 @@ import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -94,17 +95,19 @@ class CancelAcceptanceTest extends IntegrationTest {
     private Reply pay(String key, String orderRef) throws Exception {
         String json = "{\"orderRef\":\"" + orderRef + "\",\"channel\":\"ONLINE\",\"legs\":[{\"method\":\"CARD\","
                 + "\"amount\":" + AMOUNT + "}],\"authToken\":\"mock-approve\"}";
-        return send(request("/v1/payments").header("Content-Type", "application/json")
+        return send(request("/v1/payments").headers(TestCallers.headers(TestCallers.MEMBER))
+                .header("Content-Type", "application/json")
                 .header("Idempotency-Key", key).POST(HttpRequest.BodyPublishers.ofString(json)));
     }
 
     private Reply cancel(long paymentId, String key) throws Exception {
-        return send(request("/v1/payments/" + paymentId + "/cancel").header("Idempotency-Key", key)
+        return send(request("/v1/payments/" + paymentId + "/cancel").headers(TestCallers.headers(TestCallers.MEMBER))
+                .header("Idempotency-Key", key)
                 .POST(HttpRequest.BodyPublishers.noBody()));
     }
 
     private Reply get(long paymentId) throws Exception {
-        return send(request("/v1/payments/" + paymentId).GET());
+        return send(request("/v1/payments/" + paymentId).headers(TestCallers.headers(TestCallers.MEMBER)).GET());
     }
 
     private Reply opsList(String query) throws Exception {

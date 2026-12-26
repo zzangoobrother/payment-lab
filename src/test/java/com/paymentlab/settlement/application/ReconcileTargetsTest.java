@@ -25,6 +25,7 @@ import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestTime;
 import java.time.Duration;
 import java.time.Instant;
@@ -167,7 +168,8 @@ class ReconcileTargetsTest extends RecoveryScenarios {
 
         testTime.set(TWO_DAYS_AGO);
         long paymentWithoutRequest = paidPayment("O-3");
-        cancelService.cancel(new CancelCommand("CANCEL-" + paymentWithoutRequest, paymentWithoutRequest));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER,
+                "CANCEL-" + paymentWithoutRequest, paymentWithoutRequest));
         long approvalWithoutRequest = entryId(paymentWithoutRequest, "AUTHORIZE");
         long cancelWithoutRequest = entryId(paymentWithoutRequest, "CANCEL");
 

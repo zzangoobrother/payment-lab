@@ -12,6 +12,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -58,7 +59,8 @@ abstract class CompensationScenarios extends RecoveryScenarios {
             jdbcTemplate.update("UPDATE point_lot SET reserved = reserved - ? WHERE member_id = ?", POINT, MEMBER_ID);
             return result;
         }).when(gateway).authorize(any());
-        long paymentId = paymentService.pay(new PayCommand("K-" + orderRef, orderRef, Channel.ONLINE,
+        long paymentId = paymentService.pay(new PayCommand(TestCallers.MEMBER,
+                "K-" + orderRef, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(CARD)),
                         new LegSpec(PaymentMethod.POINT, Money.won(POINT))),
                 "mock-approve")).view().paymentId();

@@ -35,6 +35,7 @@ import com.paymentlab.settlement.infrastructure.ClosePreconditionReader.Unmet;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.SourceFileFixtures;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import com.paymentlab.support.TestRoutePolicies;
 import java.time.Duration;
@@ -189,7 +190,7 @@ class DayPlannerTest extends RecoveryScenarios {
         submit(DAY, "A");
         assertThat(step(DAY, SUBMIT)).isEqualTo(view(SUBMIT, RUN, null));
         testTime.set(calendar.endOf(DAY));
-        cancelService.cancel(new CancelCommand("C-1", paymentId));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-1", paymentId));
         testTime.advance(Duration.ofHours(1));
         // 승인 청구가 UNKNOWN이라 취소 원장의 청구를 만들지 않았다
         submit(NEXT_DAY, "A");

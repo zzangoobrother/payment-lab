@@ -17,6 +17,7 @@ import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -50,7 +51,7 @@ class AttemptResultApplierIntegrationTest extends IntegrationTest {
 
     private long prepare() {
         testOrders.create("O-1001", Channel.ONLINE, 80_000);
-        return preparation.prepareAndClaim(new PayCommand("K-1", "O-1001", Channel.ONLINE,
+        return preparation.prepareAndClaim(new PayCommand(TestCallers.MEMBER, "K-1", "O-1001", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "token")).attemptId();
     }
 
@@ -184,7 +185,7 @@ class AttemptResultApplierIntegrationTest extends IntegrationTest {
 
     private long prepareSecond() {
         testOrders.create("O-1002", Channel.ONLINE, 80_000);
-        return preparation.prepareAndClaim(new PayCommand("K-2", "O-1002", Channel.ONLINE,
+        return preparation.prepareAndClaim(new PayCommand(TestCallers.MEMBER, "K-2", "O-1002", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(80_000))), "token")).attemptId();
     }
 

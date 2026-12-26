@@ -16,8 +16,8 @@ import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
+import com.paymentlab.payment.infrastructure.PaymentOwner;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
-import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.idempotency.IdempotencyRequest;
 import com.paymentlab.shared.idempotency.IdempotencyRequestRepository;
 import com.paymentlab.shared.idempotency.PayloadHasher;
@@ -69,17 +69,18 @@ public class CancelPreparation {
     }
 
     /**
-     * 채널 스칼라 조회 → 멱등 조회 → Payment·Leg 잠금 → 상태 판정 → 저장 순서로 진행한다.
+     * 소유자 스칼라 조회 → 소유권 검사 → 멱등 조회 → Payment·Leg 잠금 → 상태 판정 → 저장 순서로 진행한다.
      * 잠금 전에 Payment 엔티티를 읽지 않는다. 잠금 쿼리가 최초 로딩이어야 다른 TX가 그사이 커밋한 상태를 읽는다.
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public PreparedCancel prepare(CancelCommand command) {
         long paymentId = command.paymentId();
-        Channel channel = payments.findChannelById(paymentId).orElseThrow(() -> notFound(paymentId));
-        hooks.afterChannelRead(paymentId);
+        PaymentOwner owner = payments.findOwnerById(paymentId).orElseThrow(() -> notFound(paymentId));
+        requireOwner(command, owner);
+        hooks.afterOwnerRead(paymentId);
 
         String payloadHash = PayloadHasher.hashCancel(paymentId);
-        Optional<IdempotencyRequest> existing = findIdempotencyRow(channel, command);
+        Optional<IdempotencyRequest> existing = findIdempotencyRow(command);
         if (existing.isPresent()) {
             return replay(existing.get(), payloadHash);
         }
@@ -89,10 +90,10 @@ public class CancelPreparation {
         Payment payment = payments.findForUpdateById(paymentId).orElseThrow(() -> notFound(paymentId));
         Instant now = clock.instant();
         return switch (payment.status()) {
-            case PAID -> start(command, payment, channel, payloadHash, now);
+            case PAID -> start(command, payment, payloadHash, now);
             case CANCELING, CANCELED -> {
                 // 새 시도를 만들지 않는다. 같은 키 재생이 같은 응답을 받도록 멱등 행만 남긴다
-                saveIdempotencyRow(command, channel, payloadHash, paymentId, now);
+                saveIdempotencyRow(command, payloadHash, paymentId, now);
                 // 응답은 잠금을 쥔 지금의 상태로 정한다. 커밋 뒤에 다시 조회하면 첫 요청의 완료가 섞여 들어온다
                 yield PreparedCancel.observed(paymentId, lockedView(payment),
                         payment.status() == PaymentStatus.CANCELED ? CancelResultKind.CANCELED
@@ -106,15 +107,15 @@ public class CancelPreparation {
     /** 멱등 키 충돌로 TX1이 롤백된 뒤, 새 트랜잭션에서 먼저 처리된 취소를 찾는다. 없으면 NoSuchElementException. */
     @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
     public PreparedCancel findExisting(CancelCommand command) {
-        Channel channel = payments.findChannelById(command.paymentId())
+        PaymentOwner owner = payments.findOwnerById(command.paymentId())
                 .orElseThrow(() -> new NoSuchElementException("결제가 없습니다: " + command.paymentId()));
-        IdempotencyRequest row = findIdempotencyRow(channel, command).orElseThrow(
+        requireOwner(command, owner);
+        IdempotencyRequest row = findIdempotencyRow(command).orElseThrow(
                 () -> new NoSuchElementException("멱등 행이 없습니다: " + command.idempotencyKey()));
         return replay(row, PayloadHasher.hashCancel(command.paymentId()));
     }
 
-    private PreparedCancel start(CancelCommand command, Payment payment, Channel channel, String payloadHash,
-            Instant now) {
+    private PreparedCancel start(CancelCommand command, Payment payment, String payloadHash, Instant now) {
         long paymentId = payment.id();
         // Payment 잠금을 쥔 채 읽는다. Leg 상태는 Payment 잠금 아래에서만 바뀐다
         List<PaymentLeg> paymentLegs = legs.findByPaymentIdOrderByIdAsc(paymentId);
@@ -123,7 +124,7 @@ public class CancelPreparation {
                 .filter(found -> found.method() == PaymentMethod.CARD)
                 .findFirst();
         if (cardLeg.isEmpty()) {
-            return cancelPointsOnly(command, payment, channel, payloadHash, now);
+            return cancelPointsOnly(command, payment, payloadHash, now);
         }
         PaymentLeg leg = legs.findForUpdateById(cardLeg.get().id()).orElseThrow();
 
@@ -136,7 +137,7 @@ public class CancelPreparation {
         if (!circuits.isConfigured(reference.provider()) || circuits.isOpen(reference.provider())) {
             // 최초 멱등 조회 뒤 잠금을 기다리는 사이 같은 키의 다른 요청이 끝나 행을 커밋했을 수 있다.
             // 이때 503이 재생보다 앞서면 안 되므로 던지기 전에 같은 키를 다시 조회한다(READ_COMMITTED라 새 커밋이 보인다)
-            Optional<IdempotencyRequest> committed = findIdempotencyRow(channel, command);
+            Optional<IdempotencyRequest> committed = findIdempotencyRow(command);
             if (committed.isPresent()) {
                 return replay(committed.get(), payloadHash);
             }
@@ -151,7 +152,7 @@ public class CancelPreparation {
         payment.startCancel(now);
         // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
         recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_CANCELLATION, attempt.leaseUntil(), now);
-        saveIdempotencyRow(command, channel, payloadHash, paymentId, now);
+        saveIdempotencyRow(command, payloadHash, paymentId, now);
 
         return PreparedCancel.started(paymentId, attempt.id(),
                 new CancellationRequest(reference.provider(), merchantRequestId, reference.extTxId(), leg.amount(),
@@ -159,15 +160,15 @@ public class CancelPreparation {
     }
 
     /** 포인트 단독 결제 취소. 회로 검사·Attempt·복구 작업 없이 복원 → CANCELED까지 이 트랜잭션에서 끝낸다. */
-    private PreparedCancel cancelPointsOnly(CancelCommand command, Payment payment, Channel channel,
-            String payloadHash, Instant now) {
+    private PreparedCancel cancelPointsOnly(CancelCommand command, Payment payment, String payloadHash,
+            Instant now) {
         PaymentLeg pointLeg = pointLegs.lockPointLeg(payment.id())
                 .orElseThrow(() -> new IllegalStateException("취소할 Leg가 없습니다: paymentId=" + payment.id()));
         PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
         payment.startCancel(now);
         PaymentEntry restored = pointLegs.restore(payment, pointLeg, now);
         payment.markCanceled(List.of(new LegLedger(pointLeg, use, restored)), now);
-        saveIdempotencyRow(command, channel, payloadHash, payment.id(), now);
+        saveIdempotencyRow(command, payloadHash, payment.id(), now);
         return PreparedCancel.completedLocally(payment.id());
     }
 
@@ -179,17 +180,16 @@ public class CancelPreparation {
         return new PaymentView(payment.id(), payment.status(), payment.amount(), legViews, payment.updatedAt());
     }
 
-    private void saveIdempotencyRow(CancelCommand command, Channel channel, String payloadHash, long paymentId,
-            Instant now) {
-        idempotencyRequests.save(IdempotencyRequest.of(channel.name(), OPERATION_CANCEL_PAYMENT,
+    private void saveIdempotencyRow(CancelCommand command, String payloadHash, long paymentId, Instant now) {
+        idempotencyRequests.save(IdempotencyRequest.of(command.caller().idempotencyScope(), OPERATION_CANCEL_PAYMENT,
                 command.idempotencyKey(), payloadHash, paymentId, now));
         // 유일 제약 위반을 커밋 전에, 이 메서드 안에서 드러내기 위해 flush한다
         idempotencyRequests.flush();
     }
 
-    private Optional<IdempotencyRequest> findIdempotencyRow(Channel channel, CancelCommand command) {
+    private Optional<IdempotencyRequest> findIdempotencyRow(CancelCommand command) {
         return idempotencyRequests.findByClientScopeAndOperationAndIdemKey(
-                channel.name(), OPERATION_CANCEL_PAYMENT, command.idempotencyKey());
+                command.caller().idempotencyScope(), OPERATION_CANCEL_PAYMENT, command.idempotencyKey());
     }
 
     private PreparedCancel replay(IdempotencyRequest row, String payloadHash) {
@@ -198,6 +198,14 @@ public class CancelPreparation {
                     "같은 멱등 키가 다른 요청 내용으로 사용되었습니다");
         }
         return PreparedCancel.replay(row.paymentId());
+    }
+
+    /** 남의 결제는 없는 결제와 같은 오류다. 회원과 채널은 바뀌지 않으므로 잠근 뒤에 다시 검사하지 않는다. */
+    private static void requireOwner(CancelCommand command, PaymentOwner owner) {
+        if (!command.caller().owns(owner.channel(), owner.memberId())) {
+            CallerLog.denied("CANCEL", command.caller(), command.paymentId());
+            throw notFound(command.paymentId());
+        }
     }
 
     private static PaymentException notFound(long paymentId) {

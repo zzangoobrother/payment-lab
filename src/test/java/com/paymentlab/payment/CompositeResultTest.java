@@ -30,6 +30,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -80,7 +81,7 @@ class CompositeResultTest extends RecoveryScenarios {
     }
 
     private static PayCommand composite(String key, String orderRef, String token) {
-        return new PayCommand(key, orderRef, Channel.ONLINE,
+        return new PayCommand(TestCallers.MEMBER, key, orderRef, Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(CARD)),
                         new LegSpec(PaymentMethod.POINT, Money.won(POINT))), token);
     }
@@ -161,7 +162,7 @@ class CompositeResultTest extends RecoveryScenarios {
     @Test
     void compositePaidRegardlessOfLegOrder() {
         orderWithPoints("O-2");
-        PayCommand pointFirst = new PayCommand("K-O-2", "O-2", Channel.ONLINE,
+        PayCommand pointFirst = new PayCommand(TestCallers.MEMBER, "K-O-2", "O-2", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.POINT, Money.won(POINT)),
                         new LegSpec(PaymentMethod.CARD, Money.won(CARD))), "mock-approve");
 

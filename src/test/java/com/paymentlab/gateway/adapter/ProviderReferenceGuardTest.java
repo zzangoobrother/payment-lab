@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.net.URI;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -62,7 +63,8 @@ class ProviderReferenceGuardTest extends RecoveryScenarios {
     void startupFailsWhenUnresolvedCancelAttemptProviderIsNotConfigured() {
         long paymentId = paidPayment("O-PG3");
         // 취소를 접수만 하고(SENDING) 전송 전에 멈춘 상태를 만든다
-        cancelPreparation.prepare(new com.paymentlab.payment.application.CancelCommand("c-pg3", paymentId));
+        cancelPreparation.prepare(new com.paymentlab.payment.application.CancelCommand(TestCallers.MEMBER,
+                "c-pg3", paymentId));
         jdbcTemplate.update("""
                 UPDATE payment_attempt SET provider = 'GONE3' WHERE operation = 'CANCEL' AND leg_id IN
                 (SELECT id FROM payment_leg WHERE payment_id = ?)""", paymentId);

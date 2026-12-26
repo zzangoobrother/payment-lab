@@ -14,6 +14,7 @@ import com.paymentlab.payment.application.PaymentCompletion;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.support.IntegrationTest;
+import com.paymentlab.support.TestCallers;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -84,13 +85,15 @@ class RecoveryAcceptanceTest extends IntegrationTest {
         String json = "{\"orderRef\":\"" + orderRef + "\",\"channel\":\"ONLINE\",\"legs\":[{\"method\":\"CARD\","
                 + "\"amount\":" + AMOUNT + "}],\"authToken\":\"" + token + "\"}";
         return send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/payments"))
+                .headers(TestCallers.headers(TestCallers.MEMBER))
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", key)
                 .POST(HttpRequest.BodyPublishers.ofString(json)));
     }
 
     private Reply get(long paymentId) throws Exception {
-        return send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/payments/" + paymentId)).GET());
+        return send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/payments/" + paymentId))
+                .headers(TestCallers.headers(TestCallers.MEMBER)).GET());
     }
 
     private long count(String table) {

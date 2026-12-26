@@ -25,6 +25,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -85,7 +86,7 @@ class AcquisitionSubmitterTest extends RecoveryScenarios {
     }
 
     private void cancel(long paymentId) {
-        cancelService.cancel(new CancelCommand("CANCEL-" + paymentId, paymentId));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-" + paymentId, paymentId));
         assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
     }
 
@@ -232,7 +233,7 @@ class AcquisitionSubmitterTest extends RecoveryScenarios {
     void requestsGoOnlyToTheProviderOfTheOriginalAuthorization() {
         paidPayment("O-A");
         testOrders.create("O-B", Channel.ONLINE, 50_000);
-        long onB = paymentService.pay(new PayCommand("PAY-O-B", "O-B", Channel.ONLINE,
+        long onB = paymentService.pay(new PayCommand(TestCallers.MEMBER, "PAY-O-B", "O-B", Channel.ONLINE,
                 List.of(new LegSpec(PaymentMethod.CARD, Money.won(50_000))), "mock-approve", "PREMIUM"))
                 .view().paymentId();
         assertThat(paymentStatus(onB)).isEqualTo("PAID");

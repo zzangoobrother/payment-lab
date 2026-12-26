@@ -18,6 +18,7 @@ import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -61,7 +62,7 @@ class AcquisitionRequestCreatorTest extends RecoveryScenarios {
     }
 
     private void cancel(long paymentId) {
-        cancelService.cancel(new CancelCommand("CANCEL-" + paymentId, paymentId));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-" + paymentId, paymentId));
         assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
     }
 
@@ -75,7 +76,8 @@ class AcquisitionRequestCreatorTest extends RecoveryScenarios {
             testPoints.earn(MEMBER_ID, point, testTime.now().plus(Duration.ofDays(30)));
             legs.add(new LegSpec(PaymentMethod.POINT, Money.won(point)));
         }
-        long paymentId = paymentService.pay(new PayCommand("PAY-" + orderRef, orderRef, Channel.ONLINE, legs,
+        long paymentId = paymentService.pay(new PayCommand(TestCallers.MEMBER,
+                "PAY-" + orderRef, orderRef, Channel.ONLINE, legs,
                 card > 0 ? "mock-approve" : null, cardGroup)).view().paymentId();
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
         return paymentId;

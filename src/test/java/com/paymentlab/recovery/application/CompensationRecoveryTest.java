@@ -22,6 +22,7 @@ import com.paymentlab.payment.application.PreparedCancel;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.TestCallers;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -214,7 +215,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
             assertThat(worker.runOnce(OWNER)).isZero();
         }
         assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
-        mockMvc.perform(post("/v1/payments")
+        mockMvc.perform(post("/v1/payments").with(TestCallers.as(TestCallers.MEMBER))
                         .header("Idempotency-Key", "K2-P-6D")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -471,7 +472,7 @@ class CompensationRecoveryTest extends CompensationScenarios {
     @Test
     void sendTaskLinkedToCustomerCancelAttemptIsNotSent() {
         long paymentId = paidPayment("G-5");
-        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand("C-G-5", paymentId));
+        PreparedCancel prepared = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "C-G-5", paymentId));
         jdbcTemplate.update("""
                 INSERT INTO recovery_task (attempt_id, task_type, state, retry_count, next_run_at, version,
                     created_at, updated_at)

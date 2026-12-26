@@ -14,6 +14,7 @@ import com.paymentlab.settlement.domain.JobRunStatus;
 import com.paymentlab.settlement.domain.JobType;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
@@ -107,7 +108,7 @@ class SubmitAcquisitionJobTest extends RecoveryScenarios {
         long paymentId = paidPayment("O-1");
         loseResponseOf(paymentId);
         run(DAY);
-        cancelService.cancel(new CancelCommand("CANCEL-" + paymentId, paymentId));
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-" + paymentId, paymentId));
         LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
 
         assertThat(run(DAY).counts()).isEqualTo(counts(0, 0, 1, 1, 0, 0));

@@ -49,6 +49,11 @@ payment:
     # 운영 API 인증 토큰. 비어 있으면 운영 API 전체가 401이다. 값은 환경 변수로만 주입한다
     token: ${PAYMENT_OPS_TOKEN:}
 
+  client:
+    # 결제 API 앞단의 채널별 비밀값. 비어 있으면 그 채널의 요청은 전부 401이다. 값은 환경 변수로만 주입한다
+    online-token: ${PAYMENT_ONLINE_TOKEN:}
+    pos-token: ${PAYMENT_POS_TOKEN:}
+
 settlement:
   # 영업일 시간대. 영업일 D는 [D 00:00, D+1 00:00)이다
   business-zone: Asia/Seoul

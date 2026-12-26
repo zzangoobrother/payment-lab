@@ -118,8 +118,8 @@ class SchemaConstraintTest extends IntegrationTest {
         // 주문 참조: 같은 채널에서 대소문자만 다른 두 주문
         testOrders.create("O-ABC", Channel.ONLINE, 1_000);
         testOrders.create("O-abc", Channel.ONLINE, 1_000);
-        assertThat(lockedOrderRef("O-ABC")).isEqualTo("O-ABC");
-        assertThat(lockedOrderRef("O-abc")).isEqualTo("O-abc");
+        assertThat(storedOrderRef("O-ABC")).isEqualTo("O-ABC");
+        assertThat(storedOrderRef("O-abc")).isEqualTo("O-abc");
 
         // 멱등성 키
         long paymentId = savedPaymentId("O-PAY");
@@ -220,7 +220,7 @@ class SchemaConstraintTest extends IntegrationTest {
 
     @Test
     void findForUpdateLocksOrderRow() throws Exception {
-        testOrders.create("O-LOCK", Channel.ONLINE, 1_000);
+        long orderId = testOrders.create("O-LOCK", Channel.ONLINE, 1_000).id();
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
 
         CountDownLatch aLocked = new CountDownLatch(1);
@@ -230,7 +230,7 @@ class SchemaConstraintTest extends IntegrationTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             Future<?> a = executor.submit(() -> tx.executeWithoutResult(status -> {
-                orderRepository.findForUpdate(Channel.ONLINE, "O-LOCK").orElseThrow();
+                orderRepository.findForUpdateById(orderId).orElseThrow();
                 // 실제 DB 커밋 직전에 표시한다. B가 반환했다면 이 표시는 이미 되어 있어야 한다.
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                     @Override
@@ -246,7 +246,7 @@ class SchemaConstraintTest extends IntegrationTest {
             // B가 반환할 때 A의 커밋 직전 표시가 이미 있었는지 기록한다
             Future<Boolean> b = executor.submit(() -> tx.execute(status -> {
                 bStarted.countDown();
-                orderRepository.findForUpdate(Channel.ONLINE, "O-LOCK").orElseThrow();
+                orderRepository.findForUpdateById(orderId).orElseThrow();
                 return aAboutToCommit.get();
             }));
             assertThat(bStarted.await(30, TimeUnit.SECONDS)).isTrue();
@@ -290,10 +290,12 @@ class SchemaConstraintTest extends IntegrationTest {
         }
     }
 
-    /** 비관적 잠금 조회는 트랜잭션이 필요하므로 별도 트랜잭션에서 조회해 주문 참조를 돌려준다. */
-    private String lockedOrderRef(String orderRef) {
-        return new TransactionTemplate(transactionManager).execute(status ->
-                orderRepository.findForUpdate(Channel.ONLINE, orderRef).map(OrderStub::orderRef).orElse(null));
+    /** (channel, orderRef)로 소유자를 찾아 그 주문의 저장된 주문 참조를 돌려준다. */
+    private String storedOrderRef(String orderRef) {
+        return orderRepository.findOwner(Channel.ONLINE, orderRef)
+                .flatMap(owner -> orderRepository.findById(owner.orderId()))
+                .map(OrderStub::orderRef)
+                .orElse(null);
     }
 
     private void assertCountOne(String sql, String value) {

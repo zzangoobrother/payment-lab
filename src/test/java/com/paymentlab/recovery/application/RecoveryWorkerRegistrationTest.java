@@ -18,7 +18,7 @@ class RecoveryWorkerRegistrationTest {
         RecoveryHandler<Object> second = stubHandler("INQUIRE_AUTHORIZATION");
 
         // 생성자는 선점기·설정을 쓰지 않으므로 null을 넘겨도 등록 단계에서 바로 실패해야 한다
-        assertThatThrownBy(() -> new RecoveryWorker(null, List.of(first, second), null, null))
+        assertThatThrownBy(() -> new RecoveryWorker(null, List.of(first, second), null, null, null))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("INQUIRE_AUTHORIZATION");
     }
@@ -31,7 +31,7 @@ class RecoveryWorkerRegistrationTest {
 
         assertThat(handlers).extracting(RecoveryHandler::taskType).containsExactlyInAnyOrder(
                 "INQUIRE_AUTHORIZATION", "INQUIRE_CANCELLATION", "SEND_COMPENSATION_CANCEL");
-        assertThatCode(() -> new RecoveryWorker(null, handlers, null, null)).doesNotThrowAnyException();
+        assertThatCode(() -> new RecoveryWorker(null, handlers, null, null, null)).doesNotThrowAnyException();
     }
 
     private static RecoveryHandler<Object> stubHandler(String taskType) {

@@ -52,5 +52,33 @@ services:
       mysql:
         condition: service_healthy
 
+  # 지표 화면과 알림 규칙(설계 5.11). --profile monitoring을 줄 때만 뜬다. MySQL과 앱에 의존하지 않는다
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    container_name: payment-lab-prometheus
+    profiles: ["monitoring"]
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+
+  grafana:
+    image: grafana/grafana:13.1.1
+    container_name: payment-lab-grafana
+    profiles: ["monitoring"]
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      # 로컬 전용이라 로그인 없이 보기 권한으로 연다
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      # 로그인 폼만 끄면 기본 관리자 계정으로 관리 API를 쓸 수 있어 Basic 인증도 끈다
+      GF_AUTH_BASIC_ENABLED: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+
 volumes:
   mysql-data:

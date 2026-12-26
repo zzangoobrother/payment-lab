@@ -6,7 +6,9 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +50,11 @@ public class ProviderCircuits {
             circuitBreakers.put(provider, circuitBreaker);
             bulkheads.put(provider, Bulkhead.of(provider, bulkheadConfig));
         }
+    }
+
+    /** 설정된 결제사 이름. 이름순이다. */
+    public Set<String> providers() {
+        return Collections.unmodifiableSet(circuitBreakers.keySet());
     }
 
     /** 결제사가 설정에 있어 회로가 만들어졌는지. 설정에서 빠진 결제사는 다른 결제사로 대체하지 않는다. */

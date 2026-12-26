@@ -61,6 +61,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class HttpPaymentGateway implements PaymentGateway {
 
     static final String REASON_COMMUNICATION = "COMMUNICATION_ERROR";
+    static final String REASON_RESPONSE_TIMEOUT = "RESPONSE_TIMEOUT";
     static final String REASON_HTTP_STATUS = "UNEXPECTED_HTTP_STATUS";
     static final String REASON_CONTENT_TYPE = "INVALID_CONTENT_TYPE";
     static final String REASON_EMPTY_BODY = "EMPTY_BODY";
@@ -124,6 +125,20 @@ public class HttpPaymentGateway implements PaymentGateway {
         return false;
     }
 
+    /**
+     * 통신 실패의 사유. 원인 체인에 HttpConnectTimeoutException이 아닌 HttpTimeoutException이 있으면
+     * RESPONSE_TIMEOUT, 아니면 COMMUNICATION_ERROR다. 판정(Unknown·Failed)은 사유와 무관하게 같다.
+     */
+    static String communicationReason(Throwable failure) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause()) {
+            if (t instanceof HttpTimeoutException && !(t instanceof HttpConnectTimeoutException)) {
+                return REASON_RESPONSE_TIMEOUT;
+            }
+        }
+        return REASON_COMMUNICATION;
+    }
+
     @Override
     public GatewayResult authorize(AuthorizationRequest request) {
         RestClient client = clientFor(request.provider());
@@ -148,9 +163,10 @@ public class HttpPaymentGateway implements PaymentGateway {
                         request.merchantRequestId(), NotSentReason.CONNECT_FAILED, e.getClass().getSimpleName());
                 return new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED);
             }
+            String reason = communicationReason(e);
             log.warn("결제사 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
-                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
-            return new Unknown(REASON_COMMUNICATION);
+                    request.merchantRequestId(), reason, e.getClass().getSimpleName());
+            return new Unknown(reason);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     request.merchantRequestId(), e.getClass().getSimpleName());
@@ -168,9 +184,10 @@ public class HttpPaymentGateway implements PaymentGateway {
                     .exchange((req, res) -> classifyInquiry(request, readRaw(res)));
             return loggedInquiry(request, result);
         } catch (RestClientException e) {
+            String reason = communicationReason(e);
             log.warn("결제사 조회 실패 requestId={} result=FAILED reason={} exception={}",
-                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
-            return new Failed(REASON_COMMUNICATION);
+                    request.merchantRequestId(), reason, e.getClass().getSimpleName());
+            return new Failed(reason);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     request.merchantRequestId(), e.getClass().getSimpleName());
@@ -197,9 +214,10 @@ public class HttpPaymentGateway implements PaymentGateway {
             }
             return result;
         } catch (RestClientException e) {
+            String reason = communicationReason(e);
             log.warn("결제사 취소 호출 실패 requestId={} result=UNKNOWN reason={} exception={}",
-                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
-            return new CancelResult.Unknown(REASON_COMMUNICATION);
+                    request.merchantRequestId(), reason, e.getClass().getSimpleName());
+            return new CancelResult.Unknown(reason);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     request.merchantRequestId(), e.getClass().getSimpleName());
@@ -224,9 +242,10 @@ public class HttpPaymentGateway implements PaymentGateway {
             }
             return result;
         } catch (RestClientException e) {
+            String reason = communicationReason(e);
             log.warn("결제사 취소 조회 실패 requestId={} result=FAILED reason={} exception={}",
-                    request.merchantRequestId(), REASON_COMMUNICATION, e.getClass().getSimpleName());
-            return new CancellationInquiryResult.Failed(REASON_COMMUNICATION);
+                    request.merchantRequestId(), reason, e.getClass().getSimpleName());
+            return new CancellationInquiryResult.Failed(reason);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     request.merchantRequestId(), e.getClass().getSimpleName());

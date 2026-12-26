@@ -12,6 +12,9 @@ public sealed interface Caller {
     /** 이 채널과 회원의 거래를 다룰 수 있는지. */
     boolean owns(Channel channel, long memberId);
 
+    /** 호출자가 속한 채널. */
+    Channel channel();
+
     /** 멱등성 키를 구분하는 범위. */
     String idempotencyScope();
 
@@ -35,6 +38,11 @@ public sealed interface Caller {
         @Override
         public boolean owns(Channel channel, long memberId) {
             return handles(channel) && this.memberId == memberId;
+        }
+
+        @Override
+        public Channel channel() {
+            return Channel.ONLINE;
         }
 
         @Override
@@ -67,6 +75,11 @@ public sealed interface Caller {
         @Override
         public boolean owns(Channel channel, long memberId) {
             return handles(channel);
+        }
+
+        @Override
+        public Channel channel() {
+            return Channel.POS;
         }
 
         @Override

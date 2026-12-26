@@ -30,12 +30,14 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-flyway")
     implementation("org.flywaydb:flyway-mysql")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
+    implementation("io.micrometer:micrometer-registry-prometheus")
     implementation("io.github.resilience4j:resilience4j-circuitbreaker:$resilience4jVersion")
     implementation("io.github.resilience4j:resilience4j-bulkhead:$resilience4jVersion")
     runtimeOnly("com.mysql:mysql-connector-j")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
+    testImplementation("org.springframework.boot:spring-boot-micrometer-metrics-test")
     testImplementation("org.springframework.boot:spring-boot-testcontainers")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers-mysql")
@@ -50,4 +52,6 @@ tasks.test {
     // 통합 테스트가 Mock Gateway 이미지를 빌드할 수 있도록 bootJar를 먼저 만들고 경로를 전달한다
     dependsOn(":mock-gateway:bootJar")
     systemProperty("mockpg.dir", project(":mock-gateway").projectDir.absolutePath)
+    // 알림 규칙과 대시보드를 검사하는 테스트가 읽는다. 입력으로 두지 않으면 이 파일만 고쳤을 때 UP-TO-DATE로 건너뛴다
+    inputs.dir("monitoring").withPathSensitivity(PathSensitivity.RELATIVE)
 }

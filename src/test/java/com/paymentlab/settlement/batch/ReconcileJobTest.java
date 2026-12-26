@@ -4,20 +4,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 
 import com.paymentlab.gateway.port.GatewayResult;
+import com.paymentlab.ops.metrics.SettlementSnapshot;
+import com.paymentlab.ops.metrics.SnapshotJdbc;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.settlement.application.FeePolicyRegistrar;
 import com.paymentlab.settlement.application.InternalCheckReconciler;
 import com.paymentlab.settlement.application.IssueCloseService;
+import com.paymentlab.settlement.application.IssueRecorder;
 import com.paymentlab.settlement.application.JobRunSummary;
 import com.paymentlab.settlement.application.PayoutGroupKey;
 import com.paymentlab.settlement.application.RunLostException;
 import com.paymentlab.settlement.application.SettlementHooks;
+import com.paymentlab.settlement.application.SettlementProperties;
+import com.paymentlab.settlement.domain.BusinessCalendar;
 import com.paymentlab.settlement.domain.IssueStage;
 import com.paymentlab.settlement.domain.IssueStatus;
 import com.paymentlab.settlement.domain.IssueType;
@@ -35,8 +41,11 @@ import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.LedgerSnapshot;
+import com.paymentlab.support.MeterProbe;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestCallers;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -51,6 +60,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -81,6 +92,14 @@ class ReconcileJobTest extends RecoveryScenarios {
     SettlementHooks hooks;
     @MockitoSpyBean
     InternalCheckReconciler internalCheck;
+    @MockitoSpyBean
+    IssueRecorder recorder;
+    @Autowired
+    DataSource dataSource;
+    @Autowired
+    BusinessCalendar calendar;
+    @Autowired
+    SettlementProperties properties;
 
     private JobRunSummary reconcile() {
         return job.run(DAY, "ops", "테스트");
@@ -598,6 +617,43 @@ class ReconcileJobTest extends RecoveryScenarios {
         assertThat(reconciledAtOf("2")).isNull();
         reconcile();
         assertThat(reconciledAtOf("2")).isNotNull();
+    }
+
+    @Test
+    void partiallyCommittedReconcileShowsFailed() {
+        paidPayment("O-1");
+        paidPayment("O-2");
+        reconcile();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        SettlementSnapshot snapshot = new SettlementSnapshot(new SnapshotJdbc(dataSource), registry, calendar,
+                properties);
+        snapshot.refresh(testTime.now());
+        assertThat(notAcquired(registry, "WAITING")).isEqualTo(2);
+        assertThat(MeterProbe.gauge(registry, "settlement.reconcile.latest", "status", "SUCCEEDED")).hasValue(1);
+
+        // 매입 기한(D+1)을 넘기면 두 원장의 NOT_ACQUIRED가 OPEN이 될 차례다. 둘째 매입 판정만 실패시킨다
+        testTime.advance(Duration.ofDays(2));
+        AtomicInteger acquisitionCalls = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (acquisitionCalls.incrementAndGet() == 2) {
+                throw new IllegalStateException("매입 판정 실패");
+            }
+            return invocation.callRealMethod();
+        }).when(recorder).apply(eq(IssueStage.ACQUISITION), any(), any(), any(), any());
+        assertThatThrownBy(this::reconcile).hasMessage("매입 판정 실패");
+
+        assertThat(issuesOf(IssueType.NOT_ACQUIRED)).extracting(ReconciliationIssue::status)
+                .containsExactlyInAnyOrder(IssueStatus.OPEN, IssueStatus.WAITING);
+        snapshot.refresh(testTime.now());
+        assertThat(notAcquired(registry, "OPEN")).isEqualTo(1);
+        assertThat(notAcquired(registry, "WAITING")).isEqualTo(1);
+        assertThat(MeterProbe.gauge(registry, "settlement.reconcile.latest", "status", "FAILED")).hasValue(1);
+        assertThat(MeterProbe.gauge(registry, "settlement.reconcile.latest", "status", "SUCCEEDED")).hasValue(0);
+    }
+
+    private static double notAcquired(SimpleMeterRegistry registry, String status) {
+        return registry.find("settlement.issues").tags("issue_type", "NOT_ACQUIRED", "status", status).gauges()
+                .stream().mapToDouble(Gauge::value).sum();
     }
 
     @Test

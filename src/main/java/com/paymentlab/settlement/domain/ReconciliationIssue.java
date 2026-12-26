@@ -74,6 +74,10 @@ public class ReconciliationIssue {
     @Column(name = "last_seen_at", nullable = false)
     private Instant lastSeenAt;
 
+    /** 마지막으로 OPEN이 된 시각(5b 설계 5.8). WAITING이거나 V14 전부터 OPEN이던 이슈는 null. */
+    @Column(name = "opened_at")
+    private Instant openedAt;
+
     @Column(name = "resolved_at")
     private Instant resolvedAt;
 
@@ -111,6 +115,12 @@ public class ReconciliationIssue {
                 && Objects.equals(actualAmount, verdict.actualAmount())) {
             lastSeenAt = truncate(now);
             return;
+        }
+        // 상태를 바꾸기 전의 상태로 판단한다. OPEN이 이어지면 그대로 둔다
+        if (verdict.status() != IssueStatus.OPEN) {
+            openedAt = null;
+        } else if (status != IssueStatus.OPEN) {
+            openedAt = truncate(now);
         }
         status = verdict.status();
         expectedAmount = verdict.expectedAmount();
@@ -218,6 +228,10 @@ public class ReconciliationIssue {
 
     public Instant lastSeenAt() {
         return lastSeenAt;
+    }
+
+    public Instant openedAt() {
+        return openedAt;
     }
 
     public Instant resolvedAt() {

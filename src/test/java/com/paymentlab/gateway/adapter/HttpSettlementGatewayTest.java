@@ -154,7 +154,7 @@ class HttpSettlementGatewayTest {
                     Duration.ofMillis(300), Duration.ofMillis(200)));
 
             assertThat(new HttpSettlementGateway(Map.of("A", client)).submit(PURCHASE))
-                    .isEqualTo(new Unknown("COMMUNICATION_ERROR", true));
+                    .isEqualTo(new Unknown("RESPONSE_TIMEOUT", true));
             assertThat(new HttpSettlementGateway(Map.of("A", client))
                     .download("A", "transactions", DAY, MAX_BYTES))
                     .isInstanceOf(SettlementFileResult.Unavailable.class);
@@ -171,12 +171,27 @@ class HttpSettlementGatewayTest {
         assertThat(submitTo(closedPort)).isEqualTo(new Unknown("COMMUNICATION_ERROR", true));
         // 연결은 받지만 응답하지 않는 서버
         try (ServerSocket socket = new ServerSocket(0)) {
-            assertThat(submitTo(socket.getLocalPort())).isEqualTo(new Unknown("COMMUNICATION_ERROR", true));
+            assertThat(submitTo(socket.getLocalPort())).isEqualTo(new Unknown("RESPONSE_TIMEOUT", true));
         }
         for (AcquisitionSubmitResult responded : new AcquisitionSubmitResult[] {submitBody("not-json"),
                 submit(json(HttpStatus.INTERNAL_SERVER_ERROR, "{}"))}) {
             assertThat(responded).isInstanceOfSatisfying(Unknown.class,
                     unknown -> assertThat(unknown.noResponse()).isFalse());
+        }
+    }
+
+    @Test
+    void readTimeoutStaysNoResponse() throws IOException {
+        // 연결은 받지만 응답하지 않는 서버
+        try (ServerSocket socket = new ServerSocket(0)) {
+            RestClient client = GatewayConfig.restClient(new GatewayProperties.Provider(
+                    URI.create("http://localhost:" + socket.getLocalPort()),
+                    Duration.ofMillis(300), Duration.ofMillis(200)));
+            HttpSettlementGateway gateway = new HttpSettlementGateway(Map.of("A", client));
+
+            assertThat(gateway.submit(PURCHASE)).isEqualTo(new Unknown("RESPONSE_TIMEOUT", true));
+            assertThat(gateway.download("A", "transactions", DAY, MAX_BYTES))
+                    .isEqualTo(new SettlementFileResult.Unavailable("RESPONSE_TIMEOUT"));
         }
     }
 

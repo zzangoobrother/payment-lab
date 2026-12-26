@@ -1,6 +1,9 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancellationInquiryResult;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
+import com.paymentlab.payment.application.AttemptMeters.Result;
+import com.paymentlab.payment.application.AttemptMetrics;
 import com.paymentlab.payment.application.AttemptResultApplier;
 import com.paymentlab.payment.application.AttemptResultApplier.CompensationRetry;
 import com.paymentlab.payment.domain.GatewayContract;
@@ -48,14 +51,16 @@ public class CancellationRecoveryApplier {
     private final AttemptResultApplier applier;
     private final RecoveryBackoff backoff;
     private final Clock clock;
+    private final AttemptMetrics metrics;
 
     public CancellationRecoveryApplier(RecoveryLocker locker, PaymentAttemptRepository attempts,
-            AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock) {
+            AttemptResultApplier applier, RecoveryBackoff backoff, Clock clock, AttemptMetrics metrics) {
         this.locker = locker;
         this.attempts = attempts;
         this.applier = applier;
         this.backoff = backoff;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -83,6 +88,7 @@ public class CancellationRecoveryApplier {
 
         Instant now = clock.instant();
         boolean compensating = payment.status() == PaymentStatus.RECOVERING;
+        Operation operation = compensating ? Operation.COMPENSATION_CANCEL : Operation.CANCEL;
         switch (result) {
             case CancellationInquiryResult.Canceled canceled -> {
                 if (!matches(canceled.amount(), attempt)) {
@@ -94,6 +100,7 @@ public class CancellationRecoveryApplier {
                 } else {
                     applier.cancel(payment, leg, attempt, canceled.cancelExtTxId(), now);
                 }
+                metrics.recovered(payment, attempt, operation, Result.APPROVED, now);
                 task.complete(now);
             }
             case CancellationInquiryResult.Rejected rejected -> {
@@ -108,6 +115,7 @@ public class CancellationRecoveryApplier {
                     applier.cancelRejected(payment, leg, attempt, now);
                     task.complete(now);
                 }
+                metrics.recovered(payment, attempt, operation, Result.DECLINED, now);
             }
             case CancellationInquiryResult.NotFoundFinal ignored -> {
                 if (attempt.gatewayContract() != GatewayContract.WINDOWED) {
@@ -122,6 +130,7 @@ public class CancellationRecoveryApplier {
                     applier.cancelNotProcessed(payment, leg, attempt, now);
                     task.complete(now);
                 }
+                metrics.recovered(payment, attempt, operation, Result.NOT_SENT, now);
             }
             case CancellationInquiryResult.Conflict ignored ->
                 // 결제사 상태이지 반영 실패가 아니므로 격리하지 않고 진입 시 한 번만 경고한다

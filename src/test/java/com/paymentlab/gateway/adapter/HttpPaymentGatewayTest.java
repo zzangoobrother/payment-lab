@@ -291,7 +291,7 @@ class HttpPaymentGatewayTest {
         // HttpConnectTimeoutException의 상위 타입이지만 연결 이후의 시간 초과일 수 있으므로 Unknown이다
         RestClient client = failingClient(new HttpTimeoutException("request timed out"));
 
-        assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+        assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "RESPONSE_TIMEOUT");
     }
 
     @Test
@@ -335,7 +335,7 @@ class HttpPaymentGatewayTest {
             }
         });
 
-        assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+        assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "RESPONSE_TIMEOUT");
     }
 
     @Test
@@ -458,8 +458,32 @@ class HttpPaymentGatewayTest {
                     URI.create("http://localhost:" + socket.getLocalPort()),
                     Duration.ofMillis(300), Duration.ofMillis(200)));
 
-            assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "COMMUNICATION_ERROR");
+            assertUnknown(new HttpPaymentGateway(Map.of("A", client)).authorize(REQUEST), "RESPONSE_TIMEOUT");
         }
+    }
+
+    @Test
+    void readTimeoutReasonOnEveryOperation() throws IOException {
+        // 연결은 받지만 응답하지 않는 서버
+        try (ServerSocket socket = new ServerSocket(0)) {
+            HttpPaymentGateway gateway = new HttpPaymentGateway(
+                    Map.of("A", clientTo(socket.getLocalPort(), Duration.ofMillis(200))));
+
+            assertThat(gateway.inquire(INQUIRY)).isEqualTo(new Failed("RESPONSE_TIMEOUT"));
+            assertThat(gateway.cancel(CANCEL)).isEqualTo(new CancelResult.Unknown("RESPONSE_TIMEOUT"));
+            assertThat(gateway.inquireCancellation(CANCEL_INQUIRY))
+                    .isEqualTo(new CancellationInquiryResult.Failed("RESPONSE_TIMEOUT"));
+        }
+    }
+
+    @Test
+    void connectTimeoutKeepsExistingReason() {
+        HttpPaymentGateway gateway = new HttpPaymentGateway(
+                Map.of("A", failingClient(new HttpConnectTimeoutException("connect timed out"))));
+
+        assertThat(gateway.authorize(REQUEST))
+                .isEqualTo(new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED));
+        assertThat(gateway.cancel(CANCEL)).isEqualTo(new CancelResult.Unknown("COMMUNICATION_ERROR"));
     }
 
     @Test
@@ -840,7 +864,7 @@ class HttpPaymentGatewayTest {
                     Duration.ofMillis(300), Duration.ofMillis(200)));
 
             assertThat(new HttpPaymentGateway(Map.of("A", client)).cancel(CANCEL))
-                    .isEqualTo(new CancelResult.Unknown("COMMUNICATION_ERROR"));
+                    .isEqualTo(new CancelResult.Unknown("RESPONSE_TIMEOUT"));
         }
     }
 

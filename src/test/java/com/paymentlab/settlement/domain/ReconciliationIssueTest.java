@@ -151,4 +151,97 @@ class ReconciliationIssueTest {
             assertThat(issue.lastSeenAt()).isEqualTo(LATER);
         }
     }
+
+    private static final Instant T0 = TestTime.BASE_TIME;
+    private static final Instant T1 = LATER;
+    private static final Instant T2 = LATER.plusSeconds(3_600);
+
+    private static ReconciliationIssue raisedAs(IssueStatus status) {
+        return raised(verdict(status, 100L, 90L, null));
+    }
+
+    @Test
+    void openedAtIsSetOnlyWhenRaisedOpen() {
+        // DB 정밀도(마이크로초)로 잘라 남기는지도 함께 본다
+        ReconciliationIssue open = ReconciliationIssue.raise(IssueStage.ACQUISITION, "ENTRY:1",
+                IssueType.ACQUISITION_AMOUNT_MISMATCH, open(100L, 90L), DAY, T0.plusNanos(1_999));
+
+        assertThat(open.openedAt()).isEqualTo(T0.plusNanos(1_000));
+        assertThat(raisedAs(IssueStatus.WAITING).openedAt()).isNull();
+    }
+
+    @Test
+    void waitingToOpenSetsOpenedAt() {
+        ReconciliationIssue issue = raisedAs(IssueStatus.WAITING);
+
+        issue.observe(verdict(IssueStatus.OPEN, 100L, 90L, null), T1);
+
+        assertThat(issue.openedAt()).isEqualTo(T1);
+        assertThat(issue.firstSeenAt()).isEqualTo(T0);
+    }
+
+    @Test
+    void stayingOpenKeepsOpenedAt() {
+        ReconciliationIssue issue = raisedAs(IssueStatus.OPEN);
+
+        issue.observe(verdict(IssueStatus.OPEN, 100L, 80L, null), T1);
+
+        assertThat(issue.openedAt()).isEqualTo(T0);
+        assertThat(issue.actualAmount()).isEqualTo(80L);
+    }
+
+    @Test
+    void resolvedAndClosedKeepOpenedAtAndReopenResets() {
+        ReconciliationIssue resolved = raisedAs(IssueStatus.OPEN);
+        resolved.resolve("TX:1", T1);
+        assertThat(resolved.openedAt()).isEqualTo(T0);
+
+        resolved.observe(verdict(IssueStatus.OPEN, 100L, 90L, null), T2);
+        assertThat(resolved.openedAt()).isEqualTo(T2);
+
+        ReconciliationIssue manual = raisedAs(IssueStatus.OPEN);
+        manual.closeManually("CLOSURE:1", T1);
+        assertThat(manual.openedAt()).isEqualTo(T0);
+
+        manual.observe(verdict(IssueStatus.OPEN, 100L, 80L, null), T2);
+        assertThat(manual.status()).isEqualTo(IssueStatus.OPEN);
+        assertThat(manual.openedAt()).isEqualTo(T2);
+    }
+
+    @Test
+    void backToWaitingClears() {
+        ReconciliationIssue open = raisedAs(IssueStatus.OPEN);
+        ReconciliationIssue resolved = raisedAs(IssueStatus.OPEN);
+        resolved.resolve("TX:1", T1);
+
+        for (ReconciliationIssue issue : List.of(open, resolved)) {
+            assertThat(issue.openedAt()).isEqualTo(T0);
+
+            issue.observe(verdict(IssueStatus.WAITING, 100L, 90L, null), T2);
+
+            assertThat(issue.openedAt()).isNull();
+        }
+    }
+
+    @Test
+    void closedWithSameAmountsKeepsOpenedAt() {
+        ReconciliationIssue issue = raisedAs(IssueStatus.OPEN);
+        issue.closeManually("CLOSURE:1", T1);
+
+        issue.observe(verdict(IssueStatus.OPEN, 100L, 90L, null), T2);
+
+        assertThat(issue.status()).isEqualTo(IssueStatus.CLOSED);
+        assertThat(issue.lastSeenAt()).isEqualTo(T2);
+        assertThat(issue.openedAt()).isEqualTo(T0);
+    }
+
+    @Test
+    void waitingResolvedDirectlyHasNoOpenedAt() {
+        ReconciliationIssue issue = raisedAs(IssueStatus.WAITING);
+
+        issue.resolve("TX:1", T1);
+
+        assertThat(issue.status()).isEqualTo(IssueStatus.RESOLVED);
+        assertThat(issue.openedAt()).isNull();
+    }
 }

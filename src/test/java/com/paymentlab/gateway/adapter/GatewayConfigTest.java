@@ -3,13 +3,15 @@ package com.paymentlab.gateway.adapter;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 class GatewayConfigTest {
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withUserConfiguration(GatewayConfig.class);
+            .withUserConfiguration(GatewayConfig.class)
+            .withBean(SimpleMeterRegistry.class);
 
     @Test
     void connectFailureAsNotSentDefaultsToTrueAndCanBeDisabled() {

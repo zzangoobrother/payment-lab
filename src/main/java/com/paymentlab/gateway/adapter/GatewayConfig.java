@@ -4,6 +4,7 @@ import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.gateway.routing.ResilienceProperties;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.http.HttpClient;
 import java.util.HashMap;
 import java.util.Map;
@@ -26,22 +27,25 @@ public class GatewayConfig {
 
     /** 공개 승인 포트. 승인 호출만 회로·Bulkhead로 보호한다. */
     @Bean
-    PaymentGateway paymentGateway(GatewayProperties properties, ProviderCircuits circuits) {
+    PaymentGateway paymentGateway(GatewayProperties properties, ProviderCircuits circuits, MeterRegistry registry) {
         requireNoAllMethodRetry(properties.connectFailureAsNotSent());
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(provider)));
-        return new ResilientPaymentGateway(new HttpPaymentGateway(clients, properties.connectFailureAsNotSent()), circuits);
+        // 타이머는 회로 래퍼 안쪽에 둔다. 회로·Bulkhead가 막은 요청이 0ms 호출로 섞이지 않게 한다
+        PaymentGateway http = new HttpPaymentGateway(clients, properties.connectFailureAsNotSent());
+        return new ResilientPaymentGateway(new MeteredPaymentGateway(http, new GatewayCallTimer(registry)), circuits);
     }
 
     /** 청구 전송·파일 내려받기 포트. 승인용 회로·Bulkhead를 거치지 않고 timeout만 따로 둔다. */
     @Bean
-    SettlementGateway settlementGateway(GatewayProperties properties, SettlementGatewayProperties settlement) {
+    SettlementGateway settlementGateway(GatewayProperties properties, SettlementGatewayProperties settlement,
+            MeterRegistry registry) {
         requireNoAllMethodRetryForSettlement();
         Map<String, RestClient> clients = new HashMap<>();
         properties.providers().forEach((name, provider) -> clients.put(name, restClient(
                 new GatewayProperties.Provider(provider.baseUrl(), settlement.connectTimeout(),
                         settlement.readTimeout()))));
-        return new HttpSettlementGateway(clients);
+        return new MeteredSettlementGateway(new HttpSettlementGateway(clients), new GatewayCallTimer(registry));
     }
 
     /**

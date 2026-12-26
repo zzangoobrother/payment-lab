@@ -1,0 +1,15 @@
+# 로컬 대시보드용 Prometheus 설정(설계 5.11)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules/*.yml
+
+scrape_configs:
+  - job_name: payment-lab
+    metrics_path: /actuator/prometheus
+    static_configs:
+      # 앱의 관리 포트. Docker Desktop에서는 호스트의 127.0.0.1에 닿는다
+      - targets:
+          - host.docker.internal:8081

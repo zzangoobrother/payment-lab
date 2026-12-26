@@ -421,7 +421,7 @@ class CaptureCompletenessTest(unittest.TestCase):
 class LineLinkAuditTest(unittest.TestCase):
     """마감 행의 원장 연결(해시에 없는 payment_entry_id 포함)."""
 
-    def audit(self, input_name, total, unlinked, matched):
+    def audit(self, input_name, total, unlinked, matched, b_lines=0):
         queries = []
 
         def scalar(query, db='payment_lab'):
@@ -430,6 +430,8 @@ class LineLinkAuditTest(unittest.TestCase):
                 return str(unlinked)
             if 'JOIN payment_leg g' in query:
                 return str(matched)
+            if query.endswith("WHERE i.provider = 'B'"):
+                return str(b_lines)
             if query.startswith('SELECT COUNT(*) FROM settlement_item_line'):
                 return str(total)
             return '0'
@@ -445,12 +447,20 @@ class LineLinkAuditTest(unittest.TestCase):
         self.assertIn('원장 연결 일치', self.audit('normal', 368, 0, 367)[0])
 
     def test_mismatch_checks_provider_a_lines(self):
-        found, queries = self.audit('mismatch', 180, 0, 179)
+        found, queries = self.audit('mismatch', 184, 0, 183)
         self.assertIn('원장 연결 일치', found)
         linked = [q for q in queries if 'JOIN payment_leg g' in q or 'payment_entry_id IS NULL' in q]
         self.assertEqual(2, len(linked))
         for query in linked:
             self.assertIn("i.provider = 'A'", query)
+
+
+    def test_mismatch_requires_lines_of_a_and_none_of_b(self):
+        clean, _ = self.audit('mismatch', 184, 0, 184)
+        self.assertNotIn('확정 행 수', clean)
+        # 행이 하나도 없으면 연결 검사는 0 == 0으로 지나간다
+        self.assertIn('A의 확정 행 수: 기대 184, 실제 0', self.audit('mismatch', 0, 0, 0)[0])
+        self.assertIn('B의 확정 행 수: 기대 0, 실제 1', self.audit('mismatch', 184, 0, 184, b_lines=1)[0])
 
 
 class AuditTest(unittest.TestCase):

@@ -312,6 +312,10 @@ def audit(input_name, row_count):
     # 마감 행의 원장 연결. payment_entry_id는 해시에 없어 비었거나 다른 원장을 가리켜도 해시가 같다
     scope = " AND i.provider = 'A'" if input_name == 'mismatch' else ''
     lines = 'SELECT COUNT(*) FROM settlement_item_line l JOIN settlement_item i ON i.id = l.item_id'
+    if input_name == 'mismatch':
+        # A의 행이 없으면 아래 연결 검사가 빈 채로 통과한다. A의 승인은 취소하지 않은 것의 절반(0.46N)이다
+        check('② A의 확정 행 수', number(f'{lines} WHERE TRUE{scope}'), accepted // 2)
+        check('② B의 확정 행 수', number(f"{lines} WHERE i.provider = 'B'"), 0)
     check('② 확정 행의 원장 미연결', number(f'{lines} WHERE l.payment_entry_id IS NULL{scope}'), 0)
     check('② 확정 행의 원장 연결 일치', number(
         f'{lines} '

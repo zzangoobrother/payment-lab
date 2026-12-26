@@ -15,6 +15,8 @@ import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfig
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.core.env.Environment;
+import org.springframework.beans.factory.annotation.Autowired;
 
 /** 지표 노출(설계 5.1, 5.6). 실제 HTTP로 결제 포트와 관리 포트를 각각 부른다. */
 // 테스트에서는 지표 내보내기가 기본으로 꺼지므로 켜야 Prometheus 경로가 생긴다
@@ -28,6 +30,8 @@ class MetricsEndpointTest extends IntegrationTest {
     int serverPort;
     @LocalManagementPort
     int managementPort;
+    @Autowired
+    Environment environment;
 
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
 
@@ -38,6 +42,12 @@ class MetricsEndpointTest extends IntegrationTest {
             assertThat(get(managementPort, path).statusCode()).as("관리 포트 %s", path).isEqualTo(200);
             assertThat(get(serverPort, path).statusCode()).as("결제 포트 %s", path).isEqualTo(404);
         }
+    }
+
+    /** 지표에는 인증이 없어 로컬 바인딩이 유일한 경계다. */
+    @Test
+    void managementServerBindsToLoopbackOnly() {
+        assertThat(environment.getProperty("management.server.address")).isEqualTo("127.0.0.1");
     }
 
     @Test

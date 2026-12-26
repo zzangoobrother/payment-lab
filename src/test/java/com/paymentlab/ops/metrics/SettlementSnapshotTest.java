@@ -203,12 +203,14 @@ class SettlementSnapshotTest extends IntegrationTest {
         scheduleDay(DAY.minusDays(10), "EXPIRED", NOW.minus(Duration.ofDays(2)));
         scheduleDay(DAY.minusDays(11), "EXPIRED", NOW.minus(Duration.ofDays(4)));
         scheduleDay(openDay, "OPEN", null);
+        // 가장 오래된 OPEN을 고르는지 보려고 더 최근의 OPEN을 하나 더 둔다
+        scheduleDay(DAY.minusDays(1), "OPEN", null);
         scheduleDay(DAY.minusDays(3), "DONE", NOW);
 
         snapshot.refresh(NOW);
 
         assertThat(value(DAYS, "status", "EXPIRED")).isEqualTo(2);
-        assertThat(value(DAYS, "status", "OPEN")).isEqualTo(1);
+        assertThat(value(DAYS, "status", "OPEN")).isEqualTo(2);
         assertThat(value(EXPIRED_RECENT)).isEqualTo(1);
         assertThat(value(OPEN_AGE)).isEqualTo(Duration.between(calendar.endOf(openDay), NOW).toSeconds());
     }
@@ -244,6 +246,12 @@ class SettlementSnapshotTest extends IntegrationTest {
         snapshot.refresh(NOW);
 
         assertLatest("RUNNING");
+
+        // 마지막 성공도 시작 시각이 아니라 ID가 가장 큰 성공이다
+        reconcileRun("SUCCEEDED", started.minusSeconds(30));
+        snapshot.refresh(NOW);
+
+        assertThat(value(LAST_SUCCESS)).isEqualTo(started.minusSeconds(30).getEpochSecond());
     }
 
     @Test

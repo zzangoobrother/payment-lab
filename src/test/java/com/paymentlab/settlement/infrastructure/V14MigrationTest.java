@@ -139,6 +139,18 @@ class V14MigrationTest extends IntegrationTest {
     }
 
     @Test
+    void openedAtIsStoredWhenWaitingBecomesOpen() {
+        jdbcTemplate.execute(insertIssue("ENTRY:1", IssueStatus.WAITING));
+        ReconciliationIssue issue = issues.findAll().getFirst();
+        Instant later = TestTime.BASE_TIME.plusSeconds(3_600);
+
+        issue.observe(new Verdict.Raise(IssueStatus.OPEN, 100L, 90L, "기한 경과", "A", 1L), later);
+        issues.saveAndFlush(issue);
+
+        assertThat(issues.findById(issue.id()).orElseThrow().openedAt()).isEqualTo(later);
+    }
+
+    @Test
     void legacyOpenIssueStaysEmptyWhenSeenAgain() {
         jdbcTemplate.execute(insertIssue("ENTRY:1", IssueStatus.OPEN));
         ReconciliationIssue issue = issues.findAll().getFirst();

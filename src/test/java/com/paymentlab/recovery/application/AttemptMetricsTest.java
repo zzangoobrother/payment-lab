@@ -2,7 +2,9 @@ package com.paymentlab.recovery.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.entry;
+import static org.assertj.core.api.Assertions.within;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -17,6 +19,7 @@ import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.payment.application.AttemptMeters;
+import com.paymentlab.payment.application.AttemptMeters.Operation;
 import com.paymentlab.payment.application.CancelCommand;
 import com.paymentlab.payment.application.CancelCompletion;
 import com.paymentlab.payment.application.CancelPreparation;
@@ -38,13 +41,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -55,6 +62,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * 레지스트리는 컨텍스트가 공유하므로 모두 실행 전후의 증가분으로 단언한다.
  * 결과 키는 {@code 결제사/채널/operation/phase/result/reason}이다.
  */
+@ExtendWith(OutputCaptureExtension.class)
 class AttemptMetricsTest extends CompensationScenarios {
 
     private static final String RESULTS = "payment.attempt.results";
@@ -116,14 +124,6 @@ class AttemptMetricsTest extends CompensationScenarios {
 
     private CancelResultKind cancel(long paymentId) {
         return cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + paymentId, paymentId)).kind();
-    }
-
-    /** 결제사는 처리하지만 앱은 취소 응답을 받지 못한다. */
-    private void loseCancelResponse() {
-        doAnswer(invocation -> {
-            invocation.callRealMethod();
-            return new CancelResult.Unknown("test");
-        }).when(gateway).cancel(any());
     }
 
     private void respondAuthorize(GatewayResult result) {
@@ -192,8 +192,7 @@ class AttemptMetricsTest extends CompensationScenarios {
         assertThat(MeterProbe.timerCount(registry, RECOVERY, "provider", "A", "operation", "AUTHORIZE"))
                 .isEqualTo(count + 1);
         assertThat(MeterProbe.totalSeconds(registry, RECOVERY, "provider", "A", "operation", "AUTHORIZE") - seconds)
-                .isEqualTo(Duration.between(createdAt, testTime.now()).toMillis() / 1000.0,
-                        org.assertj.core.api.Assertions.within(0.001));
+                .isEqualTo(Duration.between(createdAt, testTime.now()).toMillis() / 1000.0, within(0.001));
     }
 
     @Test
@@ -424,6 +423,50 @@ class AttemptMetricsTest extends CompensationScenarios {
         verify(meters, atLeastOnce()).countResult(any(), any(), any(), any(), any(), any());
         verify(meters, atLeastOnce()).recordRecovery(any(), any(), any());
         verify(meters, atLeastOnce()).recordCall(any(), any(), any(), any());
+    }
+
+    /**
+     * 최초 결과의 차단은 커밋 뒤 콜백 안에서 지켜야 한다. 우회는 결제 서비스가 커밋 뒤의 예외를 받아
+     * DB 상태로 답하므로, 다음 결제사를 실제로 불렀는지까지 본다.
+     */
+    @Test
+    void failingResultMeterDoesNotStopFailover() {
+        doThrow(new IllegalStateException("지표 실패")).when(meters)
+                .countResult(any(), any(), any(), any(), any(), any());
+        List<String> called = new ArrayList<>();
+        doAnswer(invocation -> {
+            AuthorizationRequest request = invocation.getArgument(0);
+            called.add(request.provider());
+            return "A".equals(request.provider())
+                    ? new GatewayResult.NotSent(NotSentReason.CONNECT_FAILED)
+                    : invocation.callRealMethod();
+        }).when(gateway).authorize(any());
+
+        pay(TestCallers.MEMBER, Channel.ONLINE, "M-6f");
+
+        assertThat(called).containsExactly("A", "B");
+        assertThat(paymentStatus(paymentIdOf("M-6f"))).isEqualTo("PAID");
+        verify(meters, atLeastOnce()).countResult(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void failingResultMeterDoesNotFailCompensationSend(CapturedOutput output) {
+        doThrow(new IllegalStateException("지표 실패")).when(meters)
+                .countResult(any(), any(), any(), any(), any(), any());
+        startCompensation("M-6k");
+
+        assertThat(worker.runOnce(OWNER)).isEqualTo(1);
+
+        Map<String, Object> task = jdbcTemplate.queryForMap("""
+                SELECT state, apply_failure_count, last_failure FROM recovery_task
+                WHERE task_type = 'SEND_COMPENSATION_CANCEL'""");
+        assertThat(task.get("state")).isEqualTo("DONE");
+        assertThat(task.get("apply_failure_count")).isEqualTo(0);
+        assertThat(task.get("last_failure")).isNull();
+        // 작업이 이미 DONE이라 기록기는 아무것도 하지 않는다. 예외가 작업자까지 샜는지는 로그로만 보인다
+        assertThat(output).doesNotContain("복구 반영 실패");
+        verify(meters, atLeastOnce()).countResult(any(), any(), eq(Operation.COMPENSATION_CANCEL), any(), any(),
+                any());
     }
 
     @Test

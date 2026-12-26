@@ -256,6 +256,9 @@ class MonitoringNamesTest extends IntegrationTest {
         identifiers.put(ONLINE_TOKEN, "온라인 비밀값");
         identifiers.put(POS_TOKEN, "POS 비밀값");
         identifiers.put(declineCode(), "거절 코드");
+        for (String authToken : List.of("mock-approve", "mock-decline", "mock-delay-3000")) {
+            identifiers.put(authToken, "결제 인증 토큰");
+        }
         return identifiers;
     }
 

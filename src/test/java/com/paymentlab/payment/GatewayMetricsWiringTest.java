@@ -2,6 +2,7 @@ package com.paymentlab.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.application.PayOutcome;
 import com.paymentlab.payment.application.PaymentService;
@@ -15,6 +16,7 @@ import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies.Rule;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.time.LocalDate;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +38,8 @@ class GatewayMetricsWiringTest extends IntegrationTest {
     private PaymentService paymentService;
     @Autowired
     private MeterRegistry registry;
+    @Autowired
+    private SettlementGateway settlementGateway;
 
     @BeforeEach
     void routeAThenB() {
@@ -61,6 +65,15 @@ class GatewayMetricsWiringTest extends IntegrationTest {
 
     private long calls(String... tags) {
         return MeterProbe.timerCount(registry, CALLS, tags);
+    }
+
+    @Test
+    void settlementPortIsTimed() {
+        long downloads = calls("provider", "A", "operation", "DOWNLOAD_FILE");
+
+        settlementGateway.download("A", "transactions", LocalDate.of(2026, 12, 15), 1_000_000);
+
+        assertThat(calls("provider", "A", "operation", "DOWNLOAD_FILE")).isEqualTo(downloads + 1);
     }
 
     @Test

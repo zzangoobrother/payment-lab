@@ -26,6 +26,7 @@ import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.LedgerRows;
 import com.paymentlab.support.LedgerRows.Card;
+import com.paymentlab.support.LockWaits;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
@@ -37,8 +38,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -108,7 +107,7 @@ class LongTransactionLeaseTest extends IntegrationTest {
     private void outliveLease(long issueId, String table) {
         testTime.advance(properties.job().lease().plusMinutes(1));
         closing.set(pool.submit(() -> closeService.close(issueId, "결제사 확인", null, "op")));
-        awaitLockWait(table);
+        LockWaits.await(table, 1);
     }
 
     private void awaitClose() {
@@ -183,28 +182,5 @@ class LongTransactionLeaseTest extends IntegrationTest {
 
         assertThat(summary.status()).isEqualTo(JobRunStatus.SUCCEEDED);
         assertCloseSurvived(issueId);
-    }
-
-    /** 잠금 대기가 실제로 생길 때까지 본다. 시간으로 순서를 맞추지 않는다. */
-    private static void awaitLockWait(String table) {
-        // performance_schema 조회에는 권한이 필요하므로 root 계정으로 별도 연결한다
-        JdbcTemplate root = new JdbcTemplate(
-                new DriverManagerDataSource(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (root.queryForObject("""
-                SELECT COUNT(*) FROM performance_schema.data_lock_waits w
-                JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
-                WHERE l.OBJECT_SCHEMA = ? AND l.OBJECT_NAME = ?""", Long.class,
-                MYSQL.getDatabaseName(), table) < 1) {
-            if (System.nanoTime() > deadline) {
-                throw new AssertionError("5초 안에 잠금 대기가 관측되지 않았다: " + table);
-            }
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError("폴링 중 인터럽트되었다", e);
-            }
-        }
     }
 }

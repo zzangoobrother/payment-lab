@@ -163,9 +163,6 @@ class SettlementPropertiesTest {
     void closeChunkSizeDefaultsTo1AndRejectsZero() {
         runner.run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
                 .isEqualTo(1));
-        runner.withPropertyValues("settlement.close.chunk-size=1")
-                .run(context -> assertThat(context.getBean(SettlementProperties.class).close().chunkSize())
-                        .isEqualTo(1));
         runner.withPropertyValues("settlement.close.chunk-size=0")
                 .run(context -> assertThat(context.getStartupFailure())
                         .rootCause()

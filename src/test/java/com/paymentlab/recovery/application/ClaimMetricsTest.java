@@ -75,10 +75,14 @@ class ClaimMetricsTest extends RecoveryScenarios {
 
         failClaim();
         worker.runOnce(OWNER);
-        succeedClaim();
-        worker.runOnce(OWNER);
-        failClaim();
-        worker.runOnce(OWNER);
+        prepareSending("O-CLAIM-RESET", "mock-approve");
+        testTime.advance(Duration.ofMinutes(1));
+        stubInquiry(new InquiryResult.Pending());
+        // 실제 선점 성공 직후의 선점이 실패한다. 빈 결과가 끼지 않아, 성공만으로 연속 실패가 풀려야 한다
+        doCallRealMethod().doThrow(new IllegalStateException("선점 실패"))
+                .when(claimer).claimNext(anyString(), anySet());
+
+        assertThat(worker.runOnce(OWNER)).isEqualTo(1);
 
         assertThat(failures() - before).isEqualTo(2);
         assertThat(consecutive()).isEqualTo(1);

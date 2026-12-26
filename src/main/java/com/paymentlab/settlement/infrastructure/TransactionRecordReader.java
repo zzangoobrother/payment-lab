@@ -13,7 +13,7 @@ import java.util.Map;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
-/** 결제사 거래 내역을 값으로 묶어 읽는다. LOADED 파일의 행만이고 레코드 ID 순이다(4a 설계 5.5). */
+/** 결제사 거래 내역을 값으로 묶어 읽는다. LOADED 파일의 행만이고 키 하나 안에서 레코드 ID 순이다(4a 설계 5.5). */
 @Repository
 public class TransactionRecordReader {
 

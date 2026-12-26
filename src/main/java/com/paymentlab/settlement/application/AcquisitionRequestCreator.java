@@ -92,7 +92,7 @@ public class AcquisitionRequestCreator {
      *
      * @param cancelEntryIds        Leg ID → 취소 원장 ID. 승인 원장의 Leg만 읽는다
      * @param authorizationEntryIds Leg ID → 승인 원장 ID. 취소 원장의 Leg만 읽는다
-     * @param purchases             승인 원장 ID → 앞선 실행이나 앞 묶음에서 저장한 청구
+     * @param purchases             승인 원장 ID → 앞선 실행에서 저장한 청구. 이번 실행에서 만든 것은 made에 있다
      */
     private record LegFacts(Map<Long, Long> cancelEntryIds, Map<Long, Long> authorizationEntryIds,
             Map<Long, AcquisitionRequestReader.Row> purchases) {

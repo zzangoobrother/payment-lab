@@ -15,7 +15,7 @@ import java.util.function.Function;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
-/** 매입 결과를 값으로 묶어 읽는다. 모두 LOADED 파일의 행만이고 레코드 ID 순이다(4a 설계 5.5). */
+/** 매입 결과를 값으로 묶어 읽는다. 모두 LOADED 파일의 행만이고 키 하나 안에서 레코드 ID 순이다(4a 설계 5.5). */
 @Repository
 public class AcquisitionRecordReader {
 

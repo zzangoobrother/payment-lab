@@ -415,7 +415,7 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 | `RecoveryClaimFailing`(critical) | 한 인스턴스에서 선점이 연속 3번 이상 실패한 상태가 1분 이어진다 | 앱 로그 `복구 작업 선점 실패`, DB 상태, "복구 작업 점검" |
 | `RecoveryTaskParked`(warning) | 격리된 복구 작업이 있다 | "격리(PARKED) 작업 점검 절차" |
 | `CircuitOpened`(warning) | 최근 5분에 회로가 열렸거나 지금 `OPEN`·`FORCED_OPEN`이다 | 타임아웃·실패 사유 패널, 결제사 상태, "Circuit Breaker와 Bulkhead" |
-| `AuthorizationFailureRatioHigh`(warning) | 결제사별로, 5분에 최초 승인 시도가 20건 이상이고 미확정+미전송이 20%를 넘는다(거절은 세지 않는다) | 최초 결과 비율과 장애 비율 패널, 결과·사유별 건수(표 아래 쿼리), 결제사 호출 실패 사유 |
+| `AuthorizationFailureRatioHigh`(warning) | 결제사별로, 5분에 최초 승인 시도가 20건 이상이고 미확정+미전송이 20%를 넘는다(거절은 세지 않는다. 건수는 Prometheus가 어림한 증가량이라 한두 건 차이가 날 수 있다) | 최초 결과 비율과 장애 비율 패널, 결과·사유별 건수(표 아래 쿼리), 결제사 호출 실패 사유 |
 | `PaymentApiSlow`(warning) | `POST /v1/payments`의 p95가 500ms를 넘는 상태가 5분 이어진다 | 호출 지연 p95(결제사·작업), 커넥션 획득 p95, 행 잠금 대기. 결제사 호출 구간이 느리면 결제사 상태, 네트워크, 앱의 HTTP 클라이언트를 함께 본다(호출 시간에는 HTTP 클라이언트 처리와 응답 본문 읽기도 들어간다) |
 | `ConnectionPoolExhausted`(warning) | DB 커넥션을 기다리는 요청이 1분 이어진다 | 커넥션 사용·대기, 행 잠금 대기, MySQL의 긴 트랜잭션 |
 | `ScheduleDayExpired`(critical) | 최근 3일 안에 `EXPIRED`가 된 정산 영업일이 있다 | "`EXPIRED`가 된 영업일" |

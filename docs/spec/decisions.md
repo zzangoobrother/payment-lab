@@ -1192,7 +1192,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 결제 시도 하나는 `INITIAL`(결제사의 첫 응답 반영)을 최대 한 번, `RECOVERY`(복구 조회로 확정)를 최대 한 번 센다. 다른 경로가 이미 처리해 버려진 응답과 멱등 재생은 세지 않는다. `RECOVERY`는 확정됐을 때만 세고 재예약은 세지 않는다.
 - 트랜잭션의 `afterCommit`에서 센다. 롤백되면 세지 않는다. 기록 중의 예외는 기록하는 쪽에서 잡아 결제·취소·복구의 결과를 바꾸지 않는다.
 - 최초 승인율·거절율·미확정율은 `INITIAL`의 각 결과 ÷ `INITIAL` 전체, 최종 승인율은 `APPROVED`(두 phase) ÷ `UNKNOWN`을 뺀 전체, 장애 비율은 `INITIAL`의 (`UNKNOWN` + `NOT_SENT`) ÷ `INITIAL` 전체다. 거절은 장애가 아니다.
-- `payment.attempt.results`의 태그 조합은 기동할 때 0으로 만든다. 처음 생긴 장애가 한 수집 간격에 몰리면 `increase`가 그 증가를 보지 못하기 때문이다. 회로 전이와 선점 실패 누계도 같다. `payment.recovery.duration`(결제사 × operation)과 `payment.attempt.call`(결제사 × 채널 × `AUTHORIZE`·`CANCEL`) 타이머도 0건으로 만들어 둔다. 기동 뒤 첫 사건이 첫 수집 전에 끝나도 복구 소요와 채널별 지연에 보이게 하기 위해서다.
+- `payment.attempt.results`의 태그 조합은 기동할 때 0으로 만든다. 처음 생긴 장애가 한 수집 간격에 몰리면 `increase`가 그 증가를 보지 못하기 때문이다. 회로 전이와 선점 실패 누계도 같다. `payment.recovery.duration`(결제사 × operation)과 `payment.attempt.call`(결제사 × 채널 × `AUTHORIZE`·`CANCEL`) 타이머도 같은 이유로 0건으로 만들어 둔다. 첫 수집보다 먼저 끝난 사건은 이렇게 해도 보이지 않는다(알려진 한계).
 - `payment.gateway.calls`는 실제로 나간 HTTP 호출만 잰다(계측 래퍼를 회로 래퍼 안쪽에 둔다). 회로가 열려 부르지 않은 요청이 0ms로 섞이면 지연이 좋아 보인다.
 - 태그에는 앱이 정한 상수만 넣는다. 결제 ID, 주문 참조, 회원·단말·운영자 ID, 외부 거래 ID, 토큰, 결제사의 `declineCode`는 넣지 않는다.
 - 같은 DB나 서버를 본 값(SQL 집계, `mysql.row.lock.*`)은 인스턴스 사이에서 `max`, 각자 센 사건은 `sum`, 인스턴스마다 다른 상태(연속 선점 실패, 회로, Bulkhead, 커넥션 풀, 집계 성공 시각, 최근 대사 상태)는 `instance`별로 본다.
@@ -1228,6 +1228,8 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 #### 알려진 한계(5b에서 고치지 않음)
 
 - 커밋과 `afterCommit` 사이에 프로세스가 죽으면 그 건은 카운터에 없다. 카운터는 재시작하면 0부터다.
+- 기동 뒤 첫 수집(최대 15초)보다 먼저 끝난 사건은 `increase`·`rate`에 잡히지 않는다. 0인 표본이 저장된 적이 없기 때문이다. 누계에는 들어 있다.
+- `increase`는 관측한 증가를 구간 전체로 늘려 어림한 값이다. 그래서 `AuthorizationFailureRatioHigh`는 실제 시도가 19건이어도 20건으로 보고 켜질 수 있다. 규칙 테스트의 19건 사례는 카운터가 0에서 시작하는 경우만 본다.
 - `payment.gateway.calls`는 사유별로 미리 만들어 두지 않아, 어떤 사유가 처음 생긴 순간의 증가는 패널에 보이지 않는다(알림은 미리 만들어 둔 `payment.attempt.results`를 쓰므로 영향이 없다).
 - DB 락 지표(`mysql.row.lock.waits`, `mysql.row.lock.time`, `mysql.row.lock.current.waits`)는 첫 집계가 성공하기 전까지 0이라 "대기 없음"과 구분되지 않는다. 누적 카운터 둘은 첫 집계가 실패한 채 수집되면 뒤에 그래프가 한 번 튈 수 있다(알림에는 쓰지 않는다).
 - 행 잠금 대기는 MySQL 서버 전체의 값이다. 어느 쿼리나 테이블인지 알 수 없고, 로컬에서는 Mock의 대기가 섞인다.
@@ -1258,4 +1260,5 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 - 설계서 Codex 리뷰: 3회 모두 FAIL. 지적 15건(높음 1·중간 9·낮음 5)을 모두 반영했고 기각은 없다. 3회차 지적 3건의 수정은 다시 검증받지 않았다.
 - 구현 계획서 Codex 리뷰: FAIL, FAIL, PASS. 지적 21건(높음 4·중간 11·낮음 6)을 모두 반영했고 기각은 없다. 마지막 낮음 2건의 수정은 다시 검증받지 않았다.
-- 구현 리뷰(전체 브랜치 검토와 Codex 리뷰): 진행 전.
+- 구현 리뷰: Task마다 별도 검토를 받고 병합 전에 전체 브랜치를 검토했다. 전체 검토의 지적은 중요 1건(최초 결과 지표의 예외 차단을 지키는 테스트가 없음)과 경미 6건이었다. 경미 1건(규칙·대시보드의 라벨 값 자동 대조)은 후속으로 남기고 나머지와 Task 검토에서 미룬 경미한 지적을 고쳐 다시 검토받았다. V14 이관 테스트의 도우미 중복도 후속으로 남겼다.
+- 구현 Codex 리뷰: FAIL, PASS(2회). 지적은 5건(중간 1·낮음 4)이다. 4건을 반영했고, 설정에 없는 결제사의 예외가 호출 지표에 집계된다는 낮음 1건은 기각했다(미확정 시도의 결제사가 설정에 없으면 기동을 거부하고 취소는 호출 전에 거절된다). 2회차 낮음 2건은 문구와 한계 기록으로 반영했고 다시 검증받지 않았다.

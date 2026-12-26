@@ -65,8 +65,9 @@ public class AttemptMeters {
     }
 
     /**
-     * 나올 수 있는 카운터와 타이머의 태그 조합을 0으로 만들어 둔다. 처음 생긴 사건이 첫 수집 전이나 한 수집 간격에
-     * 몰리면 {@code increase}·{@code rate}가 그 증가를 보지 못하기 때문이다.
+     * 나올 수 있는 카운터와 타이머의 태그 조합을 0으로 만들어 둔다. 0이 먼저 수집되지 않으면 처음 생긴 사건이
+     * 한 수집 간격에 몰릴 때 {@code increase}·{@code rate}가 그 증가를 보지 못한다. 첫 수집보다 먼저 끝난 사건은
+     * 이렇게 해도 보이지 않는다.
      */
     private void registerZero(Set<String> providers) {
         for (String provider : providers) {

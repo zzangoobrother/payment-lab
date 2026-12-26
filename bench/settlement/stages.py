@@ -156,6 +156,14 @@ def statement_count():
         "WHERE USER = 'paymentlab' AND EVENT_NAME LIKE 'statement/sql/%'", 'performance_schema'))
 
 
+def unclaimed_entries(provider):
+    """그 결제사의 아직 청구가 없는 카드 원장 수. ①이 청구를 만들 대상이다."""
+    return int(environment.scalar(
+        'SELECT COUNT(*) FROM payment_entry e JOIN payment_attempt a ON a.id = e.attempt_id '
+        'LEFT JOIN acquisition_request r ON r.payment_entry_id = e.id '
+        f"WHERE a.provider = '{provider}' AND r.id IS NULL"))
+
+
 def measure(name, actions, row_count, day):
     """단계 하나를 실행하고 시간, SQL 문장 수, 요약의 건수, lease 간격을 남긴다."""
     day.check()

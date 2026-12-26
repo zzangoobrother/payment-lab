@@ -242,6 +242,12 @@ def port_open(port):
         return probe.connect_ex(('127.0.0.1', port)) == 0
 
 
+def require_free_ports():
+    for port in (APP_PORT, MANAGEMENT_PORT):
+        if port_open(port):
+            raise SystemExit(f'포트 {port}를 이미 누가 쓰고 있습니다')
+
+
 class App:
     """지정한 jar를 직접 띄운다. 신호는 직접 띄운 java 프로세스에만 보낸다."""
 
@@ -252,9 +258,7 @@ class App:
         self.process = None
 
     def __enter__(self):
-        for port in (APP_PORT, MANAGEMENT_PORT):
-            if port_open(port):
-                raise SystemExit(f'포트 {port}를 이미 누가 쓰고 있습니다')
+        require_free_ports()
         if not self.jar.exists():
             raise SystemExit(f'jar가 없습니다: {self.jar}')
         env = dict(os.environ,

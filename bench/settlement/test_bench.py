@@ -16,6 +16,9 @@ import seed
 import stages
 
 
+PREFLIGHT = bench.preflight
+
+
 def kst(hour, minute):
     return datetime(2026, 12, 26, hour, minute, tzinfo=environment.KST)
 
@@ -133,7 +136,8 @@ class OutputTest(unittest.TestCase):
             with mock.patch.object(compare, 'CAPTURES', captures), \
                     mock.patch.object(stages, 'RESULTS', results), \
                     mock.patch.object(environment, 'lock'), \
-                    mock.patch.object(environment, 'Day'):
+                    mock.patch.object(environment, 'Day'), \
+                    mock.patch.object(bench, 'preflight'):
                 yield [captures / 'old.json', results / 'old.json']
 
     def test_refused_command_keeps_old_outputs(self):
@@ -146,6 +150,57 @@ class OutputTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     bench.main(argv)
                 self.assertEqual([True, True], [file.exists() for file in files], argv)
+
+    def test_command_that_cannot_start_keeps_old_outputs(self):
+        def stopped(*args, **kwargs):
+            raise SystemExit('거부')
+
+        today = environment.today()
+        with tempfile.TemporaryDirectory() as tmp:
+            jar, dumps = pathlib.Path(tmp, 'x.jar'), pathlib.Path(tmp, 'dumps')
+            jar.write_bytes(b'jar')
+            dumps.mkdir()
+            argv = ['replay', 'normal', '--rows', '400', '--jar', str(jar), '--label', 'old']
+            typo = argv[:5] + [str(jar) + 'r'] + argv[6:]
+            # (이름, 인자, 덤프를 만든 날, 포트 사용 중, MySQL, 옛 파일이 남는가)
+            cases = (('jar 오타', typo, today, False, None, True),
+                     ('덤프 없음', argv, None, False, None, True),
+                     ('어제 덤프', argv, '2000-01-01', False, None, True),
+                     ('포트 사용 중', argv, today, True, None, True),
+                     ('MySQL 미기동', argv, today, False, stopped, True),
+                     ('시작한 뒤의 실패', argv, today, False, None, False))
+            for case, command, made, used, mysql, kept in cases:
+                info = dumps / 'normal-400-after.json'
+                info.unlink(missing_ok=True)
+                if made:
+                    info.write_text(json.dumps({'made': made, 'day': 'd'}))
+                self.assert_outputs_after(command, dumps, used, mysql, kept, case)
+
+    def assert_outputs_after(self, command, dumps, port_used, mysql, kept, case):
+        """실제 preflight를 돌리고, 측정이 시작되면 실패시킨다."""
+        with self.outputs() as files, \
+                mock.patch.object(bench, 'preflight', PREFLIGHT), \
+                mock.patch.object(environment, 'DUMPS', dumps):
+            with mock.patch.object(environment, 'port_open', return_value=port_used), \
+                    mock.patch.object(environment, 'sql', side_effect=mysql), \
+                    mock.patch.dict(bench.MEASUREMENTS, replay=mock.Mock(side_effect=SystemExit('실패'))):
+                with self.assertRaises(SystemExit):
+                    bench.main(command)
+                self.assertEqual([kept, kept], [file.exists() for file in files], case)
+
+    def test_each_command_needs_its_own_dump(self):
+        for argv, expected in ((['prepare', 'normal'], None), (['prepare', 'two-day'], None),
+                               (['prepare', 'mismatch'], 'normal-400-after'),
+                               (['replay', 'two-day'], 'two-day-400-after'),
+                               (['create-only', 'normal'], 'normal-400-before'),
+                               (['kill-test', 'mismatch'], 'mismatch-400-after'),
+                               (['issue-heavy'], 'normal-400-after')):
+            argv = argv + ['--rows', '400', '--jar', 'x.jar']
+            if argv[0] != 'prepare':
+                argv += ['--label', 'l']
+            if argv[0] == 'kill-test':
+                argv += ['--stage', '4']
+            self.assertEqual(expected, bench.required_dump(bench.parser().parse_args(argv)), argv)
 
     def test_failed_command_leaves_no_old_capture(self):
         with self.outputs() as files, \
@@ -440,29 +495,33 @@ class MeasurementOutputTest(unittest.TestCase):
 
     @contextlib.contextmanager
     def environment(self, unknown=0):
-        with tempfile.TemporaryDirectory() as tmp:
+        def measure(name, actions, row_count, day):
+            self.measured.append((name, row_count))
+            return {'stage': name, 'counts': [{'unknown': unknown}]}
+
+        self.measured = []
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patches, \
+                contextlib.redirect_stdout(io.StringIO()):
             results = pathlib.Path(tmp, 'results')
             results.mkdir()
 
-            def measure(name, actions, row_count, day):
-                return {'stage': name, 'counts': [{'unknown': unknown}]}
+            def patch(target, attribute, *args, **kwargs):
+                patches.enter_context(mock.patch.object(target, attribute, *args, **kwargs))
 
-            with mock.patch.object(stages, 'RESULTS', results), \
-                    mock.patch.object(compare, 'CAPTURES', pathlib.Path(tmp, 'captures')), \
-                    mock.patch.object(stages, 'measure', side_effect=measure), \
-                    mock.patch.object(stages, 'submit_job', return_value=(502, {
-                        'code': 'SETTLEMENT_PROVIDER_UNRESPONSIVE'})), \
-                    mock.patch.object(environment, 'lock'), \
-                    mock.patch.object(environment, 'Day', return_value=mock.Mock(business_date='d')), \
-                    mock.patch.object(environment, 'App'), mock.patch.object(environment, 'dump'), \
-                    mock.patch.object(environment, 'discard_dump'), mock.patch.object(environment, 'analyze'), \
-                    mock.patch.object(environment, 'compose'), mock.patch.object(environment, 'wait_mocks'), \
-                    mock.patch.object(environment, 'restore', return_value={'day': 'd'}), \
-                    mock.patch.object(environment, 'describe', return_value={'jar_sha256': 'h'}), \
-                    mock.patch.object(bench.seed, 'reset'), mock.patch.object(bench.seed, 'seed_normal'), \
-                    mock.patch.object(bench.seed, 'fill_submit'), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                yield results
+            patch(stages, 'RESULTS', results)
+            patch(compare, 'CAPTURES', pathlib.Path(tmp, 'captures'))
+            patch(stages, 'measure', side_effect=measure)
+            patch(stages, 'unclaimed_entries', side_effect={'A': 190, 'B': 210}.get)
+            patch(stages, 'submit_job', return_value=(502, {'code': 'SETTLEMENT_PROVIDER_UNRESPONSIVE'}))
+            patch(environment, 'Day', return_value=mock.Mock(business_date='d'))
+            patch(environment, 'restore', return_value={'day': 'd'})
+            patch(environment, 'describe', return_value={'jar_sha256': 'h'})
+            patch(bench, 'preflight')
+            for attribute in ('lock', 'App', 'dump', 'discard_dump', 'analyze', 'compose', 'wait_mocks'):
+                patch(environment, attribute)
+            for attribute in ('reset', 'seed_normal', 'fill_submit'):
+                patch(bench.seed, attribute)
+            yield results
 
     PREPARE = ['prepare', 'normal', '--rows', '400', '--jar', 'x.jar']
 
@@ -472,6 +531,8 @@ class MeasurementOutputTest(unittest.TestCase):
             saved = json.loads((results / 'prepare' / 'normal-400.json').read_text())
         self.assertEqual(['submit-A', 'submit-B'], [stage['stage'] for stage in saved['stages']])
         self.assertEqual({'jar_sha256': 'h'}, saved['env'])
+        # 문장 수는 그 결제사의 원장 수로 나눈다
+        self.assertEqual([('submit-A', 190), ('submit-B', 210)], self.measured)
 
     def test_failed_or_fast_prepare_leaves_no_old_result(self):
         for argv, unknown, fails in ((self.PREPARE, 1, True), (self.PREPARE + ['--fast'], 0, False)):
@@ -494,6 +555,7 @@ class MeasurementOutputTest(unittest.TestCase):
             saved = json.loads((results / 'c.json').read_text())
         self.assertEqual(['submit-A', 'submit-B'], [stage['stage'] for stage in saved['stages']])
         self.assertEqual('h', save.call_args.kwargs['jar_sha256'])
+        self.assertEqual([('submit-A', 190), ('submit-B', 210)], self.measured)
 
     def test_tool_commit_name(self):
         with tempfile.TemporaryDirectory() as tmp:

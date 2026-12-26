@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """정산 배치 측정 도구(설계 6.1). 명령은 README.md를 본다."""
 import argparse
+import pathlib
 import re
 import signal
 import sys
@@ -61,6 +62,29 @@ def check_rows(args):
         raise SystemExit('--fast는 normal만 됩니다')
 
 
+def required_dump(args):
+    """이 명령이 되돌리는 덤프 이름. 없으면 None이다."""
+    if args.command == 'prepare':
+        return f'normal-{args.rows}-after' if args.input == 'mismatch' else None
+    if args.command == 'issue-heavy':
+        return f'normal-{args.rows}-after'
+    suffix = 'before' if args.command == 'create-only' else 'after'
+    return f'{args.input}-{args.rows}-{suffix}'
+
+
+def preflight(args):
+    """측정을 시작조차 못 할 이유를 옛 파일을 지우기 전에 거른다."""
+    if not pathlib.Path(args.jar).is_file():
+        raise SystemExit(f'jar가 없습니다: {args.jar}')
+    name_of_dump = required_dump(args)
+    if name_of_dump:
+        environment.dump_info(name_of_dump)
+    # mismatch의 prepare는 앱을 띄우지 않는다
+    if not (args.command == 'prepare' and args.input == 'mismatch'):
+        environment.require_free_ports()
+    environment.sql('SELECT 1', 'mysql')
+
+
 # ---- 명령 ----
 
 def outputs(args):
@@ -74,6 +98,11 @@ def discard(paths):
     """지난 측정의 것을 이번 것으로 읽지 않게 지운다."""
     for path in paths:
         path.unlink(missing_ok=True)
+
+
+def measure_submit(provider, action, day):
+    """결제사 하나의 ① 측정. 문장 수는 그 결제사의 청구할 원장 수로 나눈다."""
+    return stages.measure(f'submit-{provider}', [action], stages.unclaimed_entries(provider), day)
 
 
 def halted_submit(business_date, provider):
@@ -123,8 +152,7 @@ def prepare(args, day):
         else:
             env = environment.describe(args.jar)
             for provider in stages.PROVIDERS:
-                result = stages.measure(f'submit-{provider}',
-                                        [stages.job('SUBMIT_ACQUISITION', business_date, provider)], args.rows, day)
+                result = measure_submit(provider, stages.job('SUBMIT_ACQUISITION', business_date, provider), day)
                 counts = result['counts'][0]
                 print(f'① {provider}: {counts}', flush=True)
                 if counts.get('unknown'):
@@ -173,7 +201,7 @@ def create_only(args, day):
     try:
         with environment.App(args.jar):
             env = environment.describe(args.jar)
-            results = [stages.measure(f'submit-{provider}', [halted_submit(info['day'], provider)], args.rows, day)
+            results = [measure_submit(provider, halted_submit(info['day'], provider), day)
                        for provider in stages.PROVIDERS]
     finally:
         environment.compose('start', 'mock-a', 'mock-b', capture=True)
@@ -216,6 +244,7 @@ def measurement(args):
     """성공한 측정만 캡처와 결과를 남긴다. 검사에서 거부한 명령은 아무 파일도 지우지 않는다."""
     check_rows(args)
     day = environment.Day()
+    preflight(args)
     stale = outputs(args)
     discard(stale)
     succeeded = False

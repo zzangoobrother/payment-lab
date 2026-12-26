@@ -113,10 +113,36 @@ logging:
     org.hibernate.orm.jdbc.error: "OFF"
 
 management:
+  server:
+    # 지표에는 인증이 없다. 같은 호스트에서만 닿는 것이 경계다
+    port: 8081
+    address: 127.0.0.1
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
+  metrics:
+    distribution:
+      # 백분위는 Prometheus가 히스토그램에서 계산한다. 앱이 계산한 값은 인스턴스끼리 합칠 수 없다
+      percentiles-histogram:
+        "[http.server.requests]": true
+        "[payment.gateway.calls]": true
+        "[payment.attempt.call]": true
+        "[hikaricp.connections.acquire]": true
+      slo:
+        # 결제 API의 1차 목표 경계
+        "[http.server.requests]": 500ms
+      # 기대 범위를 좁혀 버킷 수를 줄인다
+      minimum-expected-value:
+        "[http.server.requests]": 10ms
+        "[payment.gateway.calls]": 10ms
+        "[payment.attempt.call]": 10ms
+        "[hikaricp.connections.acquire]": 10ms
+      maximum-expected-value:
+        "[http.server.requests]": 10s
+        "[payment.gateway.calls]": 10s
+        "[payment.attempt.call]": 10s
+        "[hikaricp.connections.acquire]": 10s
 
 ---
 spring:

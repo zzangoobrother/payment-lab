@@ -12,6 +12,7 @@ import seed
 import stages
 
 INPUTS = ('normal', 'two-day', 'mismatch')
+KILL_ATTEMPTS = 5
 # --label과 compare의 이름은 work/ 아래의 파일 이름이 된다
 NAME = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
@@ -213,11 +214,18 @@ def create_only(args, day):
 
 
 def kill_test(args, day):
-    info = environment.restore(f'{args.input}-{args.rows}-after')
     # ⑥은 그룹 하나를 커밋한 뒤에 죽여야 하므로 마감 청크를 1로 준다
     extra = ['--settlement.close.chunk-size=1'] if args.stage == 6 else []
-    stages.kill_test(args.input, args.rows, day, info['day'], args.stage,
-                     lambda: environment.App(args.jar, '1m', extra))
+    for attempt in range(1, KILL_ATTEMPTS + 1):
+        info = environment.restore(f'{args.input}-{args.rows}-after')
+        try:
+            stages.kill_test(args.input, args.rows, day, info['day'], args.stage,
+                             lambda: environment.App(args.jar, '1m', extra))
+            break
+        except stages.MissedKill as missed:
+            print(f'{missed} (시도 {attempt}/{KILL_ATTEMPTS})', flush=True)
+            if attempt == KILL_ATTEMPTS:
+                raise
     code = report_audit(args)
     if code == 0:
         compare.save(args.label, input=args.input, rows=args.rows, day=info['day'],

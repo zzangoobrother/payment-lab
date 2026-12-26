@@ -208,6 +208,9 @@ def dump_info(name, now=None):
     path = DUMPS / f'{name}.json'
     if not path.exists():
         raise SystemExit(f'덤프가 없습니다: {name}. 먼저 prepare를 실행하세요')
+    body = DUMPS / f'{name}.sql'
+    if not body.is_file() or not body.stat().st_size:
+        raise SystemExit(f'덤프 본문이 없거나 비었습니다: {name}. 먼저 prepare를 실행하세요')
     info = json.loads(path.read_text())
     if info['made'] != today(now):
         raise SystemExit(f'덤프 {name}은 {info["made"]}에 만들었습니다. 만든 날에만 되돌릴 수 있으니 prepare부터 다시 하세요')

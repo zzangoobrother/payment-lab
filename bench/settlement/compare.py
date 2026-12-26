@@ -164,9 +164,13 @@ def capture_tables():
                     'purchase_sum', 'refund_sum', 'our_net', 'policy_version', 'fee_rate', 'our_fee', 'payout_net',
                     'payout_fee', 'payout_gross', 'expected_deposit', 'closed_issue_count', 'adjustment_ref',
                     'external_acquisition_id', 'amount', 'reason')
-    tables['settlement_item'] = keyed(number_within(rows(
-        f"SELECT r.business_date, r.revision, {', '.join('i.' + c for c in item_columns)} "
-        'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id ORDER BY i.id'), run_columns, 'item_order'),
+    # 다음 마감은 adjustment_ref가 아니라 adjustment_id로 조정의 반영 여부를 본다. 그 ID가 가리키는 조정도 비교한다
+    tables['settlement_item'] = keyed(number_within(require_references(rows(
+        f"SELECT r.business_date, r.revision, {', '.join('i.' + c for c in item_columns)}, "
+        'a.adjustment_ref adjustment_by_id, i.adjustment_id IS NOT NULL AND a.id IS NULL missing_adjustment '
+        'FROM settlement_item i JOIN settlement_run r ON r.id = i.run_id '
+        'LEFT JOIN settlement_adjustment a ON a.id = i.adjustment_id ORDER BY i.id'),
+        'missing_adjustment', '회차 항목이 가리키는 조정이 없습니다'), run_columns, 'item_order'),
         lambda r: r['source_ref'])
 
     # acquisition_record_id에는 외래 키가 없다. 내부 조인이면 없는 결과를 가리키는 행이 캡처에서 사라진다
@@ -302,6 +306,9 @@ def audit(input_name, row_count):
     if input_name == 'normal':
         check('② 매입 결과', number("SELECT COUNT(*) FROM acquisition_record WHERE status = 'ACQUIRED'"), accepted)
         check('② 확정 행', number('SELECT COUNT(*) FROM settlement_item_line'), accepted)
+        # 상태와 무관하게 센다. 보내지 않은 청구의 결과가 섞이면 걸린다
+        check('② 전체 매입 결과', number('SELECT COUNT(*) FROM acquisition_record'),
+              number('SELECT COUNT(*) FROM acquisition_request WHERE submit_count > 0'))
     check('② 확정 행의 매입 ID 중복', number(
         'SELECT COUNT(*) FROM (SELECT i.provider, l.external_acquisition_id FROM settlement_item_line l '
         'JOIN settlement_item i ON i.id = l.item_id GROUP BY 1, 2 HAVING COUNT(*) > 1) d'), 0)
@@ -327,6 +334,12 @@ def audit(input_name, row_count):
         'JOIN payment_entry e ON e.id = r.payment_entry_id AND e.amount = r.amount '
         f'JOIN payment_leg g ON g.id = e.leg_id AND g.payment_id = l.payment_id WHERE TRUE{scope}'),
         number(f'{lines} WHERE TRUE{scope}'))
+
+    check('② 상태가 다른 확정 행', number(
+        f'{lines} JOIN acquisition_record a ON a.id = l.acquisition_record_id '
+        'JOIN acquisition_request r ON r.provider = a.provider AND r.request_id = a.request_id '
+        f"WHERE (a.status <> 'ACQUIRED' OR r.status <> 'ACCEPTED'){scope}"), 0)
+    check('② 제외된 확정 행', number(f'{lines} WHERE (NOT l.counted OR l.exclusion IS NOT NULL){scope}'), 0)
 
     ledger = pairs(
         'SELECT a.provider, SUM(e.amount) FROM payment_entry e JOIN payment_attempt a ON a.id = e.attempt_id '

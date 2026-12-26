@@ -16,6 +16,7 @@ SAMPLE_SECONDS = 0.5
 # 4천 건 이하의 replay는 ⑤를 두 번 돌린다(B-4)
 TWICE_UP_TO = 4000
 KILL_STEPS = {4: 'import-acq', 5: 'reconcile-1', 6: 'close'}
+KILL_JOBS = {4: 'IMPORT_ACQUISITIONS', 5: 'RECONCILE', 6: 'CLOSE_SETTLEMENT'}
 CLOSED_ISSUES = 10_000
 
 
@@ -298,6 +299,34 @@ def replay(input_name, row_count, day, business_date):
 
 # ---- 강제 종료 ----
 
+class MissedKill(SystemExit):
+    """죽이려던 순간을 놓쳤다. 덤프를 되돌려 다시 하면 된다."""
+
+
+def confirm_killed_midway(stage):
+    """죽인 직후(다시 띄우기 전)에 정말 단계 도중이었는지 보고 죽은 실행의 ID를 돌려준다."""
+    def missed(found):
+        return MissedKill(f'{KILL_STEPS[stage]}의 종료 시점을 놓쳤습니다: {found}')
+
+    running = environment.sql("SELECT id, job_type FROM settlement_job_run WHERE status = 'RUNNING'")
+    if len(running) != 1 or running[0][1] != KILL_JOBS[stage]:
+        raise missed(f'RUNNING으로 남은 실행 {running}')
+    if stage == 4:
+        loading = environment.scalar("SELECT COUNT(*) FROM import_file WHERE status = 'LOADING' "
+                                     'AND inserted_count + duplicate_count + conflict_count < row_count')
+        if loading == '0':
+            raise missed('적재 중이던 파일이 없습니다')
+    if stage == 6:
+        done, left = (int(value) for value in environment.sql(
+            'SELECT IFNULL(SUM(t.processed), 0), IFNULL(SUM(NOT t.processed), 0) FROM settlement_run_target t '
+            "JOIN settlement_run r ON r.id = t.run_id WHERE r.status = 'PREPARED' AND t.disposition = 'INCLUDED'")[0])
+        if done + left == 1:
+            raise SystemExit('⑥은 INCLUDED 대상이 둘 이상인 입력에서만 도중에 죽일 수 있습니다')
+        if not done or not left:
+            raise missed(f'처리 완료 {done}, 미처리 {left}')
+    return running[0][0]
+
+
 def _condition(stage, input_name, session):
     """죽일 때가 됐는지 보는 함수. 거듭 부른다."""
     if stage == 4:
@@ -347,7 +376,9 @@ def _kill_during(app, actions, stage, input_name):
     try:
         while not reached():
             if not worker.is_alive():
-                raise SystemExit(f'죽이기 전에 단계가 끝났습니다: {errors or "성공"}')
+                if errors:
+                    raise SystemExit(f'죽이기 전에 단계가 실패했습니다: {errors}')
+                raise MissedKill(f'{KILL_STEPS[stage]}의 종료 시점을 놓쳤습니다: 죽이기 전에 단계가 끝났습니다')
         app.kill()
     finally:
         session.close()
@@ -364,10 +395,7 @@ def kill_test(input_name, row_count, day, business_date, stage, open_app):
                 action()
         _kill_during(app, steps[index][1], stage, input_name)
 
-    running = environment.sql("SELECT id FROM settlement_job_run WHERE status = 'RUNNING'")
-    if len(running) != 1:
-        raise SystemExit(f'죽인 실행이 RUNNING으로 남지 않았습니다(단계가 끝난 뒤에 죽였습니다): {running}')
-    killed = running[0][0]
+    killed = confirm_killed_midway(stage)
     prepared = environment.sql("SELECT id FROM settlement_run WHERE status = 'PREPARED'")
     print(f'{KILL_STEPS[stage]} 도중 SIGKILL: 실행 {killed}, PREPARED 회차 {prepared}', flush=True)
 

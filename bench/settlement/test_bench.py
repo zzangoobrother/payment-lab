@@ -32,7 +32,7 @@ class TimeRuleTest(unittest.TestCase):
     def test_dump_is_bound_to_its_day(self):
         with tempfile.TemporaryDirectory() as tmp:
             dumps = pathlib.Path(tmp)
-            (dumps / 'normal-10-after.sql').write_text('')
+            (dumps / 'normal-10-after.sql').write_text('-- dump')
             (dumps / 'normal-10-after.json').write_text(json.dumps({'made': '2026-12-25', 'day': '2026-12-24'}))
             with mock.patch.object(environment, 'DUMPS', dumps), \
                     mock.patch.object(environment, 'mysql_load') as load:
@@ -172,9 +172,18 @@ class OutputTest(unittest.TestCase):
             for case, command, made, used, mysql, kept in cases:
                 info = dumps / 'normal-400-after.json'
                 info.unlink(missing_ok=True)
+                (dumps / 'normal-400-after.sql').write_text('-- dump')
                 if made:
                     info.write_text(json.dumps({'made': made, 'day': 'd'}))
                 self.assert_outputs_after(command, dumps, used, mysql, kept, case)
+            # 정보 파일만 남고 덤프 본문이 없거나 비었다
+            info.write_text(json.dumps({'made': today, 'day': 'd'}))
+            for content in (None, ''):
+                body = dumps / 'normal-400-after.sql'
+                body.unlink(missing_ok=True)
+                if content is not None:
+                    body.write_text(content)
+                self.assert_outputs_after(argv, dumps, False, None, True, f'본문 {content!r}')
 
     def assert_outputs_after(self, command, dumps, port_used, mysql, kept, case):
         """실제 preflight를 돌리고, 측정이 시작되면 실패시킨다."""
@@ -404,6 +413,31 @@ class CaptureCompletenessTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, '조정'):
             self.capture('FROM settlement_run_target t', target, {'settlement_run_target': 1})
 
+    ITEM = {'business_date': 'd', 'revision': '1', 'source_ref': 's', 'adjustment_ref': 'r1',
+            'adjustment_by_id': 'r1', 'missing_adjustment': '0'}
+
+    def test_item_without_adjustment_fails(self):
+        with self.assertRaisesRegex(SystemExit, '조정'):
+            self.capture('FROM settlement_item i', dict(self.ITEM, adjustment_by_id=None, missing_adjustment='1'),
+                         {'settlement_item': 1})
+
+    def test_item_pointing_to_other_adjustment_differs(self):
+        def captured(by_id):
+            return {'tables': self.capture('FROM settlement_item i', dict(self.ITEM, adjustment_by_id=by_id),
+                                           {'settlement_item': 1})}
+
+        found = compare.differences(captured('r1'), captured('r2'))
+        self.assertEqual(1, len(found))
+        self.assertIn('adjustment_by_id', found[0])
+
+    def test_item_query_follows_adjustment_id(self):
+        queries = []
+        with mock.patch.object(compare, 'rows', lambda q: queries.append(q) or (
+                [row_counts()] if 'COUNT(*)' in q else [])):
+            compare.capture_tables()
+        item = next(q for q in queries if 'FROM settlement_item i JOIN settlement_run r' in q)
+        self.assertIn('LEFT JOIN settlement_adjustment a ON a.id = i.adjustment_id', item)
+
     def test_fewer_rows_than_table_fails(self):
         with self.assertRaisesRegex(SystemExit, 'settlement_adjustment'):
             self.capture('없는 조회', {}, {'settlement_adjustment': 1})
@@ -421,11 +455,19 @@ class CaptureCompletenessTest(unittest.TestCase):
 class LineLinkAuditTest(unittest.TestCase):
     """마감 행의 원장 연결(해시에 없는 payment_entry_id 포함)."""
 
-    def audit(self, input_name, total, unlinked, matched, b_lines=0):
+    def audit(self, input_name, total, unlinked, matched, b_lines=0, records=0, sent=0, excluded=0, status=0):
         queries = []
 
         def scalar(query, db='payment_lab'):
             queries.append(query)
+            if query == 'SELECT COUNT(*) FROM acquisition_record':
+                return str(records)
+            if 'submit_count > 0' in query:
+                return str(sent)
+            if 'l.exclusion IS NOT NULL' in query:
+                return str(excluded)
+            if "r.status <> 'ACCEPTED'" in query:
+                return str(status)
             if 'payment_entry_id IS NULL' in query:
                 return str(unlinked)
             if 'JOIN payment_leg g' in query:
@@ -455,12 +497,88 @@ class LineLinkAuditTest(unittest.TestCase):
             self.assertIn("i.provider = 'A'", query)
 
 
+    def test_normal_records_equal_sent_requests(self):
+        self.assertNotIn('전체 매입 결과', self.audit('normal', 368, 0, 368, records=368, sent=368)[0])
+        self.assertIn('전체 매입 결과', self.audit('normal', 368, 0, 368, records=369, sent=368)[0])
+
+    def test_linked_status_and_counted_lines(self):
+        for input_name, total in (('normal', 368), ('mismatch', 184)):
+            clean, _ = self.audit(input_name, total, 0, total)
+            self.assertNotIn('제외', clean)
+            self.assertNotIn('상태가 다른', clean)
+            found, queries = self.audit(input_name, total, 0, total, excluded=1, status=2)
+            self.assertIn('제외된 확정 행: 기대 0, 실제 1', found)
+            self.assertIn('상태가 다른 확정 행: 기대 0, 실제 2', found)
+            added = [q for q in queries if 'l.exclusion IS NOT NULL' in q or "r.status <> 'ACCEPTED'" in q]
+            self.assertEqual(2, len(added))
+            for query in added:
+                self.assertEqual(input_name == 'mismatch', "i.provider = 'A'" in query)
+
     def test_mismatch_requires_lines_of_a_and_none_of_b(self):
         clean, _ = self.audit('mismatch', 184, 0, 184)
         self.assertNotIn('확정 행 수', clean)
         # 행이 하나도 없으면 연결 검사는 0 == 0으로 지나간다
         self.assertIn('A의 확정 행 수: 기대 184, 실제 0', self.audit('mismatch', 0, 0, 0)[0])
         self.assertIn('B의 확정 행 수: 기대 0, 실제 1', self.audit('mismatch', 184, 0, 184, b_lines=1)[0])
+
+
+class KillMidwayTest(unittest.TestCase):
+    """SIGKILL이 정말 단계 도중이었는지."""
+
+    def confirm(self, stage, job_type, running=1, loading=1, done=1, left=1):
+        def sql(query, db='payment_lab'):
+            if 'FROM settlement_job_run' in query:
+                return [['7', job_type]] * running
+            if 'settlement_run_target' in query:
+                return [[str(done), str(left)]]
+            return []
+
+        def scalar(query, db='payment_lab'):
+            self.assertIn('inserted_count + duplicate_count + conflict_count < row_count', query)
+            return str(loading)
+
+        with mock.patch.object(environment, 'sql', sql), mock.patch.object(environment, 'scalar', scalar):
+            return stages.confirm_killed_midway(stage)
+
+    def test_accepts_midway(self):
+        for stage, job_type in ((4, 'IMPORT_ACQUISITIONS'), (5, 'RECONCILE'), (6, 'CLOSE_SETTLEMENT')):
+            self.assertEqual('7', self.confirm(stage, job_type))
+
+    def test_refuses_missed_moment(self):
+        cases = ((4, 'IMPORT_ACQUISITIONS', {'loading': 0}), (5, 'RECONCILE', {'running': 0}),
+                 (5, 'CLOSE_SETTLEMENT', {}), (6, 'CLOSE_SETTLEMENT', {'done': 2, 'left': 0}),
+                 (6, 'CLOSE_SETTLEMENT', {'done': 0, 'left': 2}), (6, 'CLOSE_SETTLEMENT', {'done': 0, 'left': 0}))
+        for stage, job_type, state in cases:
+            with self.assertRaisesRegex(stages.MissedKill, '종료 시점을 놓쳤', msg=(stage, state)):
+                self.confirm(stage, job_type, **state)
+
+    def test_single_target_cannot_be_midway(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.confirm(6, 'CLOSE_SETTLEMENT', done=1, left=0)
+        self.assertNotIsInstance(raised.exception, stages.MissedKill)
+
+    def kill_test(self, outcomes):
+        args = bench.parser().parse_args(['kill-test', 'normal', '--rows', '400', '--jar', 'x.jar', '--stage', '6',
+                                          '--label', 'k'])
+        with mock.patch.object(environment, 'restore', return_value={'day': 'd'}) as restore, \
+                mock.patch.object(environment, 'jar_sha256', return_value='h'), \
+                mock.patch.object(stages, 'kill_test', side_effect=outcomes), \
+                mock.patch.object(bench, 'report_audit', return_value=0), \
+                mock.patch.object(compare, 'save') as save, \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                return bench.kill_test(args, mock.Mock()), restore.call_count, save.call_count
+            except SystemExit:
+                return 'exit', restore.call_count, save.call_count
+
+    def test_retries_from_restore_when_missed(self):
+        self.assertEqual((0, 3, 1), self.kill_test([stages.MissedKill('놓침'), stages.MissedKill('놓침'), None]))
+
+    def test_gives_up_after_five_attempts(self):
+        self.assertEqual(('exit', 5, 0), self.kill_test([stages.MissedKill('놓침')] * 6))
+
+    def test_other_failure_is_not_retried(self):
+        self.assertEqual(('exit', 1, 0), self.kill_test([SystemExit('실패')]))
 
 
 class AuditTest(unittest.TestCase):

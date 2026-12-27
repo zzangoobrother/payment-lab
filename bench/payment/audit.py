@@ -19,8 +19,9 @@ APPROVED_COUNT = f'SELECT COUNT(*) FROM {_APPROVED}'
 CHECKS = {
     '원장에만 있음(payment_entry id)':
         f'SELECT l.id FROM {_LEDGER} LEFT JOIN {_APPROVED} ON {_SAME} WHERE m.request_id IS NULL',
+    # 힌트가 없으면 승인마다 원장 전체를 훑는다. 7만 건에서 8분이 넘게 걸리던 것이 0.4초가 된다
     'Mock에만 있음(결제사:요청 ID)':
-        f"SELECT CONCAT(m.provider, ':', m.request_id) FROM {_APPROVED} LEFT JOIN {_LEDGER} ON {_SAME} "
+        f"SELECT /*+ NO_MERGE(l) */ CONCAT(m.provider, ':', m.request_id) FROM {_APPROVED} LEFT JOIN {_LEDGER} ON {_SAME} "
         'WHERE l.id IS NULL',
     '금액이나 거래 ID가 다름(payment_entry id)':
         f'SELECT l.id FROM {_LEDGER} JOIN {_APPROVED} ON {_SAME} WHERE l.amount <> m.amount '

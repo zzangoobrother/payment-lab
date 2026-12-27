@@ -20,6 +20,8 @@ Phase 5b에서 Prometheus 지표, 로컬 Grafana 대시보드, 알림 규칙을 
 
 Phase 5c에서 정산 배치를 500건 묶음으로 바꿔 카드 원장 10만 건을 측정했다([측정 결과](docs/performance/phase5c-settlement-batch.md). 개발용 노트북의 값이며 운영 성능이 아니다). 측정 도구는 [bench/settlement](bench/settlement/README.md)에 있다.
 
+Phase 5d에서 결제 부하와 복구 시간을 재고, 결제사가 살아나면 밀린 조회를 앞당기게 했다. 5분 응답 유실 뒤 1분 안에 확정된 비율은 개선 전 32.1%(1회)에서 개선 후 100%(3회)가 됐고, 전체 정지 5분은 97.7%, 97.7%, 100%로 목표 95%와의 여유가 작다([측정 결과](docs/performance/phase5d-payment-load-recovery.md). 개발용 노트북의 값이며 운영 성능이 아니다). 측정 도구는 [bench/payment](bench/payment/README.md)에 있다.
+
 - 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
 - 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
 - Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
@@ -31,6 +33,7 @@ Phase 5c에서 정산 배치를 500건 묶음으로 바꿔 카드 원장 10만 �
 - Phase 5a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5a-ownership.md)
 - Phase 5b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5b-metrics-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5b-metrics.md)
 - Phase 5c 설계·구현 계획·측정 결과: [설계](docs/superpowers/specs/2026-12-26-phase5c-batch-100k-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5c-batch-100k.md), [측정 결과](docs/performance/phase5c-settlement-batch.md)
+- Phase 5d 설계·구현 계획·측정 결과: [설계](docs/superpowers/specs/2026-12-27-phase5d-load-recovery-design.md), [계획](docs/superpowers/plans/2026-12-27-phase5d-load-recovery.md), [측정 결과](docs/performance/phase5d-payment-load-recovery.md)
 
 ## 사전 요구사항
 
@@ -243,9 +246,10 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 
 | 설정 | 기본값 | 의미 |
 |---|---|---|
-| `enabled` | `true` | 스케줄러 폴링 사용 여부. 통합 테스트는 `false`로 두고 `RecoveryWorker.runOnce`를 직접 호출한다 |
-| `poll-interval` | `1s` | 폴링 주기 |
-| `max-tasks-per-run` | `10` | 한 번 실행에서 처리할 최대 작업 수 |
+| `enabled` | `true` | 결제사별 복구 루프 사용 여부. `false`면 복구 스레드가 하나도 뜨지 않는다. 통합 테스트는 `false`로 두고 `RecoveryWorker.runOnce`를 직접 호출한다 |
+| `poll-interval` | `1s` | 폴링 주기. **결제사마다** 적용하며 앞 실행이 끝난 뒤부터 잰다 |
+| `max-tasks-per-run` | `10` | 한 번 실행에서 처리할 최대 작업 수. **결제사마다** 적용한다. 이 수를 채웠고 결제사가 살아 있으면 쉬지 않고 다음 실행을 잇는다 |
+| `probe-interval` | `30s` | 답하지 않는 것으로 보이는 결제사를 한 건만 조회(정찰)하는 간격이자, 살아 있는 결제사의 밀린 작업을 다시 확인하는 간격. 양수 |
 | `task-lease` | `30s` | 작업 선점 유효 시간. 결제사별 connect + read timeout 최댓값보다 길어야 하며, 아니면 기동 시 WARN이 남는다 |
 | `alert-after` | `30m` | 이 시간이 지나도 미확정이면 운영 로그에 WARN을 한 번 남긴다 |
 | `max-apply-failures` | `3` | 연속 반영 실패(앱 쪽 결함)가 이 횟수에 닿으면 작업을 PARKED로 격리한다. 첫 실패 뒤 약 5초, 둘째 실패 뒤 약 15초(jitter 적용)에 재시도하고 셋째에 격리한다. 결제사 미확정과 정상 경합은 세지 않고, 반영 트랜잭션이 커밋되면 횟수는 0이 된다 |
@@ -274,6 +278,31 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 
 7. 누락이 있으면 기존 계약 버전(`gateway_contract`)을 보존한 채 누락된 조회 작업만 만드는 후속 마이그레이션을 검토한다. 적용 후 누락 0건과 기존 작업의 중복·변경 없음을 확인한다.
 
+**Phase 5d 배포(`NO_RESPONSE`).** DB 마이그레이션은 없지만 복구 작업의 `last_outcome`에 새 값 `NO_RESPONSE`(결제사가 답하지 못함: 응답 타임아웃, 통신 오류, HTTP 5xx)가 생긴다. 옛 버전 앱은 이 값을 읽지 못한다.
+
+- **배포:** 옛 버전 앱을 **모두 내린 뒤** 새 버전을 띄운다.
+- **기동 점검이 넓어졌다.** 미확정(`SENDING`·`UNKNOWN`) 시도뿐 아니라 `PENDING` 복구 작업이 가리키는 시도의 결제사도 설정에 있어야 하고, 이름은 대소문자까지 같아야 한다. 아니면 기동이 실패한다. 배포 전에 아래 SQL의 결과가 모두 `payment.gateway.providers`에 같은 글자로 있는지 확인한다.
+
+  ```sql
+  SELECT provider COLLATE utf8mb4_0900_bin AS provider FROM payment_attempt
+  WHERE status IN ('SENDING', 'UNKNOWN')
+  UNION
+  SELECT a.provider COLLATE utf8mb4_0900_bin FROM recovery_task t
+  JOIN payment_attempt a ON a.id = t.attempt_id
+  WHERE t.state = 'PENDING';
+  ```
+
+  없는 이름이 있으면 그 결제사를 같은 ID, 같은 원장으로 설정에 둔다(아래 "라우팅 정책"의 기동 점검). 기동에 실패했다면 메시지의 결제사 이름을 같은 방법으로 설정에 넣고 다시 띄운다. 데이터를 손으로 고치지 않는다.
+- **배포 전에 저장된 `INQUIRY_FAILED`는 당기지 않는다.** 까닭을 알 수 없기 때문이다. 결제사 장애 중에 배포하면 그런 작업은 원래 예약된 시각까지(최대 약 6분) 기다린다.
+- **되돌리기:** 새 버전 앱을 모두 내리고, 아래 SQL을 실행한 뒤 옛 버전을 띄운다.
+
+  ```sql
+  -- 새 버전 앱을 모두 내린 뒤, 옛 버전을 띄우기 전에 실행한다
+  UPDATE recovery_task SET last_outcome = 'INQUIRY_FAILED' WHERE last_outcome = 'NO_RESPONSE';
+  ```
+
+  `state = 'PENDING'`으로 좁히지 않는다. 끝난(`DONE`) 작업과 격리된(`PARKED`) 작업에도 `NO_RESPONSE`가 남아 있을 수 있고, 옛 앱은 운영 API 등에서 그 행을 읽다가 실패한다.
+
 무중단 배포가 필요하다면 먼저 구버전 요청을 처리하는 별도의 LEGACY 계약을 정의해야 한다. `requestedAt`이 없는 요청에 현재 시각을 채워 WINDOWED로 취급하지 않으며, 누락은 계속 400이다.
 
 **Phase 3 마이그레이션(V6~V8).** V6은 `idempotency_request.payment_id`·`orders.active_payment_id`에 FK를 추가한다. 없는 결제를 가리키는 행이 있으면 실패하므로 원인을 확인해 수동으로 바로잡는다(두 번째 `ALTER TABLE`만 실패하면 첫 FK가 남는다. 남은 FK를 지우고 Flyway 이력을 복구한 뒤 다시 적용한다). V7은 포인트 테이블을 만들고, V8은 예약 금액·상태 제약을 더한다(기존 데이터가 어기면 실패).
@@ -299,9 +328,17 @@ Mock DB 유실이나 복원 시점 불일치가 의심되면:
 
 ## 복구 작업 점검
 
+### 결제사별 루프, 정찰, 앞당기기
+
+- **루프.** 설정된 결제사마다 복구 루프 하나가 전용 스레드(로그의 스레드 이름 `recovery-A`, `recovery-B`)에서 돈다. 자기 결제사의 작업만 처리하므로, 답하지 않는 결제사가 다른 결제사의 복구를 막지 않는다. 결제사 하나에 대한 호출은 인스턴스마다 한 번에 하나다.
+- **결제사 상태.** 루프는 결제사를 "의심" 또는 "살아남"으로 기억한다(인스턴스 메모리). 앱이 뜨면 의심이고, 조회가 `NO_RESPONSE`로 끝나도 의심이다. 결제사가 유효한 답을 주거나 그 결제사의 회로가 `HALF_OPEN`에서 `CLOSED`가 되면 살아남이다.
+- **정찰.** 의심 상태이고 실행할 시각이 된 작업이 없으면, `probe-interval`(30초)마다 `NO_RESPONSE`로 기다리는 조회 작업 하나를 먼저 조회한다(마지막 확인이 가장 오래된 것). 또 답이 없으면 그 작업의 횟수와 다음 시각은 그대로다. 정찰만의 로그는 없고, 보통 조회와 같은 `결제사 조회 실패`·`결제사 조회 응답` 로그가 남는다. 보상 취소 전송은 정찰하지 않는다.
+- **앞당기기.** 결제사가 살아나면 `NO_RESPONSE`로 기다리던 조회의 다음 시각을 지금으로 당긴다. 로그는 `밀린 복구 조회를 앞당겼습니다: provider=..., count=...` (INFO)다. 당기는 것은 조회 시각뿐이며 승인을 다시 보내지 않는다. 당기다 실패하면 `밀린 복구 조회를 앞당기지 못했습니다` (ERROR)가 남는다. 하나도 당기지 못했으면 다음 실행에서, 100건씩 나눈 묶음의 일부를 당긴 뒤였으면 `probe-interval`(30초) 뒤에 남은 것을 다시 확인한다.
+- **답이 온 뒤의 간격.** `NO_RESPONSE` 뒤에 "기록 없음"이나 "처리 중"을 받으면 간격을 15초부터 다시 센다.
+
 선점 실패와 반영 실패는 로그로 구분한다.
 
-- **선점 실패**: `복구 작업 선점 실패, 이번 실행을 마칩니다` (ERROR). 선점 트랜잭션이 롤백돼 lease·`alerted_at`이 기록되지 않고 그 실행이 끝난다. 원인이 특정 행(예: 변환할 수 없는 값)이면 다음 폴링에서도 같은 행에서 실패하므로, 그 뒤의 작업과 30분 알림이 함께 밀린다. DB 전체 장애라면 이전 실행이 끝난 뒤 폴링 간격(fixedDelay, 기본 1초)마다 한 번씩만 다시 시도하며 즉시 반복하지 않는다.
+- **선점 실패**: `복구 작업 선점 실패, 이번 실행을 마칩니다: provider=...` (ERROR). 선점 트랜잭션이 롤백돼 lease·`alerted_at`이 기록되지 않고 그 결제사의 실행이 끝난다. 원인이 특정 행(예: 변환할 수 없는 값)이면 다음 폴링에서도 같은 행에서 실패하므로, **그 결제사의** 뒤 작업과 30분 알림이 함께 밀린다. 다른 결제사의 루프는 계속 돈다. DB 전체 장애라면 모든 루프가 실패하며, 각 루프는 이전 실행이 끝난 뒤 폴링 간격(기본 1초)마다 한 번씩만 다시 시도한다.
 - **반영 실패**: 선점은 커밋된 뒤라 그 작업만 다루고 같은 실행의 다른 작업은 계속 처리된다. 실패는 별도 트랜잭션에서 기록해 재예약하거나 격리한다. 로그로 구분한다.
 
 | 상황 | 로그 | 후속 처리 |
@@ -313,17 +350,36 @@ Mock DB 유실이나 복원 시점 불일치가 의심되면:
 
 운영 재시도가 성공해도 조회가 예약된 것뿐이다. 이후 작업 상태(DONE 여부)와 결제 결과를 다시 확인한다(아래 "운영 API").
 
-선점 실패 로그가 연속으로 나오면 기한이 지난 PENDING 작업의 적체를 함께 확인한다.
+선점 실패 로그가 연속으로 나오면 기한이 지난 PENDING 작업의 적체를 결제사별로 함께 확인한다.
 
 ```sql
-SELECT COUNT(*) AS overdue, MIN(next_run_at) AS oldest
-FROM recovery_task
-WHERE state = 'PENDING' AND next_run_at <= UTC_TIMESTAMP(6);
+SELECT a.provider, COUNT(*) AS overdue, MIN(t.next_run_at) AS oldest
+FROM recovery_task t
+JOIN payment_attempt a ON a.id = t.attempt_id
+WHERE t.state = 'PENDING' AND t.next_run_at <= UTC_TIMESTAMP(6)
+GROUP BY a.provider;
 ```
 
-`oldest`가 계속 같고 `overdue`가 늘면 선점이 첫 행에서 막힌 것이다. 반영 실패로 격리된 작업은 아래 "운영 API"로 다룬다.
+한 결제사의 `oldest`가 계속 같고 `overdue`가 늘면서 선점 실패 로그도 이어지면, 그 결제사의 선점이 첫 행에서 막혔을 가능성이 크다. 로그가 없으면 처리량이나 결제사 지연을 본다.
 
-연속 선점 실패는 지표 `payment.recovery.claim.consecutive.failures`, 적체는 `payment.recovery.overdue`와 `payment.recovery.overdue.age.max`로도 본다(아래 "지표와 알림 (Phase 5b)"). 지표는 막혔다는 것까지만 알린다. 어느 행에서 막혔는지는 위 SQL의 조건으로 `next_run_at`이 가장 이른 작업부터 확인한다.
+**위 SQL이 0건인데 선점 실패가 이어지면 먼저 로그의 예외 이름과 DB 상태를 본다.** 후보를 읽거나 트랜잭션을 여는 단계의 DB 오류라면 적체와 상관없이 난다. DB가 정상이면 정찰용 선점이 특정 행에서 실패하는 것일 수 있다. 두 선점은 같은 로그와 지표를 쓰고, 정찰은 실행 시각이 아직 오지 않은 작업을 마지막 확인이 오래된 순서로 고르므로 위 SQL에 나오지 않는다. 이때는 아래 결과의 첫 행부터 확인한다.
+
+```sql
+SELECT t.id, t.attempt_id, t.task_type, t.next_run_at, t.updated_at
+FROM recovery_task t
+JOIN payment_attempt a ON a.id = t.attempt_id
+WHERE a.provider = 'A' -- 알림의 provider 라벨
+  AND t.state = 'PENDING' AND t.last_outcome = 'NO_RESPONSE' AND t.apply_failure_count = 0
+  AND t.task_type IN ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')
+  AND t.next_run_at > UTC_TIMESTAMP(6)
+  AND (t.lease_until IS NULL OR t.lease_until < UTC_TIMESTAMP(6))
+ORDER BY t.updated_at, t.id
+LIMIT 10;
+```
+
+반영 실패로 격리된 작업은 아래 "운영 API"로 다룬다.
+
+연속 선점 실패는 결제사별(`provider` 라벨) 지표 `payment.recovery.claim.consecutive.failures`, 적체는 `payment.recovery.overdue`와 `payment.recovery.overdue.age.max`로도 본다(아래 "지표와 알림 (Phase 5b)"). 적체 지표에는 결제사 라벨이 없다. 지표는 막혔다는 것까지만 알린다. 보통 선점이 어느 행에서 막혔는지는 적체 SQL의 조건에 그 결제사를 더해 `next_run_at`이 가장 이른 작업부터 확인한다(정찰용 선점은 위의 정찰 후보 SQL).
 
 ## 지표와 알림 (Phase 5b)
 
@@ -383,7 +439,7 @@ Docker Desktop(macOS에서 확인)의 컨테이너는 `host.docker.internal`로 
 | 행 잠금 대기(**MySQL 서버 전체**) | `mysql.row.lock.waits`, `mysql.row.lock.time`, `mysql.row.lock.current.waits` | |
 | 복구 작업 수와 적체 | `payment.recovery.tasks`, `payment.recovery.overdue`, `payment.recovery.overdue.age.max` | `task_type`(`tasks`는 `state`도) |
 | 미확정의 나이, 30분 초과 | `payment.recovery.unresolved.age.max`, `payment.recovery.unresolved.long` | `task_type` |
-| 선점 실패 | `payment.recovery.claim.failures`, `payment.recovery.claim.consecutive.failures` | |
+| 선점 실패 | `payment.recovery.claim.failures`, `payment.recovery.claim.consecutive.failures` | `provider` |
 | 복구 소요 | `payment.recovery.duration` | `provider`, `operation` |
 | 매입 지연, 미입금, 차이 금액 | `settlement.issues`, `settlement.issue.difference` | `issue_type`, `provider`(`issues`는 `handling`, `status`도) |
 | 이슈 평균 처리시간(최근 30일) | `settlement.issue.resolution.avg`, `settlement.issue.resolution.count` | `issue_type`, `status` |
@@ -409,13 +465,16 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 
 ### 알림 대응
 
-규칙 파일은 `monitoring/prometheus/rules/payment-lab.rules.yml`이다. **수치는 실측 전의 가정**이며 Phase 5d에서 실측한 뒤 고친다.
+규칙 파일은 `monitoring/prometheus/rules/payment-lab.rules.yml`이다. 수치의 근거는 둘로 나뉜다.
+
+- **실측과 대조한 여섯 개**(`RecoveryStuck`, `RecoveryClaimFailing`, `CircuitOpened`, `AuthorizationFailureRatioHigh`, `PaymentApiSlow`, `ConnectionPoolExhausted`): Phase 5d에서 대조했고 수치를 바꾸지 않았다. 측정에서 켜지는 것까지 본 것은 `CircuitOpened`와 `AuthorizationFailureRatioHigh`뿐이고, 나머지는 켜지지 않는 것만 확인했다. `RecoveryStuck`은 5분 장애에서 식의 최댓값이 58.0초로 기준 60초와 2초 차이였다([측정 결과](docs/performance/phase5d-payment-load-recovery.md)의 "알림 대조").
+- **나머지**: 실측하지 않았다. 규칙(30분 미확정, 정산의 시간 규칙, 집계·수집 간격)에서 나온 값이다.
 
 | 알림(등급) | 뜻 | 먼저 볼 것 |
 |---|---|---|
 | `UnresolvedOver30Minutes`(critical) | 30분 넘게 미확정인 결제 시도가 있다 | 앱 로그의 30분 초과 WARN(어느 결제인지. 30분이 되기 전에 `PARKED`된 작업은 더는 선점되지 않아 이 WARN이 없을 수 있으므로 격리된 작업도 본다), 결제사 호출 실패 사유 패널, "복구 작업 점검"과 "격리(PARKED) 작업 점검 절차" |
-| `RecoveryStuck`(critical) | 실행 시각이 지난 복구 작업이 60초 넘게 밀린 상태가 2분 이어진다 | "복구 작업 점검"의 선점 실패 로그와 적체 SQL. 선점 실패가 없으면 처리량(작업 수와 결제사 지연) |
-| `RecoveryClaimFailing`(critical) | 한 인스턴스에서 선점이 연속 3번 이상 실패한 상태가 1분 이어진다 | 앱 로그 `복구 작업 선점 실패`, DB 상태, "복구 작업 점검" |
+| `RecoveryStuck`(critical) | 실행 시각이 지난 복구 작업이 60초 넘게 밀린 상태가 2분 이어진다 | "복구 작업 점검"의 선점 실패 로그와 결제사별 적체 SQL. 선점 실패가 없으면 처리량(작업 수와 결제사 지연). `CircuitOpened`가 함께 켜졌으면 표 아래 설명 |
+| `RecoveryClaimFailing`(critical) | 한 인스턴스에서 한 결제사의 선점이 연속 3번 이상 실패한 상태가 1분 이어진다 | 알림의 `provider` 라벨, 앱 로그 `복구 작업 선점 실패`, DB 상태, "복구 작업 점검" |
 | `RecoveryTaskParked`(warning) | 격리된 복구 작업이 있다 | "격리(PARKED) 작업 점검 절차" |
 | `CircuitOpened`(warning) | 최근 5분에 회로가 열렸거나 지금 `OPEN`·`FORCED_OPEN`이다 | 타임아웃·실패 사유 패널, 결제사 상태, "Circuit Breaker와 Bulkhead" |
 | `AuthorizationFailureRatioHigh`(warning) | 결제사별로, 5분에 최초 승인 시도가 20건 이상이고 미확정+미전송이 20%를 넘는다(거절은 세지 않는다. 건수는 Prometheus가 어림한 증가량이라 한두 건 차이가 날 수 있다) | 최초 결과 비율과 장애 비율 패널, 결과·사유별 건수(표 아래 쿼리), 결제사 호출 실패 사유 |
@@ -428,6 +487,8 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 | `DepositOverdue`(warning) | `NOT_DEPOSITED`·`DEPOSIT_SHORT`의 `OPEN` 이슈가 있다 | "입금 단계 이슈와 대응" |
 | `MetricsSnapshotStale`(warning) | 상태 집계가 5분 넘게 갱신되지 않았거나, 한 번도 성공하지 못한 채 1분이 지났다. 그 묶음의 값과 알림은 믿을 수 없다 | 알림의 `group` 라벨, 앱 로그의 집계 실패, DB 상태 |
 | `AppDown`(critical) | Prometheus가 1분 넘게 앱의 지표를 수집하지 못한다. 이 동안 상태 지표와 그 알림은 사라진다 | 앱 프로세스와 로그, 관리 포트의 주소·포트 설정(리눅스면 위 "관리 포트와 주소") |
+
+**`RecoveryStuck`과 `CircuitOpened`가 함께 켜진 경우.** 결제사가 오래 답하지 않아, 5분 간격으로 돌아오는 그 결제사의 작업이 조회 속도보다 많아졌을 수 있다(응답 없는 조회는 10건에 약 21초다). 완전한 장애가 20분쯤 이어지면 작업이 약 140건을 넘어 생긴다(계산이며 재지 않았다). 이때는 먼저 `CircuitOpened`의 `provider` 라벨로 결제사 상태를 확인하고, 결제사별 적체 SQL에서 그 결제사의 적체인지 본다. 결제사가 살아나면 루프가 밀린 조회를 당겨 처리한다. 다른 결제사의 적체이거나 선점 실패 로그가 있으면 앱·DB 문제를 따로 본다.
 
 `AuthorizationFailureRatioHigh`의 내역은 Prometheus 화면에서 다음 쿼리로 본다. `NOT_SENT`는 `reason`(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`)으로 나뉘고, `UNKNOWN`의 `reason`은 `NONE`이므로 까닭은 결제사 호출 실패 사유에서 본다.
 
@@ -543,8 +604,8 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 - **업그레이드**: V5는 A·B 시드 정책을 활성화한다. 결제사 B를 설정하고 올리거나, 기동 전에 A 단독 정책 버전을 넣고 활성으로 옮겨 둔다(설정되지 않은 결제사가 있으면 기동이 실패한다).
 - 적재 검증에 실패하면(활성 버전이 하나가 아님, `('*','*')` 없음, 설정되지 않은 결제사 포함, 규칙의 `channel`이 `*`나 `ONLINE`·`POS`가 아님, `card_group`이 `*`나 `^[A-Z0-9_]{1,16}$`가 아님) 기동은 실패하고, 주기 갱신은 기존 캐시를 유지한 채 ERROR 로그(버전과 사유만)를 남긴다.
 - **결제사를 라우팅에서 빼는 것(정책 변경)과 클라이언트 설정을 지우는 것은 다르다.** 새 정책에서 A를 빼도 A의 승인 원장을 가진 PAID 결제의 취소와 A의 미확정(SENDING·UNKNOWN) 시도 조회는 계속 A에서만 처리된다(B로 대체하지 않는다). 그래서 취소 가능한 원승인과 미확정 시도가 A를 참조하는 동안은 **같은 결제사 ID를 설정에 남기고, 같은 원장(같은 결제사 DB)을 가리키게 둔다.** 결제사 ID를 다른 PG의 원장에 **재사용하지 않는다**. 조회가 승인 기록을 못 찾고 `NOT_FOUND_FINAL`을 받아 실제 승인을 실패로 닫을 수 있다. 원장 매핑 오류가 의심되면 위 "결제사 승인 기록 보존 전제"의 대응 절차를 그대로 따른다(별도 절차는 없다).
-- **기동 점검(`ProviderReferenceGuard`)**: 미확정 시도(`SENDING`·`UNKNOWN`, 승인·취소 모두)의 결제사가 설정에 없으면 기동이 실패한다(메시지에는 결제사 이름만). 승인 원장이 설정에 없는 결제사인 PAID 결제는 기동을 막지 않고 결제사 이름과 건수를 WARN 로그로 한 번 남긴다. 완료된 과거 거래에 설정을 영구히 강제하지 않기 위해서다. 그런 결제의 취소는 다른 결제사로 대체하지 않고 503 `PROVIDER_UNAVAILABLE`로 거절한다(취소 시도·멱등 행 없음).
-- **설정 제거 전 점검 SQL**: 두 결과에 나온 결제사는 설정에서 지우지 않는다.
+- **기동 점검(`ProviderReferenceGuard`)**: 미확정 시도(`SENDING`·`UNKNOWN`, 승인·취소 모두)나 `PENDING` 복구 작업이 가리키는 시도의 결제사가 설정에 없으면(대소문자만 달라도) 기동이 실패한다(메시지에는 결제사 이름만. 배포 전 확인은 위 "배포 순서"). 승인 원장이 설정에 없는 결제사인 PAID 결제는 기동을 막지 않고 결제사 이름과 건수를 WARN 로그로 한 번 남긴다. 완료된 과거 거래에 설정을 영구히 강제하지 않기 위해서다. 그런 결제의 취소는 다른 결제사로 대체하지 않고 503 `PROVIDER_UNAVAILABLE`로 거절한다(취소 시도·멱등 행 없음).
+- **설정 제거 전 점검 SQL**: 두 결과와 "배포 순서"의 Phase 5d 확인 SQL에 나온 결제사는 설정에서 지우지 않는다.
 
   ```sql
   -- 미확정 시도가 참조하는 결제사
@@ -573,7 +634,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | HALF_OPEN 허용 호출 | 3 |
 | Bulkhead 동시 호출 | 20, 대기 없음 |
 
-집계 기준: 승인·거절(정상 응답)은 성공, Unknown(응답 timeout, 5xx, 형식 오류 등)과 연결 실패는 실패다. 회로·Bulkhead 거절은 호출하지 않았으므로 집계하지 않는다. 조회는 회로가 막지도 집계하지도 않는다. 취소는 원승인 결제사 회로가 OPEN이면 접수 전 503으로 거절하지만, Bulkhead와 집계에서는 빠진다(허가를 쓰지 않는다). 작업자가 보내는 보상 취소는 회로 상태를 보지 않는다. 상태 전이는 WARN 로그(`회로 상태 전이 provider from to`)로 남는다. 상태는 인스턴스 메모리에 있어 인스턴스마다 따로 판단한다.
+집계 기준: 승인·거절(정상 응답)은 성공, Unknown(응답 timeout, 5xx, 형식 오류 등)과 연결 실패는 실패다. 회로·Bulkhead 거절은 호출하지 않았으므로 집계하지 않는다. 조회는 회로가 막지도 집계하지도 않는다. 회로가 `HALF_OPEN`에서 `CLOSED`가 되면 그 결제사의 복구 루프가 살아남으로 본다(위 "결제사별 루프, 정찰, 앞당기기"). 취소는 원승인 결제사 회로가 OPEN이면 접수 전 503으로 거절하지만, Bulkhead와 집계에서는 빠진다(허가를 쓰지 않는다). 작업자가 보내는 보상 취소는 회로 상태를 보지 않는다. 상태 전이는 WARN 로그(`회로 상태 전이 provider from to`)로 남는다. 상태는 인스턴스 메모리에 있어 인스턴스마다 따로 판단한다.
 
 **자동 전이**: OPEN은 승인 트래픽이 없어도 30초 뒤 HALF_OPEN이 된다(라우터와 취소가 회로 상태만 읽으므로 트래픽을 기다리면 영영 닫히지 않는다). HALF_OPEN에서 승인은 후보로 남아 3건까지만 실제로 호출되고 그 결과로 CLOSED 또는 OPEN이 정해진다. 취소는 HALF_OPEN이면 진행하며 허가를 쓰지 않는다. 운영자나 테스트가 강제로 연 `FORCED_OPEN`은 자동으로 풀리지 않는다.
 

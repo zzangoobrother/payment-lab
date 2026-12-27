@@ -1,0 +1,97 @@
+# 결제 부하와 복구 시간 측정 도구
+
+[Phase 5d 설계](../../docs/superpowers/specs/2026-12-27-phase5d-load-recovery-design.md) 6장의 측정을 돌린다. 앱 코드와 Gradle 빌드에는 들어가지 않는다.
+
+## 필요한 것
+
+- Docker(Compose 포함), Python 3(표준 라이브러리만), Java 21(`/usr/libexec/java_home -v 21`로 찾는다)
+- **k6를 설치해야 한다**(`brew install k6`). 확인한 버전은 v2.1.0이다. 사용 통계는 보내지 않게 실행한다
+- `mock-gateway/build/libs/mock-gateway.jar`(`./gradlew --offline :mock-gateway:bootJar`)
+- 전원을 연결하고 잰다. 측정하는 동안 Gradle 테스트를 돌리지 않는다
+
+## 잴 jar 만들기
+
+jar만으로는 커밋을 알 수 없으므로 `<jar>.commit`을 함께 남긴다. 결과의 `jar_commit`이 이 값이다. 개선 전 jar는 `b68e249`로 만든다.
+
+```bash
+git worktree add /tmp/base-5d b68e249
+(cd /tmp/base-5d && ./gradlew --offline bootJar)
+mkdir -p bench/payment/work
+cp /tmp/base-5d/build/libs/payment-lab-0.0.1-SNAPSHOT.jar bench/payment/work/base.jar
+git -C /tmp/base-5d rev-parse HEAD > bench/payment/work/base.jar.commit
+git worktree remove --force /tmp/base-5d
+```
+
+## 실행
+
+저장소 루트에서 돌린다. 측정 명령은 `--jar`와 `--label`(영문, 숫자, `-`, `_`)이 필수이고 `bench/payment/work/results/<label>.json`을 남긴다. 같은 `label`의 앞 결과는 지운다.
+
+```bash
+python3 bench/payment/bench.py up
+python3 bench/payment/bench.py recover --fault lost --seconds 120 --jar bench/payment/work/base.jar --label base-lost-120
+python3 bench/payment/bench.py down
+```
+
+| 명령 | 하는 일 | 설계 | 걸리는 시간 |
+|---|---|---|---|
+| `up` / `down` | `paylab-payment`를 띄운다 / 컨테이너와 볼륨을 지운다 | | `up`은 이미지를 새로 빌드하면 몇 분(재지 않았다) |
+| `load --rps 10\|50\|100 [--warm 15] [--seconds 120]` | 프록시 없이 정상 부하 | L-1 | 10초 부하가 85초 |
+| `soak` | 100 TPS를 12분 | A-1 | 약 14분(추정) |
+| `recover --fault lost\|paused --seconds N [--quiet]` | 20 TPS 20초 → 장애 N초 → 풀고 판정. `--quiet`는 풀기 직전에 부하를 끊는다 | R-1, R-2, R-4, C-1 | 10초 장애가 `paused` 98초, `lost` 113초 |
+| `single --seconds N` | 장애 중에 결제 한 건만 보내고 푼다 | R-3 | 10초 장애가 약 70초(추정) |
+| `restart` | 100 TPS 10초째에 앱을 `SIGKILL`하고 같은 jar로 다시 띄운다 | R-5 | 87초 |
+| `backlog --rows 400` | SQL로 밀린 미확정을 넣고 앱을 띄운다. `NO_RESPONSE`를 읽는 jar(Phase 5d 개선 후)만 된다 | R-6 | 재지 않았다 |
+| `slow` | A 요청의 20%만 응답을 3초 늦추고 100 TPS를 60초 | P-1 | 162초 |
+| `audit` | 지금 DB에 검산만 한다. 아무것도 초기화하지 않고 앱이 없어도 된다 | 6.1 | 몇 초 |
+
+걸리는 시간은 개선 전 jar를 Apple M2 Pro에서 한 번씩 돌린 값이다(`single`은 30초 대기를 넣기 전의 37초에 더한 추정). 수집 확인과 알림을 읽기 전의 30초 대기가 들어 있다. 장애가 길거나 확정이 늦으면 판정 대기(최대 10분)와 검산 전의 남은 복구 대기(최대 10분)만큼 늘어난다.
+
+**합격은 결과 맨 위의 `passed` 하나로 본다.** 판정의 `valid`와 `passed`, 검산 통과, `drained`(남은 복구가 10분 안에 끝남)가 모두 맞을 때만 `true`다. 정상 부하(`load`, `soak`)는 알림 여섯 개(`RecoveryStuck`, `RecoveryClaimFailing`, `CircuitOpened`, `AuthorizationFailureRatioHigh`, `PaymentApiSlow`, `ConnectionPoolExhausted`) 가운데 하나라도 `firing` 구간이 있으면 `false`이고, `verdict.failed_reason`과 `verdict.firing_alerts`에 이름이 남는다. `pending`만 있으면 합격이며 `alerts`에 기록만 남는다. 그 밖의 알림(정산 등)과 장애 측정의 알림은 판정에 넣지 않는다. `restart`는 남은 `SENDING`이 모두 확정되는 것, `slow`는 시간 기준 없이 측정이 유효하고 기한 위반이 없는 것이 판정 기준이다. 종료 코드는 `passed`가 `true`면 0, 아니면 1이다. 그래서 개선 전 jar의 C-1처럼 목표에 못 미치는 측정은 결과를 남기고 1로 끝난다. `audit`은 맞으면 0, 어긋나거나 대조할 것이 하나도 없으면 1이다.
+
+## 만들고 지우는 것
+
+- compose 프로젝트 `paylab-payment`: MySQL(13306), Mock A·B(18091·18092), Prometheus(19090), 볼륨 `paylab-payment_payment-data`, Mock 이미지. 개발용 compose와 5c의 `paylab-bench`는 건드리지 않는다. `down`은 컨테이너와 볼륨을 지우고 이미지는 남긴다.
+- **측정 명령은 시작할 때 `payment_lab` DB를 새로 만들고 두 Mock의 승인·취소 기록을 비운 뒤 주문 20만 건을 넣는다.** 앞 측정의 DB를 더 보려면 다음 측정 전에 본다.
+- Prometheus는 측정마다 컨테이너를 새로 만든다. 저장소는 tmpfs다.
+- 앱(18080, 관리 18081, 힙 2GB)과 프록시(18093)는 `127.0.0.1`에만 열어 명령마다 띄우고 끝낼 때 내린다. 측정하는 동안 `caffeinate`로 잠들지 않게 한다.
+- `bench/payment/work/`(커밋하지 않는다): jar, 결과, label마다의 앱·k6·프록시 로그.
+- `~/.cache/paylab-bench/lock`: 5c 도구와 같이 쓰는 잠금 파일. 두 도구는 동시에 돌지 않는다.
+- MySQL 데이터 디스크의 여유가 10GB 미만이면 측정을 시작하지 않는다.
+
+## 프록시가 하는 일
+
+`Proxy.java`는 결제사 A 앞에 선다(`load`와 `soak`은 거치지 않는다). 상태 코드, 본문, `Content-Type`을 그대로 전달한다.
+
+| 모드 | 동작 |
+|---|---|
+| `pass` | 그대로 전달한다 |
+| `drop` | 결제사에 전달해 답까지 받은 뒤 클라이언트에는 아무것도 보내지 않는다(120초 뒤 연결만 닫는다). 모드를 바꿔도 이때 받은 요청에는 답하지 않는다 |
+| `slow` | **요청마다** 20% 확률로 답을 3초 늦춘다 |
+
+`POST /__mode?name=…`은 모드를 바꾸고 바뀐 시각(에포크 마이크로초)을 돌려주며, `GET /__stats`는 모드별 요청 수와 늦춘 수를 준다. `--fault paused`는 프록시가 아니라 `docker compose pause mock-a`로 만든다.
+
+## 결과와 판정
+
+`results/<label>.json`에는 명령과 인자, 환경(하드웨어, Docker, MySQL, k6, 힙, jar의 SHA-256과 커밋, 도구의 커밋), 시작할 때의 `payment` 행 수, 호스트와 MySQL 컨테이너의 시계 차이, k6 요약, 판정, 검산, 복구 적체의 최댓값, 회로 전이, 알림 구간과 알림 식의 최댓값이 들어간다.
+
+- 장애가 실제로 걸리지 않았으면(`lost`·`single`은 프록시가 버린 요청 0건, `slow`는 늦춘 요청 0건) 무효다.
+- `not_sent`는 판정을 고정한 때의 값이다. 남은 복구를 기다린 뒤에 본 값은 `not_sent_after_drain`, `without_result_seconds_after_drain`이다.
+- 버려진 요청이 있거나, 응답이 0건이거나, k6가 비정상 종료했거나(`SIGINT`로 끊은 것은 제외), 시계가 1초 넘게 다르면 무효다.
+- 부하를 끊지 않고 끝까지 기다리는 측정(`load`, `soak`, `slow`)은 본 구간에서 보낸 요청 수(`load.started`)와 응답 합계가 다르면 끝나지 않은 요청이 있는 것이라 무효다. 부하를 `SIGINT`로 끊는 측정(`recover`, `restart`)은 처리 중인 요청이 남는 것이 정상이라 이 기준을 적용하지 않고 수만 남긴다.
+- 판정의 확정 시각은 상한(10분)까지의 것만 쓴다. 그보다 나중에 확정된 것은 미확정으로 센다.
+- 어느 명령이든 남은 복구를 기다린 뒤에 검산한다. 판정값은 기다리기 전에 고정한 것이다.
+- 검산은 앱 승인 원장과 Mock `APPROVED` 기록의 양방향 일대일(결제사, 요청 ID, 거래 ID, 금액), 원장의 `leg_id`와 그 시도의 `leg_id`가 같은지, PAID 결제와 승인 원장의 일대일, 결제당 결제사 승인 하나, 남은 미확정 0건을 본다.
+- `backlog`는 앞당긴 때부터 모두 확정될 때까지가 30초 이내여야 한다. 비교는 반올림 전 값(마이크로초)으로 하고 `pull_to_done_seconds`만 밀리초로 반올림해 적는다. 앞당긴 시각은 앱 로그의 밀리초 단위라 `pull_to_done_seconds`가 최대 1ms 길게 나온다(불합격 쪽).
+- 확정되지 않은 것이 남으면 `verdict.p95`와 `max`는 `null`이고, 확정된 것만의 값은 `resolved_p95`, `resolved_max`다.
+- 결제사에 보내지 않고 끝난 시도(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`)는 분모와 기한 위반에서 빼고 `not_sent`로 센다.
+- Prometheus가 앱을 수집하는 것(`up == 1`)을 확인하고 부하를 건다. 60초 안에 안 되면 시작하지 않는다. 구간의 수집 성공이 기대(구간 ÷ 15초, 앱이 내려가 있던 시간 제외)의 90%보다 적으면 `alerts.valid`가 `false`다. `load`와 `soak`은 이때 측정 전체가 무효이고 다른 명령은 알림만 무효다.
+- 복구 시간은 DB의 시도 확정 시각에서 "장애를 푼 시각과 Mock이 기록한 시각 중 늦은 쪽"을 뺀 값이다. `paused`는 풀리는 순간을 알 수 없어 `unpause` 명령 직전 시각을 쓴다(실제보다 길게 나오는 쪽).
+- `restart`처럼 앱이 내려간 구간이 있거나 1분이 안 되는 측정은 Prometheus의 수집이 몇 번뿐이라 알림 수치를 근거로 쓰지 않는다.
+
+## 단위 테스트
+
+```bash
+cd bench/payment && python3 -m unittest -v
+```
+
+Docker 없이 돈다. 프록시 테스트만 Java 21이 필요하다.

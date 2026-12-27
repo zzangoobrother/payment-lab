@@ -197,9 +197,9 @@ tests:
     interval: 15s
     start_timestamp: 1767225600
     input_series:
-      - series: 'payment_recovery_claim_consecutive_failures{instance="a"}'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a",provider="A"}'
         values: '3 3 3 0x17'
-      - series: 'payment_recovery_claim_consecutive_failures{instance="b"}'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="b",provider="A"}'
         values: '0 0 0 3 3 3 0x14'
     alert_rule_test:
       - eval_time: 1m
@@ -217,9 +217,9 @@ tests:
     interval: 15s
     start_timestamp: 1767225600
     input_series:
-      - series: 'payment_recovery_claim_consecutive_failures{instance="a"}'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a",provider="A"}'
         values: '3x20'
-      - series: 'payment_recovery_claim_consecutive_failures{instance="b"}'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="b",provider="A"}'
         values: '0x20'
     alert_rule_test:
       - eval_time: 1m15s
@@ -228,16 +228,36 @@ tests:
           - exp_labels:
               severity: 'critical'
               instance: 'a'
+              provider: 'A'
             exp_annotations: &RecoveryClaimFailing
               summary: '복구 작업 선점이 연속으로 실패합니다'
               runbook: 'README "복구 작업 점검" 절'
+
+  # 한 인스턴스에서 A의 선점만 연속 실패하면 A의 알림만 켜진다(선점 지표는 결제사마다 센다)
+  - name: '한 인스턴스에서 A만 실패하면 A의 알림만 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a",provider="A"}'
+        values: '3x20'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a",provider="B"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m15s
+        alertname: RecoveryClaimFailing
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+              instance: 'a'
+              provider: 'A'
+            exp_annotations: *RecoveryClaimFailing
 
   # 연속 실패가 2에 머물면 켜지지 않는다
   - name: '연속 실패가 2에 머물면 켜지지 않는다'
     interval: 15s
     start_timestamp: 1767225600
     input_series:
-      - series: 'payment_recovery_claim_consecutive_failures{instance="a"}'
+      - series: 'payment_recovery_claim_consecutive_failures{instance="a",provider="A"}'
         values: '2x40'
     alert_rule_test:
       - eval_time: 5m

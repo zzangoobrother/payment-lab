@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
@@ -16,6 +17,8 @@ import org.testcontainers.mysql.MySQLContainer;
         "payment.gateway.providers.A.base-url=http://localhost:9",
         "payment.gateway.providers.B.base-url=http://localhost:9"})
 @Testcontainers
+// 캐시에 남으면 이 컨텍스트의 recovery- 스레드가 RecoverySchedulerTest의 스레드 이름 단언에 섞이므로 끝나면 닫는다
+@DirtiesContext
 class PaymentLabApplicationTests {
 
     // 실제 운영 대상과 동일한 MySQL 9.7 컨테이너를 사용한다.
@@ -26,12 +29,11 @@ class PaymentLabApplicationTests {
     @Autowired
     JdbcTemplate jdbcTemplate;
 
-    @Autowired
-    org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
-
     @Test
     void 정책_갱신과_복구_작업자가_스케줄러_스레드를_나눠_쓰지_않는다() {
-        assertThat(taskScheduler.getPoolSize()).isEqualTo(2);
+        // 복구 루프는 공용 스케줄러가 아니라 결제사마다의 전용 스레드에서 돈다
+        assertThat(Thread.getAllStackTraces().keySet()).extracting(Thread::getName)
+                .contains("recovery-A", "recovery-B");
     }
 
     @Test

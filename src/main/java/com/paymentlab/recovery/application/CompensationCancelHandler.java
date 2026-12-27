@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.recovery.domain.RecoveryTask;
@@ -40,6 +41,16 @@ public class CompensationCancelHandler implements RecoveryHandler<CompensationSe
             case SendPreparation.Rejected rejected -> new CompensationSend.Skipped(rejected.discard());
             case SendPreparation.Ready ready ->
                     new CompensationSend.Sent(gateway.cancel(ready.request()));
+        };
+    }
+
+    /** 전송의 미확정은 까닭을 나누지 않는다. 뒤이은 취소 조회가 상태를 알려 준다(설계 5.2). */
+    @Override
+    public ProviderSignal signal(CompensationSend send) {
+        return switch (send) {
+            case CompensationSend.Skipped ignored -> ProviderSignal.NOT_CALLED;
+            case CompensationSend.Sent sent -> sent.result() instanceof CancelResult.Unknown
+                    ? ProviderSignal.UNCLEAR : ProviderSignal.ANSWERED;
         };
     }
 

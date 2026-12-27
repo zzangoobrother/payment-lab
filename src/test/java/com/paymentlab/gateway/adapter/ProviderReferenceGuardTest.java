@@ -8,6 +8,7 @@ import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestCallers;
 import java.net.URI;
 import java.util.Map;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -34,6 +35,16 @@ class ProviderReferenceGuardTest extends RecoveryScenarios {
         jdbcTemplate.update("""
                 UPDATE payment_attempt SET provider = ? WHERE leg_id IN
                 (SELECT id FROM payment_leg WHERE payment_id = ?)""", provider, paymentId);
+    }
+
+    /**
+     * DB는 컨텍스트들이 함께 쓰고, 새 컨텍스트는 다음 테스트의 정리보다 먼저 뜬다.
+     * 옮긴 결제사를 남기면 그 기동 점검이 실패하므로 되돌린다.
+     */
+    @AfterEach
+    void restoreProviders() {
+        jdbcTemplate.update("UPDATE payment_attempt SET provider = 'A'"
+                + " WHERE provider COLLATE utf8mb4_0900_bin NOT IN ('A', 'B')");
     }
 
     @Test
@@ -99,6 +110,51 @@ class ProviderReferenceGuardTest extends RecoveryScenarios {
         moveAttemptsTo(second, "GONE");
 
         assertThat(guardConfiguring("A", "B").unconfiguredPaidProviders()).containsExactly(Map.entry("GONE", 2L));
+        assertThatCode(() -> guardConfiguring("A", "B").verifyUnresolvedAttempts()).doesNotThrowAnyException();
+    }
+
+    private void makeTaskPending(long paymentId) {
+        jdbcTemplate.update("""
+                UPDATE recovery_task SET state = 'PENDING' WHERE attempt_id IN
+                (SELECT a.id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                 WHERE l.payment_id = ?)""", paymentId);
+    }
+
+    @Test
+    void startupFailsWhenPendingTaskProviderIsNotConfigured() {
+        long paymentId = paidPayment("O-PG9");
+        makeTaskPending(paymentId);
+        moveAttemptsTo(paymentId, "GONE");
+
+        assertThatThrownBy(() -> guardConfiguring("A", "B").verifyUnresolvedAttempts())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("GONE");
+    }
+
+    @Test
+    void startupFailsWhenProviderDiffersOnlyInCase() {
+        // 설정에 있는 'A'와 같은 묶음이 되면 놓친다
+        prepareSending("O-PG10", "mock-approve");
+        Sending lower = prepareSending("O-PG11", "mock-approve");
+        moveAttemptsTo(lower.paymentId(), "a");
+
+        assertThatThrownBy(() -> guardConfiguring("A", "B").verifyUnresolvedAttempts())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("[a]");
+    }
+
+    @Test
+    void parkedAndDoneTasksDoNotBlockStartup() {
+        long done = paidPayment("O-PG12");
+        long parked = paidPayment("O-PG13");
+        jdbcTemplate.update("""
+                UPDATE recovery_task SET state = 'PARKED', parked_at = NOW(6) WHERE attempt_id IN
+                (SELECT a.id FROM payment_attempt a JOIN payment_leg l ON l.id = a.leg_id
+                 WHERE l.payment_id = ?)""", parked);
+        moveAttemptsTo(done, "GONE");
+        moveAttemptsTo(parked, "GONE");
+        assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE state = 'DONE'")).isEqualTo(1);
+
         assertThatCode(() -> guardConfiguring("A", "B").verifyUnresolvedAttempts()).doesNotThrowAnyException();
     }
 

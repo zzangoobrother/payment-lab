@@ -1,0 +1,730 @@
+"""Docker 없이 도는 단위 테스트. ProxyTest만 Java 21로 Proxy.java를 띄운다."""
+import contextlib
+import http.client
+import http.server
+import io
+import json
+import pathlib
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import audit
+import bench
+import environment
+import faults
+import measure
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+class RecoveryTest(unittest.TestCase):
+    # 시도: (id, 확정 시각 또는 None), 기록: {id: (상태, 기록 시각)}. 시각은 초
+    def test_clock_starts_at_the_later_of_release_and_record(self):
+        result = measure.judge(released=100.0, attempts=[(1, 130.0), (2, 170.0)],
+                               records={1: ('APPROVED', 50.0), 2: ('DECLINED', 120.0)}, minimum=1)
+        self.assertEqual(result['seconds'], [30.0, 50.0])
+        self.assertEqual((result['with_result'], result['within_60']), (2, 2))
+
+    def test_not_processed_and_missing_are_counted_apart(self):
+        result = measure.judge(released=0.0, attempts=[(1, 10.0), (2, 400.0), (3, 410.0)],
+                               records={1: ('APPROVED', -5.0), 2: ('NOT_PROCESSED', 399.0)}, minimum=1)
+        self.assertEqual((result['with_result'], result['without_result']), (1, 2))
+        self.assertEqual(result['ratio'], 1.0)
+
+    def test_unresolved_with_result_is_a_failure(self):
+        result = measure.judge(released=0.0, attempts=[(1, None), (2, 5.0)],
+                               records={1: ('APPROVED', 0.0), 2: ('APPROVED', 0.0)}, minimum=1)
+        self.assertEqual((result['ratio'], result['unresolved']), (0.5, 1))
+        self.assertFalse(result['passed'])
+
+    def test_sample_rules_differ_by_measurement(self):
+        one = dict(released=0.0, attempts=[(1, 1.0)], records={1: ('APPROVED', 0.0)})
+        self.assertFalse(measure.judge(**one, minimum=20)['valid'])          # recover
+        self.assertTrue(measure.judge(**one, exactly=1)['valid'])            # single
+        self.assertFalse(measure.judge(**one, exactly=400)['valid'])         # backlog
+        few = measure.judge(**one, minimum=20, count_only_below_minimum=True)  # slow
+        self.assertTrue(few['valid'])
+        self.assertIsNone(few['ratio'])
+        self.assertIsNone(few['passed'])
+
+    def test_restart_without_leftovers_is_invalid(self):
+        self.assertFalse(measure.restart_verdict(leftover=0, unresolved=0)['valid'])
+        self.assertTrue(measure.restart_verdict(leftover=3, unresolved=0)['passed'])
+        self.assertFalse(measure.restart_verdict(leftover=3, unresolved=1)['passed'])
+
+    def test_cohort_is_what_was_unresolved_at_release(self):
+        # (id, 생성, 상태, updated_at). 해제 시각은 100
+        rows = [(1, 90.0, 'UNKNOWN', 95.0),      # 아직 미확정
+                (2, 90.0, 'SUCCEEDED', 100.0),   # 해제 순간에 확정
+                (3, 99.9, 'SUCCEEDED', 101.0),   # 해제 직전에 생김
+                (4, 90.0, 'SUCCEEDED', 99.0),    # 해제 전에 이미 확정
+                (5, 100.0, 'UNKNOWN', 100.5)]    # 해제 뒤에 생김
+        self.assertEqual(measure.cohort(rows, released=100.0), [1, 2, 3])
+
+    def test_no_record_attempts_must_wait_for_the_window(self):
+        # (id, 생성, 확정, 상태, 사유). 유효 기한은 300초
+        ok = (1, 0.0, 301.0, 'NOT_SENT', 'CONFIRMED_NOT_PROCESSED')
+        early = (2, 0.0, 299.0, 'NOT_SENT', 'CONFIRMED_NOT_PROCESSED')
+        approved = (3, 0.0, 301.0, 'SUCCEEDED', None)
+        self.assertEqual(measure.window_violations([ok, early, approved]), [2, 3])
+
+    def test_exactly_sixty_seconds_is_within(self):
+        result = measure.judge(0.0, [(1, 60.0), (2, 60.001)],
+                               {1: ('APPROVED', 0.0), 2: ('APPROVED', 0.0)}, minimum=1)
+        self.assertEqual(result['within_60'], 1)
+
+
+class LoadTest(unittest.TestCase):
+    def test_dropped_iterations_make_the_run_invalid(self):
+        self.assertFalse(measure.load_verdict(dropped=1, responses={'201:PAID': 10}, p95=100.0)['valid'])
+
+    def test_other_responses_fail_the_target(self):
+        verdict = measure.load_verdict(dropped=0, responses={'201:PAID': 10, '503:NONE': 1}, p95=100.0)
+        self.assertTrue(verdict['valid'])
+        self.assertFalse(verdict['passed'])
+
+    def test_slow_p95_fails_the_target(self):
+        self.assertTrue(measure.load_verdict(0, {'201:PAID': 1}, 500.0)['passed'])
+        self.assertFalse(measure.load_verdict(0, {'201:PAID': 1}, 500.1)['passed'])
+        self.assertFalse(measure.load_verdict(0, {}, None)['passed'])
+
+    def test_k6_summary_is_reduced_to_counts_and_percentiles(self):
+        summary = {'metrics': {
+            'resp_201_PAID': {'values': {'count': 7}},
+            'resp_202_CANCELING': {'values': {'count': 1}},
+            'resp_503_NONE': {'values': {'count': 0}},
+            'paid_ms': {'values': {'p(50)': 1.0, 'p(95)': 2.0, 'p(99)': 3.0, 'max': 4.0}},
+            'started': {'values': {'count': 9}},
+        }}
+        self.assertEqual(measure.load_summary(summary),
+                         {'dropped': 0, 'started': 9, 'responses': {'201:PAID': 7, '202:CANCELING': 1},
+                          'p50': 1.0, 'p95': 2.0, 'p99': 3.0, 'max': 4.0})
+
+
+class AlertTest(unittest.TestCase):
+    def test_expressions_are_copied_from_the_rules_file(self):
+        rules = (REPO / 'monitoring/prometheus/rules/payment-lab.rules.yml').read_text()
+        flat = ''.join(rules.split())
+        self.assertEqual(8, len(measure.ALERT_EXPRESSIONS))
+        for name, expression in measure.ALERT_EXPRESSIONS.items():
+            self.assertIn(''.join(expression.split()), flat, name)
+
+    def test_the_six_alerts_of_the_normal_load(self):
+        self.assertEqual({'RecoveryStuck', 'RecoveryClaimFailing', 'CircuitOpened', 'AuthorizationFailureRatioHigh',
+                          'PaymentApiSlow', 'ConnectionPoolExhausted'}, set(measure.NORMAL_LOAD_ALERTS))
+
+    def test_alert_states_become_intervals(self):
+        series = [{'metric': {'alertname': 'CircuitOpened', 'alertstate': 'firing', 'provider': 'A'},
+                   'values': [[15, '1'], [30, '1'], [90, '1']]}]
+        self.assertEqual(measure.alert_intervals(series, step=15),
+                         [{'labels': {'alertname': 'CircuitOpened', 'alertstate': 'firing', 'provider': 'A'},
+                           'intervals': [[15, 30], [90, 90]]}])
+
+    def test_ratio_maximum_counts_only_enough_calls(self):
+        ratio = [{'metric': {'provider': 'A'}, 'values': [[15, '1'], [30, '0.3'], [45, 'NaN']]}]
+        calls = [{'metric': {'provider': 'A'}, 'values': [[15, '3'], [30, '20'], [45, '0']]}]
+        self.assertEqual(1.0, measure.maximum(ratio))
+        self.assertEqual(0.3, measure.maximum(measure.where_at_least(ratio, calls, 20)))
+        self.assertIsNone(measure.maximum([]))
+
+    def test_circuit_transitions_are_read_from_the_app_log(self):
+        log = ('2026-12-27T13:00:00.500+09:00  WARN 1 --- [x] c.p.g.r.ProviderCircuits : '
+               '회로 상태 전이 provider=A from=CLOSED to=OPEN\n'
+               '2026-12-27T13:00:01.000+09:00  INFO 1 --- [x] other : 무관\n')
+        self.assertEqual(measure.circuit_transitions(log),
+                         [{'at': 1798344000.5, 'provider': 'A', 'from': 'CLOSED', 'to': 'OPEN'}])
+
+    def test_pull_time_is_the_first_pull_log(self):
+        line = ('2026-12-27T13:00:0{}.000+09:00  INFO 1 --- [x] p : '
+                '밀린 복구 조회를 앞당겼습니다: provider=A, count=100\n')
+        self.assertEqual(1798344002.0, measure.pulled_at(line.format(2) + line.format(5)))
+        self.assertIsNone(measure.pulled_at('2026-12-27T13:00:00.000+09:00 무관\n'))
+
+
+class AuditTest(unittest.TestCase):
+    def run_audit(self, ledger, approved, unresolved=(), other_leg=()):
+        def rows(text, db='payment_lab'):
+            if text == audit.LEDGER_COUNT:
+                return [[str(ledger)]]
+            if text == audit.APPROVED_COUNT:
+                return [[str(approved)]]
+            if "status IN ('SENDING'" in text:
+                return [[str(i)] for i in unresolved]
+            if 'e.leg_id <> a.leg_id' in text:
+                return [[str(i)] for i in other_leg]
+            return []
+
+        with mock.patch.object(environment, 'sql', side_effect=rows):
+            return audit.run()
+
+    def test_any_offending_row_fails_the_audit(self):
+        self.assertTrue(self.run_audit(3, 3)['passed'])
+        result = self.run_audit(3, 3, unresolved=[7])
+        self.assertFalse(result['passed'])
+        self.assertEqual({'남은 미확정 시도': ['7']}, result['failures'])
+
+    def test_a_ledger_pointing_at_another_legs_attempt_fails_the_audit(self):
+        result = self.run_audit(3, 3, other_leg=[1, 2])
+        self.assertFalse(result['passed'])
+        self.assertEqual({'원장과 시도의 leg가 다름(payment_entry id)': ['1', '2']}, result['failures'])
+
+    def test_nothing_to_compare_is_a_failure(self):
+        result = self.run_audit(0, 0)
+        self.assertFalse(result['passed'])
+        self.assertEqual({'ledger': 0, 'approved': 0}, result['counts'])
+        self.assertEqual({'ledger': 2, 'approved': 2}, self.run_audit(2, 2)['counts'])
+
+    def test_audit_command_exits_with_one_on_failure(self):
+        failed = {'passed': False, 'failures': {'금액이나 거래 ID가 다름': ['3']}, 'parked': 0,
+                  'counts': {'ledger': 1, 'approved': 1}}
+        out = io.StringIO()
+        with mock.patch.object(audit, 'run', return_value=failed), \
+                mock.patch.object(environment, 'lock'), contextlib.redirect_stdout(out):
+            self.assertEqual(1, bench.main(['audit']))
+        self.assertIn('3', out.getvalue())
+
+    def test_audit_takes_no_jar_or_label(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parser().parse_args(['audit', '--jar', 'x.jar'])
+
+
+class BacklogTest(unittest.TestCase):
+    """개선 전 jar로는 돌릴 수 없는 backlog 명령의 판정."""
+
+    def judge(self, ready_to_pull, pull_to_done, resolved=400, log=True, valid=True):
+        ready = 1000.0
+        pulled = ready + ready_to_pull if log else None
+        done = [ready + ready_to_pull + pull_to_done] * resolved + [None] * (400 - resolved)
+        judged = {'valid': valid, 'passed': True}
+        return measure.backlog_verdict(judged, ready, pulled, done)
+
+    def test_thirty_seconds_are_counted_from_the_pull(self):
+        late = self.judge(10.0, 45.0)
+        self.assertEqual((True, False), (late['valid'], late['passed']))
+        early = self.judge(40.0, 25.0)
+        self.assertEqual((True, True, 40.0, 25.0), (early['valid'], early['passed'],
+                                                     early['ready_to_pull_seconds'], early['pull_to_done_seconds']))
+        self.assertTrue(self.judge(10.0, 30.0)['passed'])
+
+    def test_the_limit_is_compared_before_rounding(self):
+        for took, passed in ((29.9996, True), (30.0, True), (30.0004, False)):
+            self.assertEqual(passed, self.judge(10.0, took)['passed'], took)
+        self.assertEqual(30.0, self.judge(10.0, 30.0004)['pull_to_done_seconds'])
+
+    def test_without_a_pull_log_it_is_invalid(self):
+        verdict = self.judge(0.0, 1.0, log=False)
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertIn('앞당', verdict['invalid_reason'])
+
+    def test_every_row_must_be_resolved(self):
+        verdict = self.judge(10.0, 5.0, resolved=399)
+        self.assertEqual((False, 399), (verdict['passed'], verdict['resolved']))
+        self.assertFalse(self.judge(10.0, 5.0, valid=False)['passed'])
+
+    def test_command_uses_the_pull_log_and_reports_the_downtime(self):
+        app = mock.Mock()
+        app.start.return_value = 1798344000.0          # 2026-12-27T13:00:00+09:00
+        app.log.read_text.return_value = ('2026-12-27T13:00:20.000+09:00 INFO 밀린 복구 조회를 앞당겼습니다: '
+                                          'provider=A, count=2\n')
+        found = {1: (0.0, 1798344010.0, 'SUCCEEDED', None), 2: (0.0, 1798344045.0, 'SUCCEEDED', None)}
+        with mock.patch.object(bench, 'insert_backlog') as insert, \
+                mock.patch.object(bench, 'judged', return_value={'valid': True, 'passed': True}), \
+                mock.patch.object(faults, 'wait_resolved', return_value=found):
+            extra, verdict, window = bench.backlog(mock.Mock(rows=2), app, None)
+        insert.assert_called_once_with(2)
+        self.assertEqual((25.0, True, None), (verdict['pull_to_done_seconds'], verdict['passed'], window))
+        self.assertEqual(1798344000.0, extra['app_down'][1])
+
+    def test_a_resolution_after_the_limit_is_not_counted(self):
+        ready = 1798344000.0                           # 2026-12-27T13:00:00+09:00
+        app = mock.Mock()
+        app.start.return_value = ready
+        # 상한 10초 전에야 앞당겼고, 한 건은 상한 5초 뒤에 확정됐다. 앞당긴 때부터는 15초다
+        app.log.read_text.return_value = ('2026-12-27T13:09:50.000+09:00 INFO 밀린 복구 조회를 앞당겼습니다: '
+                                          'provider=A, count=2\n')
+        found = {1: (0.0, ready + 595.0, 'SUCCEEDED', None), 2: (0.0, ready + 605.0, 'SUCCEEDED', None)}
+        records = {1: ('APPROVED', ready), 2: ('APPROVED', ready)}
+        with mock.patch.object(bench, 'insert_backlog'), \
+                mock.patch.object(faults, 'states', return_value=found), \
+                mock.patch.object(faults, 'records', return_value=records), \
+                mock.patch.object(faults.time, 'time', return_value=ready + 606.0), \
+                mock.patch.object(faults.time, 'sleep'):
+            _, verdict, _ = bench.backlog(mock.Mock(rows=2), app, None)
+        self.assertEqual((1, 1, None, False), (verdict['resolved'], verdict['unresolved'],
+                                               verdict['pull_to_done_seconds'], verdict['passed']))
+
+
+class NotSentTest(unittest.TestCase):
+    """결제사에 보내지 않은 거래는 분모에도 기한 위반에도 넣지 않는다."""
+
+    def test_never_sent_attempts_are_counted_apart(self):
+        result = measure.judge(0.0, [(1, 5.0), (2, 1.0), (3, 2.0)], {1: ('APPROVED', 0.0)}, minimum=1,
+                               not_sent={2, 3})
+        self.assertEqual((1, 0, 2, 1.0), (result['with_result'], result['without_result'], result['not_sent'],
+                                          result['ratio']))
+
+    def test_never_sent_attempts_do_not_violate_the_window(self):
+        rows = [(i, 0.0, 1.0, 'NOT_SENT', reason)
+                for i, reason in enumerate(('CIRCUIT_OPEN', 'BULKHEAD_FULL', 'CONNECT_FAILED'))]
+        self.assertEqual([], measure.window_violations(rows))
+        self.assertEqual([9], measure.window_violations([(9, 0.0, 1.0, 'NOT_SENT', 'CONFIRMED_NOT_PROCESSED')]))
+        self.assertTrue(measure.never_sent('NOT_SENT', 'CIRCUIT_OPEN'))
+        self.assertFalse(measure.never_sent('NOT_SENT', 'CONFIRMED_NOT_PROCESSED'))
+
+    def test_the_command_passes_them_to_the_judgement(self):
+        found = {1: (0.0, 5.0, 'SUCCEEDED', None), 2: (0.0, 1.0, 'NOT_SENT', 'CIRCUIT_OPEN')}
+        with mock.patch.object(faults, 'wait_resolved', return_value=found), \
+                mock.patch.object(faults, 'records', return_value={1: ('APPROVED', 0.0)}), \
+                mock.patch.object(faults, 'states', return_value=found):
+            verdict = bench.judged([1, 2], 0.0, 0.0, minimum=1)
+            bench.check_window([1, 2], verdict)
+        self.assertEqual((1, 1, [], []), (verdict['not_sent'], verdict['not_sent_after_drain'],
+                                          verdict['window_violations'],
+                                          verdict['without_result_seconds_after_drain']))
+
+    def test_values_frozen_at_judgement_are_not_rewritten_after_the_drain(self):
+        frozen = {'passed': True, 'not_sent': 0, 'without_result': 1}
+        verdict = dict(frozen)
+        found = {1: (0.0, 1.0, 'NOT_SENT', 'CIRCUIT_OPEN')}
+        with mock.patch.object(faults, 'records', return_value={}), \
+                mock.patch.object(faults, 'states', return_value=found):
+            bench.check_window([1], verdict)
+        self.assertEqual(frozen, {key: verdict[key] for key in frozen})
+        self.assertEqual((1, []), (verdict['not_sent_after_drain'], verdict['without_result_seconds_after_drain']))
+
+
+class FaultAppliedTest(unittest.TestCase):
+    """장애가 실제로 걸리지 않았으면 측정은 무효다."""
+    LOAD = {'dropped': 0, 'started': 1, 'responses': {'201:PAID': 1}, 'k6_exit_code': 0, 'interrupted': False}
+
+    def run_command(self, command, stats, summary=None, **args):
+        proxy = mock.Mock()
+        proxy.stats.return_value = stats
+        load = mock.MagicMock()
+        load.__enter__.return_value = load
+        load.result.return_value = summary or self.LOAD
+        load.unknown_payments.return_value = []
+
+        @contextlib.contextmanager
+        def fault(kind, proxy):
+            yield lambda: (0.0, 0.0)
+
+        with mock.patch.object(environment, 'Load', return_value=load), \
+                mock.patch.object(faults, 'fault', fault), \
+                mock.patch.object(faults, 'wait_older_transactions'), \
+                mock.patch.object(faults, 'pick', return_value=[]), \
+                mock.patch.object(faults, 'attempts_of_payments', return_value=[]), \
+                mock.patch.object(bench, 'pay', return_value=(202, 'UNKNOWN')), \
+                mock.patch.object(bench, 'judged', return_value={'valid': True, 'passed': True}), \
+                mock.patch.object(bench.time, 'sleep'):
+            _, verdict, _ = command(mock.Mock(label='unit', **args), None, proxy)
+        return verdict
+
+    def assert_applied(self, expected, verdict):
+        self.assertEqual((expected, expected), (verdict['valid'], verdict['passed']))
+        if not expected:
+            self.assertIn('장애', verdict['invalid_reason'])
+
+    def test_unfinished_requests_invalidate_only_the_normal_load(self):
+        for started, expected in ((3, False), (1, True)):
+            load = mock.MagicMock()
+            load.__enter__.return_value = load
+            load.result.return_value = {**self.LOAD, 'started': started, 'p95': 1.0}
+            with mock.patch.object(environment, 'Load', return_value=load):
+                # soak도 같은 함수를 쓴다
+                extra, verdict, _ = bench.steady(mock.Mock(label='unit', rps=10, warm=0, seconds=1), None, None)
+            self.assertEqual((expected, expected), (verdict['valid'], verdict['passed']), started)
+            self.assertEqual(started, extra['load']['started'])
+            if not expected:
+                self.assertIn('2건', verdict['invalid_reason'])
+        self.assertIs(bench.steady, bench.MEASUREMENTS['load'])
+        self.assertIs(bench.steady, bench.MEASUREMENTS['soak'])
+        # 장애 명령은 SIGINT로 부하를 끊으므로 처리 중인 요청이 남는 것이 정상이다
+        summary = {**self.LOAD, 'started': 3, 'interrupted': True}
+        verdict = self.run_command(bench.recover, {'drop': {'requests': 1}}, summary=summary, fault='lost',
+                                   seconds=1, quiet=False)
+        self.assert_applied(True, verdict)
+
+    def test_unfinished_requests_invalidate_slow_but_not_a_run_that_cuts_the_load(self):
+        summary = {**self.LOAD, 'started': 3}
+        verdict = self.run_command(bench.slow, {'slow': {'requests': 100, 'delayed': 1}}, summary=summary)
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertIn('2건', verdict['invalid_reason'])
+        # restart도 SIGINT로 부하를 끊는다
+        app = mock.Mock()
+        app.start.return_value = 0.0
+        load = mock.MagicMock()
+        load.__enter__.return_value = load
+        load.result.return_value = {**summary, 'interrupted': True}
+        with mock.patch.object(environment, 'Load', return_value=load), \
+                mock.patch.object(environment, 'sql', return_value=[['1']]), \
+                mock.patch.object(faults, 'wait_resolved', return_value={1: (0.0, 1.0, 'SUCCEEDED', None)}), \
+                mock.patch.object(bench.time, 'sleep'):
+            _, verdict, _ = bench.restart(mock.Mock(label='unit'), app, None)
+        load.stop.assert_called_once_with()
+        self.assertEqual((True, True), (verdict['valid'], verdict['passed']))
+
+    def test_slow_without_a_delayed_request_is_invalid(self):
+        for delayed, expected in ((0, False), (1, True)):
+            stats = {'slow': {'requests': 100, 'delayed': delayed}}
+            self.assert_applied(expected, self.run_command(bench.slow, stats))
+
+    def test_lost_without_a_dropped_request_is_invalid(self):
+        for dropped, expected in ((0, False), (1, True)):
+            stats = {'drop': {'requests': dropped}}
+            self.assert_applied(expected, self.run_command(bench.recover, stats, fault='lost', seconds=1,
+                                                           quiet=False))
+            self.assert_applied(expected, self.run_command(bench.single, stats, seconds=1))
+
+    def test_paused_does_not_depend_on_the_proxy_drop_count(self):
+        verdict = self.run_command(bench.recover, {'drop': {'requests': 0}}, fault='paused', seconds=1, quiet=False)
+        self.assert_applied(True, verdict)
+
+
+class WaitResolvedTest(unittest.TestCase):
+    def test_a_resolution_after_the_deadline_is_not_counted(self):
+        first = {1: (0.0, 99.0, 'SUCCEEDED', None), 2: (0.0, None, 'UNKNOWN', None),
+                 3: (0.0, None, 'UNKNOWN', None)}
+        # 1초 잠든 사이에 하나는 상한에, 하나는 상한 뒤에 확정됐다
+        second = {1: (0.0, 99.0, 'SUCCEEDED', None), 2: (0.0, 100.0, 'SUCCEEDED', None),
+                  3: (0.0, 100.5, 'SUCCEEDED', None)}
+        with mock.patch.object(faults, 'states', side_effect=[first, second]), \
+                mock.patch.object(faults.time, 'time', return_value=99.5), \
+                mock.patch.object(faults.time, 'sleep'):
+            found = faults.wait_resolved([1, 2, 3], 100.0)
+        self.assertEqual([99.0, 100.0, None], [found[i][1] for i in (1, 2, 3)])
+        self.assertEqual((0.0, None, 'SUCCEEDED', None), found[3])
+
+    def test_a_query_that_started_before_the_deadline_is_not_the_last(self):
+        clock = [99.5]
+        snapshots = [{1: (0.0, None, 'UNKNOWN', None), 2: (0.0, None, 'UNKNOWN', None)},
+                     {1: (0.0, 99.9, 'SUCCEEDED', None), 2: (0.0, None, 'UNKNOWN', None)}]
+
+        def states(ids):
+            # 첫 조회는 상한 전에 시작해 상한 뒤에 끝난다. 세 번째 조회가 있으면 pop이 실패한다
+            clock[0] = 100.2
+            return snapshots.pop(0)
+
+        with mock.patch.object(faults, 'states', side_effect=states), \
+                mock.patch.object(faults.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(faults.time, 'sleep'):
+            found = faults.wait_resolved([1, 2], 100.0)
+        self.assertEqual([99.9, None], [found[i][1] for i in (1, 2)])
+
+
+class ProviderSqlTest(unittest.TestCase):
+    def queries(self, call):
+        seen = []
+        with mock.patch.object(environment, 'sql', side_effect=lambda text, db='payment_lab': seen.append(text) or []):
+            call()
+        return seen
+
+    def test_records_are_matched_in_both_providers(self):
+        query, = self.queries(lambda: faults.records([1]))
+        for part in ("'A' AS provider", "SELECT 'B'", 'mockpg.mock_authorization', 'mockpg_b.mock_authorization',
+                     'm.provider = a.provider COLLATE utf8mb4_0900_bin', 'm.request_id = a.merchant_request_id'):
+            self.assertIn(part, query)
+
+    def test_provider_comparisons_are_bytewise(self):
+        texts = [*self.queries(lambda: faults.pick(1.0)), *self.queries(lambda: faults.attempts_of_payments([1])),
+                 *audit.CHECKS.values()]
+        compared = [text for text in texts if 'a.provider' in text or 'provider =' in text]
+        self.assertGreaterEqual(len(compared), 5)
+        for text in compared:
+            if "provider = 'A'" in text:
+                self.assertIn("provider COLLATE utf8mb4_0900_bin = 'A'", text)
+            if 'm.provider' in text and 'ON ' in text:
+                self.assertIn('COLLATE utf8mb4_0900_bin', text)
+
+
+class VerdictTest(unittest.TestCase):
+    def test_unresolved_leftovers_hide_the_percentiles(self):
+        records = {1: ('APPROVED', 0.0), 2: ('APPROVED', 0.0)}
+        result = measure.judge(0.0, [(1, 5.0), (2, None)], records, minimum=1)
+        self.assertEqual((None, None, 5.0, 5.0), (result['p95'], result['max'], result['resolved_p95'],
+                                                  result['resolved_max']))
+        done = measure.judge(0.0, [(1, 5.0), (2, 7.0)], records, minimum=1)
+        self.assertEqual((7.0, 7.0), (done['p95'], done['max']))
+
+    def test_no_response_is_invalid(self):
+        self.assertFalse(measure.load_verdict(0, {}, None)['valid'])
+
+    def test_load_problems(self):
+        ok = {'dropped': 0, 'responses': {'201:PAID': 1}, 'k6_exit_code': 0, 'interrupted': False}
+        self.assertIsNone(measure.load_problem(ok))
+        self.assertIsNone(measure.load_problem({**ok, 'k6_exit_code': 105, 'interrupted': True}))
+        for broken in ({'dropped': 1}, {'responses': {}}, {'k6_exit_code': 107}):
+            self.assertIsNotNone(measure.load_problem({**ok, **broken}), broken)
+
+    def test_final_pass_needs_everything(self):
+        good = ({'valid': True, 'passed': True}, {'passed': True}, True)
+        self.assertTrue(measure.final_passed(*good))
+        for index, bad in ((0, {'valid': False, 'passed': True}), (0, {'valid': True, 'passed': None}),
+                           (1, {'passed': False}), (2, False)):
+            args = list(good)
+            args[index] = bad
+            self.assertFalse(measure.final_passed(*args), bad)
+
+    def test_scrape_coverage(self):
+        samples = [(t, 1.0) for t in range(0, 150, 15)]
+        self.assertEqual({'valid': True, 'reason': None, 'up_samples': 10, 'up_expected': 10},
+                         measure.scrape_coverage(samples, 0, 150))
+        missing = measure.scrape_coverage(samples[:8], 0, 150)
+        self.assertEqual((False, 8, 10), (missing['valid'], missing['up_samples'], missing['up_expected']))
+        failed = measure.scrape_coverage([(t, 0.0) for t, _ in samples], 0, 150)
+        self.assertEqual((False, 0), (failed['valid'], failed['up_samples']))
+        # 앱이 내려가 있던 60초는 기대 횟수에서 뺀다
+        down = measure.scrape_coverage(samples[:2] + samples[6:], 0, 150, down=(30, 90))
+        self.assertEqual((True, 6, 6), (down['valid'], down['up_samples'], down['up_expected']))
+
+    def test_prometheus_must_see_the_app_before_the_load(self):
+        with mock.patch.object(measure, 'instant', return_value=[{'value': [1, '0']}]), \
+                self.assertRaises(SystemExit):
+            environment.wait_scraped(timeout=0.1)
+        with mock.patch.object(measure, 'instant', return_value=[{'value': [1, '1']}]):
+            environment.wait_scraped(timeout=0.1)
+
+
+class MeasurementTest(unittest.TestCase):
+    """measurement()의 순서와 최종 합격. 바깥 세계는 모두 바꿔 끼운다."""
+
+    def measure(self, command, verdict, up=10, drained=True, audited=True, alerts=()):
+        calls = []
+
+        def record(name, value=None):
+            return lambda *args, **kwargs: calls.append(name) or value
+
+        def scenario(args, app, proxy):
+            calls.append('load')
+            # 가짜 앱은 로그를 남기지 않는다
+            (environment.WORK / 'unit.app.log').write_text('')
+            return {}, dict(verdict), None
+
+        argv = [command, '--jar', __file__, '--label', 'unit']
+        if command == 'load':
+            argv += ['--rps', '10']
+        if command == 'recover':
+            argv += ['--fault', 'lost', '--seconds', '10']
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            patches = [mock.patch.object(environment, name, side_effect=record(name, value)) for name, value in (
+                ('require_k6', None), ('require_free_ports', None), ('require_free_disk', None),
+                ('require_mocks', None), ('clock_skew', 0.0), ('reset_databases', None), ('fresh_prometheus', None),
+                ('wait_scraped', None), ('seed_orders', None), ('describe', {}), ('scalar', '0'))]
+            app = mock.MagicMock()
+            app.__enter__.return_value = app
+            now = iter(range(0, 10_000_000, 150))
+            patches += [
+                mock.patch.object(environment, 'App', return_value=app),
+                mock.patch.object(environment, 'WORK', tmp),
+                mock.patch.object(bench, 'RESULTS', tmp),
+                mock.patch.object(faults, 'Proxy'),
+                mock.patch.object(faults, 'OverdueSampler', return_value=mock.MagicMock(**{
+                    '__enter__.return_value.result.return_value': {},
+                    '__exit__.side_effect': record('sampler_stopped', False)})),
+                mock.patch.object(faults, 'drain', side_effect=record('drain', drained)),
+                mock.patch.object(audit, 'run', side_effect=record('audit', {
+                    'passed': audited, 'failures': {}, 'parked': 0, 'counts': {'ledger': 1, 'approved': 1}})),
+                mock.patch.object(measure, 'alerts', return_value={'alerts': list(alerts), 'maxima': {}}),
+                mock.patch.object(measure, 'up_samples', return_value=[(t * 15.0, 1.0) for t in range(up)]),
+                mock.patch.object(bench.shutil, 'which', return_value=None),
+                mock.patch.object(bench.time, 'sleep'),
+                mock.patch.object(bench.time, 'time', side_effect=lambda: float(next(now))),
+                mock.patch.dict(bench.MEASUREMENTS, {command: scenario}),
+            ]
+            with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+                for patch in patches:
+                    stack.enter_context(patch)
+                code = bench.measurement(bench.parser().parse_args(argv))
+            result = json.loads((tmp / 'unit.json').read_text())
+        return code, result, calls
+
+    def test_every_command_drains_before_the_audit(self):
+        code, result, calls = self.measure('load', {'valid': True, 'passed': True})
+        self.assertLess(calls.index('load'), calls.index('drain'))
+        self.assertLess(calls.index('drain'), calls.index('audit'))
+        self.assertLess(calls.index('require_mocks'), calls.index('reset_databases'))
+        self.assertLess(calls.index('wait_scraped'), calls.index('load'))
+        self.assertEqual((0, True, True), (code, result['passed'], result['drained']))
+
+    def test_backlog_is_sampled_until_recovery_has_drained(self):
+        _, _, calls = self.measure('load', {'valid': True, 'passed': True})
+        self.assertLess(calls.index('drain'), calls.index('sampler_stopped'))
+
+    def test_top_level_pass_follows_drain_audit_and_verdict(self):
+        for options in ({'drained': False}, {'audited': False}):
+            code, result, _ = self.measure('load', {'valid': True, 'passed': True}, **options)
+            self.assertEqual((1, False), (code, result['passed']), options)
+        code, result, _ = self.measure('load', {'valid': True, 'passed': False})
+        self.assertEqual((1, False), (code, result['passed']))
+
+    def test_missing_scrapes_invalidate_the_whole_normal_load_but_only_the_alerts_of_a_fault(self):
+        # 시각이 150초씩 가는 가짜 시계라 up 표본이 1개면 모자란다
+        for command in ('load', 'soak'):
+            _, result, _ = self.measure(command, {'valid': True, 'passed': True}, up=1)
+            self.assertEqual((False, False, False), (result['alerts']['valid'], result['verdict']['valid'],
+                                                     result['passed']), command)
+        _, result, _ = self.measure('recover', {'valid': True, 'passed': True}, up=1)
+        self.assertEqual((False, True, True), (result['alerts']['valid'], result['verdict']['valid'],
+                                               result['passed']))
+
+    @staticmethod
+    def alert(name, state):
+        return {'labels': {'alertname': name, 'alertstate': state}, 'intervals': [[0.0, 15.0]]}
+
+    def test_a_firing_alert_fails_the_normal_load(self):
+        for command in ('load', 'soak'):
+            code, result, _ = self.measure(command, {'valid': True, 'passed': True}, alerts=[
+                self.alert('PaymentApiSlow', 'pending'), self.alert('PaymentApiSlow', 'firing'),
+                self.alert('CircuitOpened', 'firing')])
+            self.assertEqual((1, False, False), (code, result['passed'], result['verdict']['passed']), command)
+            self.assertTrue(result['verdict']['valid'])
+            self.assertEqual(['CircuitOpened', 'PaymentApiSlow'], result['verdict']['firing_alerts'])
+            self.assertIn('CircuitOpened, PaymentApiSlow', result['verdict']['failed_reason'])
+
+    def test_a_pending_alert_or_another_alert_does_not_fail_the_normal_load(self):
+        for alert in (self.alert('PaymentApiSlow', 'pending'), self.alert('ScheduleDayStuck', 'firing')):
+            code, result, _ = self.measure('load', {'valid': True, 'passed': True}, alerts=[alert])
+            self.assertEqual((0, True), (code, result['passed']), alert)
+            self.assertNotIn('failed_reason', result['verdict'])
+            self.assertEqual([alert], result['alerts']['alerts'])
+
+    def test_a_firing_alert_does_not_change_the_fault_verdict(self):
+        code, result, _ = self.measure('recover', {'valid': True, 'passed': True},
+                                       alerts=[self.alert('CircuitOpened', 'firing')])
+        self.assertEqual((0, True), (code, result['passed']))
+        self.assertNotIn('firing_alerts', result['verdict'])
+
+
+class ClockTest(unittest.TestCase):
+    def test_skew_over_one_second_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            environment.require_clock_skew(1.2)
+        with self.assertRaises(SystemExit):
+            environment.require_clock_skew(-1.2)
+        environment.require_clock_skew(0.9)
+
+
+class FaultTest(unittest.TestCase):
+    def test_paused_provider_is_released_even_when_the_measurement_fails(self):
+        calls = []
+        with mock.patch.object(environment, 'compose', side_effect=lambda *a, **k: calls.append(a[0])):
+            with self.assertRaises(RuntimeError), faults.fault('paused', None) as release:
+                raise RuntimeError('도중 실패')
+            self.assertEqual(['pause', 'unpause'], calls)
+            with faults.fault('paused', None) as release:
+                release()
+        # 이미 풀었으면 다시 풀지 않는다
+        self.assertEqual(['pause', 'unpause'] * 2, calls)
+
+
+class PauseTest(unittest.TestCase):
+    def test_failed_unpause_does_not_hide_the_pause_failure(self):
+        calls = []
+
+        def compose(*args):
+            calls.append(args[0])
+            raise SystemExit(f'{args[0]} 실패')
+
+        with mock.patch.object(environment, 'compose', side_effect=compose), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, '^pause 실패'):
+            with faults.fault('paused', None):
+                self.fail('장애를 걸지 못했으면 본문이 돌면 안 된다')
+        self.assertEqual(['pause', 'unpause'], calls)
+
+
+class ProxyTest(unittest.TestCase):
+    """Proxy.java를 가짜 결제사 앞에 띄운다. java 21이 필요하다."""
+    SLOW_MILLIS = 100
+
+    @classmethod
+    def setUpClass(cls):
+        cls.received = []
+
+        class Provider(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            disable_nagle_algorithm = True
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                cls.received.append(body)
+                self.send_response(410)
+                self.send_header('Content-Type', 'application/problem+json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        cls.provider = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+        cls.provider.daemon_threads = True
+        threading.Thread(target=cls.provider.serve_forever, daemon=True).start()
+        cls.proxy = faults.Proxy(0, f'http://127.0.0.1:{cls.provider.server_port}', cls.SLOW_MILLIS)
+        cls.proxy.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proxy.__exit__(None, None, None)
+        cls.provider.shutdown()
+        cls.provider.server_close()
+
+    def connect(self, timeout=5):
+        connection = http.client.HTTPConnection('127.0.0.1', self.proxy.port, timeout=timeout)
+        self.addCleanup(connection.close)
+        return connection
+
+    def post(self, connection, body=b'{"a":1}'):
+        connection.request('POST', '/v1/authorizations', body, {'Content-Type': 'application/json'})
+
+    def test_pass_keeps_status_body_and_content_type(self):
+        self.proxy.mode('pass')
+        connection = self.connect()
+        self.post(connection)
+        response = connection.getresponse()
+        self.assertEqual((410, b'{"a":1}', 'application/problem+json'),
+                         (response.status, response.read(), response.headers['Content-Type']))
+
+    def test_drop_delivers_but_never_answers(self):
+        before = time.time()
+        at = self.proxy.mode('drop')
+        self.assertTrue(before - 0.1 <= at <= time.time() + 0.1)
+        count = len(self.received)
+        dropped = self.connect(timeout=1)
+        self.post(dropped)
+        with self.assertRaises(socket.timeout):
+            dropped.getresponse()
+        self.assertEqual(count + 1, len(self.received))
+        self.proxy.mode('pass')
+        fresh = self.connect()
+        self.post(fresh)
+        self.assertEqual(410, fresh.getresponse().status)
+        # drop 때 들어온 요청은 모드를 바꿔도 답하지 않는다
+        dropped.sock.settimeout(0.5)
+        with self.assertRaises(socket.timeout):
+            dropped.sock.recv(1)
+
+    def test_slow_is_decided_per_request(self):
+        self.proxy.mode('slow')
+        before = self.proxy.stats()['slow']
+        connection = self.connect()
+        slow = 0
+        for _ in range(200):
+            started = time.monotonic()
+            self.post(connection)
+            connection.getresponse().read()
+            slow += time.monotonic() - started >= self.SLOW_MILLIS / 1000
+        after = self.proxy.stats()['slow']
+        delayed = after['delayed'] - before['delayed']
+        self.assertEqual(200, after['requests'] - before['requests'])
+        self.assertTrue(0.1 <= delayed / 200 <= 0.3, delayed)
+        self.assertGreaterEqual(slow, delayed)
+
+
+if __name__ == '__main__':
+    unittest.main()

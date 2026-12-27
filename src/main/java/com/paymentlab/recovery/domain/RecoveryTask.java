@@ -122,15 +122,84 @@ public class RecoveryTask {
      * 새 leaseUntil > now, owner는 공백 아닌 64자 이하.
      */
     public void claim(String owner, Instant leaseUntil, Instant now) {
+        requireClaimArguments(owner, leaseUntil, now);
+        requirePending("claim");
+        if (nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("아직 실행 시각이 아닌 작업은 선점할 수 없습니다: nextRunAt=" + nextRunAt);
+        }
+        takeLease(owner, leaseUntil, now);
+    }
+
+    /**
+     * 정찰용 선점. 대상은 응답 없음으로 기다리며 실행 시각이 아직 오지 않은 조회 작업뿐이다. 시각이 된 작업을 정찰로
+     * 가져가면 실패해도 일정이 그대로라 바로 다시 조회한다. 그런 작업은 {@link #claim}이 맡는다.
+     * 보상 취소 전송은 정찰하면 취소가 실제로 다시 나가므로 거부한다.
+     */
+    public void claimForProbe(String owner, Instant leaseUntil, Instant now) {
+        requireClaimArguments(owner, leaseUntil, now);
+        requirePending("claimForProbe");
+        if (!INQUIRE_AUTHORIZATION.equals(taskType) && !INQUIRE_CANCELLATION.equals(taskType)) {
+            throw new IllegalStateException("조회 작업만 정찰할 수 있습니다: " + taskType);
+        }
+        if (lastOutcome != RecoveryOutcome.NO_RESPONSE) {
+            throw new IllegalStateException("응답 없음으로 기다리는 작업만 정찰할 수 있습니다: " + lastOutcome);
+        }
+        if (applyFailureCount != 0) {
+            throw new IllegalStateException("반영에 실패한 작업은 정찰하지 않습니다: " + applyFailureCount);
+        }
+        if (!nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("이미 실행할 시각이 된 작업은 정찰하지 않습니다: nextRunAt=" + nextRunAt);
+        }
+        takeLease(owner, leaseUntil, now);
+    }
+
+    /** 정찰이 응답을 받지 못했다. lease를 비우고 실패를 본 시각만 남긴다. 횟수·다음 시각·직전 결과는 그대로다. */
+    public void releaseProbe(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("releaseProbe");
+        clearLease();
+        this.updatedAt = now;
+    }
+
+    /**
+     * 결제사가 다시 답했으므로 응답 없음으로 기다리던 조회를 지금으로 당긴다(설계 5.4). 횟수와 직전 결과는 그대로다.
+     * aliveAt은 결제사가 살아 있음을 마지막으로 확인한 시각이고, 그보다 먼저 실패한 작업만 당긴다.
+     */
+    public void bringForward(Instant aliveAt, Instant now) {
+        Objects.requireNonNull(aliveAt, "aliveAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("bringForward");
+        if (!INQUIRE_AUTHORIZATION.equals(taskType) && !INQUIRE_CANCELLATION.equals(taskType)) {
+            throw new IllegalStateException("조회 작업만 당길 수 있습니다: " + taskType);
+        }
+        if (lastOutcome != RecoveryOutcome.NO_RESPONSE) {
+            throw new IllegalStateException("응답 없음으로 기다리는 작업만 당길 수 있습니다: " + lastOutcome);
+        }
+        if (leaseUntil != null && !leaseUntil.isBefore(now)) {
+            throw new IllegalStateException("유효한 lease가 있는 작업은 당길 수 없습니다: leaseUntil=" + leaseUntil);
+        }
+        if (applyFailureCount != 0) {
+            throw new IllegalStateException("반영에 실패한 작업은 당기지 않습니다: " + applyFailureCount);
+        }
+        if (!nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("이미 실행할 시각이 된 작업입니다: nextRunAt=" + nextRunAt);
+        }
+        if (!updatedAt.isBefore(aliveAt)) {
+            throw new IllegalStateException("살아남을 확인한 뒤에 실패한 작업은 당기지 않습니다: updatedAt=" + updatedAt);
+        }
+        this.nextRunAt = now;
+        this.updatedAt = now;
+    }
+
+    private static void requireClaimArguments(String owner, Instant leaseUntil, Instant now) {
         Objects.requireNonNull(now, "now가 필요합니다");
         Objects.requireNonNull(leaseUntil, "leaseUntil이 필요합니다");
         if (owner == null || owner.isBlank() || owner.length() > MAX_LEASE_OWNER_LENGTH) {
             throw new IllegalArgumentException("owner는 공백 아닌 " + MAX_LEASE_OWNER_LENGTH + "자 이하여야 합니다");
         }
-        requirePending("claim");
-        if (nextRunAt.isAfter(now)) {
-            throw new IllegalStateException("아직 실행 시각이 아닌 작업은 선점할 수 없습니다: nextRunAt=" + nextRunAt);
-        }
+    }
+
+    private void takeLease(String owner, Instant leaseUntil, Instant now) {
         if (this.leaseUntil != null && !this.leaseUntil.isBefore(now)) {
             throw new IllegalStateException("유효한 lease가 있는 작업은 선점할 수 없습니다: leaseUntil=" + this.leaseUntil);
         }
@@ -167,13 +236,20 @@ public class RecoveryTask {
         this.updatedAt = now;
     }
 
-    /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 늘리고 lease를 비운다. */
+    /** 이번 결과를 반영할 때 이어서 셀 재시도 횟수. 응답 없음 뒤에 처음으로 NOT_FOUND·PENDING이 오면 0이다. */
+    public int retriesBefore(RecoveryOutcome outcome) {
+        boolean answeredAfterOutage = lastOutcome == RecoveryOutcome.NO_RESPONSE
+                && (outcome == RecoveryOutcome.NOT_FOUND || outcome == RecoveryOutcome.PENDING);
+        return answeredAfterOutage ? 0 : retryCount;
+    }
+
+    /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 retriesBefore(outcome)에서 하나 늘리고 lease를 비운다. */
     public void reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now) {
         Objects.requireNonNull(outcome, "outcome이 필요합니다");
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
         Objects.requireNonNull(now, "now가 필요합니다");
         requirePending("reschedule");
-        this.retryCount++;
+        this.retryCount = retriesBefore(outcome) + 1;
         this.applyFailureCount = 0;
         this.lastOutcome = outcome;
         this.nextRunAt = nextRunAt;

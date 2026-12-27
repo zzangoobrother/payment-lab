@@ -1,6 +1,7 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancellationInquiryResult;
+import com.paymentlab.gateway.port.InquiryFailure;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.recovery.domain.ApplyFailure;
 import com.paymentlab.recovery.domain.RecoveryTask;
@@ -27,6 +28,14 @@ public class CancellationInquiryHandler implements RecoveryHandler<CancellationI
     @Override
     public CancellationInquiryResult inquire(ClaimedTask claimed) {
         return gateway.inquireCancellation(claimed.cancellationInquiry());
+    }
+
+    @Override
+    public ProviderSignal signal(CancellationInquiryResult result) {
+        if (result instanceof CancellationInquiryResult.Failed failed) {
+            return failed.kind() == InquiryFailure.NO_RESPONSE ? ProviderSignal.NO_RESPONSE : ProviderSignal.UNCLEAR;
+        }
+        return ProviderSignal.ANSWERED;
     }
 
     @Override

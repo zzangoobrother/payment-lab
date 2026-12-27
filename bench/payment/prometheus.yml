@@ -1,0 +1,14 @@
+# 측정용 Prometheus. 수집·평가 간격과 작업 이름은 운영 설정(monitoring/prometheus/prometheus.yml)과 같다.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules/*.yml
+
+scrape_configs:
+  - job_name: payment-lab
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - host.docker.internal:18081

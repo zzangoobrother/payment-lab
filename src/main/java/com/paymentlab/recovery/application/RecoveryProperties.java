@@ -13,6 +13,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param taskLease       작업 선점 유지 시간. 조회 최대 시간과 반영 트랜잭션 시간보다 충분히 길어야 한다
  * @param alertAfter      Attempt 생성 후 이 시간이 지나도 미확정이면 알림을 남긴다
  * @param maxApplyFailures 연속 반영 실패가 이 횟수에 닿으면 작업을 PARKED로 격리한다(결제사 미확정은 세지 않는다)
+ * @param probeInterval    의심스러운 결제사를 정찰하는 간격이자, 살아 있는 결제사의 밀린 작업을 다시 확인하는 간격
  */
 @ConfigurationProperties("payment.recovery")
 public record RecoveryProperties(
@@ -21,7 +22,8 @@ public record RecoveryProperties(
         @DefaultValue("10") int maxTasksPerRun,
         @DefaultValue("30s") Duration taskLease,
         @DefaultValue("30m") Duration alertAfter,
-        @DefaultValue("3") int maxApplyFailures) {
+        @DefaultValue("3") int maxApplyFailures,
+        @DefaultValue("30s") Duration probeInterval) {
 
     public RecoveryProperties {
         if (pollInterval.isZero() || pollInterval.isNegative()) {
@@ -38,6 +40,9 @@ public record RecoveryProperties(
         }
         if (maxApplyFailures < 1) {
             throw new IllegalArgumentException("payment.recovery.max-apply-failures: 1 이상이어야 합니다");
+        }
+        if (probeInterval.isZero() || probeInterval.isNegative()) {
+            throw new IllegalArgumentException("payment.recovery.probe-interval: 양수여야 합니다");
         }
     }
 }

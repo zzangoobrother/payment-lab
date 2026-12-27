@@ -14,6 +14,9 @@ public interface RecoveryHandler<R> {
     /** 외부 조회(보상 취소 작업은 검증 뒤 전송). 트랜잭션 밖에서 호출된다. */
     R inquire(ClaimedTask claimed);
 
+    /** 그 결과가 결제사의 상태에 대해 알려 주는 것. */
+    ProviderSignal signal(R result);
+
     /**
      * 조회 결과 반영. 자기 트랜잭션(READ_COMMITTED)을 연다.
      * 불변식 위반으로 결과를 버렸으면 그 사유를 돌려준다(롤백이 아니므로 호출자가 반영 트랜잭션이 끝난 뒤 기록한다).

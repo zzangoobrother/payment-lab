@@ -9,6 +9,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.paymentlab.gateway.port.InquiryFailure;
+import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.ops.infrastructure.OpsAuditLogRepository;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.support.MutableClock;
@@ -192,6 +194,26 @@ class OpsRecoveryTaskApiTest extends RecoveryScenarios {
                     .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         }
         list("size=100").andExpect(status().isOk());
+    }
+
+    @Test
+    void noResponseTasksAreListedAndRetried() throws Exception {
+        Sending s = prepareSending("O-1", "token");
+        testTime.advance(Duration.ofSeconds(10));
+        stubInquiry(new InquiryResult.Failed("RESPONSE_TIMEOUT", InquiryFailure.NO_RESPONSE));
+        assertThat(worker.runOnce("worker-ops")).isEqualTo(1);
+        // 아직 조회하지 않은 작업은 필터에 걸리지 않아야 한다
+        prepareSending("O-2", "token");
+        long taskId = taskId(s);
+
+        list("outcome=NO_RESPONSE").andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.items[0].taskId").value(taskId))
+                .andExpect(jsonPath("$.items[0].lastOutcome").value("NO_RESPONSE"));
+
+        retry(taskId).andExpect(status().isOk())
+                .andExpect(jsonPath("$.lastOutcome").value("NO_RESPONSE"))
+                .andExpect(jsonPath("$.nextRunAt").value(testTime.now().toString()));
     }
 
     @Test

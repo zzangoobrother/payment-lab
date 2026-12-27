@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class RecoveryTaskTest {
 
@@ -397,5 +399,163 @@ class RecoveryTaskTest {
         assertThatThrownBy(() -> task.park(RecoveryOutcome.COMPENSATION_EXHAUSTED, at))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.COMPENSATION_REJECTED);
+    }
+
+    private static RecoveryTask afterThreeNoResponses() {
+        RecoveryTask task = task();
+        for (int i = 0; i < 3; i++) {
+            task.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(60), NOW);
+        }
+        return task;
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RecoveryOutcome.class, names = {"NOT_FOUND", "PENDING"})
+    void answerAfterNoResponseRestartsRetryCount(RecoveryOutcome answer) {
+        RecoveryTask task = afterThreeNoResponses();
+        assertThat(task.retryCount()).isEqualTo(3);
+        assertThat(task.retriesBefore(answer)).isZero();
+
+        task.reschedule(answer, NOW.plusSeconds(15), NOW);
+
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.lastOutcome()).isEqualTo(answer);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RecoveryOutcome.class,
+            names = {"AMOUNT_MISMATCH", "CANCEL_CONFLICT", "INQUIRY_FAILED", "LEGACY_NOT_FOUND_FINAL", "NO_RESPONSE"})
+    void amountMismatchAfterNoResponseKeepsCounting(RecoveryOutcome outcome) {
+        RecoveryTask task = afterThreeNoResponses();
+        assertThat(task.retriesBefore(outcome)).isEqualTo(3);
+
+        task.reschedule(outcome, NOW.plusSeconds(300), NOW);
+
+        assertThat(task.retryCount()).isEqualTo(4);
+    }
+
+    @Test
+    void notFoundWithoutOutageKeepsCounting() {
+        RecoveryTask task = task();
+        for (int i = 0; i < 3; i++) {
+            task.reschedule(RecoveryOutcome.NOT_FOUND, NOW.plusSeconds(60), NOW);
+        }
+
+        assertThat(task.retryCount()).isEqualTo(3);
+    }
+
+    private static RecoveryTask outageTask() {
+        RecoveryTask task = task();
+        task.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), NOW.plusSeconds(30));
+        return task;
+    }
+
+    @Test
+    void claimForProbeTakesLeaseBeforeDueTime() {
+        RecoveryTask task = outageTask();
+
+        task.claimForProbe("worker-1", NOW.plusSeconds(90), NOW.plusSeconds(60));
+
+        assertThat(task.leaseOwner()).isEqualTo("worker-1");
+        assertThat(task.leaseUntil()).isEqualTo(NOW.plusSeconds(90));
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(600));
+        assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(60));
+    }
+
+    @Test
+    void claimForProbeRejectsTaskThatIsAlreadyDue() {
+        RecoveryTask task = outageTask();
+
+        for (Instant now : new Instant[] {NOW.plusSeconds(600), NOW.plusSeconds(601)}) {
+            assertThatThrownBy(() -> task.claimForProbe("worker-1", now.plusSeconds(30), now))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(task.leaseOwner()).isNull();
+            assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(30));
+        }
+    }
+
+    @Test
+    void claimForProbeRejectsOtherTasks() {
+        Instant now = NOW.plusSeconds(60);
+        Instant until = NOW.plusSeconds(90);
+
+        RecoveryTask send = RecoveryTask.sendCompensationCancel(7L, NOW, NOW);
+        send.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), NOW);
+        RecoveryTask answered = task();
+        answered.reschedule(RecoveryOutcome.NOT_FOUND, NOW.plusSeconds(600), NOW);
+        RecoveryTask applyFailed = outageTask();
+        applyFailed.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(600), NOW);
+        RecoveryTask leased = outageTask();
+        leased.claimForProbe("worker-1", until, now);
+        RecoveryTask done = outageTask();
+        done.complete(now);
+
+        for (RecoveryTask task : new RecoveryTask[] {task(), send, answered, applyFailed, leased, done}) {
+            assertThatThrownBy(() -> task.claimForProbe("worker-2", until, now))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void releaseProbeOnlyClearsLeaseAndStampsFailureTime() {
+        RecoveryTask task = outageTask();
+        task.claimForProbe("worker-1", NOW.plusSeconds(90), NOW.plusSeconds(60));
+
+        task.releaseProbe(NOW.plusSeconds(62));
+
+        assertThat(task.leaseOwner()).isNull();
+        assertThat(task.leaseUntil()).isNull();
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(600));
+        assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.NO_RESPONSE);
+        assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(62));
+    }
+
+    @Test
+    void bringForwardMovesOnlyNextRunAndUpdatedAt() {
+        RecoveryTask task = outageTask();
+
+        task.bringForward(NOW.plusSeconds(60), NOW.plusSeconds(70));
+
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(70));
+        assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(70));
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.NO_RESPONSE);
+    }
+
+    @Test
+    void bringForwardRejectsOtherTasks() {
+        Instant aliveAt = NOW.plusSeconds(60);
+        Instant now = NOW.plusSeconds(70);
+
+        RecoveryTask send = RecoveryTask.sendCompensationCancel(7L, NOW, NOW);
+        send.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), NOW);
+        RecoveryTask done = outageTask();
+        done.complete(NOW);
+        RecoveryTask answered = task();
+        answered.reschedule(RecoveryOutcome.NOT_FOUND, NOW.plusSeconds(600), NOW);
+        RecoveryTask leased = outageTask();
+        leased.claimForProbe("worker-1", NOW.plusSeconds(200), NOW.plusSeconds(30));
+        RecoveryTask applyFailed = outageTask();
+        applyFailed.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(600), NOW);
+        RecoveryTask dueNow = task();
+        dueNow.reschedule(RecoveryOutcome.NO_RESPONSE, now, NOW);
+        RecoveryTask overdue = task();
+        overdue.reschedule(RecoveryOutcome.NO_RESPONSE, now.minusSeconds(1), NOW);
+        RecoveryTask failedAtAliveAt = task();
+        failedAtAliveAt.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), aliveAt);
+        RecoveryTask failedLater = task();
+        failedLater.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), aliveAt.plusSeconds(1));
+
+        for (RecoveryTask task : new RecoveryTask[] {send, done, answered, leased, applyFailed, dueNow, overdue,
+                failedAtAliveAt, failedLater}) {
+            Instant nextRunAt = task.nextRunAt();
+            Instant updatedAt = task.updatedAt();
+            Instant leaseUntil = task.leaseUntil();
+            assertThatThrownBy(() -> task.bringForward(aliveAt, now)).isInstanceOf(IllegalStateException.class);
+            assertThat(task.nextRunAt()).isEqualTo(nextRunAt);
+            assertThat(task.updatedAt()).isEqualTo(updatedAt);
+            assertThat(task.leaseUntil()).isEqualTo(leaseUntil);
+        }
     }
 }

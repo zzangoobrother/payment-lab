@@ -4,6 +4,8 @@ package com.paymentlab.recovery.domain;
 public enum RecoveryOutcome {
     NOT_FOUND,
     PENDING,
+    /** 결제사가 답하지 못했다. 답은 왔지만 믿을 수 없는 것은 INQUIRY_FAILED다. */
+    NO_RESPONSE,
     INQUIRY_FAILED,
     AMOUNT_MISMATCH,
     LEGACY_NOT_FOUND_FINAL,

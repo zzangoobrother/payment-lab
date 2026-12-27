@@ -1,6 +1,7 @@
 package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancellationInquiryResult;
+import com.paymentlab.gateway.port.InquiryFailure;
 import com.paymentlab.payment.application.AttemptMeters.Operation;
 import com.paymentlab.payment.application.AttemptMeters.Result;
 import com.paymentlab.payment.application.AttemptMetrics;
@@ -141,8 +142,8 @@ public class CancellationRecoveryApplier {
                     reschedule(RecoveryOutcome.NOT_FOUND, payment, leg, attempt, task, now);
             case CancellationInquiryResult.Pending ignored ->
                     reschedule(RecoveryOutcome.PENDING, payment, leg, attempt, task, now);
-            case CancellationInquiryResult.Failed ignored ->
-                    reschedule(RecoveryOutcome.INQUIRY_FAILED, payment, leg, attempt, task, now);
+            case CancellationInquiryResult.Failed failed ->
+                    reschedule(outcomeOf(failed.kind()), payment, leg, attempt, task, now);
         }
         return Optional.empty();
     }
@@ -178,10 +179,17 @@ public class CancellationRecoveryApplier {
                 () -> reschedule(RecoveryOutcome.AMOUNT_MISMATCH, payment, leg, attempt, task, now));
     }
 
+    private static RecoveryOutcome outcomeOf(InquiryFailure kind) {
+        return switch (kind) {
+            case NO_RESPONSE -> RecoveryOutcome.NO_RESPONSE;
+            case UNTRUSTED -> RecoveryOutcome.INQUIRY_FAILED;
+        };
+    }
+
     /** Attempt의 next_check_at과 작업의 next_run_at이 같은 값이 되도록 한 번 계산한 시각을 둘 다에 쓴다. */
     private void reschedule(RecoveryOutcome outcome, Payment payment, PaymentLeg leg, PaymentAttempt attempt,
             RecoveryTask task, Instant now) {
-        Instant next = now.plus(backoff.nextDelay(task.retryCount() + 1));
+        Instant next = now.plus(backoff.nextDelay(task.retriesBefore(outcome) + 1));
         applier.cancelUnresolved(payment, leg, attempt, next, now);
         task.reschedule(outcome, next, now);
     }

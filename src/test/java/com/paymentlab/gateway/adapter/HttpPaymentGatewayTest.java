@@ -19,6 +19,7 @@ import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
 import com.paymentlab.gateway.port.GatewayResult.Unknown;
+import com.paymentlab.gateway.port.InquiryFailure;
 import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.gateway.port.InquiryResult;
@@ -51,6 +52,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -446,7 +449,9 @@ class HttpPaymentGatewayTest {
         RestClient client = clientTo(closedPort(), Duration.ofSeconds(2));
         HttpPaymentGateway dead = new HttpPaymentGateway(Map.of("A", client));
 
-        assertThat(dead.inquire(INQUIRY)).isEqualTo(new Failed("COMMUNICATION_ERROR"));
+        assertThat(dead.inquire(INQUIRY)).isEqualTo(new Failed("COMMUNICATION_ERROR", InquiryFailure.NO_RESPONSE));
+        assertThat(dead.inquireCancellation(CANCEL_INQUIRY))
+                .isEqualTo(new CancellationInquiryResult.Failed("COMMUNICATION_ERROR", InquiryFailure.NO_RESPONSE));
         assertThat(dead.cancel(CANCEL)).isEqualTo(new CancelResult.Unknown("COMMUNICATION_ERROR"));
     }
 
@@ -469,10 +474,10 @@ class HttpPaymentGatewayTest {
             HttpPaymentGateway gateway = new HttpPaymentGateway(
                     Map.of("A", clientTo(socket.getLocalPort(), Duration.ofMillis(200))));
 
-            assertThat(gateway.inquire(INQUIRY)).isEqualTo(new Failed("RESPONSE_TIMEOUT"));
+            assertThat(gateway.inquire(INQUIRY)).isEqualTo(new Failed("RESPONSE_TIMEOUT", InquiryFailure.NO_RESPONSE));
             assertThat(gateway.cancel(CANCEL)).isEqualTo(new CancelResult.Unknown("RESPONSE_TIMEOUT"));
             assertThat(gateway.inquireCancellation(CANCEL_INQUIRY))
-                    .isEqualTo(new CancellationInquiryResult.Failed("RESPONSE_TIMEOUT"));
+                    .isEqualTo(new CancellationInquiryResult.Failed("RESPONSE_TIMEOUT", InquiryFailure.NO_RESPONSE));
         }
     }
 
@@ -605,7 +610,8 @@ class HttpPaymentGatewayTest {
     @Test
     void inquiryHttpErrorsAndMalformedAreFailed() {
         String valid = "{\"requestId\":\"r-1\",\"status\":\"NOT_FOUND\"}";
-        assertThat(inquire(json(HttpStatus.INTERNAL_SERVER_ERROR, valid))).isEqualTo(new Failed("UNEXPECTED_HTTP_STATUS"));
+        assertThat(inquire(json(HttpStatus.INTERNAL_SERVER_ERROR, valid)))
+                .isEqualTo(new Failed("UNEXPECTED_HTTP_STATUS", InquiryFailure.NO_RESPONSE));
         assertThat(inquire(json(HttpStatus.NOT_FOUND, valid))).isEqualTo(new Failed("UNEXPECTED_HTTP_STATUS"));
         assertThat(inquire(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(valid)))
                 .isEqualTo(new Failed("INVALID_CONTENT_TYPE"));
@@ -740,7 +746,7 @@ class HttpPaymentGatewayTest {
 
         RawServerCall<InquiryResult> inquiry = callAgainstRawServer(response, readTimeout, g -> g.inquire(INQUIRY));
         assertThat(inquiry.flushedBeforeReturn()).isTrue();
-        assertThat(inquiry.result()).isEqualTo(new Failed("COMMUNICATION_ERROR"));
+        assertThat(inquiry.result()).isEqualTo(new Failed("COMMUNICATION_ERROR", InquiryFailure.NO_RESPONSE));
         assertThat(inquiry.elapsedMillis()).isBetween(400L, 3000L);
     }
 
@@ -768,7 +774,8 @@ class HttpPaymentGatewayTest {
         String big = " ".repeat(20 * 1024);
         assertUnknown(call(json(HttpStatus.INTERNAL_SERVER_ERROR, big)), "RESPONSE_TOO_LARGE");
         assertUnknown(call(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(big)), "RESPONSE_TOO_LARGE");
-        assertThat(inquire(json(HttpStatus.INTERNAL_SERVER_ERROR, big))).isEqualTo(new Failed("RESPONSE_TOO_LARGE"));
+        assertThat(inquire(json(HttpStatus.INTERNAL_SERVER_ERROR, big)))
+                .isEqualTo(new Failed("RESPONSE_TOO_LARGE", InquiryFailure.NO_RESPONSE));
         assertThat(inquire(withStatus(HttpStatus.OK).contentType(MediaType.TEXT_PLAIN).body(big)))
                 .isEqualTo(new Failed("RESPONSE_TOO_LARGE"));
     }
@@ -978,7 +985,8 @@ class HttpPaymentGatewayTest {
         byte[] stalled = httpResponse(1000, "{\"cancelRequestId\":".getBytes(StandardCharsets.UTF_8));
         RawServerCall<CancellationInquiryResult> call =
                 callAgainstRawServer(stalled, Duration.ofMillis(500), g -> g.inquireCancellation(CANCEL_INQUIRY));
-        assertThat(call.result()).isEqualTo(new CancellationInquiryResult.Failed("COMMUNICATION_ERROR"));
+        assertThat(call.result())
+                .isEqualTo(new CancellationInquiryResult.Failed("COMMUNICATION_ERROR", InquiryFailure.NO_RESPONSE));
     }
 
     @Test
@@ -987,6 +995,45 @@ class HttpPaymentGatewayTest {
                 .isEqualTo(new CancellationInquiryResult.Failed("UNKNOWN_STATUS_VALUE"));
         assertThat(inquireCancelJson("{\"cancelRequestId\":\"c-1\"}"))
                 .isEqualTo(new CancellationInquiryResult.Failed("UNKNOWN_STATUS_VALUE"));
+    }
+
+    // ---- 조회 실패의 종류 ----
+
+    private void assertBothInquiriesFail(DefaultResponseCreator authorization, DefaultResponseCreator cancellation,
+            String reason, InquiryFailure kind) {
+        assertThat(inquire(authorization)).isEqualTo(new Failed(reason, kind));
+        assertThat(inquireCancel(cancellation)).isEqualTo(new CancellationInquiryResult.Failed(reason, kind));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {500, 502, 503})
+    void serverErrorMeansNoResponse(int status) {
+        DefaultResponseCreator response = json(HttpStatus.valueOf(status), "{}");
+
+        assertBothInquiriesFail(response, response, "UNEXPECTED_HTTP_STATUS", InquiryFailure.NO_RESPONSE);
+    }
+
+    @Test
+    void oversizedServerErrorKeepsReasonAndMeansNoResponse() {
+        DefaultResponseCreator response = json(HttpStatus.SERVICE_UNAVAILABLE,
+                " ".repeat(HttpPaymentGateway.MAX_RESPONSE_BYTES + 1));
+
+        assertBothInquiriesFail(response, response, "RESPONSE_TOO_LARGE", InquiryFailure.NO_RESPONSE);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {202, 302, 400, 404, 409, 410})
+    void otherStatusIsUntrusted(int status) {
+        DefaultResponseCreator response = json(HttpStatus.valueOf(status), "{}");
+
+        assertBothInquiriesFail(response, response, "UNEXPECTED_HTTP_STATUS", InquiryFailure.UNTRUSTED);
+    }
+
+    @Test
+    void brokenBodyIsUntrusted() {
+        DefaultResponseCreator response = json(HttpStatus.OK, "not-json");
+
+        assertBothInquiriesFail(response, response, "MALFORMED_BODY", InquiryFailure.UNTRUSTED);
     }
 
     // ---- 취소 응답 경계값과 금액 전달 계약(외부 리뷰 L-2) ----

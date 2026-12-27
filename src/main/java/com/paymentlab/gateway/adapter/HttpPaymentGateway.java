@@ -9,6 +9,7 @@ import com.paymentlab.gateway.port.GatewayResult;
 import com.paymentlab.gateway.port.GatewayResult.Approved;
 import com.paymentlab.gateway.port.GatewayResult.Declined;
 import com.paymentlab.gateway.port.GatewayResult.Unknown;
+import com.paymentlab.gateway.port.InquiryFailure;
 import com.paymentlab.gateway.port.InquiryRequest;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.InquiryResult.Failed;
@@ -187,7 +188,7 @@ public class HttpPaymentGateway implements PaymentGateway {
             String reason = communicationReason(e);
             log.warn("결제사 조회 실패 requestId={} result=FAILED reason={} exception={}",
                     request.merchantRequestId(), reason, e.getClass().getSimpleName());
-            return new Failed(reason);
+            return new Failed(reason, InquiryFailure.NO_RESPONSE);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     request.merchantRequestId(), e.getClass().getSimpleName());
@@ -245,7 +246,7 @@ public class HttpPaymentGateway implements PaymentGateway {
             String reason = communicationReason(e);
             log.warn("결제사 취소 조회 실패 requestId={} result=FAILED reason={} exception={}",
                     request.merchantRequestId(), reason, e.getClass().getSimpleName());
-            return new CancellationInquiryResult.Failed(reason);
+            return new CancellationInquiryResult.Failed(reason, InquiryFailure.NO_RESPONSE);
         } catch (RuntimeException e) {
             log.error("결제사 어댑터 내부 오류 requestId={} exception={}",
                     request.merchantRequestId(), e.getClass().getSimpleName());
@@ -393,10 +394,16 @@ public class HttpPaymentGateway implements PaymentGateway {
         return new Unknown(REASON_UNKNOWN_STATUS);
     }
 
+    /** 5xx는 사유(크기 초과 등)와 무관하게 결제사가 답하지 못한 것으로 본다. */
+    private static InquiryFailure failureKind(RawResponse raw) {
+        return raw.statusCode() >= 500 && raw.statusCode() < 600
+                ? InquiryFailure.NO_RESPONSE : InquiryFailure.UNTRUSTED;
+    }
+
     private InquiryResult classifyInquiry(InquiryRequest request, RawResponse raw) {
         Envelope e = parseEnvelope(request.merchantRequestId(), raw);
         if (e.reason() != null) {
-            return new Failed(e.reason());
+            return new Failed(e.reason(), failureKind(raw));
         }
         if (e.status() == null) {
             return new Failed(REASON_UNKNOWN_STATUS);
@@ -503,7 +510,7 @@ public class HttpPaymentGateway implements PaymentGateway {
         CancelBody b = parseCancelBody(request.merchantRequestId(), raw,
                 List.of("NOT_FOUND", "NOT_FOUND_FINAL", "PENDING", "CONFLICT"));
         if (b.reason() != null) {
-            return new CancellationInquiryResult.Failed(b.reason());
+            return new CancellationInquiryResult.Failed(b.reason(), failureKind(raw));
         }
         return switch (b.status()) {
             case "CANCELED" -> new CancellationInquiryResult.Canceled(b.cancelExtTxId(), b.amount());

@@ -167,13 +167,20 @@ public class RecoveryTask {
         this.updatedAt = now;
     }
 
+    /** 이번 결과를 반영할 때 이어서 셀 재시도 횟수. 응답 없음 뒤에 처음으로 NOT_FOUND·PENDING이 오면 0이다. */
+    public int retriesBefore(RecoveryOutcome outcome) {
+        boolean answeredAfterOutage = lastOutcome == RecoveryOutcome.NO_RESPONSE
+                && (outcome == RecoveryOutcome.NOT_FOUND || outcome == RecoveryOutcome.PENDING);
+        return answeredAfterOutage ? 0 : retryCount;
+    }
+
     /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 늘리고 lease를 비운다. */
     public void reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now) {
         Objects.requireNonNull(outcome, "outcome이 필요합니다");
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");
         Objects.requireNonNull(now, "now가 필요합니다");
         requirePending("reschedule");
-        this.retryCount++;
+        this.retryCount = retriesBefore(outcome) + 1;
         this.applyFailureCount = 0;
         this.lastOutcome = outcome;
         this.nextRunAt = nextRunAt;

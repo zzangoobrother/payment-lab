@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class RecoveryTaskTest {
 
@@ -397,5 +399,48 @@ class RecoveryTaskTest {
         assertThatThrownBy(() -> task.park(RecoveryOutcome.COMPENSATION_EXHAUSTED, at))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.COMPENSATION_REJECTED);
+    }
+
+    private static RecoveryTask afterThreeNoResponses() {
+        RecoveryTask task = task();
+        for (int i = 0; i < 3; i++) {
+            task.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(60), NOW);
+        }
+        return task;
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RecoveryOutcome.class, names = {"NOT_FOUND", "PENDING"})
+    void answerAfterNoResponseRestartsRetryCount(RecoveryOutcome answer) {
+        RecoveryTask task = afterThreeNoResponses();
+        assertThat(task.retryCount()).isEqualTo(3);
+        assertThat(task.retriesBefore(answer)).isZero();
+
+        task.reschedule(answer, NOW.plusSeconds(15), NOW);
+
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.lastOutcome()).isEqualTo(answer);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RecoveryOutcome.class,
+            names = {"AMOUNT_MISMATCH", "CANCEL_CONFLICT", "INQUIRY_FAILED", "LEGACY_NOT_FOUND_FINAL", "NO_RESPONSE"})
+    void amountMismatchAfterNoResponseKeepsCounting(RecoveryOutcome outcome) {
+        RecoveryTask task = afterThreeNoResponses();
+        assertThat(task.retriesBefore(outcome)).isEqualTo(3);
+
+        task.reschedule(outcome, NOW.plusSeconds(300), NOW);
+
+        assertThat(task.retryCount()).isEqualTo(4);
+    }
+
+    @Test
+    void notFoundWithoutOutageKeepsCounting() {
+        RecoveryTask task = task();
+        for (int i = 0; i < 3; i++) {
+            task.reschedule(RecoveryOutcome.NOT_FOUND, NOW.plusSeconds(60), NOW);
+        }
+
+        assertThat(task.retryCount()).isEqualTo(3);
     }
 }

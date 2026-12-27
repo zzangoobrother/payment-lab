@@ -22,5 +22,10 @@ public sealed interface InquiryResult {
     record Pending() implements InquiryResult {}
 
     /** 조회 자체가 실패했거나 응답을 신뢰할 수 없음. */
-    record Failed(String reason) implements InquiryResult {}
+    record Failed(String reason, InquiryFailure kind) implements InquiryResult {
+
+        public Failed(String reason) {
+            this(reason, InquiryFailure.UNTRUSTED);
+        }
+    }
 }

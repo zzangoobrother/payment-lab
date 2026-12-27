@@ -22,5 +22,10 @@ public sealed interface CancellationInquiryResult {
     /** 같은 요청 ID로 충돌하는 기록이 있다. */
     record Conflict() implements CancellationInquiryResult {}
 
-    record Failed(String reason) implements CancellationInquiryResult {}
+    record Failed(String reason, InquiryFailure kind) implements CancellationInquiryResult {
+
+        public Failed(String reason) {
+            this(reason, InquiryFailure.UNTRUSTED);
+        }
+    }
 }

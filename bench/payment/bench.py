@@ -83,7 +83,7 @@ def steady(args, app, proxy):
         load.wait(args.warm + args.seconds + 120)
     summary = load.result()
     verdict = measure.load_verdict(summary['dropped'], summary['responses'], summary['p95'])
-    reject(verdict, measure.load_problem(summary))
+    reject(verdict, measure.load_problem(summary) or measure.unfinished_problem(summary))
     return {'load': summary}, verdict, None
 
 

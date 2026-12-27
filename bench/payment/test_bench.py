@@ -98,9 +98,10 @@ class LoadTest(unittest.TestCase):
             'resp_202_CANCELING': {'values': {'count': 1}},
             'resp_503_NONE': {'values': {'count': 0}},
             'paid_ms': {'values': {'p(50)': 1.0, 'p(95)': 2.0, 'p(99)': 3.0, 'max': 4.0}},
+            'started': {'values': {'count': 9}},
         }}
         self.assertEqual(measure.load_summary(summary),
-                         {'dropped': 0, 'responses': {'201:PAID': 7, '202:CANCELING': 1},
+                         {'dropped': 0, 'started': 9, 'responses': {'201:PAID': 7, '202:CANCELING': 1},
                           'p50': 1.0, 'p95': 2.0, 'p99': 3.0, 'max': 4.0})
 
 
@@ -282,12 +283,12 @@ class FaultAppliedTest(unittest.TestCase):
     """장애가 실제로 걸리지 않았으면 측정은 무효다."""
     LOAD = {'dropped': 0, 'responses': {'201:PAID': 1}, 'k6_exit_code': 0, 'interrupted': False}
 
-    def run_command(self, command, stats, **args):
+    def run_command(self, command, stats, summary=None, **args):
         proxy = mock.Mock()
         proxy.stats.return_value = stats
         load = mock.MagicMock()
         load.__enter__.return_value = load
-        load.result.return_value = self.LOAD
+        load.result.return_value = summary or self.LOAD
         load.unknown_payments.return_value = []
 
         @contextlib.contextmanager
@@ -310,6 +311,26 @@ class FaultAppliedTest(unittest.TestCase):
         if not expected:
             self.assertIn('장애', verdict['invalid_reason'])
 
+    def test_unfinished_requests_invalidate_only_the_normal_load(self):
+        for started, expected in ((3, False), (1, True)):
+            load = mock.MagicMock()
+            load.__enter__.return_value = load
+            load.result.return_value = {**self.LOAD, 'started': started, 'p95': 1.0}
+            with mock.patch.object(environment, 'Load', return_value=load):
+                # soak도 같은 함수를 쓴다
+                extra, verdict, _ = bench.steady(mock.Mock(label='unit', rps=10, warm=0, seconds=1), None, None)
+            self.assertEqual((expected, expected), (verdict['valid'], verdict['passed']), started)
+            self.assertEqual(started, extra['load']['started'])
+            if not expected:
+                self.assertIn('2건', verdict['invalid_reason'])
+        self.assertIs(bench.steady, bench.MEASUREMENTS['load'])
+        self.assertIs(bench.steady, bench.MEASUREMENTS['soak'])
+        # 장애 명령은 SIGINT로 부하를 끊으므로 처리 중인 요청이 남는 것이 정상이다
+        summary = {**self.LOAD, 'started': 3, 'interrupted': True}
+        verdict = self.run_command(bench.recover, {'drop': {'requests': 1}}, summary=summary, fault='lost',
+                                   seconds=1, quiet=False)
+        self.assert_applied(True, verdict)
+
     def test_slow_without_a_delayed_request_is_invalid(self):
         for delayed, expected in ((0, False), (1, True)):
             stats = {'slow': {'requests': 100, 'delayed': delayed}}
@@ -325,6 +346,21 @@ class FaultAppliedTest(unittest.TestCase):
     def test_paused_does_not_depend_on_the_proxy_drop_count(self):
         verdict = self.run_command(bench.recover, {'drop': {'requests': 0}}, fault='paused', seconds=1, quiet=False)
         self.assert_applied(True, verdict)
+
+
+class WaitResolvedTest(unittest.TestCase):
+    def test_a_resolution_after_the_deadline_is_not_counted(self):
+        first = {1: (0.0, 99.0, 'SUCCEEDED', None), 2: (0.0, None, 'UNKNOWN', None),
+                 3: (0.0, None, 'UNKNOWN', None)}
+        # 1초 잠든 사이에 하나는 상한에, 하나는 상한 뒤에 확정됐다
+        second = {1: (0.0, 99.0, 'SUCCEEDED', None), 2: (0.0, 100.0, 'SUCCEEDED', None),
+                  3: (0.0, 100.5, 'SUCCEEDED', None)}
+        with mock.patch.object(faults, 'states', side_effect=[first, second]), \
+                mock.patch.object(faults.time, 'time', return_value=99.5), \
+                mock.patch.object(faults.time, 'sleep'):
+            found = faults.wait_resolved([1, 2, 3], 100.0)
+        self.assertEqual([99.0, 100.0, None], [found[i][1] for i in (1, 2, 3)])
+        self.assertEqual((0.0, None, 'SUCCEEDED', None), found[3])
 
 
 class ProviderSqlTest(unittest.TestCase):
@@ -473,13 +509,15 @@ class MeasurementTest(unittest.TestCase):
         code, result, _ = self.measure('load', {'valid': True, 'passed': False})
         self.assertEqual((1, False), (code, result['passed']))
 
-    def test_missing_scrapes_invalidate_alerts_and_the_whole_soak(self):
+    def test_missing_scrapes_invalidate_the_whole_normal_load_but_only_the_alerts_of_a_fault(self):
         # 시각이 150초씩 가는 가짜 시계라 up 표본이 1개면 모자란다
-        _, result, _ = self.measure('load', {'valid': True, 'passed': True}, up=1)
+        for command in ('load', 'soak'):
+            _, result, _ = self.measure(command, {'valid': True, 'passed': True}, up=1)
+            self.assertEqual((False, False, False), (result['alerts']['valid'], result['verdict']['valid'],
+                                                     result['passed']), command)
+        _, result, _ = self.measure('recover', {'valid': True, 'passed': True}, up=1)
         self.assertEqual((False, True, True), (result['alerts']['valid'], result['verdict']['valid'],
                                                result['passed']))
-        _, result, _ = self.measure('soak', {'valid': True, 'passed': True}, up=1)
-        self.assertEqual((False, False), (result['verdict']['valid'], result['passed']))
 
     @staticmethod
     def alert(name, state):

@@ -136,7 +136,7 @@ def load_summary(summary):
             responses[f'{code}:{state}'] = metric['values']['count']
     paid = metrics.get('paid_ms', {}).get('values', {})
     return {'dropped': metrics.get('dropped_iterations', {}).get('values', {}).get('count', 0),
-            'responses': responses, 'p50': paid.get('p(50)'), 'p95': paid.get('p(95)'),
+            'started': metrics.get('started', {}).get('values', {}).get('count', 0), 'responses': responses, 'p50': paid.get('p(50)'), 'p95': paid.get('p(95)'),
             'p99': paid.get('p(99)'), 'max': paid.get('max')}
 
 
@@ -158,6 +158,12 @@ def load_problem(load):
     if load['k6_exit_code'] != 0 and not load['interrupted']:
         return f'k6가 비정상 종료했습니다(종료 코드 {load["k6_exit_code"]})'
     return None
+
+
+def unfinished_problem(load):
+    """보낸 요청이 모두 응답으로 집계되지 않았으면 그 까닭. 부하를 SIGINT로 끊지 않는 정상 부하에만 쓴다."""
+    unfinished = load['started'] - sum(load['responses'].values())
+    return f'끝나지 않은 요청이 {unfinished}건 있습니다' if unfinished else None
 
 
 def final_passed(verdict, audit, drained):

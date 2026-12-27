@@ -156,12 +156,15 @@ def records(ids):
 
 
 def wait_resolved(ids, deadline):
-    """대상이 모두 확정되거나 deadline(에포크 초)이 될 때까지 1초마다 본다."""
+    """대상이 모두 확정되거나 deadline(에포크 초)이 될 때까지 1초마다 본다.
+    deadline보다 나중에 확정된 것은 확정 시각을 None으로 돌려준다."""
     found = states(ids)
     while any(found[i][1] is None for i in ids) and time.time() < deadline:
         time.sleep(1)
         found = states(ids)
-    return found
+    # 잠든 사이에 상한을 넘겨 확정된 것은 판정에서 미확정이다
+    return {i: (created, None if resolved is not None and resolved > deadline else resolved, status, reason)
+            for i, (created, resolved, status, reason) in found.items()}
 
 
 def drain(timeout=600):

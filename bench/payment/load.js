@@ -20,6 +20,8 @@ for (const code of CODES) {
 }
 const other = new Counter('resp_other_NONE');
 const paid = new Trend('paid_ms', true);
+// 본 구간에서 보낸 요청 수. 응답 수와 다르면 끝나지 않은 요청이 있는 것이다
+const started = new Counter('started');
 
 const arrival = (seconds, start, offset) => ({
   executor: 'constant-arrival-rate',
@@ -44,6 +46,9 @@ export const options = {
 
 export default function () {
   const n = Number(__ENV.OFFSET) + exec.scenario.iterationInTest;
+  if (exec.scenario.name === 'main') {
+    started.add(1);
+  }
   const response = http.post(`${__ENV.BASE}/v1/payments`, JSON.stringify({
     orderRef: `B-${n}`,
     channel: 'ONLINE',

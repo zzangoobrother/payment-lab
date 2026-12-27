@@ -100,6 +100,17 @@ class ProviderHealthTest {
     }
 
     @Test
+    void aliveAtNeverGoesBackwards() {
+        health.circuitClosed(at(5));
+        health.called(ProviderSignal.NO_RESPONSE, at(6));
+
+        health.called(ProviderSignal.ANSWERED, at(3));
+
+        assertThat(health.suspect()).isFalse();
+        assertThat(health.aliveAt()).isEqualTo(at(5));
+    }
+
+    @Test
     void newerFailureTurnsSuspect() {
         health.called(ProviderSignal.ANSWERED, T0);
 

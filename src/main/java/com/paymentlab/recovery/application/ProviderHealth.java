@@ -72,7 +72,10 @@ public class ProviderHealth {
 
     private void alive(Instant now) {
         suspect = false;
-        aliveAt = now;
+        // 다른 스레드의 신호가 늦게 도착해도 뒤로 가지 않는다
+        if (aliveAt == null || now.isAfter(aliveAt)) {
+            aliveAt = now;
+        }
     }
 
     private boolean elapsed(Instant since, Instant now) {

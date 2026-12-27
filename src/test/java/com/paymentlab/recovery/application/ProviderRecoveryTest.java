@@ -178,6 +178,21 @@ class ProviderRecoveryTest extends RecoveryScenarios {
     }
 
     @Test
+    void excludedTasksAreSkipped() {
+        Sending first = prepareSending("O-1", "mock-approve");
+        Sending second = prepareSending("O-2", "mock-approve");
+        testTime.advance(Duration.ofMinutes(1));
+        set(first.attemptId(), "next_run_at = ?", utcAfter(Duration.ofSeconds(-2)));
+        set(second.attemptId(), "next_run_at = ?", utcAfter(Duration.ofSeconds(-1)));
+        long firstId = ((Number) taskRow(first.attemptId()).get("id")).longValue();
+        long secondId = ((Number) taskRow(second.attemptId()).get("id")).longValue();
+
+        assertThat(claimer.claimNext(OWNER, "A", Set.of(firstId, secondId))).isEmpty();
+        assertThat(claimer.claimNext(OWNER, "A", Set.of(firstId)))
+                .hasValueSatisfying(claimed -> assertThat(claimed.taskId()).isEqualTo(secondId));
+    }
+
+    @Test
     void claimDoesNotLockOtherRows() {
         Sending b = prepareSendingAtB("O-B");
         Sending a = prepareSending("O-A", "mock-approve");
@@ -291,8 +306,8 @@ class ProviderRecoveryTest extends RecoveryScenarios {
         assertThat(task.get("retry_count")).isEqualTo(2);
 
         testTime.advance(Duration.ofSeconds(30));
-        // 첫 작업이 실행할 시각이 되어 보통 선점으로 나가지 않게 미룬다
-        set(first.attemptId(), "next_run_at = ?", utcAfter(Duration.ofHours(1)));
+        // 첫 작업은 실행 시각 전이지만 둘째보다 이르다. 정찰 대상에 남아 있으면 첫 작업이 다시 뽑힌다
+        set(first.attemptId(), "next_run_at = ?", utcAfter(Duration.ofSeconds(60)));
         worker.runOnce(OWNER, "A", health);
 
         assertThat(inquiredRequestIds()).containsExactly(merchantRequestId(first), merchantRequestId(second));

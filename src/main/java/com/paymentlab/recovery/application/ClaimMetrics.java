@@ -26,15 +26,16 @@ public class ClaimMetrics {
 
     public ClaimMetrics(MeterRegistry registry, ProviderCircuits circuits) {
         this.registry = registry;
-        // 설정된 결제사의 시계열은 실패가 나기 전에도 0으로 보이게 한다
+        // 설정된 결제사와 결제사를 가리지 않는 실행의 시계열은 실패가 나기 전에도 0으로 보이게 한다
         circuits.providers().forEach(this::seriesOf);
+        seriesOf(RecoveryWorker.ALL_PROVIDERS);
     }
 
     /** 선점이 예외로 끝났다. */
     public void failed(String provider) {
-        Series target = seriesOf(provider);
-        target.consecutive().incrementAndGet();
         try {
+            Series target = seriesOf(provider);
+            target.consecutive().incrementAndGet();
             target.failures().increment();
         } catch (RuntimeException e) {
             log.warn("선점 지표 기록 실패: exception={}", e.getClass().getName());
@@ -43,7 +44,12 @@ public class ClaimMetrics {
 
     /** 선점이 예외 없이 끝났다(가져올 작업이 없는 경우 포함). */
     public void succeeded(String provider) {
-        seriesOf(provider).consecutive().set(0);
+        try {
+            seriesOf(provider).consecutive().set(0);
+        } catch (RuntimeException e) {
+            // 선점은 이미 커밋됐다. 여기서 예외가 나가면 선점한 작업이 lease가 끝날 때까지 버려진다
+            log.warn("선점 지표 기록 실패: exception={}", e.getClass().getName());
+        }
     }
 
     private Series seriesOf(String provider) {

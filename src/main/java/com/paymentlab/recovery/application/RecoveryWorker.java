@@ -29,7 +29,7 @@ public class RecoveryWorker {
     private static final Logger log = LoggerFactory.getLogger(RecoveryWorker.class);
 
     /** 결제사를 가리지 않는 실행의 선점 지표 라벨. */
-    private static final String ALL_PROVIDERS = "ALL";
+    static final String ALL_PROVIDERS = "ALL";
 
     private final RecoveryClaimer claimer;
     private final Map<String, RecoveryHandler<?>> handlers;

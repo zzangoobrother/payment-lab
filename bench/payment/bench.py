@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""결제 부하와 복구 시간 측정 도구(설계 6.1~6.3). 명령은 README.md를 본다."""
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import audit
+import environment
+import faults
+import measure
+
+# --label은 work/results/ 아래의 파일 이름이 된다
+NAME = re.compile(r'[A-Za-z0-9_-]{1,64}')
+RESULTS = environment.WORK / 'results'
+# 장애를 풀거나 부하를 끊은 뒤 대상의 확정을 기다리는 상한
+JUDGE_SECONDS = 600
+# 도구가 SIGINT로 끊는 부하의 k6 지속 시간에 더하는 여유. 판정 상한보다 길어야 한다
+LOAD_SLACK_SECONDS = JUDGE_SECONDS + 180
+# 알림을 읽기 전에 마지막 수집과 평가(각 15초)를 기다리는 시간
+ALERT_SETTLE_SECONDS = 30
+# 프록시를 거치지 않는 측정
+DIRECT = ('load', 'soak')
+
+
+def name(value):
+    if not NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError(f'이름은 영문, 숫자, -, _ 1~64자입니다: {value!r}')
+    return value
+
+
+def positive(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f'1 이상이어야 합니다: {value}')
+    return number
+
+
+def parser():
+    root = argparse.ArgumentParser(prog='bench.py', description='결제 부하와 복구 시간 측정 도구')
+    commands = root.add_subparsers(dest='command', required=True)
+    commands.add_parser('up', help='paylab-payment를 띄운다')
+    commands.add_parser('down', help='paylab-payment의 컨테이너와 볼륨을 지운다')
+    commands.add_parser('audit', help='지금 DB에 검산만 한다')
+
+    def measured(command_name, help_text):
+        command = commands.add_parser(command_name, help=help_text)
+        command.add_argument('--jar', required=True)
+        command.add_argument('--label', type=name, required=True)
+        return command
+
+    load = measured('load', '프록시 없이 정상 부하')
+    load.add_argument('--rps', type=int, choices=(10, 50, 100), required=True)
+    load.add_argument('--warm', type=int, default=15)
+    load.add_argument('--seconds', type=positive, default=120)
+    measured('soak', '100 TPS 12분').set_defaults(rps=100, warm=15, seconds=720)
+    recover = measured('recover', '20 TPS 도중의 장애와 복구')
+    recover.add_argument('--fault', choices=('lost', 'paused'), required=True)
+    recover.add_argument('--seconds', type=positive, required=True, help='장애 시간')
+    recover.add_argument('--quiet', action='store_true', help='장애를 풀기 직전에 부하를 끊는다')
+    measured('single', '장애 중의 결제 한 건').add_argument('--seconds', type=positive, required=True)
+    measured('restart', '100 TPS 도중에 앱을 SIGKILL하고 다시 띄운다')
+    measured('backlog', '밀린 미확정을 넣고 앱을 띄운다').add_argument('--rows', type=positive, required=True)
+    measured('slow', 'A 요청의 20%%만 3초 늦추고 100 TPS 60초')
+    return root
+
+
+# ---- 명령 ----
+# 각 함수는 앱이 떠 있고 주문이 들어 있는 상태에서 측정하고 (결과, 판정) 을 돌려준다.
+
+def steady(args, app, proxy):
+    with environment.Load(args.label, args.rps, args.seconds, args.warm) as load:
+        load.wait(args.warm + args.seconds + 120)
+    summary = measure.load_summary(load.summary())
+    verdict = measure.load_verdict(summary['dropped'], summary['responses'], summary['p95'])
+    return {'load': summary}, verdict
+
+
+def judged(ids, released, deadline, **rule):
+    """대상이 확정되거나 deadline이 될 때까지 기다려 판정을 고정한다."""
+    found = faults.wait_resolved(ids, deadline)
+    records = faults.records(ids)
+    verdict = measure.judge(released, [(i, found[i][1]) for i in ids], records, **rule)
+    verdict['frozen_at'] = time.time()
+    verdict['record_statuses'] = {}
+    for i in ids:
+        status = records.get(i, ('기록 없음',))[0]
+        verdict['record_statuses'][status] = verdict['record_statuses'].get(status, 0) + 1
+    return verdict
+
+
+def check_window(ids, verdict):
+    """결과가 없는 대상이 기한 뒤 미처리로 끝났는지 본다. 남은 복구가 끝난 뒤에 부른다."""
+    records = faults.records(ids)
+    found = faults.states(ids)
+    rows = [(i, found[i][0], found[i][1], found[i][2], found[i][3]) for i in ids
+            if records.get(i, (None,))[0] not in ('APPROVED', 'DECLINED')]
+    violations = measure.window_violations(rows)
+    verdict['without_result_seconds'] = [None if done is None else round(done - created, 3)
+                                         for _, created, done, _, _ in rows]
+    verdict['window_violations'] = violations
+    if violations:
+        verdict['passed'] = False
+
+
+def stop_load(load):
+    load.stop()
+    return measure.load_summary(load.summary())
+
+
+def recover(args, app, proxy):
+    extra = {}
+    with environment.Load(args.label, 20, 20 + args.seconds + LOAD_SLACK_SECONDS) as load:
+        time.sleep(20)
+        with faults.fault(args.fault, proxy) as release:
+            extra['fault_started'] = time.time()
+            time.sleep(args.seconds)
+            if args.quiet:
+                load.stop()
+            released, took = release()
+        extra.update(released=released, release_command_seconds=took)
+        time.sleep(faults.PICK_DELAY)
+        faults.wait_older_transactions(released)
+        ids = faults.pick(released)
+        verdict = judged(ids, released, released + JUDGE_SECONDS, minimum=20)
+        if faults.pick(released) != ids:
+            verdict.update(valid=False, passed=False, invalid_reason='대상 ID 집합이 달라졌습니다')
+        extra['load'] = stop_load(load)
+    if extra['load']['dropped']:
+        verdict.update(valid=False, passed=False, invalid_reason='버려진 요청이 있습니다')
+    extra['drained'] = faults.drain()
+    check_window(ids, verdict)
+    return extra, verdict
+
+
+def pay(order):
+    """결제 한 건. (응답 코드, 결제 상태)를 돌려준다."""
+    body = {'orderRef': f'B-{order}', 'channel': 'ONLINE', 'legs': [{'method': 'CARD', 'amount': 10000}],
+            'authToken': 'mock-delay-100'}
+    request = urllib.request.Request(environment.APP_URL + '/v1/payments', data=json.dumps(body).encode(), headers={
+        'Content-Type': 'application/json', 'X-Client-Token': 'bench-on', 'X-Member-Id': '1',
+        'Idempotency-Key': str(uuid.uuid4())})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.load(response).get('status')
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+def single(args, app, proxy):
+    extra = {}
+    with faults.fault('lost', proxy) as release:
+        extra['fault_started'] = time.time()
+        extra['response'] = pay(environment.ORDERS - 1)
+        time.sleep(args.seconds)
+        released, took = release()
+    extra.update(released=released, release_command_seconds=took)
+    time.sleep(faults.PICK_DELAY)
+    faults.wait_older_transactions(released)
+    ids = faults.pick(released)
+    verdict = judged(ids, released, released + JUDGE_SECONDS, exactly=1)
+    if faults.pick(released) != ids:
+        verdict.update(valid=False, passed=False, invalid_reason='대상 ID 집합이 달라졌습니다')
+    extra['drained'] = faults.drain()
+    check_window(ids, verdict)
+    return extra, verdict
+
+
+def restart(args, app, proxy):
+    extra = {}
+    with environment.Load(args.label, 100, LOAD_SLACK_SECONDS) as load:
+        time.sleep(10)
+        app.kill()
+        extra['killed_at'] = time.time()
+        ids = [int(row[0]) for row in environment.sql(
+            "SELECT id FROM payment_attempt WHERE status = 'SENDING' AND operation = 'AUTHORIZE' ORDER BY id")]
+        ready = app.start()
+        extra['ready_at'] = ready
+        found = faults.wait_resolved(ids, ready + JUDGE_SECONDS)
+        verdict = measure.restart_verdict(len(ids), sum(found[i][1] is None for i in ids))
+        verdict['seconds'] = sorted(round(found[i][1] - ready, 3) for i in ids if found[i][1] is not None)
+        extra['load'] = stop_load(load)
+    if extra['load']['dropped']:
+        verdict.update(valid=False, passed=False, invalid_reason='버려진 요청이 있습니다')
+    extra['drained'] = faults.drain()
+    check_window(ids, verdict)
+    return extra, verdict
+
+
+def insert_backlog(rows):
+    """5분 간격으로 밀린 미확정 승인을 SQL로 만든다. Mock A에는 같은 요청 ID의 승인이 있다."""
+    created = 'UTC_TIMESTAMP(6) - INTERVAL 2 MINUTE'
+    updated = 'UTC_TIMESTAMP(6) - INTERVAL 1 MINUTE'
+    number = f'WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {rows}) SELECT n'
+    # 다음 실행 시각은 앞으로 1~5분에 고르게 둔다
+    next_run = f'UTC_TIMESTAMP(6) + INTERVAL (60000000 + (b.n - 1) * {240000000 // rows}) MICROSECOND'
+    environment.sql(
+        f'SET SESSION cte_max_recursion_depth = {rows + 1};'
+        f'CREATE TEMPORARY TABLE b (n BIGINT PRIMARY KEY, request_id CHAR(36), ext_tx_id CHAR(38)) '
+        f"COLLATE utf8mb4_0900_bin;"
+        f"INSERT INTO b {number}, UUID(), CONCAT('A-', UUID()) FROM s;"
+        'INSERT INTO payment (id, order_ref, channel, member_id, amount, currency, status, version, created_at, '
+        f"updated_at, card_group) SELECT n, CONCAT('R-', n), 'ONLINE', 1, 10000, 'KRW', 'UNKNOWN', 0, {created}, "
+        f"{updated}, 'GENERAL' FROM b;"
+        'INSERT INTO orders (order_ref, channel, member_id, amount, active_payment_id, created_at) '
+        f"SELECT CONCAT('R-', n), 'ONLINE', 1, 10000, n, {created} FROM b;"
+        'INSERT INTO payment_leg (id, payment_id, method, amount, status, active_attempt_id, version) '
+        "SELECT n, n, 'CARD', 10000, 'UNKNOWN', n, 0 FROM b;"
+        'INSERT INTO payment_attempt (id, leg_id, operation, attempt_no, provider, merchant_request_id, amount, '
+        'status, next_check_at, version, created_at, updated_at, gateway_contract, route_policy_version) '
+        f"SELECT n, n, 'AUTHORIZE', 1, 'A', request_id, 10000, 'UNKNOWN', {next_run}, 0, {created}, {updated}, "
+        "'WINDOWED', '2026-12-20.1' FROM b;"
+        'INSERT INTO recovery_task (attempt_id, task_type, state, retry_count, next_run_at, last_outcome, version, '
+        f"created_at, updated_at) SELECT n, 'INQUIRE_AUTHORIZATION', 'PENDING', 3, {next_run}, 'NO_RESPONSE', 0, "
+        f'{created}, {updated} FROM b;'
+        'INSERT INTO mockpg.mock_authorization (request_id, status, amount, ext_tx_id, requested_at, created_at) '
+        f"SELECT request_id, 'APPROVED', 10000, ext_tx_id, {created}, {created} FROM b;")
+
+
+def backlog(args, app, proxy):
+    app.stop()
+    insert_backlog(args.rows)
+    ready = app.start()
+    ids = list(range(1, args.rows + 1))
+    verdict = judged(ids, ready, ready + JUDGE_SECONDS, exactly=args.rows)
+    found = faults.states(ids)
+    pulled = measure.pulled_at(app.log.read_text(errors='replace'))
+    done = [found[i][1] for i in ids]
+    verdict['ready_to_pull_seconds'] = None if pulled is None else round(pulled - ready, 3)
+    # 30초 기준은 앞당긴 뒤부터 모두 확정될 때까지다
+    verdict['pull_to_done_seconds'] = (None if pulled is None or None in done
+                                       else round(max(done) - pulled, 3))
+    verdict['within_30_after_pull'] = (verdict['pull_to_done_seconds'] is not None
+                                       and verdict['pull_to_done_seconds'] <= 30)
+    extra = {'ready_at': ready, 'pulled_at': pulled, 'drained': faults.drain()}
+    return extra, verdict
+
+
+def slow(args, app, proxy):
+    extra = {}
+    proxy.mode('slow')
+    with environment.Load(args.label, 100, 60) as load:
+        # 새 요청은 60초에 끊기고, 이미 보낸 요청의 응답까지 받고 끝난다
+        load.wait(180)
+    cut = time.time()
+    stats = proxy.stats()['slow']
+    proxy.mode('pass')
+    summary = measure.load_summary(load.summary())
+    payments = load.unknown_payments()
+    ids = faults.attempts_of_payments(payments)
+    # 시작 시각은 결제사가 기록한 때다(해제 시각 0은 언제나 기록 시각보다 이르다)
+    verdict = judged(ids, 0.0, cut + JUDGE_SECONDS, minimum=20, count_only_below_minimum=True)
+    if summary['dropped']:
+        verdict.update(valid=False, passed=False, invalid_reason='버려진 요청이 있습니다')
+    extra.update(load=summary, load_cut_at=cut, unknown_payments=len(payments),
+                 proxy={**stats, 'delayed_ratio': stats['delayed'] / stats['requests'] if stats['requests'] else None},
+                 drained=faults.drain())
+    check_window(ids, verdict)
+    return extra, verdict
+
+
+MEASUREMENTS = {'load': steady, 'soak': steady, 'recover': recover, 'single': single, 'restart': restart,
+                'backlog': backlog, 'slow': slow}
+
+
+def measurement(args):
+    if not pathlib.Path(args.jar).is_file():
+        raise SystemExit(f'jar가 없습니다: {args.jar}')
+    environment.require_k6()
+    environment.require_free_ports()
+    environment.require_free_disk()
+    skew = environment.clock_skew()
+    environment.require_clock_skew(skew)
+
+    result_file = RESULTS / f'{args.label}.json'
+    # 지난 측정의 것을 이번 것으로 읽지 않게 지운다
+    result_file.unlink(missing_ok=True)
+    app_log = environment.WORK / f'{args.label}.app.log'
+    app_log.unlink(missing_ok=True)
+    environment.WORK.mkdir(parents=True, exist_ok=True)
+    if shutil.which('caffeinate'):
+        subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
+
+    environment.reset_databases()
+    a_url = environment.MOCK_URL['A'] if args.command in DIRECT else environment.PROXY_URL
+    proxy = None if args.command in DIRECT else faults.Proxy(
+        environment.PROXY_PORT, environment.MOCK_URL['A'], log=environment.WORK / f'{args.label}.proxy.log')
+    try:
+        if proxy:
+            proxy.__enter__()
+        with environment.App(args.jar, app_log, a_url) as app:
+            app.start()
+            environment.fresh_prometheus()
+            environment.seed_orders()
+            described = environment.describe(args.jar)
+            payments = int(environment.scalar('SELECT COUNT(*) FROM payment'))
+            started = time.time()
+            with faults.OverdueSampler() as sampler:
+                extra, verdict = MEASUREMENTS[args.command](args, app, proxy)
+            checked = audit.run()
+            time.sleep(ALERT_SETTLE_SECONDS)
+            alerts = measure.alerts(environment.PROMETHEUS_URL, started, time.time())
+    finally:
+        if proxy and proxy.process:
+            proxy.__exit__(None, None, None)
+
+    end_skew = environment.clock_skew()
+    if abs(end_skew) > environment.MAX_SKEW_SECONDS:
+        verdict.update(valid=False, passed=False, invalid_reason='시계 차이가 1초를 넘었습니다')
+    result = {'command': args.command, 'args': vars(args), 'started_at': started, 'finished_at': time.time(),
+              'environment': described, 'payment_rows_at_start': payments,
+              'clock_skew_seconds': [skew, end_skew], 'verdict': verdict, 'audit': checked, **extra,
+              'recovery_backlog': sampler.result(),
+              'circuit_transitions': measure.circuit_transitions(app_log.read_text(errors='replace')),
+              'alerts': alerts}
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    summarize(result, result_file)
+    return 0 if verdict['valid'] and checked['passed'] else 1
+
+
+def summarize(result, result_file):
+    shown = {key: value for key, value in result['verdict'].items() if key not in ('seconds', 'rule')}
+    print(f'판정: {json.dumps(shown, ensure_ascii=False)}')
+    if 'load' in result:
+        print(f'부하: {json.dumps(result["load"], ensure_ascii=False)}')
+    audit.report(result['audit'])
+    print(f'결과: {result_file}')
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    held = environment.lock()
+    try:
+        if args.command == 'up':
+            environment.up()
+            return 0
+        if args.command == 'down':
+            environment.down()
+            return 0
+        if args.command == 'audit':
+            result = audit.run()
+            audit.report(result)
+            return 0 if result['passed'] else 1
+        return measurement(args)
+    finally:
+        held.close()
+
+
+def terminate(signum, frame):
+    # finally가 돌아 띄운 프로세스를 내리고 장애를 풀게 한다
+    raise SystemExit(128 + signum)
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+    sys.exit(main())

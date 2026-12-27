@@ -347,6 +347,11 @@ def measurement(args):
     # A-1은 알림이 목적이라 수집이 모자라면 측정 전체가 무효다
     if args.command == 'soak' and not alerts['valid']:
         reject(verdict, alerts['reason'])
+    # 프록시를 거치지 않는 측정은 정상 부하라 알림이 하나라도 켜지면 불합격이다. 장애 측정은 알림이 켜지는 것이 정상이다
+    firing = measure.firing_alerts(alerts['alerts']) if args.command in DIRECT else []
+    if firing:
+        verdict.update(passed=False, firing_alerts=firing,
+                       failed_reason=f'정상 부하에서 알림이 켜졌습니다: {", ".join(firing)}')
     passed = measure.final_passed(verdict, checked, drained)
     result = {'passed': passed, 'command': args.command, 'args': vars(args), 'started_at': started, 'finished_at': time.time(),
               'environment': described, 'payment_rows_at_start': payments,

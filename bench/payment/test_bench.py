@@ -112,6 +112,10 @@ class AlertTest(unittest.TestCase):
         for name, expression in measure.ALERT_EXPRESSIONS.items():
             self.assertIn(''.join(expression.split()), flat, name)
 
+    def test_the_six_alerts_of_the_normal_load(self):
+        self.assertEqual({'RecoveryStuck', 'RecoveryClaimFailing', 'CircuitOpened', 'AuthorizationFailureRatioHigh',
+                          'PaymentApiSlow', 'ConnectionPoolExhausted'}, set(measure.NORMAL_LOAD_ALERTS))
+
     def test_alert_states_become_intervals(self):
         series = [{'metric': {'alertname': 'CircuitOpened', 'alertstate': 'firing', 'provider': 'A'},
                    'values': [[15, '1'], [30, '1'], [90, '1']]}]
@@ -141,7 +145,7 @@ class AlertTest(unittest.TestCase):
 
 
 class AuditTest(unittest.TestCase):
-    def run_audit(self, ledger, approved, unresolved=()):
+    def run_audit(self, ledger, approved, unresolved=(), other_leg=()):
         def rows(text, db='payment_lab'):
             if text == audit.LEDGER_COUNT:
                 return [[str(ledger)]]
@@ -149,6 +153,8 @@ class AuditTest(unittest.TestCase):
                 return [[str(approved)]]
             if "status IN ('SENDING'" in text:
                 return [[str(i)] for i in unresolved]
+            if 'e.leg_id <> a.leg_id' in text:
+                return [[str(i)] for i in other_leg]
             return []
 
         with mock.patch.object(environment, 'sql', side_effect=rows):
@@ -159,6 +165,11 @@ class AuditTest(unittest.TestCase):
         result = self.run_audit(3, 3, unresolved=[7])
         self.assertFalse(result['passed'])
         self.assertEqual({'남은 미확정 시도': ['7']}, result['failures'])
+
+    def test_a_ledger_pointing_at_another_legs_attempt_fails_the_audit(self):
+        result = self.run_audit(3, 3, other_leg=[1, 2])
+        self.assertFalse(result['passed'])
+        self.assertEqual({'원장과 시도의 leg가 다름(payment_entry id)': ['1', '2']}, result['failures'])
 
     def test_nothing_to_compare_is_a_failure(self):
         result = self.run_audit(0, 0)
@@ -197,6 +208,11 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual((True, True, 40.0, 25.0), (early['valid'], early['passed'],
                                                      early['ready_to_pull_seconds'], early['pull_to_done_seconds']))
         self.assertTrue(self.judge(10.0, 30.0)['passed'])
+
+    def test_the_limit_is_compared_before_rounding(self):
+        for took, passed in ((29.9996, True), (30.0, True), (30.0004, False)):
+            self.assertEqual(passed, self.judge(10.0, took)['passed'], took)
+        self.assertEqual(30.0, self.judge(10.0, 30.0004)['pull_to_done_seconds'])
 
     def test_without_a_pull_log_it_is_invalid(self):
         verdict = self.judge(0.0, 1.0, log=False)
@@ -387,7 +403,7 @@ class VerdictTest(unittest.TestCase):
 class MeasurementTest(unittest.TestCase):
     """measurement()의 순서와 최종 합격. 바깥 세계는 모두 바꿔 끼운다."""
 
-    def measure(self, command, verdict, up=10, drained=True, audited=True):
+    def measure(self, command, verdict, up=10, drained=True, audited=True, alerts=()):
         calls = []
 
         def record(name, value=None):
@@ -402,6 +418,8 @@ class MeasurementTest(unittest.TestCase):
         argv = [command, '--jar', __file__, '--label', 'unit']
         if command == 'load':
             argv += ['--rps', '10']
+        if command == 'recover':
+            argv += ['--fault', 'lost', '--seconds', '10']
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             patches = [mock.patch.object(environment, name, side_effect=record(name, value)) for name, value in (
@@ -422,7 +440,7 @@ class MeasurementTest(unittest.TestCase):
                 mock.patch.object(faults, 'drain', side_effect=record('drain', drained)),
                 mock.patch.object(audit, 'run', side_effect=record('audit', {
                     'passed': audited, 'failures': {}, 'parked': 0, 'counts': {'ledger': 1, 'approved': 1}})),
-                mock.patch.object(measure, 'alerts', return_value={'alerts': [], 'maxima': {}}),
+                mock.patch.object(measure, 'alerts', return_value={'alerts': list(alerts), 'maxima': {}}),
                 mock.patch.object(measure, 'up_samples', return_value=[(t * 15.0, 1.0) for t in range(up)]),
                 mock.patch.object(bench.shutil, 'which', return_value=None),
                 mock.patch.object(bench.time, 'sleep'),
@@ -462,6 +480,33 @@ class MeasurementTest(unittest.TestCase):
                                                result['passed']))
         _, result, _ = self.measure('soak', {'valid': True, 'passed': True}, up=1)
         self.assertEqual((False, False), (result['verdict']['valid'], result['passed']))
+
+    @staticmethod
+    def alert(name, state):
+        return {'labels': {'alertname': name, 'alertstate': state}, 'intervals': [[0.0, 15.0]]}
+
+    def test_a_firing_alert_fails_the_normal_load(self):
+        for command in ('load', 'soak'):
+            code, result, _ = self.measure(command, {'valid': True, 'passed': True}, alerts=[
+                self.alert('PaymentApiSlow', 'pending'), self.alert('PaymentApiSlow', 'firing'),
+                self.alert('CircuitOpened', 'firing')])
+            self.assertEqual((1, False, False), (code, result['passed'], result['verdict']['passed']), command)
+            self.assertTrue(result['verdict']['valid'])
+            self.assertEqual(['CircuitOpened', 'PaymentApiSlow'], result['verdict']['firing_alerts'])
+            self.assertIn('CircuitOpened, PaymentApiSlow', result['verdict']['failed_reason'])
+
+    def test_a_pending_alert_or_another_alert_does_not_fail_the_normal_load(self):
+        for alert in (self.alert('PaymentApiSlow', 'pending'), self.alert('ScheduleDayStuck', 'firing')):
+            code, result, _ = self.measure('load', {'valid': True, 'passed': True}, alerts=[alert])
+            self.assertEqual((0, True), (code, result['passed']), alert)
+            self.assertNotIn('failed_reason', result['verdict'])
+            self.assertEqual([alert], result['alerts']['alerts'])
+
+    def test_a_firing_alert_does_not_change_the_fault_verdict(self):
+        code, result, _ = self.measure('recover', {'valid': True, 'passed': True},
+                                       alerts=[self.alert('CircuitOpened', 'firing')])
+        self.assertEqual((0, True), (code, result['passed']))
+        self.assertNotIn('firing_alerts', result['verdict'])
 
 
 class ClockTest(unittest.TestCase):

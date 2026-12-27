@@ -37,6 +37,8 @@ ALERT_EXPRESSIONS = {
     'ConnectionPoolExhausted': 'hikaricp_connections_pending',
 }
 MIN_CALLS = 20
+# 정상 부하에서는 하나도 켜지면 안 되는 알림(설계 5.8). 정산처럼 이 밖의 알림은 판정에 넣지 않는다
+NORMAL_LOAD_ALERTS = frozenset(key.split('.')[0] for key in ALERT_EXPRESSIONS)
 
 
 # ---- 판정 ----
@@ -105,8 +107,9 @@ def restart_verdict(leftover, unresolved):
 def backlog_verdict(judged, ready, pulled, done):
     """R-6. done은 넣은 작업 모두의 확정 시각(미확정은 None)이다. 앞당긴 뒤부터 모두 확정될 때까지가 30초 이내여야 한다."""
     resolved = sum(at is not None for at in done)
-    took = None if pulled is None or resolved < len(done) else round(max(done) - pulled, 3)
-    verdict = dict(judged, resolved=resolved, pull_to_done_seconds=took,
+    # 시각의 정밀도(마이크로초)까지만 남겨 실수 오차를 지운다. 반올림은 표시에만 쓴다
+    took = None if pulled is None or resolved < len(done) else round(max(done) - pulled, 6)
+    verdict = dict(judged, resolved=resolved, pull_to_done_seconds=None if took is None else round(took, 3),
                    ready_to_pull_seconds=None if pulled is None else round(pulled - ready, 3))
     if pulled is None:
         verdict.update(valid=False, invalid_reason='앞당긴 로그를 찾지 못했습니다')
@@ -212,6 +215,13 @@ def where_at_least(series, counts, minimum):
              'values': [point for point in item['values']
                         if (json.dumps(item['metric'], sort_keys=True), point[0]) in enough]}
             for item in series]
+
+
+def firing_alerts(intervals):
+    """alert_intervals의 결과에서 정상 부하의 알림 가운데 firing 구간이 있는 것의 이름. pending은 넣지 않는다."""
+    return sorted({item['labels']['alertname'] for item in intervals or []
+                   if item['labels'].get('alertstate') == 'firing'
+                   and item['labels'].get('alertname') in NORMAL_LOAD_ALERTS})
 
 
 def alert_intervals(series, step):

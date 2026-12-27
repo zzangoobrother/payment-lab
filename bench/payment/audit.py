@@ -32,6 +32,10 @@ CHECKS = {
     '승인 원장의 결제가 PAID가 아님(payment id)':
         'SELECT p.id FROM payment_entry e JOIN payment_leg g ON g.id = e.leg_id '
         "JOIN payment p ON p.id = g.payment_id WHERE e.action = 'AUTHORIZE' AND p.status <> 'PAID'",
+    # 두 결제의 원장이 서로의 시도를 가리키면 위의 대조는 통과한다
+    '원장과 시도의 leg가 다름(payment_entry id)':
+        'SELECT e.id FROM payment_entry e JOIN payment_attempt a ON a.id = e.attempt_id '
+        "WHERE e.action = 'AUTHORIZE' AND e.leg_id <> a.leg_id",
     '결제사 승인이 둘 이상(payment id)':
         f'SELECT g.payment_id FROM {_APPROVED} JOIN payment_attempt a '
         'ON m.provider = a.provider COLLATE utf8mb4_0900_bin '

@@ -46,7 +46,7 @@ python3 bench/payment/bench.py down
 
 걸리는 시간은 개선 전 jar를 Apple M2 Pro에서 한 번씩 돌린 값이다(`single`은 30초 대기를 넣기 전의 37초에 더한 추정). 수집 확인과 알림을 읽기 전의 30초 대기가 들어 있다. 장애가 길거나 확정이 늦으면 판정 대기(최대 10분)와 검산 전의 남은 복구 대기(최대 10분)만큼 늘어난다.
 
-**합격은 결과 맨 위의 `passed` 하나로 본다.** 판정의 `valid`와 `passed`, 검산 통과, `drained`(남은 복구가 10분 안에 끝남)가 모두 맞을 때만 `true`다. `restart`는 남은 `SENDING`이 모두 확정되는 것, `slow`는 시간 기준 없이 측정이 유효하고 기한 위반이 없는 것이 판정 기준이다. 종료 코드는 `passed`가 `true`면 0, 아니면 1이다. 그래서 개선 전 jar의 C-1처럼 목표에 못 미치는 측정은 결과를 남기고 1로 끝난다. `audit`은 맞으면 0, 어긋나거나 대조할 것이 하나도 없으면 1이다.
+**합격은 결과 맨 위의 `passed` 하나로 본다.** 판정의 `valid`와 `passed`, 검산 통과, `drained`(남은 복구가 10분 안에 끝남)가 모두 맞을 때만 `true`다. 정상 부하(`load`, `soak`)는 알림 여섯 개(`RecoveryStuck`, `RecoveryClaimFailing`, `CircuitOpened`, `AuthorizationFailureRatioHigh`, `PaymentApiSlow`, `ConnectionPoolExhausted`) 가운데 하나라도 `firing` 구간이 있으면 `false`이고, `verdict.failed_reason`과 `verdict.firing_alerts`에 이름이 남는다. `pending`만 있으면 합격이며 `alerts`에 기록만 남는다. 그 밖의 알림(정산 등)과 장애 측정의 알림은 판정에 넣지 않는다. `restart`는 남은 `SENDING`이 모두 확정되는 것, `slow`는 시간 기준 없이 측정이 유효하고 기한 위반이 없는 것이 판정 기준이다. 종료 코드는 `passed`가 `true`면 0, 아니면 1이다. 그래서 개선 전 jar의 C-1처럼 목표에 못 미치는 측정은 결과를 남기고 1로 끝난다. `audit`은 맞으면 0, 어긋나거나 대조할 것이 하나도 없으면 1이다.
 
 ## 만들고 지우는 것
 
@@ -78,6 +78,8 @@ python3 bench/payment/bench.py down
 - `not_sent`는 판정을 고정한 때의 값이다. 남은 복구를 기다린 뒤에 본 값은 `not_sent_after_drain`, `without_result_seconds_after_drain`이다.
 - 버려진 요청이 있거나, 응답이 0건이거나, k6가 비정상 종료했거나(`SIGINT`로 끊은 것은 제외), 시계가 1초 넘게 다르면 무효다.
 - 어느 명령이든 남은 복구를 기다린 뒤에 검산한다. 판정값은 기다리기 전에 고정한 것이다.
+- 검산은 앱 승인 원장과 Mock `APPROVED` 기록의 양방향 일대일(결제사, 요청 ID, 거래 ID, 금액), 원장의 `leg_id`와 그 시도의 `leg_id`가 같은지, PAID 결제와 승인 원장의 일대일, 결제당 결제사 승인 하나, 남은 미확정 0건을 본다.
+- `backlog`는 앞당긴 때부터 모두 확정될 때까지가 30초 이내여야 한다. 비교는 반올림 전 값(마이크로초)으로 하고 `pull_to_done_seconds`만 밀리초로 반올림해 적는다.
 - 확정되지 않은 것이 남으면 `verdict.p95`와 `max`는 `null`이고, 확정된 것만의 값은 `resolved_p95`, `resolved_max`다.
 - 결제사에 보내지 않고 끝난 시도(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`)는 분모와 기한 위반에서 빼고 `not_sent`로 센다.
 - Prometheus가 앱을 수집하는 것(`up == 1`)을 확인하고 부하를 건다. 60초 안에 안 되면 시작하지 않는다. 구간의 수집 성공이 기대(구간 ÷ 15초, 앱이 내려가 있던 시간 제외)의 90%보다 적으면 `alerts.valid`가 `false`다. `soak`은 이때 측정 전체가 무효이고 다른 명령은 알림만 무효다.

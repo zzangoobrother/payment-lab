@@ -26,8 +26,8 @@ public interface RecoveryTaskRepository
     @Query("select t from RecoveryTask t where t.id = :id")
     Optional<RecoveryTask> findForUpdateById(@Param("id") long id);
 
-    /** 잠금 없이 읽은 선점 후보. (nextRunAt, id)는 다음 쪽을 읽는 경계다. */
-    record Candidate(long id, Instant nextRunAt) {
+    /** 잠금 없이 읽은 선점 후보. (sortedAt, id)는 다음 쪽을 읽는 경계이고, sortedAt은 각 조회의 정렬 키다. */
+    record Candidate(long id, Instant sortedAt) {
     }
 
     /**
@@ -47,9 +47,12 @@ public interface RecoveryTaskRepository
     List<Candidate> findDueCandidates(@Param("provider") String provider, @Param("now") Instant now,
             @Param("afterRunAt") Instant afterRunAt, @Param("afterId") long afterId, Limit limit);
 
-    /** {@link #findDueCandidates}와 같되 정찰 대상(설계 5.3)을 읽는다. 작업 유형 조건은 잠글 때도 다시 확인한다. */
+    /**
+     * 정찰 대상(설계 5.3)을 (afterUpdatedAt, afterId) 뒤부터 마지막 확인({@code updated_at})이 오래된 순서로 읽는다.
+     * 실행 시각이 아직 오지 않은 것만이다. 작업 유형과 시각 조건은 잠글 때도 다시 확인한다.
+     */
     @Query("""
-            select new com.paymentlab.recovery.infrastructure.RecoveryTaskRepository$Candidate(t.id, t.nextRunAt)
+            select new com.paymentlab.recovery.infrastructure.RecoveryTaskRepository$Candidate(t.id, t.updatedAt)
             from RecoveryTask t, PaymentAttempt a
             where a.id = t.attemptId
               and a.provider = :provider and collate(a.provider as utf8mb4_0900_bin) = :provider
@@ -57,10 +60,11 @@ public interface RecoveryTaskRepository
               and t.taskType in ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')
               and t.lastOutcome = com.paymentlab.recovery.domain.RecoveryOutcome.NO_RESPONSE
               and t.applyFailureCount = 0 and (t.leaseUntil is null or t.leaseUntil < :now)
-              and (t.nextRunAt > :afterRunAt or (t.nextRunAt = :afterRunAt and t.id > :afterId))
-            order by t.nextRunAt, t.id""")
+              and t.nextRunAt > :now
+              and (t.updatedAt > :afterUpdatedAt or (t.updatedAt = :afterUpdatedAt and t.id > :afterId))
+            order by t.updatedAt, t.id""")
     List<Candidate> findProbeCandidates(@Param("provider") String provider, @Param("now") Instant now,
-            @Param("afterRunAt") Instant afterRunAt, @Param("afterId") long afterId, Limit limit);
+            @Param("afterUpdatedAt") Instant afterUpdatedAt, @Param("afterId") long afterId, Limit limit);
 
     /** 잠금 없이 읽은 앞당기기 대상. updatedAt은 실패를 반영한 시각이다. */
     record PullTarget(long id, Instant updatedAt) {
@@ -100,11 +104,12 @@ public interface RecoveryTaskRepository
     /** {@link #lockDue}와 같되 정찰 조건을 다시 확인한다. */
     @Query(value = "SELECT * FROM recovery_task WHERE id = :id AND state = 'PENDING'"
             + " AND task_type IN ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')"
-            + " AND last_outcome = 'NO_RESPONSE' AND apply_failure_count = 0"
+            + " AND last_outcome = 'NO_RESPONSE' AND apply_failure_count = 0 AND next_run_at > :now"
             + " AND (lease_until IS NULL OR lease_until < :now) FOR UPDATE SKIP LOCKED", nativeQuery = true)
     Optional<RecoveryTask> lockProbe(@Param("id") long id, @Param("now") Instant now);
 
     /**
+     * 운영 루프는 쓰지 않는다. 테스트가 결제사를 가리지 않고 돌릴 때 쓴다.
      * 실행 시각이 된 PENDING 작업 중 lease가 없거나 만료된 가장 이른 한 건을 잠가서 가져온다.
      * FOR UPDATE SKIP LOCKED이므로 반드시 트랜잭션 안에서 호출해야 하며, 다른 작업자가 잠근 행은 건너뛴다.
      */
@@ -114,6 +119,7 @@ public interface RecoveryTaskRepository
     Optional<RecoveryTask> claimNextDue(@Param("now") Instant now);
 
     /**
+     * 운영 루프는 쓰지 않는다. 테스트가 결제사를 가리지 않고 돌릴 때 쓴다.
      * {@link #claimNextDue}와 같되 {@code excludedIds}의 작업은 후보에서 뺀다. 네이티브 쿼리는 빈 IN 목록을 받을 수 없으므로
      * 호출자는 목록이 비어 있지 않을 때만 이 메서드를 쓴다.
      */

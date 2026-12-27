@@ -8,6 +8,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -26,6 +27,8 @@ public class RecoveryLoop {
     private final int maxTasksPerRun;
     private final Clock clock;
     private final String owner = UUID.randomUUID().toString();
+    /** 결제사 호출을 인스턴스에서 한 번에 하나로 묶는다. 멈춘 뒤에도 남은 옛 스레드와 새 스레드가 겹칠 수 있다. */
+    private final ReentrantLock running = new ReentrantLock();
 
     public RecoveryLoop(String provider, RecoveryWorker worker, RecoveryPuller puller, ProviderHealth health,
             int maxTasksPerRun, Clock clock) {
@@ -51,8 +54,14 @@ public class RecoveryLoop {
         return new RecoveryLoop(provider, worker, puller, health, maxTasksPerRun, clock);
     }
 
-    /** 한 바퀴. 쉬지 않고 이어야 하면 true. 예외를 밖으로 내지 않는다. */
+    /**
+     * 한 바퀴. 쉬지 않고 이어야 하면 true. 예외를 밖으로 내지 않는다.
+     * 다른 스레드가 이 루프를 돌리고 있으면 아무것도 하지 않고 false다.
+     */
     public boolean runOnce() {
+        if (!running.tryLock()) {
+            return false;
+        }
         try {
             RecoveryPuller.PullResult before = pullIfDue();
             // 하나도 커밋하지 못하고 실패했으면 이번 바퀴에서는 다시 시도하지 않는다
@@ -66,6 +75,8 @@ public class RecoveryLoop {
         } catch (RuntimeException e) {
             log.error("복구 루프 실행 실패: provider={}, exception={}", provider, e.getClass().getSimpleName());
             return false;
+        } finally {
+            running.unlock();
         }
     }
 

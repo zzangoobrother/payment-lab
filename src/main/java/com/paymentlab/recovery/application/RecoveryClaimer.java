@@ -49,13 +49,17 @@ public class RecoveryClaimer {
         this.clock = clock;
     }
 
-    /** 제외 목록 없이 선점한다(한 번의 실행 안에서 반복 호출하는 경우는 {@link #claimNext(String, Set)}를 쓴다). */
+    /**
+     * 운영 루프는 쓰지 않는다. 테스트가 결제사를 가리지 않고 돌릴 때 쓴다.
+     * 제외 목록 없이 선점한다(한 번의 실행 안에서 반복 호출하는 경우는 {@link #claimNext(String, Set)}를 쓴다).
+     */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<ClaimedTask> claimNext(String owner) {
         return claimNext(owner, Set.of());
     }
 
     /**
+     * 운영 루프는 쓰지 않는다. 테스트가 결제사를 가리지 않고 돌릴 때 쓴다.
      * 후보 선택 단계에서 {@code excludedTaskIds}의 작업을 뺀다. 작업자가 한 번의 실행에서 이미 선점한 작업 ID를 넘긴다.
      * 반영 실패는 기록기(RecoveryFailureRecorder)가 백오프로 재예약하고 lease를 비우므로 보통 같은 실행에서 다시 후보가 되지 않는다.
      * 기록기까지 실패하면 작업이 lease를 쥔 채 남아 lease가 만료된 뒤 다시 첫 후보가 되는데(2a 동작), 제외 목록은
@@ -77,17 +81,17 @@ public class RecoveryClaimer {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<ClaimedTask> claimNext(String owner, String provider, Set<Long> excludedTaskIds) {
         Instant now = clock.instant();
-        return lockFirst((afterRunAt, afterId) -> tasks.findDueCandidates(provider, now, afterRunAt, afterId, PAGE),
+        return lockFirst((afterAt, afterId) -> tasks.findDueCandidates(provider, now, afterAt, afterId, PAGE),
                 id -> excludedTaskIds.contains(id) ? Optional.empty() : tasks.lockDue(id, now))
                 .map(task -> take(task, owner, now, false));
     }
 
-    /** 의심스러운 결제사의 정찰 대상(설계 5.3) 가운데 실행 시각이 가장 이른 한 건을 선점한다. */
+    /** 의심스러운 결제사의 정찰 대상(설계 5.3) 가운데 마지막 확인이 가장 오래된 한 건을 선점한다. */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<ClaimedTask> claimProbe(String owner, String provider) {
         Instant now = clock.instant();
         return lockFirst(
-                (afterRunAt, afterId) -> tasks.findProbeCandidates(provider, now, afterRunAt, afterId, PAGE),
+                (afterAt, afterId) -> tasks.findProbeCandidates(provider, now, afterAt, afterId, PAGE),
                 id -> tasks.lockProbe(id, now))
                 .map(task -> take(task, owner, now, true));
     }
@@ -98,10 +102,10 @@ public class RecoveryClaimer {
      */
     private static Optional<RecoveryTask> lockFirst(BiFunction<Instant, Long, List<Candidate>> page,
             LongFunction<Optional<RecoveryTask>> lock) {
-        Instant afterRunAt = Instant.EPOCH;
+        Instant afterAt = Instant.EPOCH;
         long afterId = 0;
         while (true) {
-            List<Candidate> candidates = page.apply(afterRunAt, afterId);
+            List<Candidate> candidates = page.apply(afterAt, afterId);
             for (Candidate candidate : candidates) {
                 Optional<RecoveryTask> locked = lock.apply(candidate.id());
                 if (locked.isPresent()) {
@@ -112,7 +116,7 @@ public class RecoveryClaimer {
                 return Optional.empty();
             }
             Candidate last = candidates.getLast();
-            afterRunAt = last.nextRunAt();
+            afterAt = last.sortedAt();
             afterId = last.id();
         }
     }

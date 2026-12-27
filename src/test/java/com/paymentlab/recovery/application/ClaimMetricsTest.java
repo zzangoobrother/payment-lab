@@ -164,6 +164,16 @@ class ClaimMetricsTest extends RecoveryScenarios {
     }
 
     @Test
+    void providerIgnoringSeriesIsNotExposedBeforeItIsUsed() {
+        MeterRegistry fresh = new SimpleMeterRegistry();
+
+        new ClaimMetrics(fresh, providerCircuits);
+
+        assertThat(fresh.find(FAILURES).tag("provider", "ALL").counter()).isNull();
+        assertThat(fresh.find(CONSECUTIVE).tag("provider", "ALL").gauge()).isNull();
+    }
+
+    @Test
     void brokenRegistrationDoesNotAbandonClaimedTask() {
         LateBrokenRegistry broken = new LateBrokenRegistry();
         ClaimMetrics metrics = new ClaimMetrics(broken, providerCircuits);

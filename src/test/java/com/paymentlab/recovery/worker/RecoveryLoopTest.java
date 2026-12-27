@@ -136,6 +136,74 @@ class RecoveryLoopTest extends RecoveryScenarios {
     }
 
     @Test
+    void probeMovesPastTheTaskThatNeverAnswers() {
+        Sending stuck = prepareSending("O-STUCK", "mock-approve");
+        String stuckRequest = stuck.prepared().request().merchantRequestId();
+        doAnswer(invocation -> {
+            InquiryRequest request = invocation.getArgument(0);
+            return request.merchantRequestId().equals(stuckRequest)
+                    ? new InquiryResult.Failed("RESPONSE_TIMEOUT", InquiryFailure.NO_RESPONSE)
+                    : invocation.callRealMethod();
+        }).when(gateway).inquire(any());
+        // 응답하지 않는 거래를 next_run_at과 updated_at 모두 가장 앞에 둔다
+        markNoResponse(stuck.attemptId(), Duration.ofMinutes(4));
+        testTime.advance(Duration.ofSeconds(1));
+        List<Sending> others = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            Sending sending = prepareSending("O-" + i, "mock-approve");
+            authorizeAtGateway(sending);
+            markNoResponse(sending.attemptId(), Duration.ofMinutes(5));
+            others.add(sending);
+        }
+        // 첫 정찰이 실패한 시각이 다른 거래의 실패보다 나중이 되게 한다
+        testTime.advance(Duration.ofSeconds(1));
+        RecoveryLoop loop = loop("A", health);
+
+        drain(loop);
+        verify(gateway, times(1)).inquire(any());
+        assertThat(health.suspect()).isTrue();
+
+        testTime.advance(INTERVAL);
+        drain(loop);
+
+        for (Sending sending : others) {
+            assertThat(paymentStatus(sending.paymentId())).isEqualTo("PAID");
+        }
+        assertThat(paymentStatus(stuck.paymentId())).isNotEqualTo("PAID");
+    }
+
+    @Test
+    void secondThreadDoesNotCallWhileTheFirstIsStillCalling() throws Exception {
+        CountDownLatch calling = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        RecoveryWorker slow = mock(RecoveryWorker.class);
+        when(slow.runOnce(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            calling.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return new RecoveryWorker.RunReport(MAX_TASKS, false);
+        });
+        health.circuitClosed(testTime.now());
+        RecoveryPuller idle = mock(RecoveryPuller.class);
+        when(idle.pull(anyString(), any())).thenReturn(new RecoveryPuller.PullResult(0, false, false));
+        RecoveryLoop loop = RecoveryLoop.connected(providerCircuits, "A", slow, idle, health, MAX_TASKS,
+                testTime.clock());
+
+        CompletableFuture<Boolean> first = CompletableFuture.supplyAsync(loop::runOnce);
+        try {
+            assertThat(calling.await(10, TimeUnit.SECONDS)).isTrue();
+            CompletableFuture<Boolean> second = CompletableFuture.supplyAsync(loop::runOnce);
+            assertThat(second.get(5, TimeUnit.SECONDS)).isFalse();
+            verify(slow, times(1)).runOnce(anyString(), anyString(), any());
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(first.get(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(loop.runOnce()).isTrue();
+        verify(slow, times(2)).runOnce(anyString(), anyString(), any());
+    }
+
+    @Test
     void poisonTaskIsNeitherPulledNorProbed() {
         Sending poison = prepareSending("O-POISON", "mock-approve");
         String poisonRequest = poison.prepared().request().merchantRequestId();

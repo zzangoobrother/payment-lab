@@ -221,15 +221,75 @@ class ProviderRecoveryTest extends RecoveryScenarios {
 
     @Test
     void probesOneOverdueOutageTaskWhenSuspect() {
-        outage("O-1", Duration.ofSeconds(300));
+        Sending first = outage("O-1", Duration.ofSeconds(300));
         Sending earliest = outage("O-2", Duration.ofSeconds(100));
-        outage("O-3", Duration.ofSeconds(200));
+        Sending stalest = outage("O-3", Duration.ofSeconds(200));
+        // next_run_at이 가장 이른 것(O-2)과 마지막 확인이 가장 오래된 것(O-3)을 다르게 놓는다
+        set(first.attemptId(), "updated_at = ?", utcAfter(Duration.ofSeconds(-10)));
+        set(earliest.attemptId(), "updated_at = ?", utcAfter(Duration.ofSeconds(-20)));
+        set(stalest.attemptId(), "updated_at = ?", utcAfter(Duration.ofSeconds(-30)));
         stubNoResponse();
 
         RecoveryWorker.RunReport report = worker.runOnce(OWNER, "A", health);
 
         assertThat(report).isEqualTo(new RecoveryWorker.RunReport(1, false));
-        assertThat(inquiredRequestIds()).containsExactly(merchantRequestId(earliest));
+        assertThat(inquiredRequestIds()).containsExactly(merchantRequestId(stalest));
+    }
+
+    @Test
+    void lockedProbeCandidatesDoNotHideLaterTasks() throws SQLException {
+        for (int i = 0; i < 121; i++) {
+            outage("O-" + i, Duration.ofHours(1));
+        }
+        // 같은 시각과 다른 시각이 섞이게 해 다음 쪽의 두 경계 조건을 모두 지난다
+        jdbcTemplate.update("UPDATE recovery_task SET updated_at = TIMESTAMPADD(SECOND, -MOD(id, 3), ?)",
+                utcAfter(Duration.ZERO));
+        List<Long> ordered = jdbcTemplate.queryForList(
+                "SELECT id FROM recovery_task ORDER BY updated_at, id", Long.class);
+
+        try (Connection other = dataSource.getConnection()) {
+            other.setAutoCommit(false);
+            try (PreparedStatement lock = other.prepareStatement(
+                    "SELECT id FROM recovery_task WHERE id = ? FOR UPDATE")) {
+                for (Long id : ordered.subList(0, 120)) {
+                    lock.setLong(1, id);
+                    lock.executeQuery().close();
+                }
+                assertThat(claimer.claimProbe(OWNER, "A"))
+                        .hasValueSatisfying(claimed -> assertThat(claimed.taskId()).isEqualTo(ordered.get(120)));
+            } finally {
+                other.rollback();
+                other.setAutoCommit(true);
+            }
+        }
+    }
+
+    @Test
+    void probeDoesNotTakeTaskThatBecameDueAfterTheDueClaim() {
+        Sending s = outage("O-1", Duration.ofSeconds(1));
+        Map<String, Object> before = taskRow(s.attemptId());
+        assertThat(claimer.claimNext(OWNER, "A", Set.of())).isEmpty();
+
+        // 두 선점 사이에 실행 시각이 된다
+        testTime.advance(Duration.ofSeconds(1));
+
+        assertThat(claimer.claimProbe(OWNER, "A")).isEmpty();
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+        assertThat(claimer.claimNext(OWNER, "A", Set.of())).isPresent();
+    }
+
+    @Test
+    void dueCompensationCancelIsSentByTheProviderRun() {
+        long attemptId = pendingCompensationAttempt("O-SEND");
+        testTime.advance(Duration.ofSeconds(1));
+
+        RecoveryWorker.RunReport report = worker.runOnce(OWNER, "A", health);
+
+        assertThat(report).isEqualTo(new RecoveryWorker.RunReport(1, false));
+        verify(gateway, times(1)).cancel(any());
+        assertThat(attemptStatus(attemptId)).isEqualTo("SUCCEEDED");
+        assertThat(taskRow(attemptId).get("state")).isEqualTo("DONE");
+        assertThat(health.suspect()).isFalse();
     }
 
     @Test
@@ -306,7 +366,7 @@ class ProviderRecoveryTest extends RecoveryScenarios {
         assertThat(task.get("retry_count")).isEqualTo(2);
 
         testTime.advance(Duration.ofSeconds(30));
-        // 첫 작업은 실행 시각 전이지만 둘째보다 이르다. 정찰 대상에 남아 있으면 첫 작업이 다시 뽑힌다
+        // 두 작업은 updated_at이 같아 ID가 작은 첫 작업이 앞선다. 정찰 대상에 남아 있으면 첫 작업이 다시 뽑힌다
         set(first.attemptId(), "next_run_at = ?", utcAfter(Duration.ofSeconds(60)));
         worker.runOnce(OWNER, "A", health);
 

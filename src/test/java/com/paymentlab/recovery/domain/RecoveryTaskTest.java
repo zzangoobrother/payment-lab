@@ -463,6 +463,18 @@ class RecoveryTaskTest {
     }
 
     @Test
+    void claimForProbeRejectsTaskThatIsAlreadyDue() {
+        RecoveryTask task = outageTask();
+
+        for (Instant now : new Instant[] {NOW.plusSeconds(600), NOW.plusSeconds(601)}) {
+            assertThatThrownBy(() -> task.claimForProbe("worker-1", now.plusSeconds(30), now))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(task.leaseOwner()).isNull();
+            assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(30));
+        }
+    }
+
+    @Test
     void claimForProbeRejectsOtherTasks() {
         Instant now = NOW.plusSeconds(60);
         Instant until = NOW.plusSeconds(90);

@@ -131,7 +131,8 @@ public class RecoveryTask {
     }
 
     /**
-     * 정찰용 선점. 실행 시각은 보지 않는다. 대상은 응답 없음으로 기다리는 조회 작업뿐이다.
+     * 정찰용 선점. 대상은 응답 없음으로 기다리며 실행 시각이 아직 오지 않은 조회 작업뿐이다. 시각이 된 작업을 정찰로
+     * 가져가면 실패해도 일정이 그대로라 바로 다시 조회한다. 그런 작업은 {@link #claim}이 맡는다.
      * 보상 취소 전송은 정찰하면 취소가 실제로 다시 나가므로 거부한다.
      */
     public void claimForProbe(String owner, Instant leaseUntil, Instant now) {
@@ -145,6 +146,9 @@ public class RecoveryTask {
         }
         if (applyFailureCount != 0) {
             throw new IllegalStateException("반영에 실패한 작업은 정찰하지 않습니다: " + applyFailureCount);
+        }
+        if (!nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("이미 실행할 시각이 된 작업은 정찰하지 않습니다: nextRunAt=" + nextRunAt);
         }
         takeLease(owner, leaseUntil, now);
     }

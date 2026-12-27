@@ -26,9 +26,9 @@ public class ClaimMetrics {
 
     public ClaimMetrics(MeterRegistry registry, ProviderCircuits circuits) {
         this.registry = registry;
-        // 설정된 결제사와 결제사를 가리지 않는 실행의 시계열은 실패가 나기 전에도 0으로 보이게 한다
+        // 설정된 결제사의 시계열은 실패가 나기 전에도 0으로 보이게 한다. 결제사를 가리지 않는 실행의 것은
+        // 운영에서 늘 0인 가짜 결제사로 보이므로 처음 쓸 때 등록한다
         circuits.providers().forEach(this::seriesOf);
-        seriesOf(RecoveryWorker.ALL_PROVIDERS);
     }
 
     /** 선점이 예외로 끝났다. */

@@ -174,7 +174,7 @@ public class RecoveryTask {
         return answeredAfterOutage ? 0 : retryCount;
     }
 
-    /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 늘리고 lease를 비운다. */
+    /** 조회 결과가 미확정이라 다시 시도한다. 재시도 횟수를 retriesBefore(outcome)에서 하나 늘리고 lease를 비운다. */
     public void reschedule(RecoveryOutcome outcome, Instant nextRunAt, Instant now) {
         Objects.requireNonNull(outcome, "outcome이 필요합니다");
         Objects.requireNonNull(nextRunAt, "nextRunAt이 필요합니다");

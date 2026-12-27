@@ -413,4 +413,51 @@ class ProviderRecoveryTest extends RecoveryScenarios {
 
         assertThat(inquiredRequestIds()).containsExactly(merchantRequestId(s));
     }
+
+    @Test
+    void interruptedRunClaimsNoMoreTasks() {
+        Sending first = prepareSending("O-1", "mock-approve");
+        Sending second = prepareSending("O-2", "mock-approve");
+        testTime.advance(Duration.ofMinutes(1));
+        set(first.attemptId(), "next_run_at = ?", utcAfter(Duration.ofSeconds(-2)));
+        set(second.attemptId(), "next_run_at = ?", utcAfter(Duration.ofSeconds(-1)));
+        Map<String, Object> before = taskRow(second.attemptId());
+        doAnswer(invocation -> {
+            Thread.currentThread().interrupt();
+            return new InquiryResult.NotFound();
+        }).when(gateway).inquire(any());
+
+        RecoveryWorker.RunReport report;
+        boolean interrupted;
+        try {
+            report = worker.runOnce(OWNER, "A", health);
+        } finally {
+            // 뒤의 DB 조회와 테스트를 위해 플래그를 지운다
+            interrupted = Thread.interrupted();
+        }
+
+        assertThat(interrupted).isTrue();
+        assertThat(report).isEqualTo(new RecoveryWorker.RunReport(1, false));
+        assertThat(inquiredRequestIds()).containsExactly(merchantRequestId(first));
+        assertThat(taskRow(second.attemptId())).isEqualTo(before);
+    }
+
+    @Test
+    void interruptedRunDoesNotProbe() {
+        Sending s = outage("O-1", Duration.ofSeconds(100));
+        Map<String, Object> before = taskRow(s.attemptId());
+        stubNoResponse();
+
+        RecoveryWorker.RunReport report;
+        Thread.currentThread().interrupt();
+        try {
+            report = worker.runOnce(OWNER, "A", health);
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertThat(report).isEqualTo(new RecoveryWorker.RunReport(0, false));
+        verify(gateway, never()).inquire(any());
+        assertThat(taskRow(s.attemptId())).isEqualTo(before);
+    }
 }

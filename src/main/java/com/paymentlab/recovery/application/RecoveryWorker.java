@@ -89,7 +89,8 @@ public class RecoveryWorker {
         int claimedCount = 0;
         // 이번 실행에서 선점한 작업. 반영이 실패해도 같은 실행에서 다시 선점하지 않는다
         Set<Long> claimedTaskIds = new HashSet<>();
-        while (claimedCount < properties.maxTasksPerRun()) {
+        // 종료로 중단된 스레드는 더 선점하지 않는다. 곧바로 실패할 조회가 재시도 횟수를 늘린다
+        while (claimedCount < properties.maxTasksPerRun() && !Thread.currentThread().isInterrupted()) {
             Optional<ClaimedTask> next;
             try {
                 next = claim.apply(Set.copyOf(claimedTaskIds));
@@ -114,6 +115,10 @@ public class RecoveryWorker {
     }
 
     private RunReport probe(String label, Supplier<Optional<ClaimedTask>> probe, ProviderHealth health) {
+        // 첫 선점 뒤에 중단됐으면 정찰도 선점하지 않는다
+        if (Thread.currentThread().isInterrupted()) {
+            return new RunReport(0, false);
+        }
         Optional<ClaimedTask> target;
         try {
             target = probe.get();

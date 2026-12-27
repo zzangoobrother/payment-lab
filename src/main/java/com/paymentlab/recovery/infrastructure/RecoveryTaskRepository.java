@@ -62,6 +62,36 @@ public interface RecoveryTaskRepository
     List<Candidate> findProbeCandidates(@Param("provider") String provider, @Param("now") Instant now,
             @Param("afterRunAt") Instant afterRunAt, @Param("afterId") long afterId, Limit limit);
 
+    /** 잠금 없이 읽은 앞당기기 대상. updatedAt은 실패를 반영한 시각이다. */
+    record PullTarget(long id, Instant updatedAt) {
+    }
+
+    /**
+     * 결제사의 앞당기기 대상(설계 5.4)을 읽는다. 잠그지 않는다. 실패한 시각은 여기서 거르지 않는다.
+     * 살아남을 확인한 뒤에 실패한 것이 남았는지도 알아야 하기 때문이다.
+     */
+    @Query("""
+            select new com.paymentlab.recovery.infrastructure.RecoveryTaskRepository$PullTarget(t.id, t.updatedAt)
+            from RecoveryTask t, PaymentAttempt a
+            where a.id = t.attemptId
+              and a.provider = :provider and collate(a.provider as utf8mb4_0900_bin) = :provider
+              and t.state = com.paymentlab.recovery.domain.RecoveryTaskState.PENDING
+              and t.taskType in ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')
+              and t.lastOutcome = com.paymentlab.recovery.domain.RecoveryOutcome.NO_RESPONSE
+              and t.applyFailureCount = 0 and (t.leaseUntil is null or t.leaseUntil < :now)
+              and t.nextRunAt > :now
+            order by t.nextRunAt, t.id""")
+    List<PullTarget> findPullTargets(@Param("provider") String provider, @Param("now") Instant now);
+
+    /** 앞당길 작업 한 건을 조건을 다시 확인하며 잠근다. 조건이 바뀌었거나 다른 트랜잭션이 잠갔으면 빈 값. */
+    @Query(value = "SELECT * FROM recovery_task WHERE id = :id AND state = 'PENDING'"
+            + " AND task_type IN ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')"
+            + " AND last_outcome = 'NO_RESPONSE' AND apply_failure_count = 0"
+            + " AND next_run_at > :now AND (lease_until IS NULL OR lease_until < :now)"
+            + " AND updated_at < :aliveAt FOR UPDATE SKIP LOCKED", nativeQuery = true)
+    Optional<RecoveryTask> lockPullTarget(@Param("id") long id, @Param("now") Instant now,
+            @Param("aliveAt") Instant aliveAt);
+
     /** 후보 한 건을 선점 조건을 다시 확인하며 잠근다. 그 사이 조건이 바뀌었거나 다른 트랜잭션이 잠갔으면 빈 값. */
     @Query(value = "SELECT * FROM recovery_task WHERE id = :id AND state = 'PENDING' AND next_run_at <= :now"
             + " AND (lease_until IS NULL OR lease_until < :now) FOR UPDATE SKIP LOCKED", nativeQuery = true)

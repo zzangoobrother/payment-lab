@@ -26,12 +26,11 @@ class PaymentLabApplicationTests {
     @Autowired
     JdbcTemplate jdbcTemplate;
 
-    @Autowired
-    org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
-
     @Test
     void 정책_갱신과_복구_작업자가_스케줄러_스레드를_나눠_쓰지_않는다() {
-        assertThat(taskScheduler.getPoolSize()).isEqualTo(2);
+        // 복구 루프는 공용 스케줄러가 아니라 결제사마다의 전용 스레드에서 돈다
+        assertThat(Thread.getAllStackTraces().keySet()).extracting(Thread::getName)
+                .contains("recovery-A", "recovery-B");
     }
 
     @Test

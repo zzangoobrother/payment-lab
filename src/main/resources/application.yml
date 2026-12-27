@@ -4,8 +4,8 @@ spring:
   task:
     scheduling:
       pool:
-        # 정책 갱신(RoutePolicyCache)과 복구 작업자(RecoveryScheduler)가 스레드 하나를 나눠 쓰면
-        # 복구 조회가 길어질 때 정책 반영이 함께 늦어지므로 스레드를 분리한다
+        # @Scheduled 작업(정책 갱신 RoutePolicyCache 등)이 쓴다. 복구 루프는 여기에 얹지 않고
+        # 결제사마다 자기 스레드에서 돈다(RecoveryScheduler)
         size: 2
   jpa:
     open-in-view: false

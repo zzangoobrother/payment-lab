@@ -1,7 +1,10 @@
 package com.paymentlab.recovery.worker;
 
+import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.recovery.application.RecoveryProperties;
+import com.paymentlab.recovery.application.RecoveryPuller;
 import com.paymentlab.recovery.application.RecoveryWorker;
+import java.time.Clock;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -20,8 +23,9 @@ public class RecoverySchedulingConfig {
     static class SchedulerEnabledConfig {
 
         @Bean
-        RecoveryScheduler recoveryScheduler(RecoveryWorker worker) {
-            return new RecoveryScheduler(worker);
+        RecoveryScheduler recoveryScheduler(RecoveryWorker worker, RecoveryPuller puller, ProviderCircuits circuits,
+                RecoveryProperties properties, Clock clock) {
+            return new RecoveryScheduler(worker, puller, circuits, properties, clock);
         }
     }
 }

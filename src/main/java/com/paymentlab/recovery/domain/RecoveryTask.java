@@ -157,6 +157,36 @@ public class RecoveryTask {
         this.updatedAt = now;
     }
 
+    /**
+     * 결제사가 다시 답했으므로 응답 없음으로 기다리던 조회를 지금으로 당긴다(설계 5.4). 횟수와 직전 결과는 그대로다.
+     * aliveAt은 결제사가 살아 있음을 마지막으로 확인한 시각이고, 그보다 먼저 실패한 작업만 당긴다.
+     */
+    public void bringForward(Instant aliveAt, Instant now) {
+        Objects.requireNonNull(aliveAt, "aliveAt이 필요합니다");
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("bringForward");
+        if (!INQUIRE_AUTHORIZATION.equals(taskType) && !INQUIRE_CANCELLATION.equals(taskType)) {
+            throw new IllegalStateException("조회 작업만 당길 수 있습니다: " + taskType);
+        }
+        if (lastOutcome != RecoveryOutcome.NO_RESPONSE) {
+            throw new IllegalStateException("응답 없음으로 기다리는 작업만 당길 수 있습니다: " + lastOutcome);
+        }
+        if (leaseUntil != null && !leaseUntil.isBefore(now)) {
+            throw new IllegalStateException("유효한 lease가 있는 작업은 당길 수 없습니다: leaseUntil=" + leaseUntil);
+        }
+        if (applyFailureCount != 0) {
+            throw new IllegalStateException("반영에 실패한 작업은 당기지 않습니다: " + applyFailureCount);
+        }
+        if (!nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("이미 실행할 시각이 된 작업입니다: nextRunAt=" + nextRunAt);
+        }
+        if (!updatedAt.isBefore(aliveAt)) {
+            throw new IllegalStateException("살아남을 확인한 뒤에 실패한 작업은 당기지 않습니다: updatedAt=" + updatedAt);
+        }
+        this.nextRunAt = now;
+        this.updatedAt = now;
+    }
+
     private static void requireClaimArguments(String owner, Instant leaseUntil, Instant now) {
         Objects.requireNonNull(now, "now가 필요합니다");
         Objects.requireNonNull(leaseUntil, "leaseUntil이 필요합니다");

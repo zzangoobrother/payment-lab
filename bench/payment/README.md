@@ -82,7 +82,7 @@ python3 bench/payment/bench.py down
 - `backlog`는 앞당긴 때부터 모두 확정될 때까지가 30초 이내여야 한다. 비교는 반올림 전 값(마이크로초)으로 하고 `pull_to_done_seconds`만 밀리초로 반올림해 적는다.
 - 확정되지 않은 것이 남으면 `verdict.p95`와 `max`는 `null`이고, 확정된 것만의 값은 `resolved_p95`, `resolved_max`다.
 - 결제사에 보내지 않고 끝난 시도(`CIRCUIT_OPEN`, `BULKHEAD_FULL`, `CONNECT_FAILED`)는 분모와 기한 위반에서 빼고 `not_sent`로 센다.
-- Prometheus가 앱을 수집하는 것(`up == 1`)을 확인하고 부하를 건다. 60초 안에 안 되면 시작하지 않는다. 구간의 수집 성공이 기대(구간 ÷ 15초, 앱이 내려가 있던 시간 제외)의 90%보다 적으면 `alerts.valid`가 `false`다. `soak`은 이때 측정 전체가 무효이고 다른 명령은 알림만 무효다.
+- Prometheus가 앱을 수집하는 것(`up == 1`)을 확인하고 부하를 건다. 60초 안에 안 되면 시작하지 않는다. 구간의 수집 성공이 기대(구간 ÷ 15초, 앱이 내려가 있던 시간 제외)의 90%보다 적으면 `alerts.valid`가 `false`다. `load`와 `soak`은 이때 측정 전체가 무효이고 다른 명령은 알림만 무효다.
 - 복구 시간은 DB의 시도 확정 시각에서 "장애를 푼 시각과 Mock이 기록한 시각 중 늦은 쪽"을 뺀 값이다. `paused`는 풀리는 순간을 알 수 없어 `unpause` 명령 직전 시각을 쓴다(실제보다 길게 나오는 쪽).
 - `restart`처럼 앱이 내려간 구간이 있거나 1분이 안 되는 측정은 Prometheus의 수집이 몇 번뿐이라 알림 수치를 근거로 쓰지 않는다.
 

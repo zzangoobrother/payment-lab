@@ -344,8 +344,8 @@ def measurement(args):
     end_skew = environment.clock_skew()
     if abs(end_skew) > environment.MAX_SKEW_SECONDS:
         verdict.update(valid=False, passed=False, invalid_reason='시계 차이가 1초를 넘었습니다')
-    # A-1은 알림이 목적이라 수집이 모자라면 측정 전체가 무효다
-    if args.command == 'soak' and not alerts['valid']:
+    # 정상 부하는 알림이 켜지지 않는 것도 합격 조건이라, 수집이 모자라 알 수 없으면 측정 전체가 무효다
+    if args.command in DIRECT and not alerts['valid']:
         reject(verdict, alerts['reason'])
     # 프록시를 거치지 않는 측정은 정상 부하라 알림이 하나라도 켜지면 불합격이다. 장애 측정은 알림이 켜지는 것이 정상이다
     firing = measure.firing_alerts(alerts['alerts']) if args.command in DIRECT else []

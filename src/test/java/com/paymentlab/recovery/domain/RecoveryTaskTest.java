@@ -443,4 +443,59 @@ class RecoveryTaskTest {
 
         assertThat(task.retryCount()).isEqualTo(3);
     }
+
+    private static RecoveryTask outageTask() {
+        RecoveryTask task = task();
+        task.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), NOW.plusSeconds(30));
+        return task;
+    }
+
+    @Test
+    void claimForProbeTakesLeaseBeforeDueTime() {
+        RecoveryTask task = outageTask();
+
+        task.claimForProbe("worker-1", NOW.plusSeconds(90), NOW.plusSeconds(60));
+
+        assertThat(task.leaseOwner()).isEqualTo("worker-1");
+        assertThat(task.leaseUntil()).isEqualTo(NOW.plusSeconds(90));
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(600));
+        assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(60));
+    }
+
+    @Test
+    void claimForProbeRejectsOtherTasks() {
+        Instant now = NOW.plusSeconds(60);
+        Instant until = NOW.plusSeconds(90);
+
+        RecoveryTask send = RecoveryTask.sendCompensationCancel(7L, NOW, NOW);
+        send.reschedule(RecoveryOutcome.NO_RESPONSE, NOW.plusSeconds(600), NOW);
+        RecoveryTask answered = task();
+        answered.reschedule(RecoveryOutcome.NOT_FOUND, NOW.plusSeconds(600), NOW);
+        RecoveryTask applyFailed = outageTask();
+        applyFailed.recordApplyFailure(ApplyFailure.APPLY_ROLLBACK, 3, NOW.plusSeconds(600), NOW);
+        RecoveryTask leased = outageTask();
+        leased.claimForProbe("worker-1", until, now);
+        RecoveryTask done = outageTask();
+        done.complete(now);
+
+        for (RecoveryTask task : new RecoveryTask[] {task(), send, answered, applyFailed, leased, done}) {
+            assertThatThrownBy(() -> task.claimForProbe("worker-2", until, now))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void releaseProbeOnlyClearsLeaseAndStampsFailureTime() {
+        RecoveryTask task = outageTask();
+        task.claimForProbe("worker-1", NOW.plusSeconds(90), NOW.plusSeconds(60));
+
+        task.releaseProbe(NOW.plusSeconds(62));
+
+        assertThat(task.leaseOwner()).isNull();
+        assertThat(task.leaseUntil()).isNull();
+        assertThat(task.retryCount()).isEqualTo(1);
+        assertThat(task.nextRunAt()).isEqualTo(NOW.plusSeconds(600));
+        assertThat(task.lastOutcome()).isEqualTo(RecoveryOutcome.NO_RESPONSE);
+        assertThat(task.updatedAt()).isEqualTo(NOW.plusSeconds(62));
+    }
 }

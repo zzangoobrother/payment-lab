@@ -88,6 +88,12 @@ public class CancellationRecoveryApplier {
         }
 
         Instant now = clock.instant();
+        // 정찰이 응답을 받지 못하면 그 거래의 조회 간격을 바꾸지 않는다(설계 5.3)
+        if (claimed.probe() && result instanceof CancellationInquiryResult.Failed failed
+                && failed.kind() == InquiryFailure.NO_RESPONSE) {
+            task.releaseProbe(now);
+            return Optional.empty();
+        }
         boolean compensating = payment.status() == PaymentStatus.RECOVERING;
         Operation operation = compensating ? Operation.COMPENSATION_CANCEL : Operation.CANCEL;
         switch (result) {

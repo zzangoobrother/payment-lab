@@ -1,5 +1,6 @@
 package com.paymentlab.recovery.application;
 
+import com.paymentlab.gateway.port.InquiryFailure;
 import com.paymentlab.gateway.port.InquiryResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.recovery.domain.ApplyFailure;
@@ -27,6 +28,14 @@ public class AuthorizationInquiryHandler implements RecoveryHandler<InquiryResul
     @Override
     public InquiryResult inquire(ClaimedTask claimed) {
         return gateway.inquire(claimed.authorizationInquiry());
+    }
+
+    @Override
+    public ProviderSignal signal(InquiryResult result) {
+        if (result instanceof InquiryResult.Failed failed) {
+            return failed.kind() == InquiryFailure.NO_RESPONSE ? ProviderSignal.NO_RESPONSE : ProviderSignal.UNCLEAR;
+        }
+        return ProviderSignal.ANSWERED;
     }
 
     @Override

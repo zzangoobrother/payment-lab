@@ -71,6 +71,12 @@ public class RecoveryApplier {
         }
 
         Instant now = clock.instant();
+        // 정찰이 응답을 받지 못하면 그 거래의 조회 간격을 바꾸지 않는다(설계 5.3)
+        if (claimed.probe() && result instanceof InquiryResult.Failed failed
+                && failed.kind() == InquiryFailure.NO_RESPONSE) {
+            task.releaseProbe(now);
+            return Optional.empty();
+        }
         switch (result) {
             case InquiryResult.Approved approved -> {
                 if (!approved.amount().equals(attempt.amount())) {

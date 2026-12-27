@@ -4,7 +4,9 @@ import com.paymentlab.recovery.domain.RecoveryTask;
 import jakarta.persistence.LockModeType;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
+import org.springframework.data.domain.Limit;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Lock;
@@ -23,6 +25,54 @@ public interface RecoveryTaskRepository
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from RecoveryTask t where t.id = :id")
     Optional<RecoveryTask> findForUpdateById(@Param("id") long id);
+
+    /** 잠금 없이 읽은 선점 후보. (nextRunAt, id)는 다음 쪽을 읽는 경계다. */
+    record Candidate(long id, Instant nextRunAt) {
+    }
+
+    /**
+     * 결제사의 실행 시각이 된 작업 후보를 (afterRunAt, afterId) 뒤부터 읽는다. 잠그지 않는다.
+     * 결제사를 거르려고 Attempt를 조인하므로 여기에 잠금을 걸면 Attempt와 남의 작업 행까지 잠긴다.
+     * 결제사 이름은 바이트로 비교한다(앞의 비교는 인덱스용이다).
+     */
+    @Query("""
+            select new com.paymentlab.recovery.infrastructure.RecoveryTaskRepository$Candidate(t.id, t.nextRunAt)
+            from RecoveryTask t, PaymentAttempt a
+            where a.id = t.attemptId
+              and a.provider = :provider and collate(a.provider as utf8mb4_0900_bin) = :provider
+              and t.state = com.paymentlab.recovery.domain.RecoveryTaskState.PENDING
+              and t.nextRunAt <= :now and (t.leaseUntil is null or t.leaseUntil < :now)
+              and (t.nextRunAt > :afterRunAt or (t.nextRunAt = :afterRunAt and t.id > :afterId))
+            order by t.nextRunAt, t.id""")
+    List<Candidate> findDueCandidates(@Param("provider") String provider, @Param("now") Instant now,
+            @Param("afterRunAt") Instant afterRunAt, @Param("afterId") long afterId, Limit limit);
+
+    /** {@link #findDueCandidates}와 같되 정찰 대상(설계 5.3)을 읽는다. 작업 유형 조건은 잠글 때도 다시 확인한다. */
+    @Query("""
+            select new com.paymentlab.recovery.infrastructure.RecoveryTaskRepository$Candidate(t.id, t.nextRunAt)
+            from RecoveryTask t, PaymentAttempt a
+            where a.id = t.attemptId
+              and a.provider = :provider and collate(a.provider as utf8mb4_0900_bin) = :provider
+              and t.state = com.paymentlab.recovery.domain.RecoveryTaskState.PENDING
+              and t.taskType in ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')
+              and t.lastOutcome = com.paymentlab.recovery.domain.RecoveryOutcome.NO_RESPONSE
+              and t.applyFailureCount = 0 and (t.leaseUntil is null or t.leaseUntil < :now)
+              and (t.nextRunAt > :afterRunAt or (t.nextRunAt = :afterRunAt and t.id > :afterId))
+            order by t.nextRunAt, t.id""")
+    List<Candidate> findProbeCandidates(@Param("provider") String provider, @Param("now") Instant now,
+            @Param("afterRunAt") Instant afterRunAt, @Param("afterId") long afterId, Limit limit);
+
+    /** 후보 한 건을 선점 조건을 다시 확인하며 잠근다. 그 사이 조건이 바뀌었거나 다른 트랜잭션이 잠갔으면 빈 값. */
+    @Query(value = "SELECT * FROM recovery_task WHERE id = :id AND state = 'PENDING' AND next_run_at <= :now"
+            + " AND (lease_until IS NULL OR lease_until < :now) FOR UPDATE SKIP LOCKED", nativeQuery = true)
+    Optional<RecoveryTask> lockDue(@Param("id") long id, @Param("now") Instant now);
+
+    /** {@link #lockDue}와 같되 정찰 조건을 다시 확인한다. */
+    @Query(value = "SELECT * FROM recovery_task WHERE id = :id AND state = 'PENDING'"
+            + " AND task_type IN ('INQUIRE_AUTHORIZATION', 'INQUIRE_CANCELLATION')"
+            + " AND last_outcome = 'NO_RESPONSE' AND apply_failure_count = 0"
+            + " AND (lease_until IS NULL OR lease_until < :now) FOR UPDATE SKIP LOCKED", nativeQuery = true)
+    Optional<RecoveryTask> lockProbe(@Param("id") long id, @Param("now") Instant now);
 
     /**
      * 실행 시각이 된 PENDING 작업 중 lease가 없거나 만료된 가장 이른 한 건을 잠가서 가져온다.

@@ -122,15 +122,50 @@ public class RecoveryTask {
      * 새 leaseUntil > now, owner는 공백 아닌 64자 이하.
      */
     public void claim(String owner, Instant leaseUntil, Instant now) {
+        requireClaimArguments(owner, leaseUntil, now);
+        requirePending("claim");
+        if (nextRunAt.isAfter(now)) {
+            throw new IllegalStateException("아직 실행 시각이 아닌 작업은 선점할 수 없습니다: nextRunAt=" + nextRunAt);
+        }
+        takeLease(owner, leaseUntil, now);
+    }
+
+    /**
+     * 정찰용 선점. 실행 시각은 보지 않는다. 대상은 응답 없음으로 기다리는 조회 작업뿐이다.
+     * 보상 취소 전송은 정찰하면 취소가 실제로 다시 나가므로 거부한다.
+     */
+    public void claimForProbe(String owner, Instant leaseUntil, Instant now) {
+        requireClaimArguments(owner, leaseUntil, now);
+        requirePending("claimForProbe");
+        if (!INQUIRE_AUTHORIZATION.equals(taskType) && !INQUIRE_CANCELLATION.equals(taskType)) {
+            throw new IllegalStateException("조회 작업만 정찰할 수 있습니다: " + taskType);
+        }
+        if (lastOutcome != RecoveryOutcome.NO_RESPONSE) {
+            throw new IllegalStateException("응답 없음으로 기다리는 작업만 정찰할 수 있습니다: " + lastOutcome);
+        }
+        if (applyFailureCount != 0) {
+            throw new IllegalStateException("반영에 실패한 작업은 정찰하지 않습니다: " + applyFailureCount);
+        }
+        takeLease(owner, leaseUntil, now);
+    }
+
+    /** 정찰이 응답을 받지 못했다. lease를 비우고 실패를 본 시각만 남긴다. 횟수·다음 시각·직전 결과는 그대로다. */
+    public void releaseProbe(Instant now) {
+        Objects.requireNonNull(now, "now가 필요합니다");
+        requirePending("releaseProbe");
+        clearLease();
+        this.updatedAt = now;
+    }
+
+    private static void requireClaimArguments(String owner, Instant leaseUntil, Instant now) {
         Objects.requireNonNull(now, "now가 필요합니다");
         Objects.requireNonNull(leaseUntil, "leaseUntil이 필요합니다");
         if (owner == null || owner.isBlank() || owner.length() > MAX_LEASE_OWNER_LENGTH) {
             throw new IllegalArgumentException("owner는 공백 아닌 " + MAX_LEASE_OWNER_LENGTH + "자 이하여야 합니다");
         }
-        requirePending("claim");
-        if (nextRunAt.isAfter(now)) {
-            throw new IllegalStateException("아직 실행 시각이 아닌 작업은 선점할 수 없습니다: nextRunAt=" + nextRunAt);
-        }
+    }
+
+    private void takeLease(String owner, Instant leaseUntil, Instant now) {
         if (this.leaseUntil != null && !this.leaseUntil.isBefore(now)) {
             throw new IllegalStateException("유효한 lease가 있는 작업은 선점할 수 없습니다: leaseUntil=" + this.leaseUntil);
         }

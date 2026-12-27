@@ -557,9 +557,9 @@ class RecoveryParkingTest extends RecoveryScenarios {
         failApproveFor(id -> id == a.attemptId());
         testTime.advance(Duration.ofSeconds(10));
         RecoveryProperties one = new RecoveryProperties(properties.enabled(), properties.pollInterval(), 1,
-                properties.taskLease(), properties.alertAfter(), properties.maxApplyFailures());
+                properties.taskLease(), properties.alertAfter(), properties.maxApplyFailures(), properties.probeInterval());
         RecoveryWorker singleWorker = new RecoveryWorker(claimer, handlers, one, failureRecorder,
-                new ClaimMetrics(new SimpleMeterRegistry()));
+                new ClaimMetrics(new SimpleMeterRegistry(), providerCircuits), testTime.clock());
 
         // 첫 실행: 가장 오래된 A가 선점돼 실패하고 5초 뒤로 재예약된다
         assertThat(singleWorker.runOnce(OWNER)).isEqualTo(1);

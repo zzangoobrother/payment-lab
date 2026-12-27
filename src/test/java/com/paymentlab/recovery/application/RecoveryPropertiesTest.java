@@ -13,7 +13,16 @@ class RecoveryPropertiesTest {
 
     private static RecoveryProperties withMaxApplyFailures(int maxApplyFailures) {
         return new RecoveryProperties(true, Duration.ofSeconds(1), 10, Duration.ofSeconds(30),
-                Duration.ofMinutes(30), maxApplyFailures);
+                Duration.ofMinutes(30), maxApplyFailures, Duration.ofSeconds(30));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void probeIntervalMustBePositive(int seconds) {
+        assertThatThrownBy(() -> new RecoveryProperties(true, Duration.ofSeconds(1), 10, Duration.ofSeconds(30),
+                Duration.ofMinutes(30), 3, Duration.ofSeconds(seconds)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("probe-interval");
     }
 
     @ParameterizedTest

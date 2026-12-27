@@ -75,25 +75,34 @@ def parser():
 
 
 # ---- 명령 ----
-# 각 함수는 앱이 떠 있고 주문이 들어 있는 상태에서 측정하고 (결과, 판정) 을 돌려준다.
+# 각 함수는 앱이 떠 있고 주문이 들어 있는 상태에서 측정하고 (결과, 판정, 기한을 볼 시도 ID 또는 None)을 돌려준다.
+# 남은 복구를 기다리는 것과 검산은 measurement()가 한다.
 
 def steady(args, app, proxy):
     with environment.Load(args.label, args.rps, args.seconds, args.warm) as load:
         load.wait(args.warm + args.seconds + 120)
-    summary = measure.load_summary(load.summary())
+    summary = load.result()
     verdict = measure.load_verdict(summary['dropped'], summary['responses'], summary['p95'])
-    return {'load': summary}, verdict
+    reject(verdict, measure.load_problem(summary))
+    return {'load': summary}, verdict, None
+
+
+def reject(verdict, reason):
+    """reason이 있으면 그 까닭으로 측정을 무효로 한다."""
+    if reason:
+        verdict.update(valid=False, passed=False, invalid_reason=reason)
 
 
 def judged(ids, released, deadline, **rule):
     """대상이 확정되거나 deadline이 될 때까지 기다려 판정을 고정한다."""
     found = faults.wait_resolved(ids, deadline)
     records = faults.records(ids)
-    verdict = measure.judge(released, [(i, found[i][1]) for i in ids], records, **rule)
+    not_sent = {i for i in ids if measure.never_sent(found[i][2], found[i][3])}
+    verdict = measure.judge(released, [(i, found[i][1]) for i in ids], records, not_sent=not_sent, **rule)
     verdict['frozen_at'] = time.time()
     verdict['record_statuses'] = {}
     for i in ids:
-        status = records.get(i, ('기록 없음',))[0]
+        status = '보내지 않음' if i in not_sent else records.get(i, ('기록 없음',))[0]
         verdict['record_statuses'][status] = verdict['record_statuses'].get(status, 0) + 1
     return verdict
 
@@ -102,8 +111,10 @@ def check_window(ids, verdict):
     """결과가 없는 대상이 기한 뒤 미처리로 끝났는지 본다. 남은 복구가 끝난 뒤에 부른다."""
     records = faults.records(ids)
     found = faults.states(ids)
+    not_sent = {i for i in ids if measure.never_sent(found[i][2], found[i][3])}
     rows = [(i, found[i][0], found[i][1], found[i][2], found[i][3]) for i in ids
-            if records.get(i, (None,))[0] not in ('APPROVED', 'DECLINED')]
+            if i not in not_sent and records.get(i, (None,))[0] not in ('APPROVED', 'DECLINED')]
+    verdict['not_sent'] = len(not_sent)
     violations = measure.window_violations(rows)
     verdict['without_result_seconds'] = [None if done is None else round(done - created, 3)
                                          for _, created, done, _, _ in rows]
@@ -114,7 +125,7 @@ def check_window(ids, verdict):
 
 def stop_load(load):
     load.stop()
-    return measure.load_summary(load.summary())
+    return load.result()
 
 
 def recover(args, app, proxy):
@@ -135,11 +146,8 @@ def recover(args, app, proxy):
         if faults.pick(released) != ids:
             verdict.update(valid=False, passed=False, invalid_reason='대상 ID 집합이 달라졌습니다')
         extra['load'] = stop_load(load)
-    if extra['load']['dropped']:
-        verdict.update(valid=False, passed=False, invalid_reason='버려진 요청이 있습니다')
-    extra['drained'] = faults.drain()
-    check_window(ids, verdict)
-    return extra, verdict
+    reject(verdict, measure.load_problem(extra['load']))
+    return extra, verdict, ids
 
 
 def pay(order):
@@ -170,9 +178,7 @@ def single(args, app, proxy):
     verdict = judged(ids, released, released + JUDGE_SECONDS, exactly=1)
     if faults.pick(released) != ids:
         verdict.update(valid=False, passed=False, invalid_reason='대상 ID 집합이 달라졌습니다')
-    extra['drained'] = faults.drain()
-    check_window(ids, verdict)
-    return extra, verdict
+    return extra, verdict, ids
 
 
 def restart(args, app, proxy):
@@ -185,15 +191,13 @@ def restart(args, app, proxy):
             "SELECT id FROM payment_attempt WHERE status = 'SENDING' AND operation = 'AUTHORIZE' ORDER BY id")]
         ready = app.start()
         extra['ready_at'] = ready
+        extra['app_down'] = [extra['killed_at'], ready]
         found = faults.wait_resolved(ids, ready + JUDGE_SECONDS)
         verdict = measure.restart_verdict(len(ids), sum(found[i][1] is None for i in ids))
         verdict['seconds'] = sorted(round(found[i][1] - ready, 3) for i in ids if found[i][1] is not None)
         extra['load'] = stop_load(load)
-    if extra['load']['dropped']:
-        verdict.update(valid=False, passed=False, invalid_reason='버려진 요청이 있습니다')
-    extra['drained'] = faults.drain()
-    check_window(ids, verdict)
-    return extra, verdict
+    reject(verdict, measure.load_problem(extra['load']))
+    return extra, verdict, ids
 
 
 def insert_backlog(rows):
@@ -227,22 +231,16 @@ def insert_backlog(rows):
 
 
 def backlog(args, app, proxy):
+    stopped = time.time()
     app.stop()
     insert_backlog(args.rows)
     ready = app.start()
     ids = list(range(1, args.rows + 1))
-    verdict = judged(ids, ready, ready + JUDGE_SECONDS, exactly=args.rows)
+    judged_verdict = judged(ids, ready, ready + JUDGE_SECONDS, exactly=args.rows)
     found = faults.states(ids)
     pulled = measure.pulled_at(app.log.read_text(errors='replace'))
-    done = [found[i][1] for i in ids]
-    verdict['ready_to_pull_seconds'] = None if pulled is None else round(pulled - ready, 3)
-    # 30초 기준은 앞당긴 뒤부터 모두 확정될 때까지다
-    verdict['pull_to_done_seconds'] = (None if pulled is None or None in done
-                                       else round(max(done) - pulled, 3))
-    verdict['within_30_after_pull'] = (verdict['pull_to_done_seconds'] is not None
-                                       and verdict['pull_to_done_seconds'] <= 30)
-    extra = {'ready_at': ready, 'pulled_at': pulled, 'drained': faults.drain()}
-    return extra, verdict
+    verdict = measure.backlog_verdict(judged_verdict, ready, pulled, [found[i][1] for i in ids])
+    return {'ready_at': ready, 'pulled_at': pulled, 'app_down': [stopped, ready]}, verdict, None
 
 
 def slow(args, app, proxy):
@@ -254,22 +252,32 @@ def slow(args, app, proxy):
     cut = time.time()
     stats = proxy.stats()['slow']
     proxy.mode('pass')
-    summary = measure.load_summary(load.summary())
+    summary = load.result()
     payments = load.unknown_payments()
     ids = faults.attempts_of_payments(payments)
     # 시작 시각은 결제사가 기록한 때다(해제 시각 0은 언제나 기록 시각보다 이르다)
     verdict = judged(ids, 0.0, cut + JUDGE_SECONDS, minimum=20, count_only_below_minimum=True)
-    if summary['dropped']:
-        verdict.update(valid=False, passed=False, invalid_reason='버려진 요청이 있습니다')
+    # P-1은 시간 기준이 없다(비율은 기록만 한다). 측정이 유효하고 기한 위반이 없으면 합격이다
+    verdict['passed'] = verdict['valid']
+    reject(verdict, measure.load_problem(summary))
     extra.update(load=summary, load_cut_at=cut, unknown_payments=len(payments),
-                 proxy={**stats, 'delayed_ratio': stats['delayed'] / stats['requests'] if stats['requests'] else None},
-                 drained=faults.drain())
-    check_window(ids, verdict)
-    return extra, verdict
+                 proxy={**stats, 'delayed_ratio': stats['delayed'] / stats['requests'] if stats['requests'] else None})
+    return extra, verdict, ids
 
 
 MEASUREMENTS = {'load': steady, 'soak': steady, 'recover': recover, 'single': single, 'restart': restart,
                 'backlog': backlog, 'slow': slow}
+
+
+def collect_alerts(start, end, down):
+    """알림 기록. 읽지 못했거나 수집이 모자라면 valid가 False라 '알림 없음'과 구분된다."""
+    try:
+        coverage = measure.scrape_coverage(
+            measure.up_samples(environment.PROMETHEUS_URL, start, end), start, end, down)
+        return {**coverage, **measure.alerts(environment.PROMETHEUS_URL, start, end)}
+    except OSError as error:
+        return {'valid': False, 'reason': f'Prometheus를 읽지 못했습니다: {type(error).__name__}',
+                'up_samples': None, 'up_expected': None, 'alerts': None, 'maxima': None}
 
 
 def measurement(args):
@@ -278,6 +286,7 @@ def measurement(args):
     environment.require_k6()
     environment.require_free_ports()
     environment.require_free_disk()
+    environment.require_mocks()
     skew = environment.clock_skew()
     environment.require_clock_skew(skew)
 
@@ -300,15 +309,20 @@ def measurement(args):
         with environment.App(args.jar, app_log, a_url) as app:
             app.start()
             environment.fresh_prometheus()
+            environment.wait_scraped()
             environment.seed_orders()
             described = environment.describe(args.jar)
             payments = int(environment.scalar('SELECT COUNT(*) FROM payment'))
             started = time.time()
             with faults.OverdueSampler() as sampler:
-                extra, verdict = MEASUREMENTS[args.command](args, app, proxy)
+                extra, verdict, window_ids = MEASUREMENTS[args.command](args, app, proxy)
+            # 어느 명령이든 남은 복구가 끝난 뒤에 검산한다. 판정값은 앞에서 고정한 것을 그대로 쓴다
+            drained = faults.drain()
+            if window_ids is not None:
+                check_window(window_ids, verdict)
             checked = audit.run()
             time.sleep(ALERT_SETTLE_SECONDS)
-            alerts = measure.alerts(environment.PROMETHEUS_URL, started, time.time())
+            alerts = collect_alerts(started, time.time(), extra.get('app_down'))
     finally:
         if proxy and proxy.process:
             proxy.__exit__(None, None, None)
@@ -316,19 +330,26 @@ def measurement(args):
     end_skew = environment.clock_skew()
     if abs(end_skew) > environment.MAX_SKEW_SECONDS:
         verdict.update(valid=False, passed=False, invalid_reason='시계 차이가 1초를 넘었습니다')
-    result = {'command': args.command, 'args': vars(args), 'started_at': started, 'finished_at': time.time(),
+    # A-1은 알림이 목적이라 수집이 모자라면 측정 전체가 무효다
+    if args.command == 'soak' and not alerts['valid']:
+        reject(verdict, alerts['reason'])
+    passed = measure.final_passed(verdict, checked, drained)
+    result = {'passed': passed, 'command': args.command, 'args': vars(args), 'started_at': started, 'finished_at': time.time(),
               'environment': described, 'payment_rows_at_start': payments,
-              'clock_skew_seconds': [skew, end_skew], 'verdict': verdict, 'audit': checked, **extra,
+              'clock_skew_seconds': [skew, end_skew], 'verdict': verdict, 'audit': checked, 'drained': drained, **extra,
               'recovery_backlog': sampler.result(),
               'circuit_transitions': measure.circuit_transitions(app_log.read_text(errors='replace')),
               'alerts': alerts}
     RESULTS.mkdir(parents=True, exist_ok=True)
     result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2))
     summarize(result, result_file)
-    return 0 if verdict['valid'] and checked['passed'] else 1
+    return 0 if passed else 1
 
 
 def summarize(result, result_file):
+    alerts = result['alerts']
+    print(f'합격: {result["passed"]} (남은 복구 완료 {result["drained"]}, 알림 기록 유효 {alerts["valid"]}, '
+          f'up 표본 {alerts["up_samples"]}/{alerts["up_expected"]})')
     shown = {key: value for key, value in result['verdict'].items() if key not in ('seconds', 'rule')}
     print(f'판정: {json.dumps(shown, ensure_ascii=False)}')
     if 'load' in result:

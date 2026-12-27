@@ -11,7 +11,13 @@ WINDOW_SECONDS = 300
 TARGET_SECONDS = 60
 TARGET_RATIO = 0.95
 TARGET_P95_MS = 500
+BACKLOG_SECONDS = 30
 UNRESOLVED = ('SENDING', 'UNKNOWN')
+# 결제사에 보내지 않고 끝낸 사유. 결제사의 결과를 기다릴 것이 없다
+NEVER_SENT = ('CIRCUIT_OPEN', 'BULKHEAD_FULL', 'CONNECT_FAILED')
+# Prometheus의 수집 간격과, 알림 기록을 믿을 수 있는 최소 수집 비율
+SCRAPE_SECONDS = 15
+MIN_SCRAPE_RATIO = 0.9
 
 # 설계 5.8의 알림 여섯 개를 이루는 비교의 왼쪽 식. 규칙 파일에 그대로 있는지 단위 테스트가 확인한다
 _RESULTS = 'payment_attempt_results_total{operation="AUTHORIZE",phase="INITIAL"'
@@ -45,13 +51,20 @@ def percentile(ordered, ratio):
     return ordered[math.ceil(len(ordered) * ratio) - 1] if ordered else None
 
 
-def judge(released, attempts, records, minimum=None, exactly=None, count_only_below_minimum=False):
+def never_sent(status, reason):
+    return status == 'NOT_SENT' and reason in NEVER_SENT
+
+
+def judge(released, attempts, records, minimum=None, exactly=None, count_only_below_minimum=False, not_sent=()):
     """1분 내 확정 비율. attempts는 (id, 확정 시각 또는 None), records는 {id: (상태, 기록 시각)}.
 
     시작은 장애를 푼 시각과 결제사가 기록한 시각 중 늦은 쪽이다. 결과(APPROVED·DECLINED)가 없는 것은
-    분모에서 빼고 따로 센다."""
+    분모에서 빼고 따로 센다. not_sent는 결제사에 보내지 않은 시도의 ID라 어느 쪽에도 넣지 않는다.
+    확정되지 않은 것이 남으면 p95와 max는 비우고 확정된 것만의 값을 resolved_*에 남긴다."""
     seconds, with_result, without_result, unresolved, unresolved_without = [], 0, 0, 0, 0
     for attempt, resolved in attempts:
+        if attempt in not_sent:
+            continue
         status, recorded = records.get(attempt, (None, None))
         if status not in ('APPROVED', 'DECLINED'):
             without_result += 1
@@ -76,7 +89,10 @@ def judge(released, attempts, records, minimum=None, exactly=None, count_only_be
             'ratio': ratio, 'cohort': len(attempts), 'with_result': with_result, 'within_60': within,
             'without_result': without_result, 'unresolved': unresolved,
             'unresolved_without_result': unresolved_without,
-            'p95': percentile(seconds, 0.95), 'max': seconds[-1] if seconds else None,
+            'not_sent': sum(attempt in not_sent for attempt, _ in attempts),
+            'p95': None if unresolved else percentile(seconds, 0.95),
+            'max': seconds[-1] if seconds and not unresolved else None,
+            'resolved_p95': percentile(seconds, 0.95), 'resolved_max': seconds[-1] if seconds else None,
             'seconds': seconds, 'rule': rule}
 
 
@@ -86,11 +102,25 @@ def restart_verdict(leftover, unresolved):
     return {'valid': valid, 'passed': valid and unresolved == 0, 'leftover': leftover, 'unresolved': unresolved}
 
 
+def backlog_verdict(judged, ready, pulled, done):
+    """R-6. done은 넣은 작업 모두의 확정 시각(미확정은 None)이다. 앞당긴 뒤부터 모두 확정될 때까지가 30초 이내여야 한다."""
+    resolved = sum(at is not None for at in done)
+    took = None if pulled is None or resolved < len(done) else round(max(done) - pulled, 3)
+    verdict = dict(judged, resolved=resolved, pull_to_done_seconds=took,
+                   ready_to_pull_seconds=None if pulled is None else round(pulled - ready, 3))
+    if pulled is None:
+        verdict.update(valid=False, invalid_reason='앞당긴 로그를 찾지 못했습니다')
+    verdict['passed'] = verdict['valid'] and took is not None and took <= BACKLOG_SECONDS
+    return verdict
+
+
 def window_violations(rows):
-    """결제사에 결과가 없는 시도가 기한 뒤 미처리로 끝났는지. rows는 (id, 생성, 확정, 상태, 사유)."""
+    """결제사에 결과가 없는 시도가 기한 뒤 미처리로 끝났는지. rows는 (id, 생성, 확정, 상태, 사유).
+    보내지 않은 시도는 기한을 기다릴 까닭이 없어 보지 않는다."""
     return [attempt for attempt, created, resolved, status, reason in rows
-            if status != 'NOT_SENT' or reason != 'CONFIRMED_NOT_PROCESSED'
-            or resolved is None or resolved - created < WINDOW_SECONDS]
+            if not never_sent(status, reason)
+            and (status != 'NOT_SENT' or reason != 'CONFIRMED_NOT_PROCESSED'
+                 or resolved is None or resolved - created < WINDOW_SECONDS)]
 
 
 def load_summary(summary):
@@ -108,11 +138,39 @@ def load_summary(summary):
 
 
 def load_verdict(dropped, responses, p95):
-    """정상 부하. 버려진 요청이 있으면 무효이고, 201 PAID가 아닌 응답이 하나라도 있으면 목표 실패다."""
-    valid = dropped == 0
+    """정상 부하. 버려진 요청이 있거나 응답이 없으면 무효이고, 201 PAID가 아닌 응답이 하나라도 있으면 목표 실패다."""
+    valid = dropped == 0 and sum(responses.values()) > 0
     passed = valid and set(responses) == {'201:PAID'} and p95 is not None and p95 <= TARGET_P95_MS
     return {'valid': valid, 'passed': passed, 'dropped': dropped,
             'others': {key: count for key, count in responses.items() if key != '201:PAID'}}
+
+
+def load_problem(load):
+    """부하를 근거로 쓸 수 없는 까닭. 없으면 None이다. load는 load_summary에 k6의 종료 상태를 더한 것이다."""
+    if load['dropped']:
+        return '버려진 요청이 있습니다'
+    if not sum(load['responses'].values()):
+        return '응답이 없습니다'
+    # SIGINT로 끊으면 k6는 0이 아닌 코드로 끝난다
+    if load['k6_exit_code'] != 0 and not load['interrupted']:
+        return f'k6가 비정상 종료했습니다(종료 코드 {load["k6_exit_code"]})'
+    return None
+
+
+def final_passed(verdict, audit, drained):
+    """결과의 최종 합격. 판정, 검산, 남은 복구의 완료가 모두 맞아야 한다."""
+    return bool(verdict['valid'] and verdict['passed'] is True and audit['passed'] and drained)
+
+
+def scrape_coverage(samples, start, end, down=None):
+    """측정 구간에서 수집이 성공한 횟수. samples는 up의 (시각, 값)이고 down은 앱이 내려가 있던 (시작, 끝)이다."""
+    seconds = end - start - (down[1] - down[0] if down else 0)
+    expected = int(seconds // SCRAPE_SECONDS)
+    succeeded = sum(1 for at, value in samples
+                    if start <= at <= end and value == 1 and not (down and down[0] <= at < down[1]))
+    valid = expected > 0 and succeeded >= expected * MIN_SCRAPE_RATIO
+    reason = None if valid else f'수집 성공이 {succeeded}회로 기대 {expected}회의 90%보다 적습니다'
+    return {'valid': valid, 'reason': reason, 'up_samples': succeeded, 'up_expected': expected}
 
 
 # ---- 앱 로그 ----
@@ -170,10 +228,27 @@ def alert_intervals(series, step):
     return result
 
 
-def query_range(base, expression, start, end, step):
-    query = urllib.parse.urlencode({'query': expression, 'start': start, 'end': end, 'step': step})
-    with urllib.request.urlopen(f'{base}/api/v1/query_range?{query}', timeout=30) as response:
+def _get(base, path, parameters):
+    query = urllib.parse.urlencode(parameters)
+    with urllib.request.urlopen(f'{base}/api/v1/{path}?{query}', timeout=30) as response:
         return json.load(response)['data']['result']
+
+
+def query_range(base, expression, start, end, step):
+    return _get(base, 'query_range', {'query': expression, 'start': start, 'end': end, 'step': step})
+
+
+def instant(base, expression, at=None):
+    return _get(base, 'query', {'query': expression, **({} if at is None else {'time': at})})
+
+
+UP = 'up{job="payment-lab"}'
+
+
+def up_samples(base, start, end):
+    """구간에 실제로 수집한 up 표본 (시각, 값). query_range는 빈 곳을 앞 값으로 채우므로 쓰지 않는다."""
+    series = instant(base, f'{UP}[{math.ceil(end - start) + 1}s]', at=end)
+    return [(float(at), float(value)) for item in series for at, value in item['values']]
 
 
 def alerts(base, start, end, step=15):

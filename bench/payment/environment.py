@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+import measure
+
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 WORK = HERE / 'work'
@@ -76,6 +78,25 @@ def fresh_prometheus():
     """앞 측정의 값이 섞이지 않게 컨테이너를 새로 만든다."""
     compose('up', '-d', '--force-recreate', 'prometheus')
     wait_http(PROMETHEUS_URL + '/-/ready', 60, any_status=False)
+
+
+def require_mocks():
+    """두 Mock이 응답해야 측정을 시작한다. 지난 측정이 멈춰 둔 채 남은 것을 여기서 거른다."""
+    for url in MOCK_URL.values():
+        wait_http(url + '/v1/settlement-files/ready', 10)
+
+
+def wait_scraped(timeout=60):
+    """Prometheus가 앱을 실제로 수집할 때까지 기다린다. 안 되면 알림을 볼 수 없으므로 측정을 시작하지 않는다."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if any(float(item['value'][1]) == 1 for item in measure.instant(PROMETHEUS_URL, measure.UP)):
+                return
+        except OSError:
+            pass
+        time.sleep(0.5)
+    raise SystemExit(f'Prometheus가 {timeout}초 안에 앱을 수집하지 못해 측정을 시작하지 않습니다')
 
 
 def wait_http(url, timeout, alive=lambda: True, any_status=True):
@@ -248,6 +269,7 @@ class Load:
         self.env = {'RATE': str(rate), 'SECONDS': str(seconds), 'WARM': str(warm), 'BASE': APP_URL,
                     'SUMMARY': str(self.summary_file)}
         self.process = None
+        self.interrupted = False
 
     def __enter__(self):
         for path in (self.summary_file, self.console_file):
@@ -267,6 +289,7 @@ class Load:
 
     def stop(self):
         if self.process.poll() is None:
+            self.interrupted = True
             self.process.send_signal(signal.SIGINT)
             self.wait(90)
 
@@ -274,6 +297,11 @@ class Load:
         if not self.summary_file.exists():
             raise SystemExit(f'k6의 요약이 없습니다. {self.log_file}를 보세요')
         return json.loads(self.summary_file.read_text())
+
+    def result(self):
+        """요약에서 뽑은 값과 k6의 종료 상태."""
+        return {**measure.load_summary(self.summary()), 'k6_exit_code': self.process.returncode,
+                'interrupted': self.interrupted}
 
     def unknown_payments(self):
         """본문의 status가 UNKNOWN이던 응답의 결제 ID."""
@@ -308,6 +336,7 @@ def describe(jar):
         'mysql': scalar('SELECT CONCAT(VERSION(), ", buffer_pool ", @@innodb_buffer_pool_size, '
                         '", flush_log_at_trx_commit ", @@innodb_flush_log_at_trx_commit, '
                         '", sync_binlog ", @@sync_binlog)', 'mysql'),
+        'docker_version': output('docker', 'version', '--format', '{{.Server.Version}}'),
         'k6': output('k6', 'version'),
         'heap': HEAP,
         'tool_commit': output('git', 'rev-parse', 'HEAD'),

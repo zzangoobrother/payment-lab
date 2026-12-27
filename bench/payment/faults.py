@@ -2,6 +2,7 @@
 import contextlib
 import json
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -59,11 +60,7 @@ class Proxy:
 @contextlib.contextmanager
 def fault(kind, proxy):
     """lost(응답 유실)나 paused(전체 정지)를 건다. 돌려주는 release()는 풀고 (푼 시각, 명령에 걸린 초)를 준다.
-    release를 부르지 못하고 빠져나가도 반드시 푼다."""
-    if kind == 'lost':
-        proxy.mode('drop')
-    else:
-        environment.compose('pause', 'mock-a')
+    release를 부르지 못하고 빠져나가도, 거는 도중에 실패해도 반드시 푼다."""
     done = []
 
     def release():
@@ -79,8 +76,19 @@ def fault(kind, proxy):
         return done[0]
 
     try:
+        if kind == 'lost':
+            proxy.mode('drop')
+        else:
+            environment.compose('pause', 'mock-a')
         yield release
-    finally:
+    except BaseException:
+        try:
+            release()
+        except (Exception, SystemExit) as error:
+            # 원래 실패를 가리지 않는다. 멈추지 않은 컨테이너의 unpause는 실패한다
+            print(f'장애를 풀지 못했습니다: {error}', file=sys.stderr)
+        raise
+    else:
         release()
 
 
@@ -97,10 +105,14 @@ def wait_older_transactions(released, timeout=60):
     raise SystemExit('해제 전에 시작한 트랜잭션이 끝나지 않아 대상을 고정할 수 없습니다')
 
 
+# 결제사 이름은 바이트로 비교한다
+_A = "provider = 'A' AND provider COLLATE utf8mb4_0900_bin = 'A'"
+
+
 def pick(released):
     """장애를 푸는 순간에 미확정이던 A의 승인 시도 ID."""
     rows = environment.sql('SELECT id, UNIX_TIMESTAMP(created_at), status, UNIX_TIMESTAMP(updated_at) '
-                           "FROM payment_attempt WHERE provider = 'A' AND operation = 'AUTHORIZE' ORDER BY id")
+                           f"FROM payment_attempt WHERE {_A} AND operation = 'AUTHORIZE' ORDER BY id")
     return measure.cohort([(int(i), float(created), status, float(updated))
                            for i, created, status, updated in rows], released)
 
@@ -110,7 +122,8 @@ def attempts_of_payments(payment_ids):
         return []
     return [int(row[0]) for row in environment.sql(
         'SELECT a.id FROM payment_attempt a JOIN payment_leg g ON g.id = a.leg_id '
-        f"WHERE a.provider = 'A' AND a.operation = 'AUTHORIZE' AND g.payment_id IN ({_ids(payment_ids)}) "
+        f"WHERE a.provider = 'A' AND a.provider COLLATE utf8mb4_0900_bin = 'A' AND a.operation = 'AUTHORIZE' "
+        f'AND g.payment_id IN ({_ids(payment_ids)}) '
         'ORDER BY a.id')]
 
 
@@ -130,12 +143,15 @@ def states(ids):
 
 
 def records(ids):
-    """{id: (Mock의 상태, 기록 시각)}. 기록이 없는 시도는 빠진다."""
+    """{id: (Mock의 상태, 기록 시각)}. 시도의 결제사 쪽 Mock에서 읽는다. 기록이 없는 시도는 빠진다."""
     if not ids:
         return {}
-    rows = environment.sql('SELECT a.id, m.status, UNIX_TIMESTAMP(m.created_at) FROM payment_attempt a '
-                           'JOIN mockpg.mock_authorization m ON m.request_id = a.merchant_request_id '
-                           f'WHERE a.id IN ({_ids(ids)})')
+    rows = environment.sql(
+        'SELECT a.id, m.status, UNIX_TIMESTAMP(m.created_at) FROM payment_attempt a JOIN '
+        "(SELECT 'A' AS provider, request_id, status, created_at FROM mockpg.mock_authorization "
+        "UNION ALL SELECT 'B', request_id, status, created_at FROM mockpg_b.mock_authorization) m "
+        'ON m.provider = a.provider COLLATE utf8mb4_0900_bin AND m.request_id = a.merchant_request_id '
+        f'WHERE a.id IN ({_ids(ids)})')
     return {int(i): (status, float(at)) for i, status, at in rows}
 
 

@@ -315,4 +315,39 @@ class RecoveryPullerTest extends RecoveryScenarios {
         return jdbcTemplate.queryForObject("SELECT next_check_at FROM payment_attempt WHERE id = ?",
                 LocalDateTime.class, attemptId);
     }
+
+    @Test
+    void interruptedPullStopsBetweenBatches(CapturedOutput output) {
+        for (int i = 0; i < 150; i++) {
+            outage("O-" + i);
+        }
+        testTime.advance(Duration.ofSeconds(10));
+        RecoveryTaskRepository interrupting =
+                mock(RecoveryTaskRepository.class, AdditionalAnswers.delegatesTo(tasks));
+        AtomicInteger locks = new AtomicInteger();
+        doAnswer(invocation -> {
+            // 첫 묶음의 마지막 작업에서 중단된다
+            if (locks.incrementAndGet() == 100) {
+                Thread.currentThread().interrupt();
+            }
+            return tasks.lockPullTarget(invocation.getArgument(0), invocation.getArgument(1),
+                    invocation.getArgument(2));
+        }).when(interrupting).lockPullTarget(anyLong(), any(), any());
+
+        RecoveryPuller.PullResult result;
+        boolean interrupted;
+        try {
+            result = new RecoveryPuller(interrupting, transactionManager, testTime.clock())
+                    .pull("A", testTime.now());
+        } finally {
+            interrupted = Thread.interrupted();
+        }
+
+        assertThat(interrupted).isTrue();
+        assertThat(result).isEqualTo(new RecoveryPuller.PullResult(100, false, true));
+        assertThat(locks.get()).isEqualTo(100);
+        assertThat(count("SELECT COUNT(*) FROM recovery_task WHERE next_run_at = ?", utcAfter(Duration.ZERO)))
+                .isEqualTo(100);
+        assertThat(output.getAll()).doesNotContain("앞당기지 못했습니다");
+    }
 }

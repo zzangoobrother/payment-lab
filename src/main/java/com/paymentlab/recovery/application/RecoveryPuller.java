@@ -59,6 +59,11 @@ public class RecoveryPuller {
                     .map(PullTarget::id)
                     .toList();
             for (int from = 0; from < ids.size(); from += BATCH_SIZE) {
+                // 종료로 중단됐으면 남은 묶음을 시작하지 않는다. 장애가 아니므로 ERROR는 남기지 않는다
+                if (Thread.currentThread().isInterrupted()) {
+                    failed = true;
+                    break;
+                }
                 List<Long> batch = ids.subList(from, Math.min(from + BATCH_SIZE, ids.size()));
                 pulled += batchTx.execute(status -> pullBatch(batch, aliveAt));
             }

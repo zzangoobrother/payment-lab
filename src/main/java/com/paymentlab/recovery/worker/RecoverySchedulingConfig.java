@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * 복구 설정. RecoveryProperties는 enabled와 무관하게 등록하고, RecoveryScheduler 빈은
- * payment.recovery.enabled가 true(기본)일 때만 등록한다. 스케줄링 자체의 활성화는 shared.SchedulingConfig가 맡는다.
+ * payment.recovery.enabled가 true(기본)일 때만 등록한다. 복구 루프는 RecoveryScheduler의 전용 스레드에서 돌며 @EnableScheduling과 무관하다.
  */
 @Configuration
 @EnableConfigurationProperties(RecoveryProperties.class)

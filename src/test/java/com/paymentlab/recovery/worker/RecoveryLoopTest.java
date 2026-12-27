@@ -566,4 +566,25 @@ class RecoveryLoopTest extends RecoveryScenarios {
         all[args.length] = attemptId;
         jdbcTemplate.update("UPDATE recovery_task SET " + assignments + " WHERE attempt_id = ?", all);
     }
+
+    @Test
+    void interruptedLoopDoesNotStartPull() {
+        health.circuitClosed(testTime.now());
+        RecoveryPuller unused = mock(RecoveryPuller.class);
+        RecoveryLoop loop = RecoveryLoop.connected(providerCircuits, "A", worker, unused, health, MAX_TASKS,
+                testTime.clock());
+
+        boolean more;
+        boolean interrupted;
+        Thread.currentThread().interrupt();
+        try {
+            more = loop.runOnce();
+        } finally {
+            interrupted = Thread.interrupted();
+        }
+
+        assertThat(interrupted).isTrue();
+        assertThat(more).isFalse();
+        verify(unused, never()).pull(anyString(), any());
+    }
 }

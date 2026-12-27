@@ -69,9 +69,9 @@ public class RecoveryLoop {
         }
     }
 
-    /** 당기기를 확인할 때가 아니면 null. */
+    /** 당기기를 확인할 때가 아니거나 종료로 중단됐으면 null. */
     private RecoveryPuller.PullResult pullIfDue() {
-        if (!health.pullCheckDue(clock.instant())) {
+        if (Thread.currentThread().isInterrupted() || !health.pullCheckDue(clock.instant())) {
             return null;
         }
         Instant aliveAt = health.aliveAt();

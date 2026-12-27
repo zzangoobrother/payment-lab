@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -38,7 +39,8 @@ public class RecoveryScheduler implements SmartLifecycle {
     private final Duration pollInterval;
     /** 돌고 있지 않으면 비어 있다. */
     private final List<ScheduledExecutorService> executors = new ArrayList<>();
-    private volatile boolean stopping;
+    /** 마지막 실행의 중단 표시. 실행마다 새로 만들어, 제한 시간을 넘겨 남은 옛 스레드는 다시 시작해도 멈춘 채다. */
+    private AtomicBoolean stopping = new AtomicBoolean();
 
     public RecoveryScheduler(RecoveryWorker worker, RecoveryPuller puller, ProviderCircuits circuits,
             RecoveryProperties properties, Clock clock) {
@@ -55,11 +57,12 @@ public class RecoveryScheduler implements SmartLifecycle {
         if (!executors.isEmpty()) {
             return;
         }
-        stopping = false;
+        AtomicBoolean stopped = new AtomicBoolean();
+        stopping = stopped;
         loops.forEach((provider, loop) -> {
             ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("recovery-" + provider).daemon().factory());
-            executor.scheduleWithFixedDelay(() -> tick(provider, loop), 0, pollInterval.toNanos(),
+            executor.scheduleWithFixedDelay(() -> tick(provider, loop, stopped), 0, pollInterval.toNanos(),
                     TimeUnit.NANOSECONDS);
             executors.add(executor);
         });
@@ -74,7 +77,7 @@ public class RecoveryScheduler implements SmartLifecycle {
     /** 이어 달리기를 멈추고 스레드를 중단시킨 뒤 끝나기를 기다린다. */
     @Override
     public synchronized void stop() {
-        stopping = true;
+        stopping.set(true);
         executors.forEach(ScheduledExecutorService::shutdownNow);
         // 스레드 종료 대기는 업무 시각이 아니므로 주입한 Clock을 쓰지 않는다(테스트 시계는 흐르지 않는다)
         long deadline = System.nanoTime() + SHUTDOWN_WAIT.toNanos();
@@ -96,10 +99,10 @@ public class RecoveryScheduler implements SmartLifecycle {
     }
 
     /** 예외가 밖으로 나가면 뒤의 주기가 모두 멈추므로 무엇이든 여기서 잡는다. */
-    private void tick(String provider, RecoveryLoop loop) {
+    private void tick(String provider, RecoveryLoop loop, AtomicBoolean stopped) {
         try {
             boolean more = true;
-            while (more && !stopping && !Thread.currentThread().isInterrupted()) {
+            while (more && !stopped.get() && !Thread.currentThread().isInterrupted()) {
                 more = loop.runOnce();
             }
         } catch (Throwable e) {

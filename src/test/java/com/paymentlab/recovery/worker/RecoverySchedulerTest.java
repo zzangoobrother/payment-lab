@@ -178,6 +178,63 @@ class RecoverySchedulerTest extends RecoveryScenarios {
         }
     }
 
+    @Test
+    void restartDoesNotReviveAThreadThatOutlivedStop() throws InterruptedException {
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<Thread> oldThread = new AtomicReference<>();
+        AtomicInteger oldRuns = new AtomicInteger();
+        RecoveryWorker stubbornWorker = mock(RecoveryWorker.class);
+        when(stubbornWorker.runOnce(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            if (!"A".equals(invocation.getArgument(1))) {
+                return new RecoveryWorker.RunReport(0, false);
+            }
+            oldThread.compareAndSet(null, Thread.currentThread());
+            if (Thread.currentThread() != oldThread.get()) {
+                return new RecoveryWorker.RunReport(0, false);
+            }
+            if (oldRuns.incrementAndGet() == 1) {
+                blocked.countDown();
+                // 인터럽트를 삼키며 종료 대기 시간을 넘겨 버티는 호출
+                while (true) {
+                    try {
+                        release.await();
+                        break;
+                    } catch (InterruptedException e) {
+                        // 버린다
+                    }
+                }
+            }
+            return new RecoveryWorker.RunReport(properties.maxTasksPerRun(), false);
+        });
+        RecoveryPuller idlePuller = mock(RecoveryPuller.class);
+        when(idlePuller.pull(anyString(), any())).thenReturn(new RecoveryPuller.PullResult(0, false, false));
+        RecoveryProperties hourly = new RecoveryProperties(true, Duration.ofHours(1), properties.maxTasksPerRun(),
+                properties.taskLease(), properties.alertAfter(), properties.maxApplyFailures(),
+                properties.probeInterval());
+        RecoveryScheduler scheduler = new RecoveryScheduler(stubbornWorker, idlePuller, providerCircuits, hourly,
+                testTime.clock());
+        var circuit = providerCircuits.circuitBreaker("A");
+        circuit.transitionToOpenState();
+        circuit.transitionToHalfOpenState();
+        circuit.transitionToClosedState();
+
+        try {
+            scheduler.start();
+            assertThat(blocked.await(10, TimeUnit.SECONDS)).isTrue();
+            scheduler.stop();
+            assertThat(oldThread.get().isAlive()).isTrue();
+            scheduler.start();
+            release.countDown();
+
+            await().atMost(Duration.ofSeconds(5)).until(() -> !oldThread.get().isAlive());
+            assertThat(oldRuns.get()).isEqualTo(1);
+        } finally {
+            release.countDown();
+            scheduler.stop();
+        }
+    }
+
     private static List<String> recoveryThreads() {
         return Thread.getAllStackTraces().keySet().stream()
                 .filter(Thread::isAlive)

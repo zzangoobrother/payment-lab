@@ -74,6 +74,8 @@ python3 bench/payment/bench.py down
 
 `results/<label>.json`에는 명령과 인자, 환경(하드웨어, Docker, MySQL, k6, 힙, jar의 SHA-256과 커밋, 도구의 커밋), 시작할 때의 `payment` 행 수, 호스트와 MySQL 컨테이너의 시계 차이, k6 요약, 판정, 검산, 복구 적체의 최댓값, 회로 전이, 알림 구간과 알림 식의 최댓값이 들어간다.
 
+- 장애가 실제로 걸리지 않았으면(`lost`·`single`은 프록시가 버린 요청 0건, `slow`는 늦춘 요청 0건) 무효다.
+- `not_sent`는 판정을 고정한 때의 값이다. 남은 복구를 기다린 뒤에 본 값은 `not_sent_after_drain`, `without_result_seconds_after_drain`이다.
 - 버려진 요청이 있거나, 응답이 0건이거나, k6가 비정상 종료했거나(`SIGINT`로 끊은 것은 제외), 시계가 1초 넘게 다르면 무효다.
 - 어느 명령이든 남은 복구를 기다린 뒤에 검산한다. 판정값은 기다리기 전에 고정한 것이다.
 - 확정되지 않은 것이 남으면 `verdict.p95`와 `max`는 `null`이고, 확정된 것만의 값은 `resolved_p95`, `resolved_max`다.

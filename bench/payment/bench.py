@@ -93,6 +93,13 @@ def reject(verdict, reason):
         verdict.update(valid=False, passed=False, invalid_reason=reason)
 
 
+def require_dropped(verdict, extra, proxy):
+    """응답 유실이 실제로 걸렸는지 본다. 프록시가 버린 요청이 없으면 장애 없이 잰 것이다."""
+    extra['proxy_drop_requests'] = proxy.stats()['drop']['requests']
+    if not extra['proxy_drop_requests']:
+        reject(verdict, '프록시가 응답을 버린 요청이 없어 장애가 걸리지 않았습니다')
+
+
 def judged(ids, released, deadline, **rule):
     """대상이 확정되거나 deadline이 될 때까지 기다려 판정을 고정한다."""
     found = faults.wait_resolved(ids, deadline)
@@ -108,15 +115,16 @@ def judged(ids, released, deadline, **rule):
 
 
 def check_window(ids, verdict):
-    """결과가 없는 대상이 기한 뒤 미처리로 끝났는지 본다. 남은 복구가 끝난 뒤에 부른다."""
+    """결과가 없는 대상이 기한 뒤 미처리로 끝났는지 본다. 남은 복구가 끝난 뒤에 부른다.
+    판정 때 고정한 값은 고치지 않고, 여기서 본 값은 *_after_drain으로 남긴다. 기한 위반이면 불합격이다."""
     records = faults.records(ids)
     found = faults.states(ids)
     not_sent = {i for i in ids if measure.never_sent(found[i][2], found[i][3])}
     rows = [(i, found[i][0], found[i][1], found[i][2], found[i][3]) for i in ids
             if i not in not_sent and records.get(i, (None,))[0] not in ('APPROVED', 'DECLINED')]
-    verdict['not_sent'] = len(not_sent)
+    verdict['not_sent_after_drain'] = len(not_sent)
     violations = measure.window_violations(rows)
-    verdict['without_result_seconds'] = [None if done is None else round(done - created, 3)
+    verdict['without_result_seconds_after_drain'] = [None if done is None else round(done - created, 3)
                                          for _, created, done, _, _ in rows]
     verdict['window_violations'] = violations
     if violations:
@@ -147,6 +155,8 @@ def recover(args, app, proxy):
             verdict.update(valid=False, passed=False, invalid_reason='대상 ID 집합이 달라졌습니다')
         extra['load'] = stop_load(load)
     reject(verdict, measure.load_problem(extra['load']))
+    if args.fault == 'lost':
+        require_dropped(verdict, extra, proxy)
     return extra, verdict, ids
 
 
@@ -178,6 +188,7 @@ def single(args, app, proxy):
     verdict = judged(ids, released, released + JUDGE_SECONDS, exactly=1)
     if faults.pick(released) != ids:
         verdict.update(valid=False, passed=False, invalid_reason='대상 ID 집합이 달라졌습니다')
+    require_dropped(verdict, extra, proxy)
     return extra, verdict, ids
 
 
@@ -260,6 +271,8 @@ def slow(args, app, proxy):
     # P-1은 시간 기준이 없다(비율은 기록만 한다). 측정이 유효하고 기한 위반이 없으면 합격이다
     verdict['passed'] = verdict['valid']
     reject(verdict, measure.load_problem(summary))
+    if not stats['delayed']:
+        reject(verdict, '프록시가 늦춘 요청이 없어 장애가 걸리지 않았습니다')
     extra.update(load=summary, load_cut_at=cut, unknown_payments=len(payments),
                  proxy={**stats, 'delayed_ratio': stats['delayed'] / stats['requests'] if stats['requests'] else None})
     return extra, verdict, ids
@@ -316,8 +329,9 @@ def measurement(args):
             started = time.time()
             with faults.OverdueSampler() as sampler:
                 extra, verdict, window_ids = MEASUREMENTS[args.command](args, app, proxy)
-            # 어느 명령이든 남은 복구가 끝난 뒤에 검산한다. 판정값은 앞에서 고정한 것을 그대로 쓴다
-            drained = faults.drain()
+                # 어느 명령이든 남은 복구가 끝난 뒤에 검산한다. 판정값은 앞에서 고정한 것을 그대로 쓴다.
+                # 판정 뒤에 남은 적체도 봐야 하므로 표본기가 도는 동안 기다린다
+                drained = faults.drain()
             if window_ids is not None:
                 check_window(window_ids, verdict)
             checked = audit.run()

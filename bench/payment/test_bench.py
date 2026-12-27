@@ -247,8 +247,68 @@ class NotSentTest(unittest.TestCase):
                 mock.patch.object(faults, 'states', return_value=found):
             verdict = bench.judged([1, 2], 0.0, 0.0, minimum=1)
             bench.check_window([1, 2], verdict)
-        self.assertEqual((1, [], []), (verdict['not_sent'], verdict['window_violations'],
-                                       verdict['without_result_seconds']))
+        self.assertEqual((1, 1, [], []), (verdict['not_sent'], verdict['not_sent_after_drain'],
+                                          verdict['window_violations'],
+                                          verdict['without_result_seconds_after_drain']))
+
+    def test_values_frozen_at_judgement_are_not_rewritten_after_the_drain(self):
+        frozen = {'passed': True, 'not_sent': 0, 'without_result': 1}
+        verdict = dict(frozen)
+        found = {1: (0.0, 1.0, 'NOT_SENT', 'CIRCUIT_OPEN')}
+        with mock.patch.object(faults, 'records', return_value={}), \
+                mock.patch.object(faults, 'states', return_value=found):
+            bench.check_window([1], verdict)
+        self.assertEqual(frozen, {key: verdict[key] for key in frozen})
+        self.assertEqual((1, []), (verdict['not_sent_after_drain'], verdict['without_result_seconds_after_drain']))
+
+
+class FaultAppliedTest(unittest.TestCase):
+    """장애가 실제로 걸리지 않았으면 측정은 무효다."""
+    LOAD = {'dropped': 0, 'responses': {'201:PAID': 1}, 'k6_exit_code': 0, 'interrupted': False}
+
+    def run_command(self, command, stats, **args):
+        proxy = mock.Mock()
+        proxy.stats.return_value = stats
+        load = mock.MagicMock()
+        load.__enter__.return_value = load
+        load.result.return_value = self.LOAD
+        load.unknown_payments.return_value = []
+
+        @contextlib.contextmanager
+        def fault(kind, proxy):
+            yield lambda: (0.0, 0.0)
+
+        with mock.patch.object(environment, 'Load', return_value=load), \
+                mock.patch.object(faults, 'fault', fault), \
+                mock.patch.object(faults, 'wait_older_transactions'), \
+                mock.patch.object(faults, 'pick', return_value=[]), \
+                mock.patch.object(faults, 'attempts_of_payments', return_value=[]), \
+                mock.patch.object(bench, 'pay', return_value=(202, 'UNKNOWN')), \
+                mock.patch.object(bench, 'judged', return_value={'valid': True, 'passed': True}), \
+                mock.patch.object(bench.time, 'sleep'):
+            _, verdict, _ = command(mock.Mock(label='unit', **args), None, proxy)
+        return verdict
+
+    def assert_applied(self, expected, verdict):
+        self.assertEqual((expected, expected), (verdict['valid'], verdict['passed']))
+        if not expected:
+            self.assertIn('장애', verdict['invalid_reason'])
+
+    def test_slow_without_a_delayed_request_is_invalid(self):
+        for delayed, expected in ((0, False), (1, True)):
+            stats = {'slow': {'requests': 100, 'delayed': delayed}}
+            self.assert_applied(expected, self.run_command(bench.slow, stats))
+
+    def test_lost_without_a_dropped_request_is_invalid(self):
+        for dropped, expected in ((0, False), (1, True)):
+            stats = {'drop': {'requests': dropped}}
+            self.assert_applied(expected, self.run_command(bench.recover, stats, fault='lost', seconds=1,
+                                                           quiet=False))
+            self.assert_applied(expected, self.run_command(bench.single, stats, seconds=1))
+
+    def test_paused_does_not_depend_on_the_proxy_drop_count(self):
+        verdict = self.run_command(bench.recover, {'drop': {'requests': 0}}, fault='paused', seconds=1, quiet=False)
+        self.assert_applied(True, verdict)
 
 
 class ProviderSqlTest(unittest.TestCase):
@@ -357,7 +417,8 @@ class MeasurementTest(unittest.TestCase):
                 mock.patch.object(bench, 'RESULTS', tmp),
                 mock.patch.object(faults, 'Proxy'),
                 mock.patch.object(faults, 'OverdueSampler', return_value=mock.MagicMock(**{
-                    '__enter__.return_value.result.return_value': {}})),
+                    '__enter__.return_value.result.return_value': {},
+                    '__exit__.side_effect': record('sampler_stopped', False)})),
                 mock.patch.object(faults, 'drain', side_effect=record('drain', drained)),
                 mock.patch.object(audit, 'run', side_effect=record('audit', {
                     'passed': audited, 'failures': {}, 'parked': 0, 'counts': {'ledger': 1, 'approved': 1}})),
@@ -382,6 +443,10 @@ class MeasurementTest(unittest.TestCase):
         self.assertLess(calls.index('require_mocks'), calls.index('reset_databases'))
         self.assertLess(calls.index('wait_scraped'), calls.index('load'))
         self.assertEqual((0, True, True), (code, result['passed'], result['drained']))
+
+    def test_backlog_is_sampled_until_recovery_has_drained(self):
+        _, _, calls = self.measure('load', {'valid': True, 'passed': True})
+        self.assertLess(calls.index('drain'), calls.index('sampler_stopped'))
 
     def test_top_level_pass_follows_drain_audit_and_verdict(self):
         for options in ({'drained': False}, {'audited': False}):

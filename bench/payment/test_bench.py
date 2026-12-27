@@ -233,11 +233,29 @@ class BacklogTest(unittest.TestCase):
         found = {1: (0.0, 1798344010.0, 'SUCCEEDED', None), 2: (0.0, 1798344045.0, 'SUCCEEDED', None)}
         with mock.patch.object(bench, 'insert_backlog') as insert, \
                 mock.patch.object(bench, 'judged', return_value={'valid': True, 'passed': True}), \
-                mock.patch.object(faults, 'states', return_value=found):
+                mock.patch.object(faults, 'wait_resolved', return_value=found):
             extra, verdict, window = bench.backlog(mock.Mock(rows=2), app, None)
         insert.assert_called_once_with(2)
         self.assertEqual((25.0, True, None), (verdict['pull_to_done_seconds'], verdict['passed'], window))
         self.assertEqual(1798344000.0, extra['app_down'][1])
+
+    def test_a_resolution_after_the_limit_is_not_counted(self):
+        ready = 1798344000.0                           # 2026-12-27T13:00:00+09:00
+        app = mock.Mock()
+        app.start.return_value = ready
+        # 상한 10초 전에야 앞당겼고, 한 건은 상한 5초 뒤에 확정됐다. 앞당긴 때부터는 15초다
+        app.log.read_text.return_value = ('2026-12-27T13:09:50.000+09:00 INFO 밀린 복구 조회를 앞당겼습니다: '
+                                          'provider=A, count=2\n')
+        found = {1: (0.0, ready + 595.0, 'SUCCEEDED', None), 2: (0.0, ready + 605.0, 'SUCCEEDED', None)}
+        records = {1: ('APPROVED', ready), 2: ('APPROVED', ready)}
+        with mock.patch.object(bench, 'insert_backlog'), \
+                mock.patch.object(faults, 'states', return_value=found), \
+                mock.patch.object(faults, 'records', return_value=records), \
+                mock.patch.object(faults.time, 'time', return_value=ready + 606.0), \
+                mock.patch.object(faults.time, 'sleep'):
+            _, verdict, _ = bench.backlog(mock.Mock(rows=2), app, None)
+        self.assertEqual((1, 1, None, False), (verdict['resolved'], verdict['unresolved'],
+                                               verdict['pull_to_done_seconds'], verdict['passed']))
 
 
 class NotSentTest(unittest.TestCase):
@@ -281,7 +299,7 @@ class NotSentTest(unittest.TestCase):
 
 class FaultAppliedTest(unittest.TestCase):
     """장애가 실제로 걸리지 않았으면 측정은 무효다."""
-    LOAD = {'dropped': 0, 'responses': {'201:PAID': 1}, 'k6_exit_code': 0, 'interrupted': False}
+    LOAD = {'dropped': 0, 'started': 1, 'responses': {'201:PAID': 1}, 'k6_exit_code': 0, 'interrupted': False}
 
     def run_command(self, command, stats, summary=None, **args):
         proxy = mock.Mock()
@@ -331,6 +349,25 @@ class FaultAppliedTest(unittest.TestCase):
                                    seconds=1, quiet=False)
         self.assert_applied(True, verdict)
 
+    def test_unfinished_requests_invalidate_slow_but_not_a_run_that_cuts_the_load(self):
+        summary = {**self.LOAD, 'started': 3}
+        verdict = self.run_command(bench.slow, {'slow': {'requests': 100, 'delayed': 1}}, summary=summary)
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertIn('2건', verdict['invalid_reason'])
+        # restart도 SIGINT로 부하를 끊는다
+        app = mock.Mock()
+        app.start.return_value = 0.0
+        load = mock.MagicMock()
+        load.__enter__.return_value = load
+        load.result.return_value = {**summary, 'interrupted': True}
+        with mock.patch.object(environment, 'Load', return_value=load), \
+                mock.patch.object(environment, 'sql', return_value=[['1']]), \
+                mock.patch.object(faults, 'wait_resolved', return_value={1: (0.0, 1.0, 'SUCCEEDED', None)}), \
+                mock.patch.object(bench.time, 'sleep'):
+            _, verdict, _ = bench.restart(mock.Mock(label='unit'), app, None)
+        load.stop.assert_called_once_with()
+        self.assertEqual((True, True), (verdict['valid'], verdict['passed']))
+
     def test_slow_without_a_delayed_request_is_invalid(self):
         for delayed, expected in ((0, False), (1, True)):
             stats = {'slow': {'requests': 100, 'delayed': delayed}}
@@ -361,6 +398,22 @@ class WaitResolvedTest(unittest.TestCase):
             found = faults.wait_resolved([1, 2, 3], 100.0)
         self.assertEqual([99.0, 100.0, None], [found[i][1] for i in (1, 2, 3)])
         self.assertEqual((0.0, None, 'SUCCEEDED', None), found[3])
+
+    def test_a_query_that_started_before_the_deadline_is_not_the_last(self):
+        clock = [99.5]
+        snapshots = [{1: (0.0, None, 'UNKNOWN', None), 2: (0.0, None, 'UNKNOWN', None)},
+                     {1: (0.0, 99.9, 'SUCCEEDED', None), 2: (0.0, None, 'UNKNOWN', None)}]
+
+        def states(ids):
+            # 첫 조회는 상한 전에 시작해 상한 뒤에 끝난다. 세 번째 조회가 있으면 pop이 실패한다
+            clock[0] = 100.2
+            return snapshots.pop(0)
+
+        with mock.patch.object(faults, 'states', side_effect=states), \
+                mock.patch.object(faults.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(faults.time, 'sleep'):
+            found = faults.wait_resolved([1, 2], 100.0)
+        self.assertEqual([99.9, None], [found[i][1] for i in (1, 2)])
 
 
 class ProviderSqlTest(unittest.TestCase):

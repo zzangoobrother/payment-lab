@@ -100,9 +100,11 @@ def require_dropped(verdict, extra, proxy):
         reject(verdict, '프록시가 응답을 버린 요청이 없어 장애가 걸리지 않았습니다')
 
 
-def judged(ids, released, deadline, **rule):
-    """대상이 확정되거나 deadline이 될 때까지 기다려 판정을 고정한다."""
-    found = faults.wait_resolved(ids, deadline)
+def judged(ids, released, deadline, found=None, **rule):
+    """대상이 확정되거나 deadline이 될 때까지 기다려 판정을 고정한다.
+    found는 확정 시각을 따로 써야 하는 호출자가 이미 읽은 wait_resolved의 결과다."""
+    if found is None:
+        found = faults.wait_resolved(ids, deadline)
     records = faults.records(ids)
     not_sent = {i for i in ids if measure.never_sent(found[i][2], found[i][3])}
     verdict = measure.judge(released, [(i, found[i][1]) for i in ids], records, not_sent=not_sent, **rule)
@@ -247,8 +249,10 @@ def backlog(args, app, proxy):
     insert_backlog(args.rows)
     ready = app.start()
     ids = list(range(1, args.rows + 1))
-    judged_verdict = judged(ids, ready, ready + JUDGE_SECONDS, exactly=args.rows)
-    found = faults.states(ids)
+    deadline = ready + JUDGE_SECONDS
+    # 판정과 앞당긴 뒤의 시간이 같은 확정 시각(상한까지)을 쓴다
+    found = faults.wait_resolved(ids, deadline)
+    judged_verdict = judged(ids, ready, deadline, found=found, exactly=args.rows)
     pulled = measure.pulled_at(app.log.read_text(errors='replace'))
     verdict = measure.backlog_verdict(judged_verdict, ready, pulled, [found[i][1] for i in ids])
     return {'ready_at': ready, 'pulled_at': pulled, 'app_down': [stopped, ready]}, verdict, None
@@ -270,7 +274,8 @@ def slow(args, app, proxy):
     verdict = judged(ids, 0.0, cut + JUDGE_SECONDS, minimum=20, count_only_below_minimum=True)
     # P-1은 시간 기준이 없다(비율은 기록만 한다). 측정이 유효하고 기한 위반이 없으면 합격이다
     verdict['passed'] = verdict['valid']
-    reject(verdict, measure.load_problem(summary))
+    # 부하를 끊지 않고 끝까지 기다렸으므로 끝나지 않은 요청이 있으면 안 된다
+    reject(verdict, measure.load_problem(summary) or measure.unfinished_problem(summary))
     if not stats['delayed']:
         reject(verdict, '프록시가 늦춘 요청이 없어 장애가 걸리지 않았습니다')
     extra.update(load=summary, load_cut_at=cut, unknown_payments=len(payments),

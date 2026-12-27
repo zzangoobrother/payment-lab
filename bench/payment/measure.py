@@ -161,7 +161,7 @@ def load_problem(load):
 
 
 def unfinished_problem(load):
-    """보낸 요청이 모두 응답으로 집계되지 않았으면 그 까닭. 부하를 SIGINT로 끊지 않는 정상 부하에만 쓴다."""
+    """보낸 요청이 모두 응답으로 집계되지 않았으면 그 까닭. 부하를 SIGINT로 끊지 않는 측정(load, soak, slow)에만 쓴다."""
     unfinished = load['started'] - sum(load['responses'].values())
     return f'끝나지 않은 요청이 {unfinished}건 있습니다' if unfinished else None
 

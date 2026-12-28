@@ -27,6 +27,8 @@ PORT = 28080
 BASE_URL = f'http://127.0.0.1:{PORT}'
 MEMBER_ID = 1
 COMPOSE = ['docker', 'compose', '-p', PROJECT, '-f', str(HERE / 'compose.yml')]
+# Ctrl+C, 종료 요청, 터미널 창 닫기
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DOWN = ['down', '-v', '--rmi', 'local', '--remove-orphans']
 # 환경 변수의 프록시 설정과 상관없이 내 컴퓨터의 앱에 바로 보낸다
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -40,8 +42,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='응답이 사라진 결제가 이중 승인 없이 확정되는지 보여 주는 시연')
     parser.add_argument('--keep', action='store_true', help='끝난 뒤 컨테이너를 남긴다')
     keep = parser.parse_args(argv).keep
-    signal.signal(signal.SIGINT, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
+    for number in SIGNALS:
+        signal.signal(number, interrupt)
     try:
         require_docker()
         say('앞에서 남은 시연 컨테이너를 확인하는 중')
@@ -95,7 +97,7 @@ def start(env):
     """jar를 만들고 컨테이너를 띄운 뒤, 앱이 인증을 요구하며 응답할 때까지 기다린다."""
     say('jar를 만드는 중 (처음에는 몇 분 걸립니다)')
     run(['./gradlew', ':bootJar', ':mock-gateway:bootJar'], 'jar 빌드')
-    say('MySQL, Mock 결제사 A·B, 앱을 띄우는 중')
+    say('MySQL, Mock 결제사 A·B, 앱을 띄우는 중 (처음에는 이미지를 받느라 몇 분 걸립니다)')
     run([*COMPOSE, 'up', '-d', '--build'], '컨테이너 기동', env=env)
     say('앱이 응답하기를 기다리는 중 (최대 120초)')
     deadline = time.monotonic() + 120
@@ -114,20 +116,22 @@ def start(env):
 
 def clean_up():
     """만든 것을 지운다. 실패하면 직접 지우는 방법을 알려 주고 False를 돌려준다."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for number in SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
     say('\n정리하는 중 (컨테이너, 볼륨, 이미지)')
     try:
         # 터미널의 Ctrl+C는 자식 프로세스에도 가므로, 지우는 명령은 따로 떼어 실행한다
-        run([*COMPOSE, *DOWN], '정리', start_new_session=True)
+        # 신호를 무시하는 동안 Docker가 멈추면 끝낼 방법이 없으므로 시간을 제한한다
+        run([*COMPOSE, *DOWN], '정리', start_new_session=True, timeout=120)
     except DemoFailure as failure:
         say(f'{failure}\n직접 지우려면: {down_command()}')
         return False
+    say('정리했습니다')
     return True
 
 
 def explain_keep():
-    say('\n컨테이너를 남겨 둡니다 (--keep)')
+    say('\n띄운 컨테이너를 지우지 않습니다 (--keep)')
     say(f'  지우기       {down_command()}')
     say(f'  비밀값 보기  docker compose -p {PROJECT} exec app printenv PAYMENT_ONLINE_TOKEN')
 
@@ -142,15 +146,18 @@ def down_command():
 
 def interrupt(signum, frame):
     # 정리 중에 다시 눌러도 끊기지 않게, 첫 신호 뒤의 신호는 무시한다
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for number in SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
 def run(command, step, **options):
     """저장소 루트에서 명령을 실행한다. 성공하면 출력을 돌려주고, 실패하면 마지막 20줄을 보여 준다."""
-    result = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors='replace', **options)
+    try:
+        result = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors='replace', **options)
+    except subprocess.TimeoutExpired as expired:
+        raise DemoFailure(f'{step} 실패 ({expired.timeout:.0f}초 안에 끝나지 않음)')
     if result.returncode:
         tail = '\n'.join(result.stdout.splitlines()[-20:])
         raise DemoFailure(f'{step} 실패 (종료 코드 {result.returncode})\n{tail}')
@@ -172,9 +179,9 @@ def scenes(token):
 
     say('\n[2] 응답이 사라진 결제')
     # Mock은 승인을 저장한 뒤 4초 늦게 답하고, 앱은 2초에 끊는다
-    lost = ('demo-key-2', 'DEMO-2', 80000, 'mock-delay-4000')
+    lost_request = ('demo-key-2', 'DEMO-2', 80000, 'mock-delay-4000')
     sent = time.monotonic()
-    status, body = pay(token, *lost)
+    status, body = pay(token, *lost_request)
     answered = time.monotonic()
     check('장면 2 첫 응답', (202, 'UNKNOWN'), (status, body.get('status')))
     payment_id = body['paymentId']
@@ -192,7 +199,7 @@ def scenes(token):
     check_counts(payment_id, total=2)
 
     say('\n[3] 같은 요청 재전송')
-    status, body = pay(token, *lost)
+    status, body = pay(token, *lost_request)
     check('장면 3 응답', (200, 'PAID'), (status, body.get('status')))
     check('장면 3의 paymentId', payment_id, body.get('paymentId'))
     row('POST /v1/payments', f'{status} {body["status"]}', '(같은 paymentId, 다시 승인하지 않는다)')
@@ -215,9 +222,9 @@ def check(label, expected, actual):
 
 # ---- HTTP ----
 
-def pay(token, key, order_ref, amount, auth_token):
+def pay(token, key, order_ref, amount, card_token):
     body = {'orderRef': order_ref, 'channel': 'ONLINE', 'legs': [{'method': 'CARD', 'amount': amount}],
-            'authToken': auth_token}
+            'authToken': card_token}
     return call('POST', '/v1/payments', token, body, {'Idempotency-Key': key})
 
 
@@ -287,7 +294,10 @@ def total_approvals():
 # ---- 출력 ----
 
 def say(text):
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass  # 출력을 받던 쪽(tee, 닫힌 터미널)이 먼저 끝나도 정리는 해야 한다
 
 
 def row(what, result, note=''):

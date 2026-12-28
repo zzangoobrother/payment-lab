@@ -11,7 +11,7 @@
 | [0003](0003-idempotency-with-mysql-constraints.md) | 멱등성과 주문 중복 차단은 MySQL의 제약과 잠금으로 한다 | 판정하는 곳이 DB 하나다 |
 | [0004](0004-recovery-task-table-with-lease.md) | 복구 작업은 DB 테이블과 lease로 돌린다 | 앱이 죽어도 할 일이 남는다 |
 | [0005](0005-provider-isolation-and-safe-failover.md) | 결제사마다 장애를 격리하고, 보내지 않은 것이 확실할 때만 우회한다 | 두 결제사가 모두 승인하는 일을 막는다 |
-| [0006](0006-point-reserve-then-confirm.md) | 포인트는 예약 뒤 확정하고, 영구 실패면 카드를 보상 취소한다 | 결과를 모르는 동안 두 번 쓰이지 않게 한다 |
+| [0006](0006-point-reserve-then-confirm.md) | 포인트는 예약 뒤 확정하고, 영구 실패면 카드를 보상 취소한다(예약 해제는 명세와 다름) | 결과를 모르는 동안 두 번 쓰이지 않게 한다 |
 | [0007](0007-no-spring-batch.md) | 정산에 Spring Batch를 쓰지 않는다(명세와 다름) | 처음 까닭은 기록이 없다. 뒤에는 실행 기록이 두 벌이 되는 것을 피했다 |
 | [0008](0008-immutable-settlement-close.md) | 마감한 정산은 고치지 않고 조정을 남긴다 | 그때 확정한 값을 보존한다 |
 | [0009](0009-pull-forward-on-provider-recovery.md) | 결제사가 살아나면 밀린 조회를 앞당긴다 | 조회 간격을 지키면서 긴 장애 뒤를 빨리 끝낸다 |

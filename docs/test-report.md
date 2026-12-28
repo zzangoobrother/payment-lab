@@ -22,8 +22,8 @@
 
 | 불변식 | 지키는 곳 | 검증하는 테스트 |
 |---|---|---|
-| I-01 요청 금액 = Leg 금액 합. 모든 금액은 양수 KRW 정수 | `Payment.start`, `chk_payment_amount`, `chk_payment_leg_amount` | `PaymentTest.rejectsLegSumMismatch`, `rejectsNonPositiveLegAmount`, `legSumOverflowIsAmountMismatch`, `PaymentServiceIntegrationTest.amountMismatchCreatesNothing`, `MoneyTest.rejectsNegativeValue` |
-| I-02 PAID면 모든 Leg가 승인·사용 확정이고 합계가 결제액과 같다 | `Payment.markPaid`, `CardLedgerEvidence` | `PaymentTest.markPaidRequiresAllLegsApprovedAndSumEqualsAmount`, `markPaidRejectsDuplicateOrMissingLeg`, `rejectsInvalidApprovalEvidence`, `CardLedgerEvidenceTest.cardLedgerEvidenceKeepsAttemptChecks` |
+| I-01 요청 금액 = Leg 금액 합. 모든 금액은 양수 KRW 정수 | `Payment.start`, 설정 `accept-float-as-int: false`, `chk_payment_amount`, `chk_payment_leg_amount` | `PaymentTest.rejectsLegSumMismatch`, `rejectsNonPositiveLegAmount`, `legSumOverflowIsAmountMismatch`, `PaymentServiceIntegrationTest.amountMismatchCreatesNothing`, `MoneyTest.rejectsNegativeValue`, `PaymentApiTest.fractionalAmountIsRejected` |
+| I-02 PAID면 모든 Leg가 승인·사용 확정이고 합계가 결제액과 같다 | `Payment.markPaid`, `CardLedgerEvidence` | `PaymentTest.markPaidRequiresAllLegsApprovedAndSumEqualsAmount`, `markPaidRejectsDuplicateOrMissingLeg`, `rejectsInvalidApprovalEvidence`, `CardLedgerEvidenceTest.cardLedgerEvidenceKeepsAttemptChecks`, `PointPaymentTest.pointOnlyPaymentIsPaidInOneTransaction` |
 | I-03 Leg 누적 취소액 ≤ 승인액. CANCELED면 순결제액 0 | `Payment.markCanceled`, `uk_payment_entry_leg_action` | `PaymentTest.markCanceledRequiresCancelEqualToAuthorizationPerLeg`, `markCanceledRejectsMissingCancellation`, `PointAcceptanceTest.t08bLostCancelResponseRestoresExactlyOnce` |
 | I-04 총 잔액 = 원장 합. 사용 가능 = 총 잔액 − 예약 ≥ 0 | 계정 행 잠금, `chk_point_account_amounts` | `PointAcceptanceTest.t06ConcurrentPointUseKeepsAvailableNonNegative`, `t07CardDeclineAfterReservationLeavesNoUse`, `t08bLostCancelResponseRestoresExactlyOnce`(셋 다 `PointInvariants.check` 호출), `PointSchemaTest.accountReservedAboveBalanceIsRejected` |
 | I-05 같은 명령·외부 참조는 원장에 최대 1회. UNKNOWN은 새 승인의 근거가 아니다 | `uk_idempotency_scope_operation_key`, `uk_payment_entry_source_ref`, `uk_point_ledger_ref_action`, `uk_payment_attempt_provider_request`, 주문 행 잠금 | `PaymentConcurrencyAcceptanceTest.t01_sameKeyConcurrent20Requests`, `SchemaConstraintTest.duplicateSourceRefIsRejected`, `duplicateIdempotencyKeyIsRejected`, `PointSchemaTest.duplicateUseLedgerForSameLegIsRejected`, `PaymentServiceIntegrationTest.newPaymentRejectedWhileUnknown`, `RecoveryAcceptanceTest.t03_responseLostIsRecoveredToPaid` |
@@ -58,15 +58,15 @@
 
 아래 수치는 개발용 노트북 한 대와 Docker의 MySQL에서 잰 값이며 운영 성능이 아니다. 개선 전 값은 1회 측정이다.
 
-"1분 내 확정"은 결제사에 결과가 있는 거래만 센다. 장애를 푼 시각과 결제사가 결과를 기록한 시각 중 늦은 쪽부터 잰다. 전체 정지에서는 56건 중 13~14건이 결제사에 기록이 없어 빠졌고, 이 건들은 유효 기한(5분) 뒤에 미처리로 확정됐다.
+장애는 결제사 A 한 곳에만 걸었다. "1분 내 확정"의 대상은 장애를 푸는 순간 미확정이던 A의 승인 시도다(5분 장애는 회차마다 56건). 그 뒤에 들어온 결제와 B의 승인은 넣지 않는다. 그 가운데 결제사에 결과가 있는 거래만 센다. 장애를 푼 시각과 결제사가 결과를 기록한 시각 중 늦은 쪽부터 잰다. 전체 정지에서는 56건 중 13~14건이 결제사에 기록이 없어 빠졌고, 이 건들은 유효 기한(5분)이 지난 뒤의 조회에서 미처리로 확정됐다. 시도를 만든 때부터 300.5~556.5초(약 5분~9분 17초)가 걸렸다. 보냈는지 확실하지 않아 조회가 계속 "기록 없음"일 때의 이야기다. 연결 실패처럼 보내지 않은 것이 확실하면 바로 끝난다(`PaymentNotSentTest`).
 
 | 항목 | 결과 | 근거 |
 |---|---|---|
-| 정상 결제 API p95(10/50/100 TPS, 3회 중앙값) | 176.2 / 123.3 / 126.4ms(목표 500ms 이하) | [5d](performance/phase5d-payment-load-recovery.md) |
-| 30초·2분·5분 응답 유실 뒤 1분 내 확정 | 9회 모두 100%. 5분 장애의 개선 전은 32.1% | [5d](performance/phase5d-payment-load-recovery.md) |
-| 결제사 전체 정지 5분 뒤 1분 내 확정 | 97.7%, 97.7%, 100%(목표 95%, 여유가 작다) | [5d](performance/phase5d-payment-load-recovery.md) |
+| 정상 결제 API p95(카드 단독, Mock 지연 100ms. 10/50/100 TPS, 3회 중앙값) | 176.2 / 123.3 / 126.4ms(목표 500ms 이하) | [5d](performance/phase5d-payment-load-recovery.md) |
+| A의 30초·2분·5분 응답 유실, 푸는 순간 미확정인 건의 1분 내 확정 | 9회 모두 100%. 5분 장애(56건)의 개선 전은 32.1%(18건) | [5d](performance/phase5d-payment-load-recovery.md) |
+| A의 전체 정지 5분. 미확정 56건 중 결과가 있는 42~43건의 1분 내 확정 | 97.7%, 97.7%, 100%(목표 95%, 여유가 작다) | [5d](performance/phase5d-payment-load-recovery.md) |
 | 중복 승인·원장 불일치 | 46회 모두 검산 통과 | [5d](performance/phase5d-payment-load-recovery.md) |
-| 정산 10만 건, 적재부터 마감까지(②~⑥) | 중앙값 56.06초(목표 600초) | [5c](performance/phase5c-settlement-batch.md) |
+| 정산 10만 건, 원천 파일 적재부터 마감까지 | 중앙값 56.06초(목표 600초) | [5c](performance/phase5c-settlement-batch.md) |
 
 ## 5. 실패에서 고친 것
 
@@ -74,7 +74,7 @@
 
 ### 5.1 5분 응답 유실 뒤 1분 내 확정 32.1% → 100%
 
-- **증상:** 결제사가 살아나도 1분 안에 확정된 거래가 32.1%(18/56, 1회)였다.
+- **증상:** 결제사 A의 응답이 5분 사라진 뒤, 결제사가 살아나도 1분 안에 확정된 비율이 32.1%(18/56, 1회)였다. 56건은 장애를 푸는 순간 미확정이던 A의 승인 시도다.
 - **원인:** 당시에는 장애가 길수록 다음 조회까지 남은 시간이 길었고, 결제사가 살아나도 그 조회를 앞당기지 않았다. 당시에는 복구 스레드가 하나라 응답 없는 결제사의 조회가 다른 작업도 늦췄다.
 - **고친 방법:** 조회 간격은 그대로 두고, 결제사가 살아난 것을 알면 밀린 조회를 앞당긴다. 결제사마다 30초 간격의 확인 조회를 하고 작업자를 결제사별로 나눴다.
 - **다시 확인:** 같은 장애를 3회 재서 모두 100%였다. 응답 유실 9회(30초·2분·5분)는 장애를 푸는 순간 실행할 작업이 밀려 있어 확정까지 걸린 시간의 p95가 2.4초 이하였다. 밀린 작업이 없는 한 건짜리 시험은 12.3~21.9초였다.
@@ -82,7 +82,7 @@
 
 ### 5.2 InnoDB 통계가 0행일 때 실행 계획이 나빠짐
 
-- **증상:** 10만 건 대사가 49.64초 걸렸다(lease 간격 34.25초). 같은 구조의 예비 실행은 13.0초였다.
+- **증상:** 건별 조회를 고친 뒤의 첫 10만 건 실행에서 대사가 49.64초 걸렸다(lease 간격 34.25초). 같은 구조의 예비 실행은 13.0초였다.
 - **원인:** 대량 적재 직후 통계가 아직 0행이면 묶음 `IN` 조회가 테이블 전체나 결제사 접두를 훑었다.
 - **고친 방법:** 있는 인덱스를 `FORCE INDEX`와 조인 순서로 지정했다. 대가는 조회가 인덱스 이름에 묶이는 것이다.
 - **다시 확인:** 3회가 12.8~13.7초였다. `BatchPlanTest`가 통계를 0으로 만들고 `EXPLAIN`을 검사한다.

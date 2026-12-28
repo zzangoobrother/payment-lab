@@ -18,7 +18,7 @@ public class PointReservationReader {
     public record Orphan(long reservationId, long paymentId) {
     }
 
-    /** POINT Leg는 FAILED인데 예약이 HELD인 것. 식별 조건은 README "포인트 이상 예약 대조"의 SQL과 같다. */
+    /** POINT Leg는 FAILED인데 예약이 HELD인 것. 식별 조건은 docs/operations.md "포인트 이상 예약 대조"의 SQL과 같다. */
     public List<Orphan> findOrphans() {
         return jdbcTemplate.query("""
                 SELECT r.id AS reservation_id, l.payment_id

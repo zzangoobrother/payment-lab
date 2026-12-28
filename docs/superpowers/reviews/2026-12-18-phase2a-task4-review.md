@@ -112,7 +112,7 @@ Task 4에서는 기존 lease 동작을 유지한다. Task 5에서 정책을 결�
 
 - [x] `./gradlew :test --tests 'com.paymentlab.recovery.*' --tests 'com.paymentlab.payment.domain.*' --rerun-tasks`로 도메인, Repository, 마이그레이션을 검증한다.
 - [x] `./gradlew test`와 `git diff --check`를 실행한다.
-- [x] M-1~M-3, L-1~L-4의 반영 여부와 미반영 사유를 보고한다. 후속 작업에서 결정할 내용과 이번에 실제 검증한 결과를 구분한다.
+- [x] M-1\~M-3, L-1\~L-4의 반영 여부와 미반영 사유를 보고한다. 후속 작업에서 결정할 내용과 이번에 실제 검증한 결과를 구분한다.
 
 ## 반영 결과
 

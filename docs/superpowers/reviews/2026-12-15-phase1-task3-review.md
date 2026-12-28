@@ -34,7 +34,7 @@ Docker Desktop을 시작한 뒤 프로젝트 루트에서 `./gradlew test --reru
 
   기존 테스트는 operation 차이만 검증해 UNIQUE에서 client_scope가 빠져도 통과한다. ONLINE/PAY/KEY-1 중복 거부와 ONLINE/REFUND/KEY-1 성공에 이어 POS/PAY/KEY-1을 저장하고 총 3행을 확인한다. 두 scope를 각각 조회해 올바른 paymentId가 반환되는지도 확인한다.
 
-- [x] **중복 오류의 원인이 의도한 UNIQUE 제약인지 확인한다** (79~99행, 139~146행).
+- [x] **중복 오류의 원인이 의도한 UNIQUE 제약인지 확인한다** (79\~99행, 139\~146행).
 
   `DataIntegrityViolationException`만 확인하면 다른 무결성 오류가 발생해도 테스트가 통과할 수 있다. 실제 예외 체인에서 JDBC 오류 코드 1062와 Hibernate가 제공하는 제약 이름의 형식을 확인한다. 테이블 접두사 유무를 고려해 아래 제약을 각각 식별한다. Task 5에서 멱등성 충돌만 재조회할 때 이 결과를 활용한다.
 

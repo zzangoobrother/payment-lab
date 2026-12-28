@@ -8,7 +8,7 @@
 
 | 단계 | 내용 | 검증 |
 |---|---|---|
-| Phase 1~3, 4a (완료) | 결제 코어, 복구, 취소, 라우팅, 포인트, 매입 청구, 승인·매입 대사 | T01~T08, T09의 승인·매입 부분 |
+| Phase 1\~3, 4a (완료) | 결제 코어, 복구, 취소, 라우팅, 포인트, 매입 청구, 승인·매입 대사 | T01\~T08, T09의 승인·매입 부분 |
 | **Phase 4b (이 문서)** | Mock의 지급 그룹과 영업일 닫기, 지급 예정·은행 입금 적재, 수수료 정책, 입금 대사 | T09의 입금 부분(100원 차이, 예정일 이전 대기) |
 | Phase 4c | 영업일 마감, 스냅샷, 재실행 해시, 조정 이력, 이슈 수동 종결, 수수료 정책 교체와 고정 | T10, T11 |
 
@@ -189,9 +189,9 @@ HEADER,{type},{source},{businessDate},{FINAL|PARTIAL}
 
 **행 검증** (어긋나면 파일 전체 거부)
 
-- `ACQUISITIONS`: `originalExtTxId`는 모든 행에 필수(1~64자). `payoutGroupId`는 `ACQUIRED`면 필수(1~64자), `REJECTED`면 빈 값이어야 한다.
-- `PAYOUTS`: `payoutGroupId`는 필수이고 1~64자다. `merchantId`가 `settlement.merchant-id`와 바이트로 같아야 한다(PDF p.14의 입금 대사 키에 가맹점이 들어간다). `currency`는 `KRW`, `status`는 `SCHEDULED` 또는 `HELD`, `netAmount`는 정수(음수 허용, `-0`과 앞자리 0은 형식 오류), `feeAmount`는 0 이상 정수다. `expectedDate`는 날짜 형식이고 `1582-10-15` 이상 `9999-12-31` 이하여야 한다(4a가 시각 필드에 둔 저장 가능 범위와 같다. 범위 밖의 날짜가 파싱을 통과하면 삽입에서 실패해 파일이 `LOADING`에 남는다). 금액은 `long` 범위여야 한다(4a의 금액 필드와 같다). 가맹점과 통화가 다른 경우의 거부 사유는 따로 둔다(이름은 빌더가 정한다).
-- `DEPOSITS`: `actualDate`가 머리행의 날짜와 같아야 한다. `amount`는 양의 정수다. `bankTransactionId`는 1~64자, `payoutRef`는 1~255자다. `payoutRef`의 형식은 검증하지 않는다. 은행이 준 값 그대로 적재하고, 가리키는 지급이 없으면 대사가 `UNMATCHED_DEPOSIT`으로 드러낸다.
+- `ACQUISITIONS`: `originalExtTxId`는 모든 행에 필수(1\~64자). `payoutGroupId`는 `ACQUIRED`면 필수(1\~64자), `REJECTED`면 빈 값이어야 한다.
+- `PAYOUTS`: `payoutGroupId`는 필수이고 1\~64자다. `merchantId`가 `settlement.merchant-id`와 바이트로 같아야 한다(PDF p.14의 입금 대사 키에 가맹점이 들어간다). `currency`는 `KRW`, `status`는 `SCHEDULED` 또는 `HELD`, `netAmount`는 정수(음수 허용, `-0`과 앞자리 0은 형식 오류), `feeAmount`는 0 이상 정수다. `expectedDate`는 날짜 형식이고 `1582-10-15` 이상 `9999-12-31` 이하여야 한다(4a가 시각 필드에 둔 저장 가능 범위와 같다. 범위 밖의 날짜가 파싱을 통과하면 삽입에서 실패해 파일이 `LOADING`에 남는다). 금액은 `long` 범위여야 한다(4a의 금액 필드와 같다). 가맹점과 통화가 다른 경우의 거부 사유는 따로 둔다(이름은 빌더가 정한다).
+- `DEPOSITS`: `actualDate`가 머리행의 날짜와 같아야 한다. `amount`는 양의 정수다. `bankTransactionId`는 1\~64자, `payoutRef`는 1\~255자다. `payoutRef`의 형식은 검증하지 않는다. 은행이 준 값 그대로 적재하고, 가리키는 지급이 없으면 대사가 `UNMATCHED_DEPOSIT`으로 드러낸다.
 - `payoutRef`의 약속된 형식은 `{provider}:{payoutGroupId}`이고 요소 안의 `%`와 `:`는 `%25`, `%3A`로 쓴다(`source_ref`와 같은 규칙). 대사는 `payout_record`에서 같은 규칙으로 만든 문자열과 바이트로 비교한다.
 
 **들어오는 길**: 지급 예정은 `IMPORT_PAYOUTS` 작업이 Mock에서 내려받거나 업로드한다. 입금은 업로드뿐이다. 네 종류 모두 업로드할 수 있다(5.9).

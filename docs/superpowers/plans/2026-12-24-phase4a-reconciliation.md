@@ -99,7 +99,7 @@
   - 거래 내역: `mock_authorization`의 APPROVED 중 `created_at`이 영업일 구간인 행(`AUTH`, `merchantRequestId = request_id`), `mock_cancellation`의 CANCELED 중 `updated_at`이 영업일 구간인 행(`CANCEL`, `merchantRequestId = cancel_request_id`, `extTxId = cancel_ext_tx_id`, `originalExtTxId = original_ext_tx_id`). 정렬 `occurredAt`, `extTxId`.
   - 매입 결과: `acquisition_date`가 그날이고 `result_status`가 `ACQUIRED`|`REJECTED`인 행. `acquiredAt = accepted_at`. 정렬 `externalAcquisitionId`. 같은 기록이면 항상 같은 바이트.
   - `SettlementCsv.field(String) -> String`: 쉼표·큰따옴표·`\r`·`\n`이 들어 있으면 큰따옴표로 감싸고 큰따옴표는 두 번.
-  - `POST /admin/acquisition-faults` 본문 `{requestId, action, value}`(`mockpg.admin.fault-injection-enabled=true`일 때만 등록). `action` ∈ `DELAY_RESPONSE`(`value` = 밀리초 0~60000), `DROP`, `REJECT`, `DELAY`(`value` = 일 1~30). 그 `requestId`의 첫 접수에 한 번 적용된다.
+  - `POST /admin/acquisition-faults` 본문 `{requestId, action, value}`(`mockpg.admin.fault-injection-enabled=true`일 때만 등록). `action` ∈ `DELAY_RESPONSE`(`value` = 밀리초 0\~60000), `DROP`, `REJECT`, `DELAY`(`value` = 일 1\~30). 그 `requestId`의 첫 접수에 한 번 적용된다.
   - 효과: `DROP` → `result_status = 'NONE'`. `REJECT` → `result_status = 'REJECTED'`, 파일의 `rejectCode = TEST_REJECT`. `DELAY` → `acquisition_date`에 N일 더함. `DELAY_RESPONSE` → 기록을 커밋한 뒤 응답을 지연. 네 경우 모두 접수 응답은 ACCEPTED다.
 
 - [ ] **Step 1: 실패 테스트**
@@ -366,7 +366,7 @@ reconciliation_issue (id, stage VARCHAR(16), source_ref VARCHAR(400), issue_type
   - `SourceFileParser.parse(SourceType type, String source, LocalDate businessDate, byte[] content) -> ParsedSourceFile` (상태 없음, `BusinessCalendar`만 받는다).
   - `record ParsedSourceFile(SourceType type, String source, LocalDate businessDate, List<TransactionRow> transactions, List<AcquisitionRow> acquisitions)`. `record TransactionRow(int lineNo, String kind, String extTxId, String merchantRequestId, String originalExtTxId, long amount, Instant occurredAt)`, `record AcquisitionRow(int lineNo, String externalAcquisitionId, String requestId, String kind, long amount, String status, String rejectCode, Instant acquiredAt, LocalDate acquisitionDate)`. `lineNo`는 파일의 1부터 센 줄 번호(인용된 줄바꿈이 있으면 그 행이 시작하는 줄).
   - `SourceFileRejectedException(RejectReason reason)`, `enum RejectReason { TOO_LARGE, INVALID_ENCODING, HEADER_MISMATCH, COLUMN_MISMATCH, MALFORMED_ROW, ROW_OUT_OF_BUSINESS_DATE, TRAILER_MISSING, ROW_COUNT_MISMATCH, AMOUNT_SUM_MISMATCH }`. `TOO_LARGE`는 파서가 아니라 크기를 재는 쪽(내려받기, 업로드)이 던진다. 이때는 원본을 저장하지 않으므로 `import_file` 행이 없다.
-  - 행 규칙: `kind`는 거래 내역 `AUTH`|`CANCEL`, 매입 결과 `PURCHASE`|`REFUND`. `status`는 `ACQUIRED`|`REJECTED`. ID 필드는 1~64자. `originalExtTxId`는 `CANCEL`에 필수·`AUTH`에 빈 값. `rejectCode`는 `REJECTED`에 필수(1~64자)·`ACQUIRED`에 빈 값. 금액은 `[1-9][0-9]*`이고 `long` 범위. `occurredAt`은 영업일 구간 안, `acquisitionDate`는 머리행 영업일과 같아야 한다. 컬럼 수가 다르거나 꼬리행 뒤에 내용이 있으면 `MALFORMED_ROW`.
+  - 행 규칙: `kind`는 거래 내역 `AUTH`|`CANCEL`, 매입 결과 `PURCHASE`|`REFUND`. `status`는 `ACQUIRED`|`REJECTED`. ID 필드는 1\~64자. `originalExtTxId`는 `CANCEL`에 필수·`AUTH`에 빈 값. `rejectCode`는 `REJECTED`에 필수(1\~64자)·`ACQUIRED`에 빈 값. 금액은 `[1-9][0-9]*`이고 `long` 범위. `occurredAt`은 영업일 구간 안, `acquisitionDate`는 머리행 영업일과 같아야 한다. 컬럼 수가 다르거나 꼬리행 뒤에 내용이 있으면 `MALFORMED_ROW`.
 
 - [ ] **Step 1: 실패 테스트**
 

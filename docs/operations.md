@@ -705,10 +705,10 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 - **`start-date`를 정할 때**: 스케줄은 그보다 앞선 영업일을 열지 않는다. 다만 `start-date`의 ①은 그 영업일까지의 청구 없는 카드 원장 전부로 청구를 만든다. 앞선 영업일의 마감은 사람이 처리한다.
 - 주기는 전용 스레드에서 `poll-interval`(기본 1분)마다 돈다. 켜고 끄는 API는 없다.
-- 영업일마다 결제사별로 ①~④ 가운데 끝나지 않은 것만 실행하고 ⑤⑥을 실행한다. 사람이 실행해 끝낸 단계는 다시 실행하지 않는다. 실행 기록의 실행자는 `system:scheduler`다(`GET /job-runs?triggeredBy=system:scheduler`).
+- 영업일마다 결제사별로 ①\~④ 가운데 끝나지 않은 것만 실행하고 ⑤⑥을 실행한다. 사람이 실행해 끝낸 단계는 다시 실행하지 않는다. 실행 기록의 실행자는 `system:scheduler`다(`GET /job-runs?triggeredBy=system:scheduler`).
 - 한 결제사가 실패해도 다른 결제사의 단계와 ⑤⑥은 진행한다. 빠진 그룹은 다음 회차가 확정한다.
 - ①이 끝나지 않은 결제사의 ③은 `D의 끝 + submit-wait`(기본 24시간)까지 미룬다. 지나면 ①을 그만두고 ③을 실행한다.
-- 끝나지 않은 영업일은 간격을 두 배씩 늘려(`retry-min` 1분 ~ `retry-max` 1시간) 다시 본다. `lookback-days`(기본 7)보다 오래되면 `EXPIRED`가 되어 더 실행하지 않는다.
+- 끝나지 않은 영업일은 간격을 두 배씩 늘려(`retry-min` 1분 \~ `retry-max` 1시간) 다시 본다. `lookback-days`(기본 7)보다 오래되면 `EXPIRED`가 되어 더 실행하지 않는다.
 - 중단된 마감 회차(`PREPARED`)는 스케줄이 이어 간다. 포기는 하지 않는다.
 
 **켠 뒤에 사람이 할 일**
@@ -1176,7 +1176,7 @@ TRAILER,1,206750
 - `originalExtTxId`는 거래 내역에서는 `CANCEL` 행에만, 매입 결과에서는 모든 행에 있다. `rejectCode`는 `REJECTED` 행에만, `payoutGroupId`는 매입 결과의 `ACQUIRED` 행에만 있다.
 - 지급 예정의 `merchantId`는 `settlement.merchant-id`와 같아야 하고 `currency`는 `KRW`, `status`는 `SCHEDULED` 또는 `HELD`다. 가맹점이 다르면 `MERCHANT_MISMATCH`, 통화가 다르면 `UNSUPPORTED_CURRENCY`로 파일 전체를 거부한다.
 - 입금의 `actualDate`는 머리행 날짜와 같아야 한다. `payoutRef`의 약속된 형식은 `{결제사}:{지급 그룹 ID}`(값 안의 `%`·`:`는 `%25`·`%3A`)이고 형식은 검증하지 않는다.
-- 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다. 두 시각 필드(`occurredAt`, `acquiredAt`) 모두 시는 00~23, 분·초는 00~59이고(24:00:00과 `:60`은 거부한다), `1582-10-15T00:00:00Z`보다 이르면 거부한다.
+- 거래 내역의 `occurredAt`은 머리행 영업일의 구간 안이어야 하고, 매입 결과의 `acquisitionDate`는 머리행 영업일과 같아야 한다. 두 시각 필드(`occurredAt`, `acquiredAt`) 모두 시는 00\~23, 분·초는 00\~59이고(24:00:00과 `:60`은 거부한다), `1582-10-15T00:00:00Z`보다 이르면 거부한다.
 - 같은 내용의 파일을 다시 넣으면 아무것도 늘지 않고 이전 결과를 돌려준다. 거부한 파일을 다시 넣으면 같은 사유로 거부한다(지금의 규칙으로 다시 판정하려면 재검증한다). 같은 식별자(지급 그룹 ID, 은행 거래 ID)가 다른 내용으로 오면 처음 값을 두고 `SOURCE_CONFLICT`를 만든다.
 
 ### 영업일과 시계 전제

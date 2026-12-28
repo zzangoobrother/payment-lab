@@ -8,7 +8,7 @@
 
 | 단계 | 내용 | 검증 |
 |---|---|---|
-| Phase 1~3, 4a, 4b (완료) | 결제 코어, 복구, 취소, 라우팅, 포인트, 매입 청구, 승인·매입·입금 대사 | T01~T09 |
+| Phase 1\~3, 4a, 4b (완료) | 결제 코어, 복구, 취소, 라우팅, 포인트, 매입 청구, 승인·매입·입금 대사 | T01\~T09 |
 | **Phase 4c (이 문서)** | 영업일 마감과 회차, 스냅샷과 해시, 중단 후 재실행, 조정 이력, 수수료 정책의 적용 시작일과 마감 고정, 이슈 수동 종결 | T10, T11 |
 | Phase 4d | 스케줄·비동기 실행, 중단·거부된 원천 파일의 해제 수단, 실행 소유를 잃은 작업의 응답 코드 | — |
 
@@ -312,7 +312,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 ### 5.8 조정
 
-**명령** (5.9): `adjustmentRef`(1~64자), 대상 그룹(`provider`, `payoutGroupId`), 원거래(`externalAcquisitionId`, 선택), `amount`(0이 아닌 부호 있는 정수), `reason`(1~200자).
+**명령** (5.9): `adjustmentRef`(1\~64자), 대상 그룹(`provider`, `payoutGroupId`), 원거래(`externalAcquisitionId`, 선택), `amount`(0이 아닌 부호 있는 정수), `reason`(1\~200자).
 - 대상 그룹은 `CLOSED` 회차의 그룹 항목에 있어야 한다. 없으면 404 `SETTLEMENT_ITEM_NOT_FOUND`다. 마감되지 않은 그룹의 차이는 조정이 아니라 이슈로 다룬다.
 - 원거래를 보내면 그 항목의 구성 거래 행이어야 한다(없으면 404 `SETTLEMENT_ITEM_NOT_FOUND`). 그룹 전체에 대한 조정(예: 입금 차이)은 원거래를 비운다.
 - 같은 `adjustmentRef`를 같은 내용으로 다시 보내면 기존 조정을 돌려준다(200). 내용이 다르면 409 `ADJUSTMENT_REF_CONFLICT`다. 처음이면 201이다.
@@ -338,12 +338,12 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 | `GET /closes/{id}/items` (신규) | 그 회차의 항목(그룹·조정). 행은 싣지 않는다. 페이지 | 200 / 404 |
 | `GET /closes/items/detail?provider=&payoutGroupId=` (신규) | 그 그룹의 확정 항목, 구성 거래 행, 그 항목을 대상으로 한 조정들 | 200 / 404 `SETTLEMENT_ITEM_NOT_FOUND` |
 | `GET /closes/candidates?businessDate=` (신규) | 지금 마감하면 어떻게 되는지. 후보마다 포함 여부, 제외 사유, 미해결 이슈 ID들. 선행 조건을 채웠는지와 대기 중인 조정 수. 아무것도 쓰지 않는다 | 200 / 400 |
-| `POST /closes/{id}/abort` (신규) | 본문 `reason`(1~200자). `PREPARED` 회차를 포기한다(5.3) | 200 / 404 / 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`·`SETTLEMENT_JOB_RUNNING` |
+| `POST /closes/{id}/abort` (신규) | 본문 `reason`(1\~200자). `PREPARED` 회차를 포기한다(5.3) | 200 / 404 / 409 `SETTLEMENT_CLOSE_NOT_ABORTABLE`·`SETTLEMENT_JOB_RUNNING` |
 | `POST /adjustments` (신규) | 5.8 | 201 / 200 / 400 / 404 `SETTLEMENT_ITEM_NOT_FOUND` / 409 `ADJUSTMENT_REF_CONFLICT` |
 | `GET /adjustments?provider=&payoutGroupId=` (신규) | 조정 목록. 조정마다 들어간 회차(없으면 대기 중). 페이지 | 200 |
 | `POST /issues/{id}/close` (신규) | 본문 `reason`, `adjustmentRef`(선택). 5.6 | 200 / 400 / 404 `ISSUE_NOT_FOUND`·`ADJUSTMENT_NOT_FOUND` / 409 `ISSUE_NOT_OPEN`·`SETTLEMENT_JOB_RUNNING` |
 | `GET /issues`, `GET /issues/{id}` (변경) | `status=CLOSED`로 거를 수 있다. 응답에 종결 기록(사유, 조정, 실행자, 시각)을 싣는다 | 200 |
-| `POST /fee-policies` (신규) | 본문 `version`(1~32자), `effectiveFrom`, `rates`(결제사와 요율의 목록, 하나 이상), `reason`. 요율은 0 이상 1 미만, 소수 여섯 자리까지다. 같은 `version`을 같은 내용으로 다시 보내면 200, 내용이 다르면 409 | 201 / 200 / 400 / 409 `FEE_POLICY_VERSION_CONFLICT` |
+| `POST /fee-policies` (신규) | 본문 `version`(1\~32자), `effectiveFrom`, `rates`(결제사와 요율의 목록, 하나 이상), `reason`. 요율은 0 이상 1 미만, 소수 여섯 자리까지다. 같은 `version`을 같은 내용으로 다시 보내면 200, 내용이 다르면 409 | 201 / 200 / 400 / 409 `FEE_POLICY_VERSION_CONFLICT` |
 | `GET /fee-policies` (신규) | 버전 목록(시작일, 등록 순서, 요율) | 200 |
 | `GET /payout-groups/detail` (변경) | 마감 여부(회차 ID, 영업일, 회차 번호)를 싣는다. 정책 버전과 요율은 5.5의 "그룹의 정책"이다 | 200 |
 | `GET /payout-groups` (변경) | 열린 이슈 수는 `WAITING`·`OPEN`만 센다. 지금은 `RESOLVED`가 아닌 것을 세어 `CLOSED`가 섞인다 | 200 |

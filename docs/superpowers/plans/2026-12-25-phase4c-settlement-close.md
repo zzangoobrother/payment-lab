@@ -545,7 +545,7 @@
   - `SettlementAdjustmentRepository`: `Page<SettlementAdjustment> findByTargetItemIdOrderByIdDesc(long targetItemId, Pageable pageable)`, `Page<SettlementAdjustment> findAllByOrderByIdDesc(Pageable pageable)`.
   - 운영 API:
     - `POST /adjustments` 본문 `AdjustmentRequest(String adjustmentRef, String provider, String payoutGroupId, String externalAcquisitionId, Long amount, String reason)` → 새 조정 201, 같은 내용 200. 응답 `AdjustmentView`.
-    - 검증(400): `adjustmentRef` 1~64자(공백뿐이면 안 됨), `provider`는 설정된 결제사, `payoutGroupId` 1~64자, `externalAcquisitionId`는 생략하거나 1~64자, `amount`는 `long` 범위의 정수이고 0이 아님(없음·0은 서비스가 400으로 거른다. 소수와 범위 밖은 `Long` 바인딩이 실패해 기존 처리기가 400을 낸다. `PointEarnRequest.amount`와 같은 동작이다), 사유.
+    - 검증(400): `adjustmentRef` 1\~64자(공백뿐이면 안 됨), `provider`는 설정된 결제사, `payoutGroupId` 1\~64자, `externalAcquisitionId`는 생략하거나 1\~64자, `amount`는 `long` 범위의 정수이고 0이 아님(없음·0은 서비스가 400으로 거른다. 소수와 범위 밖은 `Long` 바인딩이 실패해 기존 처리기가 400을 낸다. `PointEarnRequest.amount`와 같은 동작이다), 사유.
     - 404 `SETTLEMENT_ITEM_NOT_FOUND`, 409 `ADJUSTMENT_REF_CONFLICT`.
     - `GET /adjustments?provider=&payoutGroupId=&page=&size=`(두 조건은 함께 보내거나 함께 생략한다. 하나만 보내면 400) → `{"items", "page", "size", "total"}`. 그 그룹이 마감되지 않았으면 빈 목록이다.
     - `AdjustmentView(long id, String adjustmentRef, String provider, String payoutGroupId, String externalAcquisitionId, long amount, String reason, String createdBy, Instant createdAt, IncludedIn includedIn)`, `IncludedIn(long settlementRunId, LocalDate businessDate, int revision, String status)`. `SettlementItemRepository.findByAdjustmentId`로 찾은 조정 항목이 없으면 `includedIn`은 null(대기 중)이다.

@@ -17,7 +17,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -30,8 +29,9 @@ PORT = 28080
 BASE_URL = f'http://127.0.0.1:{PORT}'
 MEMBER_ID = 1
 CONFIRM_SECONDS = 60
-# compose 프로젝트 이름은 컴퓨터에 하나뿐이므로 잠금 파일도 저장소 밖의 정해진 자리에 둔다
-LOCK_FILE = pathlib.Path(tempfile.gettempdir()) / f'{PROJECT}.lock'
+# compose 프로젝트 이름은 컴퓨터에 하나뿐이므로 잠금 파일도 컴퓨터에 하나뿐인 자리에 둔다
+# (tempfile.gettempdir()은 TMPDIR에 따라 달라져 서로 다른 파일을 잠글 수 있다)
+LOCK_FILE = pathlib.Path('/tmp') / f'{PROJECT}.lock'
 COMPOSE = ['docker', 'compose', '-p', PROJECT, '-f', str(HERE / 'compose.yml')]
 # Ctrl+C, 종료 요청, 터미널 창 닫기
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -49,7 +49,12 @@ def main(argv=None):
     parser.add_argument('--keep', action='store_true', help='끝난 뒤 컨테이너를 남긴다')
     keep = parser.parse_args(argv).keep
     # 동시에 두 번 돌면 서로의 컨테이너와 볼륨을 지우므로, 정리가 끝날 때까지 잠금을 잡는다
-    with open(LOCK_FILE, 'a') as lock:
+    try:
+        lock = open(LOCK_FILE, 'a')
+    except OSError as error:
+        say(f'잠금 파일을 열지 못했습니다: {error}')
+        return 1
+    with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

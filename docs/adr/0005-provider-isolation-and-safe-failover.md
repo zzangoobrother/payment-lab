@@ -36,7 +36,7 @@
 
 치른 값
 
-- 연결 실패를 "보내지 않음"으로 보는 것은 **직접 연결하고 POST 자동 재전송이 없을 때만** 맞다. 프록시나 로드밸런서가 있으면 `payment.gateway.connect-failure-as-not-sent=false`로 둬야 한다. `jdk.httpclient.enableAllMethodRetry`를 우회와 함께 켜면 앱이 기동을 거부한다(`GatewayConfig`).
+- 연결 실패를 "보내지 않음"으로 보는 것은 **직접 연결하고 POST 자동 재전송이 없을 때만** 맞다. 프록시나 로드밸런서가 있으면 `payment.gateway.connect-failure-as-not-sent=false`로 둬야 한다. JVM 시스템 속성 `jdk.httpclient.enableAllMethodRetry`를 우회와 함께 켜면 앱이 기동을 거부한다(`GatewayConfig`). `$JAVA_HOME/conf/net.properties`에만 켠 것은 검사하지 못하므로 그 파일에서도 켜지 않아야 한다.
 - 응답 timeout은 다른 결제사가 멀쩡해도 고객이 202를 받는다.
 - 회로 상태는 인스턴스 메모리에 있어 인스턴스마다 따로 판단한다.
 - 회로의 실패 집계는 승인 호출로만 한다. 복구 조회는 회로가 열려도 나간다.

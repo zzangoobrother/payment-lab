@@ -15,7 +15,7 @@ groups:
           severity: critical
         annotations:
           summary: 30분 넘게 미확정인 결제 시도가 있습니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절
       - alert: RecoveryStuck
         expr: max by (task_type) (payment_recovery_overdue_age_max_seconds) > 60
         for: 2m
@@ -23,7 +23,7 @@ groups:
           severity: critical
         annotations:
           summary: 실행 시각이 지난 복구 작업이 처리되지 않고 밀려 있습니다
-          runbook: README "복구 작업 점검" 절
+          runbook: docs/operations.md "복구 작업 점검" 절
       # 합치지 않는다. 합치면 두 인스턴스가 번갈아 잠깐씩 실패한 것이 한 곳의 1분 지속으로 보인다
       - alert: RecoveryClaimFailing
         expr: payment_recovery_claim_consecutive_failures >= 3
@@ -32,14 +32,14 @@ groups:
           severity: critical
         annotations:
           summary: 복구 작업 선점이 연속으로 실패합니다
-          runbook: README "복구 작업 점검" 절
+          runbook: docs/operations.md "복구 작업 점검" 절
       - alert: RecoveryTaskParked
         expr: max by (task_type) (payment_recovery_tasks{state="PARKED"}) > 0
         labels:
           severity: warning
         annotations:
           summary: 격리(PARKED)된 복구 작업이 있습니다
-          runbook: README "격리(PARKED) 작업 점검 절차" 절
+          runbook: docs/operations.md "격리(PARKED) 작업 점검 절차" 절
 
   - name: payment-lab-payment
     rules:
@@ -52,7 +52,7 @@ groups:
           severity: warning
         annotations:
           summary: 결제사 회로가 열렸습니다
-          runbook: README "Circuit Breaker와 Bulkhead" 절
+          runbook: docs/operations.md "Circuit Breaker와 Bulkhead" 절
       # 거절(DECLINED)은 분자에 없다
       - alert: AuthorizationFailureRatioHigh
         expr: |-
@@ -63,7 +63,7 @@ groups:
           severity: warning
         annotations:
           summary: 결제사의 승인 장애 비율(미확정과 미전송)이 20%를 넘습니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절
       - alert: PaymentApiSlow
         expr: >-
           histogram_quantile(0.95, sum by (le)
@@ -73,7 +73,7 @@ groups:
           severity: warning
         annotations:
           summary: 결제 API의 p95 응답시간이 500ms를 넘습니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절
       - alert: ConnectionPoolExhausted
         expr: hikaricp_connections_pending > 0
         for: 1m
@@ -81,7 +81,7 @@ groups:
           severity: warning
         annotations:
           summary: DB 커넥션을 기다리는 요청이 있습니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절
 
   - name: payment-lab-settlement
     rules:
@@ -91,14 +91,14 @@ groups:
           severity: critical
         annotations:
           summary: 최근에 만료(EXPIRED)된 정산 영업일이 있습니다
-          runbook: README "`EXPIRED`가 된 영업일" 절
+          runbook: docs/operations.md "`EXPIRED`가 된 영업일" 절
       - alert: ScheduleDayStuck
         expr: max(settlement_schedule_open_age_max_seconds) > 172800
         labels:
           severity: warning
         annotations:
           summary: 끝나지 않은 정산 영업일이 48시간을 넘었습니다
-          runbook: README "멈춘 까닭 보기" 절
+          runbook: docs/operations.md "멈춘 까닭 보기" 절
       - alert: ScheduleDayMissing
         expr: max(settlement_schedule_missing_days) > 0
         for: 30m
@@ -106,21 +106,21 @@ groups:
           severity: critical
         annotations:
           summary: 열렸어야 할 정산 영업일 행이 없습니다
-          runbook: README "일별 체인 스케줄" 절
+          runbook: docs/operations.md "일별 체인 스케줄" 절
       - alert: SettlementCloseStuck
         expr: max(settlement_close_prepared_age_seconds) > 3600
         labels:
           severity: critical
         annotations:
           summary: 마감 회차가 1시간 넘게 PREPARED로 남아 있습니다
-          runbook: README "중단된 마감" 절
+          runbook: docs/operations.md "중단된 마감" 절
       - alert: DepositOverdue
         expr: max by (issue_type, provider) (settlement_issues{issue_type=~"NOT_DEPOSITED|DEPOSIT_SHORT",status="OPEN"}) > 0
         labels:
           severity: warning
         annotations:
           summary: 지급 예정일이 지난 미입금 이슈가 있습니다
-          runbook: README "입금 단계 이슈와 대응" 절
+          runbook: docs/operations.md "입금 단계 이슈와 대응" 절
 
   - name: payment-lab-monitoring
     rules:
@@ -131,7 +131,7 @@ groups:
           severity: warning
         annotations:
           summary: 상태 집계가 갱신되지 않아 지표가 옛 값일 수 있습니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절
       # 한 번도 성공하지 못한 경우. 기동 직후를 위해 1분 유예를 둔다
       - alert: MetricsSnapshotStale
         expr: payment_metrics_snapshot_last_success_seconds == 0
@@ -140,7 +140,7 @@ groups:
           severity: warning
         annotations:
           summary: 상태 집계가 갱신되지 않아 지표가 옛 값일 수 있습니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절
       - alert: AppDown
         expr: up{job="payment-lab"} == 0
         for: 1m
@@ -148,4 +148,4 @@ groups:
           severity: critical
         annotations:
           summary: Prometheus가 앱의 지표를 수집하지 못합니다
-          runbook: README "지표와 알림 (Phase 5b)" 절
+          runbook: docs/operations.md "지표와 알림 (Phase 5b)" 절

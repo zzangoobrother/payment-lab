@@ -1,6 +1,6 @@
 # Phase 2b 설계 — 카드 전액 취소와 복구 작업 격리
 
-2026-12-19 · 기준 문서: 올리브영 통합결제플랫폼 아키텍처 제안서(PDF p.3, p.4, p.6, p.7, p.9), [설계 결정](../../spec/decisions.md), [Phase 2a 설계](2026-12-18-phase2a-recovery-design.md), Phase 2a 결과(`main` `22dc66b`)
+2026-12-19 · 기준 문서: 설계 제안서(PDF, 저장소에 없음. p.3, p.4, p.6, p.7, p.9), [설계 결정](../../spec/decisions.md), [Phase 2a 설계](2026-12-18-phase2a-recovery-design.md), Phase 2a 결과(`main` `22dc66b`)
 
 ## 1. 의도
 

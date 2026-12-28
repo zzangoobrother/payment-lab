@@ -1,6 +1,6 @@
 # Phase 4c 설계 — 영업일 마감, 스냅샷과 해시, 조정 이력, 수수료 정책 적용 시작일, 이슈 수동 종결
 
-2026-12-25 작성 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.4(I-06), p.13(SETTLEMENT), p.14(RECONCILIATION), p.15(BATCH PROCESSING), p.18(T10, T11), p.19(Phase 4) · 앞 단계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(이하 "4a 설계"), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(이하 "4b 설계")
+2026-12-25 작성 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.4(I-06), p.13(SETTLEMENT), p.14(RECONCILIATION), p.15(BATCH PROCESSING), p.18(T10, T11), p.19(Phase 4) · 앞 단계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(이하 "4a 설계"), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(이하 "4b 설계")
 
 ## 1. 목적과 위치
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Java 21, Spring Boot 4.2.0(webmvc, data-jpa, validation, flyway), MySQL 9.7, Flyway, Spring `RestClient`(JDK HttpClient), Testcontainers 2.0.5, JUnit 5, AssertJ
 
-**Spec:** `/Users/choeseongang/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` (p.3~8, p.10, p.18) + `docs/spec/decisions.md` (수치와 확정 결정). PDF 텍스트 추출은 숫자가 빠지므로 숫자는 `decisions.md`를 따른다.
+**Spec:** 설계 제안서(PDF, 저장소에 없음) (p.3~8, p.10, p.18) + `docs/spec/decisions.md` (수치와 확정 결정). PDF 텍스트 추출은 숫자가 빠지므로 숫자는 `decisions.md`를 따른다.
 
 ## Global Constraints
 
@@ -23,7 +23,7 @@
 - `authToken`은 저장·로그·`toString`에 원문으로 남기지 않는다. 앱과 Mock의 요청 DTO, 중첩 객체도 마스킹하고 HTTP 본문·검증 오류의 rejected value를 로그나 오류 응답에 넣지 않는다 (PDF p.6, p.17).
 - 응답 코드: 새 결제가 최종 상태(PAID/FAILED)면 201, 비최종(PROCESSING/UNKNOWN)이면 202, 같은 Idempotency-Key 재요청은 최종이면 200·비최종이면 202, 같은 키에 다른 내용은 409 (`decisions.md`).
 - Phase 1은 CARD 단일 Leg만 받는다. POINT·복합결제·취소·복구 작업자·라우팅·Circuit Breaker는 Phase 2~3 범위다. 인증/소유권 검사도 Phase 1 범위 밖이다.
-- 빌드 명령은 항상 프로젝트 루트(`/Users/choeseongang/IdeaProjects/payment-lab`)에서 `./gradlew`로 실행한다. Docker가 실행 중이어야 한다.
+- 빌드 명령은 항상 프로젝트 루트에서 `./gradlew`로 실행한다. Docker가 실행 중이어야 한다.
 
 ## Review Focus
 

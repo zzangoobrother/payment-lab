@@ -1,6 +1,6 @@
 # Phase 5a 설계 — 결제 API의 호출자 신원과 거래 소유권 검사
 
-2026-12-26 작성 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.6(API CONTRACT), p.17(보안·접근권한) · 앞 결정: `docs/spec/decisions.md` "Phase 1 구현 결정"(멱등성 범위), "Phase 2b 취소 결정"(취소 API의 scope와 소유자 확인 부재)
+2026-12-26 작성 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.6(API CONTRACT), p.17(보안·접근권한) · 앞 결정: `docs/spec/decisions.md` "Phase 1 구현 결정"(멱등성 범위), "Phase 2b 취소 결정"(취소 API의 scope와 소유자 확인 부재)
 
 ## 1. 목적과 위치
 

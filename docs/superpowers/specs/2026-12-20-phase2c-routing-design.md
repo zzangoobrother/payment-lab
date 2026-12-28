@@ -1,6 +1,6 @@
 # Phase 2c 설계 — 다중 결제사 라우팅과 Circuit Breaker
 
-2026-12-20 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.10(GATEWAY ROUTING), p.18(T05), p.19(Phase 2)
+2026-12-20 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.10(GATEWAY ROUTING), p.18(T05), p.19(Phase 2)
 
 ## 1. 목적과 위치
 

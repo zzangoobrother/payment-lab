@@ -1,6 +1,6 @@
 # Phase 4b 설계 — 지급 그룹, 지급 예정·은행 입금 적재, 수수료, 입금 대사
 
-2026-12-25 작성 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.13(SETTLEMENT), p.14(RECONCILIATION), p.15(BATCH PROCESSING), p.18(T09), p.19(Phase 4) · 앞 단계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(이하 "4a 설계") · 분리 전 초안: 커밋 `e15579c`의 4a 설계(이하 "초안")
+2026-12-25 작성 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.13(SETTLEMENT), p.14(RECONCILIATION), p.15(BATCH PROCESSING), p.18(T09), p.19(Phase 4) · 앞 단계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(이하 "4a 설계") · 분리 전 초안: 커밋 `e15579c`의 4a 설계(이하 "초안")
 
 ## 1. 목적과 위치
 

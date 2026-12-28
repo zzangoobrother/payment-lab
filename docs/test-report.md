@@ -16,15 +16,17 @@
 
 ## 2. 불변식
 
+용어: Leg는 결제를 수단(카드, 포인트)별로 나눈 한 몫이다. lease는 작업 하나를 한 실행이 잠시 맡아 두는 기한이다. SENDING은 결제사에 요청을 보내고 결과를 아직 반영하지 않은 상태, UNKNOWN은 결과를 모르는 상태다. 회로 OPEN은 실패가 잦은 결제사로 새 승인을 보내지 않는 상태다.
+
 표의 테스트는 `클래스.메서드`다. "지키는 곳"의 소문자 이름은 DB 제약이다.
 
 | 불변식 | 지키는 곳 | 검증하는 테스트 |
 |---|---|---|
-| I-01 요청 금액 = Leg 금액 합. 모든 금액은 양수 KRW 정수 | `Payment.start`, `chk_payment_amount`, `chk_payment_leg_amount` | `PaymentTest.rejectsLegSumMismatch`, `rejectsNonPositiveLegAmount`, `legSumOverflowIsAmountMismatch`, `PaymentServiceIntegrationTest.amountMismatchCreatesNothing` |
+| I-01 요청 금액 = Leg 금액 합. 모든 금액은 양수 KRW 정수 | `Payment.start`, `chk_payment_amount`, `chk_payment_leg_amount` | `PaymentTest.rejectsLegSumMismatch`, `rejectsNonPositiveLegAmount`, `legSumOverflowIsAmountMismatch`, `PaymentServiceIntegrationTest.amountMismatchCreatesNothing`, `MoneyTest.rejectsNegativeValue` |
 | I-02 PAID면 모든 Leg가 승인·사용 확정이고 합계가 결제액과 같다 | `Payment.markPaid`, `CardLedgerEvidence` | `PaymentTest.markPaidRequiresAllLegsApprovedAndSumEqualsAmount`, `markPaidRejectsDuplicateOrMissingLeg`, `rejectsInvalidApprovalEvidence`, `CardLedgerEvidenceTest.cardLedgerEvidenceKeepsAttemptChecks` |
 | I-03 Leg 누적 취소액 ≤ 승인액. CANCELED면 순결제액 0 | `Payment.markCanceled`, `uk_payment_entry_leg_action` | `PaymentTest.markCanceledRequiresCancelEqualToAuthorizationPerLeg`, `markCanceledRejectsMissingCancellation`, `PointAcceptanceTest.t08bLostCancelResponseRestoresExactlyOnce` |
 | I-04 총 잔액 = 원장 합. 사용 가능 = 총 잔액 − 예약 ≥ 0 | 계정 행 잠금, `chk_point_account_amounts` | `PointAcceptanceTest.t06ConcurrentPointUseKeepsAvailableNonNegative`, `t07CardDeclineAfterReservationLeavesNoUse`, `t08bLostCancelResponseRestoresExactlyOnce`(셋 다 `PointInvariants.check` 호출), `PointSchemaTest.accountReservedAboveBalanceIsRejected` |
-| I-05 같은 명령·외부 참조는 원장에 최대 1회. UNKNOWN은 새 승인의 근거가 아니다 | `uk_idempotency_scope_operation_key`, `uk_payment_entry_source_ref`, `uk_point_ledger_ref_action`, `uk_payment_attempt_provider_request`, 주문 행 잠금 | `PaymentConcurrencyAcceptanceTest.t01_sameKeyConcurrent20Requests`, `SchemaConstraintTest.duplicateSourceRefIsRejected`, `PointSchemaTest.duplicateUseLedgerForSameLegIsRejected`, `PaymentServiceIntegrationTest.newPaymentRejectedWhileUnknown`, `RecoveryAcceptanceTest.t03_responseLostIsRecoveredToPaid` |
+| I-05 같은 명령·외부 참조는 원장에 최대 1회. UNKNOWN은 새 승인의 근거가 아니다 | `uk_idempotency_scope_operation_key`, `uk_payment_entry_source_ref`, `uk_point_ledger_ref_action`, `uk_payment_attempt_provider_request`, 주문 행 잠금 | `PaymentConcurrencyAcceptanceTest.t01_sameKeyConcurrent20Requests`, `SchemaConstraintTest.duplicateSourceRefIsRejected`, `duplicateIdempotencyKeyIsRejected`, `PointSchemaTest.duplicateUseLedgerForSameLegIsRejected`, `PaymentServiceIntegrationTest.newPaymentRejectedWhileUnknown`, `RecoveryAcceptanceTest.t03_responseLostIsRecoveredToPaid` |
 | I-06 확정한 정산 스냅샷은 고치지 않고 변화는 조정으로 남긴다 | 항목·라인·조정 엔티티의 `updatable = false`, `uk_settlement_item_source_ref` | `SettlementAcceptanceTest.t11a_closedRunSurvivesRetroactivePolicy`, `t11c_depositShortIsAdjustedClosedAndConfirmedLater`, `CloseSettlementJobTest.adjustmentDoesNotChangeTargetItemOrItsRunHash`, `staleRunCannotWriteAfterNewRunClosed`, `InsertOnlyEntitiesTest.insertOnlyEntitiesHaveNoUpdatableColumnOrMutator`, `SettlementSchemaTest.sameSourceRefCannotBeItemTwice` |
 
 확인의 빈 곳은 다음과 같다.
@@ -43,18 +45,20 @@
 | T01 | 같은 키로 동시 20회: 결제 1개, 승인 1회, 원장 1회. 다른 내용은 409 | `PaymentConcurrencyAcceptanceTest.t01_sameKeyConcurrent20Requests`, `t01_sameKeyDifferentPayloadIs409` | 409는 동시가 아니라 순서대로 두 번 보내 확인한다 |
 | T02 | 같은 주문, 다른 키 동시 요청: 활성 결제 1개, 중복 승인 없음 | `PaymentConcurrencyAcceptanceTest.t02_sameOrderDifferentKeysConcurrent20Requests` | 없음 |
 | T03 | 승인 저장 뒤 응답 timeout: UNKNOWN 유지, B 승인 0회, 조회 뒤 PAID 1회 | `RecoveryAcceptanceTest.t03_responseLostIsRecoveredToPaid`, `RoutingAcceptanceTest.t05_connectRefusedVsResponseTimeout` | "B 승인 0회"는 둘째 테스트가 timeout 직후까지만 확인한다. 조회로 확정한 뒤 B가 0회인 것은 `t05_alreadySentToAIsResolvedByInquiringA`가 본다. 복구는 테스트 시계를 옮기고 작업자를 직접 불러 돌린다 |
-| T04 | 결제사 성공 직후 DB 오류나 프로세스 종료: SENDING 복구, 재승인 0회, 원장 1개 | `RecoveryAcceptanceTest.t04_transactionFailureIsRecoveredWithoutReauthorization` | 자동 테스트는 DB 오류를 결과 반영 단계의 예외로 흉내 낸다. 프로세스 종료는 [5d 측정](performance/phase5d-payment-load-recovery.md)에서 앱을 `SIGKILL`해 3회 확인했다(남은 SENDING 11건씩 모두 확정, 검산 통과) |
+| T04 | 결제사 성공 직후 DB 오류나 프로세스 종료: SENDING 복구, 재승인 0회, 원장 1개 | `RecoveryAcceptanceTest.t04_transactionFailureIsRecoveredWithoutReauthorization` | 자동 테스트는 DB 오류를 결과 반영 단계의 예외로 흉내 낸다. 프로세스 종료는 [5d 측정](performance/phase5d-payment-load-recovery.md)에서 앱을 `SIGKILL`해 3회 확인했다(남은 SENDING 11건씩 모두 확정, 검산 통과). 부하를 건 지 10초째에 끊은 것이라 "결제사 성공 직후"를 겨냥한 것은 아니다 |
 | T05 | A 회로 OPEN: 새 결제는 B 승인, 이미 A에 보낸 거래는 A 조회 | `RoutingAcceptanceTest.t05_newPaymentGoesToBWhileAOpen`, `t05_alreadySentToAIsResolvedByInquiringA` | 회로는 실패를 쌓아 여는 대신 테스트가 강제로 연다 |
 | T06 | 10,000P에 8,000P 요청 2건: 1건만 성공, 사용 가능 ≥ 0 | `PointAcceptanceTest.t06ConcurrentPointUseKeepsAvailableNonNegative` | 없음. 두 요청의 예약이 겹치도록 테스트가 맞춰 준다 |
 | T07 | 포인트 예약 뒤 카드 거절: 예약 해제, USE 없음, FAILED | `PointAcceptanceTest.t07CardDeclineAfterReservationLeavesNoUse` | 없음 |
 | T08 | 취소 성공 뒤 응답 유실: CANCELING, 조회 뒤 CANCELED, 복원 1회 | `CancelAcceptanceTest.t08aCancelResponseLost`, `PointAcceptanceTest.t08bLostCancelResponseRestoresExactlyOnce` | 카드 단독(t08a)과 카드+포인트(t08b)로 나눠 확인한다. 복원 1회는 t08b가 본다 |
 | T09 | 누락·중복·100원 차이: 단계별 이슈, 예정일 전 대기 구분 | `SettlementAcceptanceTest`의 `t09a_noDepositWaitsUntilExpectedDateThenOpens`, `t09b_depositShortBy100WaitsThenOpens`, `t09c_droppedAcquisitionWaitsThenOpens`, `t09d_duplicateAcquisitionRowIsReported`, `t09e_omittedTransactionRowIsExternalMissing`, `t09f_duplicatedDepositRowCountsOnce` | 100원 차이는 입금액 부족으로 넣는다. 같은 입금 행의 중복(t09f)은 이슈를 내지 않고 한 번만 센다 |
-| T10 | 처리 중 프로세스 종료 뒤 재실행: 누락·중복 0, 같은 스냅샷 해시 | `CloseSettlementJobTest.resumeAfterFirstChunkGivesSameRunAndHash`, `resumeFromEveryInterruptionPoint`, `SettlementAcceptanceTest.t10c_preparedRunBlocksDailyJobsUntilResumed` | 자동 테스트는 마감 단계를 예외로 끊는다. 프로세스 종료는 [5c 측정](performance/phase5c-settlement-batch.md)의 B-6·B-6a에서 적재·대사·마감 도중 `SIGKILL`해, 끊지 않은 실행과 차이가 없음을 확인했다 |
+| T10 | 처리 중 프로세스 종료 뒤 재실행: 누락·중복 0, 같은 스냅샷 해시 | `CloseSettlementJobTest.resumeAfterFirstChunkGivesSameRunAndHash`, `resumeFromEveryInterruptionPoint`, `SettlementAcceptanceTest.t10c_preparedRunBlocksDailyJobsUntilResumed`, `ImportSourceFileJobTest.reopenedFileInterruptedAfterFirstChunkStaysLoadingAndIsResumed` | 마감 테스트는 마감 단계를, 적재 테스트는 적재 도중을 예외로 끊는다. 프로세스 종료는 [5c 측정](performance/phase5c-settlement-batch.md)의 B-6·B-6a에서 적재·대사·마감 도중 `SIGKILL`해, 끊지 않은 실행과 차이가 없음을 확인했다 |
 | T11 | 정책 변경 뒤 과거 마감 조회: 결과 불변, 조정은 새 이력 | `SettlementAcceptanceTest`의 `t11a_closedRunSurvivesRetroactivePolicy`, `t11b_registeredPolicyBlocksCloseUntilReconciled`, `t11c_depositShortIsAdjustedClosedAndConfirmedLater`, `t11d_closedIssueReopensWhenAmountChanges` | 정책 변경 전후의 마감 조회 API 응답을 통째로 견주지는 않는다. 회차 행, 해시, 지급 그룹의 정책 버전과 수수료율을 견준다. 조정의 새 회차 기록은 t11c가 본다 |
 
 ## 4. 부하·복구·배치 측정
 
 아래 수치는 개발용 노트북 한 대와 Docker의 MySQL에서 잰 값이며 운영 성능이 아니다. 개선 전 값은 1회 측정이다.
+
+"1분 내 확정"은 결제사에 결과가 있는 거래만 센다. 장애를 푼 시각과 결제사가 결과를 기록한 시각 중 늦은 쪽부터 잰다. 전체 정지에서는 56건 중 13~14건이 결제사에 기록이 없어 빠졌고, 이 건들은 유효 기한(5분) 뒤에 미처리로 확정됐다.
 
 | 항목 | 결과 | 근거 |
 |---|---|---|
@@ -71,9 +75,9 @@
 ### 5.1 5분 응답 유실 뒤 1분 내 확정 32.1% → 100%
 
 - **증상:** 결제사가 살아나도 1분 안에 확정된 거래가 32.1%(18/56, 1회)였다.
-- **원인:** 장애가 길수록 다음 조회까지의 간격이 길어졌다. 복구 스레드가 하나라 응답 없는 결제사의 조회가 다른 작업도 늦췄다.
+- **원인:** 당시에는 장애가 길수록 다음 조회까지 남은 시간이 길었고, 결제사가 살아나도 그 조회를 앞당기지 않았다. 당시에는 복구 스레드가 하나라 응답 없는 결제사의 조회가 다른 작업도 늦췄다.
 - **고친 방법:** 조회 간격은 그대로 두고, 결제사가 살아난 것을 알면 밀린 조회를 앞당긴다. 결제사마다 30초 간격의 확인 조회를 하고 작업자를 결제사별로 나눴다.
-- **다시 확인:** 같은 장애를 3회 재서 모두 100%였다. 밀린 작업이 없으면 이렇게 빠르지 않다. 한 건뿐인 시험은 12.3~21.9초였다.
+- **다시 확인:** 같은 장애를 3회 재서 모두 100%였다. 응답 유실 9회(30초·2분·5분)는 장애를 푸는 순간 실행할 작업이 밀려 있어 p95가 2.4초 이하였다. 밀린 작업이 없는 한 건짜리 시험은 12.3~21.9초였다.
 - 근거: [5d 측정](performance/phase5d-payment-load-recovery.md), [결정 기록](spec/decisions.md#phase-5d-부하복구-결정-2026-12-27), [5d 설계](superpowers/specs/2026-12-27-phase5d-load-recovery-design.md)(원인)
 
 ### 5.2 InnoDB 통계가 0행일 때 실행 계획이 나빠짐
@@ -95,10 +99,10 @@
 ### 5.4 반영에 실패한 복구 작업 하나가 처리 한도를 다 씀
 
 - **증상:** 한 번의 복구 실행에서 같은 작업을 10회 다시 선점했다. 다른 결제의 복구가 막혔다.
-- **원인:** 반영에 실패한 작업은 다시 예약되지 않는다. 잠금 대기가 작업 lease(30초)보다 길면 lease가 끝나 다시 첫 후보가 된다.
-- **고친 방법:** 한 실행에서 이미 선점한 작업은 후보에서 뺀다.
-- **다시 확인:** `RecoveryWorkerTest.expiredFailedTaskDoesNotStarveOtherDueTasks`가 그 작업은 한 번만 선점되고 다른 결제는 PAID가 되는 것을 확인한다.
-- 근거: [결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)
+- **원인:** 당시에는 반영에 실패한 작업을 다시 예약하지 않았다. 잠금 대기(InnoDB 기본 50초)가 작업 lease(30초)보다 길면 lease가 끝나 다시 첫 후보가 됐다.
+- **고친 방법:** 한 실행에서 이미 선점한 작업은 후보에서 뺐다. 그 뒤 단계에서 반영 실패를 기록해 5초, 15초 뒤로 재예약하고 3회째에는 격리하도록 더했다.
+- **다시 확인:** `RecoveryWorkerTest.expiredFailedTaskDoesNotStarveOtherDueTasks`는 실패한 작업이 한 번만 선점되고 다른 결제는 PAID가 되며, 실패한 작업은 5초 뒤로 재예약되는 것을 확인한다. 지금은 재예약만으로도 이 결과가 나오므로 후보 제외를 따로 고정하지는 않는다. 제외 목록을 받은 선점이 그 작업을 건너뛰는 것은 `ProviderRecoveryTest.excludedTasksAreSkipped`가 본다.
+- 근거: [2a 결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)(당시 원인), [2b 결정 기록](spec/decisions.md#phase-2b-취소-결정-2026-12-19)(재예약과 격리)
 
 ## 6. 검증하지 않은 것과 한계
 
@@ -116,7 +120,7 @@
 - 부분 장애에서 회로가 열리지 않으면 미확정이 쌓여 1분을 넘을 수 있다.
 - 취소의 1분 내 확정 비율은 재지 않았다.
 - 알림 `RecoveryStuck`, `RecoveryClaimFailing`, `PaymentApiSlow`, `ConnectionPoolExhausted`는 실측에서 켜지는 것을 확인하지 않았다.
-- 결제사의 승인 기록이 유실되면, 기한이 지난 조회가 실제 승인을 찾지 못해 FAILED로 확정하고 재결제를 허용한다. 이중 승인이 될 수 있다([결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)).
+- "기록 없음"을 미처리로 확정하는 것은 결제사의 승인 기록이 끊김 없이 보존된다는 전제 위에 있다. 기록이 유실되거나 승인 전 시점으로 복원되면, 유효 기한(5분)이 지난 조회가 실제 승인을 찾지 못해 FAILED로 확정하고 재결제를 허용한다. 이때 이중 승인이 될 수 있다. 의심되면 복구 작업자와 신규 결제를 멈추고 기록을 대조해야 한다([결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)).
 
 **정산**
 

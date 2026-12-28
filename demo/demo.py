@@ -6,6 +6,8 @@
 종료 코드: 성공 0, 검사 실패나 준비 실패 1, 중단 130.
 """
 import argparse
+import contextlib
+import fcntl
 import http.client
 import json
 import os
@@ -15,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -26,6 +29,9 @@ PROJECT = 'paylab-demo'
 PORT = 28080
 BASE_URL = f'http://127.0.0.1:{PORT}'
 MEMBER_ID = 1
+CONFIRM_SECONDS = 60
+# compose 프로젝트 이름은 컴퓨터에 하나뿐이므로 잠금 파일도 저장소 밖의 정해진 자리에 둔다
+LOCK_FILE = pathlib.Path(tempfile.gettempdir()) / f'{PROJECT}.lock'
 COMPOSE = ['docker', 'compose', '-p', PROJECT, '-f', str(HERE / 'compose.yml')]
 # Ctrl+C, 종료 요청, 터미널 창 닫기
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -42,6 +48,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='응답이 사라진 결제가 이중 승인 없이 확정되는지 보여 주는 시연')
     parser.add_argument('--keep', action='store_true', help='끝난 뒤 컨테이너를 남긴다')
     keep = parser.parse_args(argv).keep
+    # 동시에 두 번 돌면 서로의 컨테이너와 볼륨을 지우므로, 정리가 끝날 때까지 잠금을 잡는다
+    with open(LOCK_FILE, 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            say('다른 시연이 돌고 있습니다. 끝난 뒤 다시 실행하세요')
+            return 1
+        return demonstrate(keep)
+
+
+def demonstrate(keep):
     for number in SIGNALS:
         signal.signal(number, interrupt)
     try:
@@ -120,9 +137,15 @@ def clean_up():
         signal.signal(number, signal.SIG_IGN)
     say('\n정리하는 중 (컨테이너, 볼륨, 이미지)')
     try:
-        # 터미널의 Ctrl+C는 자식 프로세스에도 가므로, 지우는 명령은 따로 떼어 실행한다
-        # 신호를 무시하는 동안 Docker가 멈추면 끝낼 방법이 없으므로 시간을 제한한다
-        run([*COMPOSE, *DOWN], '정리', start_new_session=True, timeout=120)
+        # 중단 직전에 요청한 컨테이너가 뒤늦게 생길 수 있어, 남은 것이 있으면 한 번 더 지운다
+        for _ in range(2):
+            # 신호를 무시하는 동안 Docker가 멈추면 끝낼 방법이 없으므로 시간을 제한한다
+            run([*COMPOSE, *DOWN], '정리', timeout=120)
+            left = leftovers()
+            if not left:
+                break
+        else:
+            raise DemoFailure(f'정리 실패: 남은 컨테이너나 볼륨이 있습니다\n{left}')
     except DemoFailure as failure:
         say(f'{failure}\n직접 지우려면: {down_command()}')
         return False
@@ -130,10 +153,18 @@ def clean_up():
     return True
 
 
+def leftovers():
+    """이 compose 프로젝트의 라벨이 붙은 채 남은 컨테이너와 볼륨."""
+    label = f'label=com.docker.compose.project={PROJECT}'
+    return (run(['docker', 'ps', '-aq', '--filter', label], '남은 컨테이너 확인', timeout=30)
+            + run(['docker', 'volume', 'ls', '-q', '--filter', label], '남은 볼륨 확인', timeout=30))
+
+
 def explain_keep():
     say('\n띄운 컨테이너를 지우지 않습니다 (--keep)')
     say(f'  지우기       {down_command()}')
-    say(f'  비밀값 보기  docker compose -p {PROJECT} exec app printenv PAYMENT_ONLINE_TOKEN')
+    say(f'  비밀값 보기  docker compose -p {PROJECT} -f {compose_path()} exec app printenv PAYMENT_ONLINE_TOKEN')
+    say('  시연을 다시 실행하면 남긴 것을 지우고 새로 시작합니다')
 
 
 def compose_path():
@@ -151,17 +182,24 @@ def interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def run(command, step, **options):
+def run(command, step, env=None, timeout=None):
     """저장소 루트에서 명령을 실행한다. 성공하면 출력을 돌려주고, 실패하면 마지막 20줄을 보여 준다."""
-    try:
-        result = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors='replace', **options)
-    except subprocess.TimeoutExpired as expired:
-        raise DemoFailure(f'{step} 실패 ({expired.timeout:.0f}초 안에 끝나지 않음)')
-    if result.returncode:
-        tail = '\n'.join(result.stdout.splitlines()[-20:])
-        raise DemoFailure(f'{step} 실패 (종료 코드 {result.returncode})\n{tail}')
-    return result.stdout
+    # `docker compose`는 자식 프로세스를 더 만든다. 따로 묶어 띄워야 중단할 때 남김없이 끝낼 수 있고,
+    # 터미널의 Ctrl+C가 정리 명령을 끊지 않는다
+    with subprocess.Popen(command, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors='replace', start_new_session=True) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except BaseException as error:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise DemoFailure(f'{step} 실패 ({timeout}초 안에 끝나지 않음)')
+            raise
+    if process.returncode:
+        tail = '\n'.join(output.splitlines()[-20:])
+        raise DemoFailure(f'{step} 실패 (종료 코드 {process.returncode})\n{tail}')
+    return output
 
 
 # ---- 세 장면 ----
@@ -176,6 +214,8 @@ def scenes(token):
     check('장면 1 응답', (201, 'PAID'), (status, body.get('status')))
     row('POST /v1/payments', f'{status} {body["status"]}')
     check_counts(body['paymentId'], total=1)
+    _, inquired_before = check_calls(1)
+    say('    승인 요청 1번')
 
     say('\n[2] 응답이 사라진 결제')
     # Mock은 승인을 저장한 뒤 4초 늦게 답하고, 앱은 2초에 끊는다
@@ -187,23 +227,35 @@ def scenes(token):
     payment_id = body['paymentId']
     row('POST /v1/payments', f'{status} {body["status"]}', f'({answered - sent:.1f}초, 앱은 결과를 모른다)')
     check('장면 2 확정 전의 결제사 승인', 1, approvals_of(payment_id))
+    check_calls(2)
     row('결제사 DB', '승인 1건', '(결제사는 이미 승인했다)')
     say('    ... 복구 작업이 결제사에 조회')
-    while body.get('status') != 'PAID':
-        if time.monotonic() - answered > 60:
-            raise DemoFailure(f'검사 실패: 60초 안에 확정되지 않았습니다. 기대 PAID, 실제 {body.get("status")}')
-        time.sleep(0.5)
-        status, body = call('GET', f'/v1/payments/{payment_id}', token)
+    while True:
+        waited = time.monotonic() - answered
+        if waited > CONFIRM_SECONDS:
+            raise DemoFailure(f'검사 실패: {CONFIRM_SECONDS}초 안에 확정되지 않았습니다. '
+                              f'{waited:.1f}초 뒤의 상태 {body.get("status")}')
+        if body.get('status') == 'PAID':
+            break
+        time.sleep(min(0.5, CONFIRM_SECONDS - waited))
+        left = CONFIRM_SECONDS - (time.monotonic() - answered)
+        status, body = call('GET', f'/v1/payments/{payment_id}', token, timeout=max(left, 0.1))
         check('장면 2 조회 응답', 200, status)
     row('GET /v1/payments/…', f'{status} {body["status"]}', f'({time.monotonic() - answered:.1f}초 뒤)')
     check_counts(payment_id, total=2)
+    _, inquired = check_calls(2)
+    if inquired == inquired_before:
+        raise DemoFailure('검사 실패: 복구 작업이 결제사에 조회하지 않았습니다')
+    say(f'    승인 요청 1번, 조회 {inquired - inquired_before}번   (다시 승인하지 않았다)')
 
     say('\n[3] 같은 요청 재전송')
     status, body = pay(token, *lost_request)
     check('장면 3 응답', (200, 'PAID'), (status, body.get('status')))
     check('장면 3의 paymentId', payment_id, body.get('paymentId'))
-    row('POST /v1/payments', f'{status} {body["status"]}', '(같은 paymentId, 다시 승인하지 않는다)')
+    row('POST /v1/payments', f'{status} {body["status"]}', '(같은 paymentId)')
     check_counts(payment_id, total=2)
+    check_calls(2)
+    say('    승인 요청 1번 그대로   (다시 승인하지 않았다)')
 
 
 def check_counts(payment_id, total):
@@ -213,6 +265,13 @@ def check_counts(payment_id, total):
     check('승인 원장 건수', 1, entries_of(payment_id))
     check('두 결제사 전체의 승인 건수', total, total_approvals())
     say(f'    승인 시도 1건, 결제사 승인 1건, 승인 원장 1건 (결제사 전체 승인 {total}건)   확인')
+
+
+def check_calls(authorized):
+    """두 결제사가 받은 승인 요청이 모두 authorized번인지 검사하고 (승인 요청 수, 조회 수)를 돌려준다."""
+    counted = calls()
+    check('두 결제사가 받은 승인 요청 수', authorized, counted[0])
+    return counted
 
 
 def check(label, expected, actual):
@@ -228,7 +287,7 @@ def pay(token, key, order_ref, amount, card_token):
     return call('POST', '/v1/payments', token, body, {'Idempotency-Key': key})
 
 
-def call(method, path, token=None, body=None, headers=None):
+def call(method, path, token=None, body=None, headers=None, timeout=10):
     """(상태 코드, JSON 본문). token이 없으면 인증 헤더 없이 보낸다."""
     headers = dict(headers or {}, **{'Content-Type': 'application/json'})
     if token:
@@ -237,13 +296,38 @@ def call(method, path, token=None, body=None, headers=None):
     request = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
     try:
         try:
-            response = HTTP.open(request, timeout=10)
+            response = HTTP.open(request, timeout=timeout)
         except urllib.error.HTTPError as error:
             response = error
         with response:
             return response.getcode(), json.loads(response.read() or '{}')
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise DemoFailure(f'{method} {path} 요청 실패: {error}')
+
+
+# ---- Mock 결제사 ----
+
+# Mock의 포트는 호스트에 열지 않고, 이미지에 curl이 없어도 되게 컨테이너 안에서 bash로 묻는다
+STATS_REQUEST = ('exec 3<>/dev/tcp/127.0.0.1/8090 && '
+                 r"printf 'GET /admin/stats HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && cat <&3")
+
+
+def calls():
+    """두 결제사가 받은 (승인 요청 수, 조회 수). 같은 승인을 다시 보내도 Mock의 행은 늘지 않아 호출을 센다."""
+    authorized = inquired = 0
+    for service in ('mock-a', 'mock-b'):
+        try:
+            command = [*COMPOSE, 'exec', '-T', service, 'bash', '-c', STATS_REQUEST]
+            response = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True).stdout
+            head, _, body = response.partition('\n\n')
+            if head.split()[1] != '200':
+                raise ValueError(head.splitlines()[0])
+            stats = json.loads(body)
+            authorized += stats['authorizeCalls']
+            inquired += stats['inquireCalls']
+        except (subprocess.SubprocessError, ValueError, KeyError, IndexError) as error:
+            raise DemoFailure(f'{service}의 호출 수를 읽지 못했습니다: {error}')
+    return authorized, inquired
 
 
 # ---- DB ----

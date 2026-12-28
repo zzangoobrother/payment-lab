@@ -1,6 +1,6 @@
 # 명세 기준과 확정 결정
 
-> 이 문서의 README "X"는 Phase 5e(2026-12-28)부터 [docs/operations.md](../operations.md)의 "X" 절이다. 설계서와 계획서도 같다.
+> 이 문서의 README "X"는 Phase 5e(2026-12-28)부터 [docs/operations.md](../operations.md)의 "X" 절이다. 절 이름 없이 README라고만 쓴 운영 절차도 그 문서에 있다. 설계서와 계획서도 같다.
 
 ## 원본 명세
 

@@ -56,9 +56,9 @@ git worktree remove --force /tmp/base
 | `prepare normal` | 약 50초(①을 실제로 돌린다) |
 | `prepare mismatch` | 약 5초 |
 | `prepare two-day` | 약 70초 |
-| `replay normal` | 약 3분 10초(②~⑥ 합계 176~180초) |
-| `replay mismatch` | 약 2분 55초(②~⑥ 합계 164~165초) |
-| `replay two-day` | 약 2분(②~⑥ 합계 109~112초) |
+| `replay normal` | 약 3분 10초(②\~⑥ 합계 176\~180초) |
+| `replay mismatch` | 약 2분 55초(②\~⑥ 합계 164\~165초) |
+| `replay two-day` | 약 2분(②\~⑥ 합계 109\~112초) |
 | `create-only` | 약 15초 |
 | `compare` | 1초 미만 |
 | `kill-test` | 약 4분(`replay` 시간에 lease 1분 대기를 더한 것) |

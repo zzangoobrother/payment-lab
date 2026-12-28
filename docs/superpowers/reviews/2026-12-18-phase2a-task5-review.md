@@ -91,7 +91,7 @@ TX1이 잠금을 보유한 채 별도 연결의 INSERT를 `CompletableFuture.run
 - [x] Task 5 수정 후 `./gradlew :test --tests 'com.paymentlab.payment.application.*' --tests 'com.paymentlab.recovery.*' --rerun-tasks`를 실행한다.
 - [x] `./gradlew test`와 `git diff --check`를 실행한다.
 - [x] 설계와 계획에 lease 해제 결정 및 Task 7 검증 시나리오가 일치하는지 확인한다.
-- [x] M-1~M-3, L-1~L-4별 처리 결과와 미반영 사유, 새 테스트 결과, 후속 작업을 구분해 보고한다.
+- [x] M-1\~M-3, L-1\~L-4별 처리 결과와 미반영 사유, 새 테스트 결과, 후속 작업을 구분해 보고한다.
 
 ## 반영 결과
 

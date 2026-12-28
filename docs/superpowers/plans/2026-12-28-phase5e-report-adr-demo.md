@@ -202,9 +202,9 @@ caffeinate -is ./gradlew --offline --parallel -I <scratchpad>/heap.init.gradle.k
   | T05 | `RoutingAcceptanceTest.t05_*`(4개), `RoutingAutoTransitionAcceptanceTest.t05_*` |
   | T06·T07 | `PointAcceptanceTest.t06*`, `t07*` |
   | T08 | `CancelAcceptanceTest.t08aCancelResponseLost`, `PointAcceptanceTest.t08b*` |
-  | T09 | `SettlementAcceptanceTest.t09a`~`t09f` |
+  | T09 | `SettlementAcceptanceTest.t09a`\~`t09f` |
   | T10 | `SettlementAcceptanceTest.t10c_*`, `t10e_*`, `CloseSettlementJobTest`의 중단 시험, 5c의 B-6·B-6a |
-  | T11 | `SettlementAcceptanceTest.t11a`~`t11d` |
+  | T11 | `SettlementAcceptanceTest.t11a`\~`t11d` |
 
 - [ ] **Step 2: 설계 4.3의 여섯 절로 쓴다.** 200줄 이하. 시나리오 표의 "명세와 다르게 확인한 점"은 설계 제안서 p.18의 Then과 테스트의 단언을 견줘 적는다. 실패에서 고친 것 5개 안팎은 5c·5d 성능 문서와 `decisions.md`에 증상, 원인, 고친 방법, 다시 확인한 방법이 모두 적힌 것만 고르고 근거를 링크한다. 응답 유실 32.1% → 100%와 통계 0행의 실행 계획은 반드시 넣는다.
 - [ ] **Step 3: 확인한다.** 표에 적은 테스트 메서드가 모두 있는지 `grep`으로 보고, 성능 수치를 원문과 한 줄씩 맞춰 본다. 링크 검사 `문제 0`. 맞는 테스트가 없던 항목은 보고서에 따로 적는다.
@@ -222,7 +222,7 @@ caffeinate -is ./gradlew --offline --parallel -I <scratchpad>/heap.init.gradle.k
 
   | 파일 | 먼저 읽을 근거 |
   |---|---|
-  | `0001-external-call-outside-transaction.md` | `decisions.md` "Phase 1 구현 결정", 설계 제안서 p.7~9, 2a 설계 |
+  | `0001-external-call-outside-transaction.md` | `decisions.md` "Phase 1 구현 결정", 설계 제안서 p.7\~9, 2a 설계 |
   | `0002-inquire-instead-of-reauthorize.md` | 2a 설계 4장, `decisions.md` "Phase 2a 복구 결정", I-05 |
   | `0003-idempotency-with-mysql-constraints.md` | `decisions.md` "Phase 1 구현 결정"과 Phase 1 리뷰 반영, 5a의 멱등 범위 |
   | `0004-recovery-task-table-with-lease.md` | 2a 설계 4장, `decisions.md` "Phase 2a 복구 결정" |
@@ -230,7 +230,7 @@ caffeinate -is ./gradlew --offline --parallel -I <scratchpad>/heap.init.gradle.k
   | `0006-point-reserve-then-confirm.md` | 3 설계 4장, `decisions.md` "Phase 3 포인트 결정"(P1-1, `ConfirmBlock`) |
   | `0007-no-spring-batch.md` | 4a 설계 4.3, 4d 설계 4장, 5c 설계 4장 |
   | `0008-immutable-settlement-close.md` | 4c 설계 4장, `decisions.md` "Phase 4c 영업일 마감 결정" |
-  | `0009-pull-forward-on-provider-recovery.md` | 5d 설계 4.1~4.3, `decisions.md` "Phase 5d 부하·복구 결정" |
+  | `0009-pull-forward-on-provider-recovery.md` | 5d 설계 4.1\~4.3, `decisions.md` "Phase 5d 부하·복구 결정" |
   | `0010-no-kafka-outbox-saga.md` | 설계 제안서 p.16 |
 
 - [ ] **Step 2: `docs/adr/README.md`를 쓴다.** 목록 표(번호, 결정, 한 줄 까닭)와 설계 4.4가 정한 기술 선택 8개의 대조표(명세 / 실제 / 다르면 까닭).
@@ -249,10 +249,10 @@ caffeinate -is ./gradlew --offline --parallel -I <scratchpad>/heap.init.gradle.k
   - 5분 응답 유실 뒤 1분 안에 확정: 32.1%(개선 전 1회) → 100%(3회)
   - 전체 정지 5분 뒤 1분 안에 확정: 97.7%, 97.7%, 100%(목표 95%, 여유 작음)
   - 100 TPS 정상 결제 p95: 중앙값 126.4ms(목표 500ms)
-  - 정산 10만 건 ②~⑥: 중앙값 56.06초(목표 600초). ① 매입 청구의 생성·전송 전체는 따로 829.85초(1회)임을 함께 적는다
+  - 정산 10만 건 ②\~⑥: 중앙값 56.06초(목표 600초). ① 매입 청구의 생성·전송 전체는 따로 829.85초(1회)임을 함께 적는다
   - 중복 승인·원장 불일치: 46회 측정 모두 0건
 - [ ] **Step 2: `decisions.md` 끝에 "Phase 5e 문서 결정 (2026-12-28)" 절을 더한다.** 접근 선택, 독자 가정, 옮긴 것, 시연에 앱 컨테이너를 넣은 것, 대응표에서 "없음"인 항목, 전체 확인 결과.
-- [ ] **Step 3: 확인한다.** 링크 검사 `문제 0`. `wc -l README.md`가 250 이하. README의 시연 출력이 실제 출력과 같은 모양이다. 옛 README 1~37행의 설계·계획 링크가 새 README에 모두 있다.
+- [ ] **Step 3: 확인한다.** 링크 검사 `문제 0`. `wc -l README.md`가 250 이하. README의 시연 출력이 실제 출력과 같은 모양이다. 옛 README 1\~37행의 설계·계획 링크가 새 README에 모두 있다.
 - [ ] **Step 4: 그림을 실제로 그려 본다(컨트롤러).** 두 mermaid를 브라우저에서 렌더링해 글자가 잘리거나 겹치지 않는지 본다.
 - [ ] **Step 5: 커밋한다.** `docs: 처음 보는 사람을 위한 README로 새로 씀`
 

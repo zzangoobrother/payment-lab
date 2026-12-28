@@ -53,7 +53,7 @@
 
 ## 근거
 
-- [5d 설계](../superpowers/specs/2026-12-27-phase5d-load-recovery-design.md) 4.1~4.3, 5.2~5.5
+- [5d 설계](../superpowers/specs/2026-12-27-phase5d-load-recovery-design.md) 4.1\~4.3, 5.2\~5.5
 - [결정 기록](../spec/decisions.md) "Phase 5d 부하·복구 결정"
 - [5d 측정](../performance/phase5d-payment-load-recovery.md)
 - 코드: `RecoveryLoop`, `RecoveryPuller`, `ProviderHealth`

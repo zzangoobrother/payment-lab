@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 영업일이 끝나면 스케줄이 README의 일별 순서(①~⑥)를 사람 없이 실행하고 밀린 날을 따라잡게 하며, 4a~4c가 넘긴 막힌 상태(무응답 결제사, 중단·거부된 원천 파일, 실행 소유를 잃은 작업의 500, 동기 실행)를 풀 수단을 만든다.
+**Goal:** 영업일이 끝나면 스케줄이 README의 일별 순서(①\~⑥)를 사람 없이 실행하고 밀린 날을 따라잡게 하며, 4a\~4c가 넘긴 막힌 상태(무응답 결제사, 중단·거부된 원천 파일, 실행 소유를 잃은 작업의 500, 동기 실행)를 풀 수단을 만든다.
 
 **Architecture:** 스케줄의 주기(`DailyChainWorker.runOnce`)는 끝나지 않은 영업일마다 데이터의 사실(청구 상태, 적재된 파일, 내려받은 시각, 마감 선행 조건, 후보 평가)에서 빠진 단계를 유도해(`ChainFactsReader` → `ChainRules` → `DayPlanner`) 기존 작업 클래스를 그대로 부른다. 저장하는 것은 영업일당 한 행(`settlement_schedule_day`)과 주기 lease 한 행뿐이다. 비동기 실행은 기존 실행기(`SettlementJobRunner`)의 시작 트랜잭션을 요청 스레드에서 하고 본문만 크기가 정해진 실행기로 넘긴다. 재검증은 기존 적재기(`SourceFileImporter`)의 파싱·청크 적재를 다시 쓰는 `IMPORT_*` 실행 하나다.
 
@@ -36,7 +36,7 @@
   | `settlement.schedule.lease` | `10m` | 양수 |
 
 - **테스트에서의 스케줄**: `enabled`는 기본이 꺼짐이라 `IntegrationTest`를 고치지 않아도 배경 주기가 돌지 않는다. 테스트는 `DailyChainWorker.runOnce(owner)`를 직접 부르고 시각은 `TestTime`으로 옮긴다. 설정이 다른 시나리오는 Spring 컨텍스트를 늘리지 않도록 `withSchedule(...)`(Task 6·7)로 만든 인스턴스를 쓴다.
-- **4a~4c 테스트 수정 원칙**(설계 6장 "4a~4c 회귀"): 허용하는 수정은 (1) 운영 API에서 `RunLostException`의 500을 기대하던 것, (2) 연속 무응답이 5건 이상인 채 ①의 성공을 기대하던 것, (3) 미확정 청구가 ID 순으로 다시 전송된다고 기대하던 것, (4) 실행 기록 응답의 필드 목록을 통째로 비교하던 것, (5) 이 계획이 이름을 적은 시그니처 변경의 호출부와 이 계획이 이름을 적은 기존 테스트의 기대값이다. 그 밖의 기존 테스트가 깨지면 고치지 말고 멈추고 보고한다. 고친 테스트의 이름을 커밋 메시지 본문에 남긴다(Task 8이 결정 기록에 모은다).
+- **4a\~4c 테스트 수정 원칙**(설계 6장 "4a\~4c 회귀"): 허용하는 수정은 (1) 운영 API에서 `RunLostException`의 500을 기대하던 것, (2) 연속 무응답이 5건 이상인 채 ①의 성공을 기대하던 것, (3) 미확정 청구가 ID 순으로 다시 전송된다고 기대하던 것, (4) 실행 기록 응답의 필드 목록을 통째로 비교하던 것, (5) 이 계획이 이름을 적은 시그니처 변경의 호출부와 이 계획이 이름을 적은 기존 테스트의 기대값이다. 그 밖의 기존 테스트가 깨지면 고치지 말고 멈추고 보고한다. 고친 테스트의 이름을 커밋 메시지 본문에 남긴다(Task 8이 결정 기록에 모은다).
 - 각 Task가 끝날 때 `./gradlew --offline :test` 전체가 통과해야 한다. 앱 `:test`는 mock-gateway를 입력으로 잡지 않으므로 Task 8의 마지막 확인은 `./gradlew --offline :mock-gateway:test --rerun :test --rerun`이고, 결과는 `build/test-results/test/*.xml`의 합계로 확인한다.
 
 ## Review Focus
@@ -226,7 +226,7 @@
 
 ---
 
-### Task 4: 원천 파일 재검증 (설계 §5.7, §5.9 `revalidate`, §6 RV-1~RV-7·RV-10~RV-12)
+### Task 4: 원천 파일 재검증 (설계 §5.7, §5.9 `revalidate`, §6 RV-1\~RV-7·RV-10\~RV-12)
 
 **Files:**
 - Create: `settlement/application/SourceFileNotFoundException.java`, `SourceFileAlreadyLoadedException.java`, `ops/api/SourceFileRevalidateRequest.java`
@@ -443,7 +443,7 @@
 
 ---
 
-### Task 7: 주기 — 영업일 행, 시도와 간격, 미완료 회차, lease (설계 §5.1, §5.2 "행을 여는 규칙", §5.3 "끝나지 않았을 때"·"바쁨"·"미완료 회차"·"이어 가기는 그 회차만 이어 간다"·"주기 도중에 미완료 회차가 생겼을 때"·"실패의 뜻", §5.4, §6 CH-1~CH-22·CH-24~CH-26)
+### Task 7: 주기 — 영업일 행, 시도와 간격, 미완료 회차, lease (설계 §5.1, §5.2 "행을 여는 규칙", §5.3 "끝나지 않았을 때"·"바쁨"·"미완료 회차"·"이어 가기는 그 회차만 이어 간다"·"주기 도중에 미완료 회차가 생겼을 때"·"실패의 뜻", §5.4, §6 CH-1\~CH-22·CH-24\~CH-26)
 
 **Files:**
 - Create: `settlement/infrastructure/ScheduleStateRepository.java`, `settlement/batch/DailyChainWorker.java`, `SettlementScheduler.java`, `SettlementSchedulingConfig.java`
@@ -572,7 +572,7 @@
 ```
 
 - [ ] **Step 2: 실패 확인 뒤 통과** — `./gradlew --offline :test --tests '*SettlementScheduleAcceptanceTest'`. 실패가 구현 결함이면 해당 Task의 코드를 고치고 그 Task의 테스트를 더한다. 설계와 어긋나면 멈추고 보고한다.
-- [ ] **Step 3: 결정 기록** — `docs/spec/decisions.md`에 "Phase 4d 스케줄·비동기 실행 결정 (2026-12-25)" 절을 설계 8장의 항목대로 쓴다. 사용자 결정 넷(4.1~4.4), 작성자가 정한 것(4.5·4.6의 표), 5.3의 판정표와 실행 조건 전문, 닫힘의 근거, 막힘의 두 경우, 미완료 회차의 두 규칙, "HTTP 응답 코드" 표에 새 코드 일곱 개와 202, 4a·4b·4c 절의 "알려진 한계"·"이월" 가운데 4d가 푼 것에 표시, 고친 4a~4c 테스트 목록(각 Task 커밋 본문에서 모은다), 설계 9장의 이월과 한계, Codex 리뷰 결과(설계서 3회 FAIL·기각 0건·3회차 수정 4건 미검증). "설계서에 없던 것을 구현하며 정한 것"에 이 계획이 정한 것을 적는다: 실패 상세의 형식(`date= reason= file= phase=`)과 255자 처리, `Unknown.noResponse`로 무응답을 가리는 것, 시작 확인(`startCheck`)을 실행기에 둔 것, 재검증의 감사 로그를 실행이 끝난 뒤 그 실행이 돌려준 전후 상태로 남기고 대상을 판정했으면 상태가 같아도 남기는 것, 이어 가기의 재시도 상태를 회차별로 두는 것(`resume_settlement_run_id`), 스케줄러가 Spring의 `@Scheduled`가 아니라 전용 실행기의 고정 지연을 쓰는 것, `async`를 필드 전용 역직렬화기로 엄격하게 받는 것, `chk_settlement_job_run_failure`, 판정의 이름(`StepState`와 `cause`), `last_detail`의 형식, 바쁨일 때 `next_attempt_at`을 지금으로 두는 것, ⑥ 뒤에 남은 회차의 첫 재시도 간격을 `retry-min`으로 둔 것, 비동기 실행기가 종료 때 기다리지 않는 것, 스케줄이 꺼져 있고 `start-date`가 없으면 `runOnce`가 행을 열지 않는 것.
+- [ ] **Step 3: 결정 기록** — `docs/spec/decisions.md`에 "Phase 4d 스케줄·비동기 실행 결정 (2026-12-25)" 절을 설계 8장의 항목대로 쓴다. 사용자 결정 넷(4.1\~4.4), 작성자가 정한 것(4.5·4.6의 표), 5.3의 판정표와 실행 조건 전문, 닫힘의 근거, 막힘의 두 경우, 미완료 회차의 두 규칙, "HTTP 응답 코드" 표에 새 코드 일곱 개와 202, 4a·4b·4c 절의 "알려진 한계"·"이월" 가운데 4d가 푼 것에 표시, 고친 4a\~4c 테스트 목록(각 Task 커밋 본문에서 모은다), 설계 9장의 이월과 한계, Codex 리뷰 결과(설계서 3회 FAIL·기각 0건·3회차 수정 4건 미검증). "설계서에 없던 것을 구현하며 정한 것"에 이 계획이 정한 것을 적는다: 실패 상세의 형식(`date= reason= file= phase=`)과 255자 처리, `Unknown.noResponse`로 무응답을 가리는 것, 시작 확인(`startCheck`)을 실행기에 둔 것, 재검증의 감사 로그를 실행이 끝난 뒤 그 실행이 돌려준 전후 상태로 남기고 대상을 판정했으면 상태가 같아도 남기는 것, 이어 가기의 재시도 상태를 회차별로 두는 것(`resume_settlement_run_id`), 스케줄러가 Spring의 `@Scheduled`가 아니라 전용 실행기의 고정 지연을 쓰는 것, `async`를 필드 전용 역직렬화기로 엄격하게 받는 것, `chk_settlement_job_run_failure`, 판정의 이름(`StepState`와 `cause`), `last_detail`의 형식, 바쁨일 때 `next_attempt_at`을 지금으로 두는 것, ⑥ 뒤에 남은 회차의 첫 재시도 간격을 `retry-min`으로 둔 것, 비동기 실행기가 종료 때 기다리지 않는 것, 스케줄이 꺼져 있고 `start-date`가 없으면 `runOnce`가 행을 열지 않는 것.
 - [ ] **Step 4: README** — "정산 대사" 절의 머리말을 4d까지로 고치고 다음을 더한다: 스케줄을 켜는 법과 `start-date`, 켠 뒤 사람이 할 일(입금 업로드, 이슈 조사와 수동 종결, 조정, 막힌 파일의 재검증), `GET /schedule/days`·`/schedule/days/{date}`로 멈춘 까닭을 보는 법과 상태·원인 이름 표, `EXPIRED`가 된 영업일을 `POST /jobs`로 처리하는 절차, 하루 넘게 밀린 청구가 `ACQUISITION_LATE`로 드러난다는 것, 비동기 요청과 결과 확인의 `curl` 예시(`leaseExpired`의 뜻 포함), 재검증 예시와 `GET /source-files`, 실행 기록의 `failureCode`·`failureDetail` 읽는 법, 새 설정 표, 새 응답 코드. "스케줄 실행은 없고 운영 API로만 실행한다"와 "작업은 요청 스레드에서 동기로 실행된다. … 비동기·스케줄 실행은 4d다"의 문구를 고친다.
 - [ ] **Step 5: 전체 확인** — `./gradlew --offline :mock-gateway:test --rerun :test --rerun` 전체 PASS. `build/test-results/test/*.xml`과 `mock-gateway/build/test-results/test/*.xml`의 `tests`·`failures`·`errors` 합계를 적는다.
 - [ ] **Step 6: 커밋** — "Phase 4d 인수 테스트와 결정 기록·README".

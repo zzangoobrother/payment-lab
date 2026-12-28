@@ -19,10 +19,10 @@
 
 ## 수정 및 검증 체크리스트
 
-- [x] **P1 · 응답 필드 타입과 중복 키를 검증한다.** [HttpPaymentGateway.java 50~57행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L50)에서 String DTO로 변환한 뒤에는 원래 타입과 중복 키 정보가 사라진다. 게이트웨이 전용 JSON 파서에서 중복 키를 거부하고 필수 필드의 원래 JSON 타입이 문자열인지 확인한다. 위 첫 세 입력은 모두 Unknown이어야 한다. 중복 키 테스트에는 원문 JSON을 사용한다.
-- [x] **P1 · 상충하는 승인·거절 근거에 대한 규칙을 명시한다.** [81~93행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L81)은 해당 상태의 필수 필드만 검사한다. 현재 명세에 반대편 필드의 처리 규칙은 없다. Mock 계약 보강안으로 DECLINED에 유효한 extTxId가 있거나 APPROVED에 유효한 declineCode가 있으면 Unknown을 권장한다. 반대 필드가 null 또는 누락된 정상 응답은 계속 허용한다.
-- [x] **P1 · 잘못된 응답 Content-Type을 Unknown으로 처리한다.** [58~65행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L58)에서 InvalidMediaTypeException이 내부 오류로 전파된다. Task 5 흐름에서는 TX2가 생략되어 SENDING이 남는다. 응답 헤더 해석 오류만 좁게 처리하고 미등록 결제사 등 설정 오류는 계속 전파한다.
-- [x] **P2 · Unknown 사유를 구분한다.** [55~61행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L55)의 retrieve() 기본 처리로 4xx·5xx는 classify에 도달하지 않는다. HTTP 상태 오류, 본문 해석 실패, 전송 오류를 구분한다. 기존 409·500·잘못된 JSON·연결 거부 테스트에서 reason까지 단언한다. 응답 본문과 예외 메시지는 로그에 남기지 않는다.
+- [x] **P1 · 응답 필드 타입과 중복 키를 검증한다.** [HttpPaymentGateway.java 50\~57행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L50)에서 String DTO로 변환한 뒤에는 원래 타입과 중복 키 정보가 사라진다. 게이트웨이 전용 JSON 파서에서 중복 키를 거부하고 필수 필드의 원래 JSON 타입이 문자열인지 확인한다. 위 첫 세 입력은 모두 Unknown이어야 한다. 중복 키 테스트에는 원문 JSON을 사용한다.
+- [x] **P1 · 상충하는 승인·거절 근거에 대한 규칙을 명시한다.** [81\~93행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L81)은 해당 상태의 필수 필드만 검사한다. 현재 명세에 반대편 필드의 처리 규칙은 없다. Mock 계약 보강안으로 DECLINED에 유효한 extTxId가 있거나 APPROVED에 유효한 declineCode가 있으면 Unknown을 권장한다. 반대 필드가 null 또는 누락된 정상 응답은 계속 허용한다.
+- [x] **P1 · 잘못된 응답 Content-Type을 Unknown으로 처리한다.** [58\~65행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L58)에서 InvalidMediaTypeException이 내부 오류로 전파된다. Task 5 흐름에서는 TX2가 생략되어 SENDING이 남는다. 응답 헤더 해석 오류만 좁게 처리하고 미등록 결제사 등 설정 오류는 계속 전파한다.
+- [x] **P2 · Unknown 사유를 구분한다.** [55\~61행](../../../src/main/java/com/paymentlab/gateway/adapter/HttpPaymentGateway.java#L55)의 retrieve() 기본 처리로 4xx·5xx는 classify에 도달하지 않는다. HTTP 상태 오류, 본문 해석 실패, 전송 오류를 구분한다. 기존 409·500·잘못된 JSON·연결 거부 테스트에서 reason까지 단언한다. 응답 본문과 예외 메시지는 로그에 남기지 않는다.
 
 [HttpPaymentGatewayTest](../../../src/test/java/com/paymentlab/gateway/adapter/HttpPaymentGatewayTest.java)의 요청 ID 일치, 길이 제한, 비정상 상태 코드, 마스킹 검증은 유지한다. 실제 승인 저장 후 2초 타임아웃 검증은 Task 5에서 진행한다.
 

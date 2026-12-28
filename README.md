@@ -1,38 +1,171 @@
 # payment-lab
 
-결제 코어 학습 프로젝트. 카드·포인트 결제의 생성·조회 API를 만들고, 승인/거절/미확정 처리와 멱등 요청·주문 중복 차단을 실제 MySQL 9.7과 별도 프로세스 Mock Gateway로 검증한다.
+카드·포인트 결제의 승인, 취소, 정산을 구현한 개인 프로젝트다. 공개 자료를 참고한 개인 설계이며 특정 회사의 시스템이 아니다. 결제사는 이 저장소의 Mock이다. Java 21, Spring Boot, MySQL로 만들었다.
 
-Phase 2c까지 카드 전액 취소, 응답 유실 복구(승인·취소 조회), 멱등성과 동시 요청 제어, 반영 실패 작업의 격리와 운영자 재시도, Mock 장애 시나리오(지연·거절·보류·중단), 결제사별 라우팅·우회와 Circuit Breaker·Bulkhead 장애 격리 검증을 구현했다.
+**결제사 응답이 사라져도 이중 승인 없이 확정한다.**
 
-Phase 3에서 포인트 원장(적립·예약·사용·복원), 카드+포인트 복합결제와 포인트 단독 결제, 전액 취소 시 포인트 복원, 카드 승인 뒤 포인트를 확정할 수 없을 때의 보상 취소를 구현했다.
+## 푸는 문제
 
-Phase 4a에서 Mock 결제사의 매입 접수와 원천 파일, 매입 청구 전송, 거래 내역·매입 결과 적재, 승인·매입 대사와 정산 운영 API를 구현했다([운영 안내](docs/operations.md)의 "정산 대사").
+결제사는 승인했는데 응답이 사라지면, 앱은 결과를 모른다.
 
-Phase 4b에서 Mock의 영업일 닫기와 지급 그룹, 지급 예정·은행 입금 적재, 수수료 정책, 입금 대사와 지급 그룹 조회를 구현했다.
+- 다시 승인하면 이중 결제가 될 수 있다.
+- 실패로 처리하면 돈만 빠진 결제가 될 수 있다.
 
-Phase 4c에서 영업일 마감과 스냅샷 해시, 중단 후 재실행과 포기, 조정 기록, 수수료 정책의 적용 시작일, 이슈 수동 종결을 구현했다.
+## 해법
 
-Phase 4d에서 일별 체인 스케줄과 따라잡기, 운영 API의 비동기 실행, 결제사 무응답 시 청구 작업 중단, 원천 파일 재검증을 구현했다.
+- 결제사를 부르기 전에 "보내는 중"이라는 기록을 DB에 커밋한다. 호출은 트랜잭션 밖에서 한다.
+- 응답이 없으면 실패가 아니라 `UNKNOWN`으로 둔다.
+- 복구 작업이 같은 요청 ID로 결제사에 **조회만** 해서 확정한다. 승인을 다시 보내지 않는다.
 
-Phase 5a에서 결제 API의 호출자 신원, 거래 소유권 검사, 회원별 멱등성 범위를 구현했다([운영 안내](docs/operations.md)의 "결제 API의 호출자").
+**결과:** 5분 응답 유실 뒤 1분 안에 확정된 비율이 32.1%(개선 전 1회)에서 100%(3회)가 됐다. 결제·복구 측정 46회에서 중복 승인과 원장 불일치는 0건이었다. 비율은 결제사에 결과가 있는 거래만 센 값이며, 개발용 노트북의 값이고 운영 성능이 아니다([측정 결과](docs/performance/phase5d-payment-load-recovery.md)).
 
-Phase 5b에서 Prometheus 지표, 로컬 Grafana 대시보드, 알림 규칙을 구현했다([운영 안내](docs/operations.md)의 "지표와 알림 (Phase 5b)").
+## 구성
 
-Phase 5c에서 정산 배치를 500건 묶음으로 바꿔 카드 원장 10만 건을 측정했다([측정 결과](docs/performance/phase5c-settlement-batch.md). 개발용 노트북의 값이며 운영 성능이 아니다). 측정 도구는 [bench/settlement](bench/settlement/README.md)에 있다.
+```mermaid
+flowchart LR
+    client["호출자<br/>온라인·POS"] --> api
+    subgraph app["결제 앱"]
+        api["결제 API"]
+        recovery["복구 루프"]
+        settle["정산 작업"]
+    end
+    subgraph pg["Mock 결제사"]
+        a["A"]
+        b["B"]
+    end
+    db[("MySQL")]
+    api --> db
+    recovery --> db
+    settle --> db
+    api -->|"승인·취소"| pg
+    recovery -->|"조회"| pg
+    settle -->|"청구·파일"| pg
+```
 
-Phase 5d에서 결제 부하와 복구 시간을 재고, 결제사가 살아나면 밀린 조회를 앞당기게 했다. 5분 응답 유실 뒤 1분 안에 확정된 비율은 개선 전 32.1%(1회)에서 개선 후 100%(3회)가 됐고, 전체 정지 5분은 97.7%, 97.7%, 100%로 목표 95%와의 여유가 작다([측정 결과](docs/performance/phase5d-payment-load-recovery.md). 개발용 노트북의 값이며 운영 성능이 아니다). 측정 도구는 [bench/payment](bench/payment/README.md)에 있다.
+## 응답이 사라진 결제가 확정되기까지
 
-- 명세·확정 결정: [docs/spec/decisions.md](docs/spec/decisions.md)
-- 구현 계획: [docs/superpowers/plans/2026-12-14-phase1-payment-core.md](docs/superpowers/plans/2026-12-14-phase1-payment-core.md)
-- Phase 2b 구현 계획: [docs/superpowers/plans/2026-12-19-phase2b-cancel.md](docs/superpowers/plans/2026-12-19-phase2b-cancel.md)
-- Phase 3 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-22-phase3-point-design.md), [계획](docs/superpowers/plans/2026-12-23-phase3-point.md)
-- Phase 4a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md), [계획](docs/superpowers/plans/2026-12-24-phase4a-reconciliation.md)
-- Phase 4b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4b-payout-deposit.md)
-- Phase 4c 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4c-settlement-close.md)
-- Phase 4d 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4d-schedule-async.md)
-- Phase 5a 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5a-ownership.md)
-- Phase 5b 설계·구현 계획: [설계](docs/superpowers/specs/2026-12-26-phase5b-metrics-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5b-metrics.md)
-- Phase 5c 설계·구현 계획·측정 결과: [설계](docs/superpowers/specs/2026-12-26-phase5c-batch-100k-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5c-batch-100k.md), [측정 결과](docs/performance/phase5c-settlement-batch.md)
-- Phase 5d 설계·구현 계획·측정 결과: [설계](docs/superpowers/specs/2026-12-27-phase5d-load-recovery-design.md), [계획](docs/superpowers/plans/2026-12-27-phase5d-load-recovery.md), [측정 결과](docs/performance/phase5d-payment-load-recovery.md)
+```mermaid
+sequenceDiagram
+    participant C as 호출자
+    participant A as 결제 API
+    participant D as MySQL
+    participant P as Mock 결제사
+    participant R as 복구 루프
+    C->>A: 결제 요청
+    A->>D: TX1 승인 시도 SENDING 커밋
+    A->>P: 승인 요청 (트랜잭션 밖)
+    Note over P: 승인을 저장한다
+    P--xA: 응답 없음
+    A->>D: TX2 UNKNOWN
+    A-->>C: 202 UNKNOWN
+    R->>P: 같은 요청 ID로 조회
+    P-->>R: APPROVED
+    R->>D: PAID, 승인 원장 1건
+    C->>A: 결제 조회
+    A-->>C: 200 PAID
+```
 
-실행과 운영 절차는 [docs/operations.md](docs/operations.md)에 있다.
+## 결과
+
+**아래는 개발용 노트북 한 대의 값이며 운영 성능이 아니다.** "1분 안에 확정"은 결제사에 결과가 있는 거래만 센 비율이고, 장애를 푼 시각과 결제사가 결과를 기록한 시각 중 늦은 쪽부터 잰다. 전체 정지에서 결제사에 기록이 없는 거래는 빠진다.
+
+| 확인한 것 | 결과 | 근거 |
+|---|---|---|
+| 5분 응답 유실 뒤 1분 안에 확정 (20 TPS 유입) | 32.1%(개선 전 1회) → 100%(3회) | [5d](docs/performance/phase5d-payment-load-recovery.md#복구-개선-전과-후-응답-유실-20-tps가-계속-들어옴) |
+| 결제사 전체 정지 5분 뒤 1분 안에 확정 | 97.7%, 97.7%, 100% (목표 95%, 여유가 작다) | [5d](docs/performance/phase5d-payment-load-recovery.md#전체-정지-5분과-기록-없는-거래-20-tps가-계속-들어옴) |
+| 100 TPS 정상 결제 p95 (카드, Mock 지연 100ms) | 3회 중앙값 126.4ms (목표 500ms) | [5d](docs/performance/phase5d-payment-load-recovery.md#정상-부하) |
+| 정산 10만 건, 적재부터 마감까지(②~⑥) | 3회 중앙값 56.06초 (목표 600초). ① 매입 청구의 생성·전송 전체는 따로 829.85초(1회) | [5c](docs/performance/phase5c-settlement-batch.md#개선-전후-정상-10만-건) |
+| 중복 승인·원장 불일치 | 결제·복구 측정 46회 모두 0건 | [5d](docs/performance/phase5d-payment-load-recovery.md#결론) |
+
+자동 테스트 2,016건(앱 1,864건, Mock 152건)은 실패 0이다. 무엇을 어떤 테스트로 확인했는지는 [테스트 리포트](docs/test-report.md)에 있다.
+
+## 시연
+
+Docker, JDK 21, Python 3.9 이상이 필요하다. 저장소 루트에서 실행한다.
+
+```bash
+python3 demo/demo.py
+```
+
+jar를 만들고, MySQL·Mock 결제사 A·B·앱을 띄우고, 세 장면을 돌린 뒤 정리한다. 스크립트가 승인 건수와 원장 건수를 직접 검사하고, 틀리면 0이 아닌 코드로 끝난다. 호스트에는 `127.0.0.1:28080` 하나만 연다. `--keep`을 주면 컨테이너를 남긴다.
+
+```
+[1] 정상 결제
+    POST /v1/payments     201 PAID
+    승인 시도 1건, 결제사 승인 1건, 승인 원장 1건 (결제사 전체 승인 1건)   확인
+
+[2] 응답이 사라진 결제
+    POST /v1/payments     202 UNKNOWN   (2.0초, 앱은 결과를 모른다)
+    결제사 DB             승인 1건      (결제사는 이미 승인했다)
+    ... 복구 작업이 결제사에 조회
+    GET /v1/payments/…    200 PAID      (5.9초 뒤)
+    승인 시도 1건, 결제사 승인 1건, 승인 원장 1건 (결제사 전체 승인 2건)   확인
+
+[3] 같은 요청 재전송
+    POST /v1/payments     200 PAID      (같은 paymentId, 다시 승인하지 않는다)
+    승인 시도 1건, 결제사 승인 1건, 승인 원장 1건 (결제사 전체 승인 2건)   확인
+
+모든 검사를 통과했습니다
+```
+
+시간은 실행마다 다르다. 새로 clone한 폴더에서 전체가 37.6초에 끝났다. 이미지와 Gradle 의존성 캐시가 있던 상태였고, 캐시가 없는 첫 실행은 확인하지 않았다.
+
+## 구현한 범위
+
+| 영역 | 내용 |
+|---|---|
+| 결제 | 카드, 카드+포인트, 포인트 단독, 전액 취소. 멱등 키, 주문 중복 차단, 호출자별 소유권 |
+| 복구 | 미확정 승인·취소를 조회로 확정, 반복 실패 작업의 격리와 운영자 재시도 |
+| 라우팅 | 결제사별 Circuit Breaker·Bulkhead, 보내지 않은 것이 확실할 때만 다른 결제사로 우회 |
+| 포인트 | 적립, 예약, 사용, 복원, 확정할 수 없을 때 카드 보상 취소 |
+| 정산 | 매입 청구, 원천 파일 적재, 승인·매입·입금 대사, 영업일 마감, 조정 |
+| 운영 | 운영 API, Prometheus 지표, Grafana 대시보드, 알림 규칙 |
+
+띄우는 법, API 호출 예, 장애 대응은 [운영 안내](docs/operations.md)에 있다.
+
+## 한계
+
+- 결제사는 Mock이고 모든 측정은 노트북 한 대의 값이다. 앱을 여러 대 띄운 상태는 재지 않았다.
+- 이중 승인 방지는 결제사의 조회 API와 유효 기한 계약에 기댄다. 결제사의 승인 기록이 유실되면 이중 승인이 될 수 있다([ADR 0002](docs/adr/0002-inquire-instead-of-reauthorize.md)).
+- 전체 정지 5분은 여유가 작다. 늦은 세 건이 모두 1분을 넘으면 93%로 목표에 못 미친다(계산).
+- 100 TPS를 넘는 처리량과 취소의 1분 내 확정 비율은 재지 않았다. 정산은 10만 건까지만 확인했다.
+- 프로세스 강제 종료는 자동 테스트가 아니라 측정에서 확인했다.
+
+전체 목록은 [테스트 리포트의 한계](docs/test-report.md#6-검증하지-않은-것과-한계)에 있다.
+
+## 테스트 실행
+
+```bash
+./gradlew test
+```
+
+JDK 21과 Docker가 필요하다. Testcontainers로 MySQL과 Mock 컨테이너를 띄운다.
+
+## 문서
+
+| 문서 | 내용 |
+|---|---|
+| [결정 기록(ADR) 10건](docs/adr/README.md) | 중요한 선택, 검토한 대안, 치른 값 |
+| [테스트 리포트](docs/test-report.md) | 불변식·시나리오와 테스트의 대응, 실패에서 고친 것 |
+| [운영 안내](docs/operations.md) | 실행, API, 설정, 점검 절차 |
+| [명세 기준과 확정 결정](docs/spec/decisions.md) | 시간순 전체 결정 기록 |
+| 측정 도구 | [결제 부하·복구](bench/payment/README.md), [정산 배치](bench/settlement/README.md) |
+
+단계별 설계와 구현 계획은 다음과 같다.
+
+| 단계 | 내용 | 문서 |
+|---|---|---|
+| 1 | 결제 코어 | [계획](docs/superpowers/plans/2026-12-14-phase1-payment-core.md) |
+| 2a | 복구 | [설계](docs/superpowers/specs/2026-12-18-phase2a-recovery-design.md), [계획](docs/superpowers/plans/2026-12-18-phase2a-recovery.md) |
+| 2b | 취소 | [설계](docs/superpowers/specs/2026-12-19-phase2b-cancel-design.md), [계획](docs/superpowers/plans/2026-12-19-phase2b-cancel.md) |
+| 2c | 라우팅 | [설계](docs/superpowers/specs/2026-12-20-phase2c-routing-design.md), [계획](docs/superpowers/plans/2026-12-20-phase2c-routing.md) |
+| 3 | 포인트 | [설계](docs/superpowers/specs/2026-12-22-phase3-point-design.md), [계획](docs/superpowers/plans/2026-12-23-phase3-point.md) |
+| 4a | 매입 대사 | [설계](docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md), [계획](docs/superpowers/plans/2026-12-24-phase4a-reconciliation.md) |
+| 4b | 지급·입금 대사 | [설계](docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4b-payout-deposit.md) |
+| 4c | 영업일 마감 | [설계](docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4c-settlement-close.md) |
+| 4d | 스케줄·비동기 실행 | [설계](docs/superpowers/specs/2026-12-25-phase4d-schedule-async-design.md), [계획](docs/superpowers/plans/2026-12-25-phase4d-schedule-async.md) |
+| 5a | 소유권 | [설계](docs/superpowers/specs/2026-12-26-phase5a-ownership-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5a-ownership.md) |
+| 5b | 지표와 알림 | [설계](docs/superpowers/specs/2026-12-26-phase5b-metrics-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5b-metrics.md) |
+| 5c | 정산 10만 건 | [설계](docs/superpowers/specs/2026-12-26-phase5c-batch-100k-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5c-batch-100k.md), [측정](docs/performance/phase5c-settlement-batch.md) |
+| 5d | 부하와 복구 시간 | [설계](docs/superpowers/specs/2026-12-27-phase5d-load-recovery-design.md), [계획](docs/superpowers/plans/2026-12-27-phase5d-load-recovery.md), [측정](docs/performance/phase5d-payment-load-recovery.md) |
+| 5e | 리포트, ADR, 시연 | [설계](docs/superpowers/specs/2026-12-28-phase5e-report-adr-demo-design.md), [계획](docs/superpowers/plans/2026-12-28-phase5e-report-adr-demo.md) |

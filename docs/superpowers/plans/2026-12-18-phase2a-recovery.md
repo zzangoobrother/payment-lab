@@ -32,7 +32,7 @@
   | 3회째 이후 (`retry_count` ≥ 3) | 300초 × jitter (상한) |
 
   결정적 테스트는 jitter 계수를 1.0으로 고정한다.
-- 빌드 명령은 프로젝트 루트(`/Users/choeseongang/IdeaProjects/payment-lab`)에서 `./gradlew`. 앱 집중 테스트는 `./gradlew :test --tests '...'`, Mock 테스트는 `./gradlew :mock-gateway:test --tests '...'`. Docker가 실행 중이어야 한다.
+- 빌드 명령은 프로젝트 루트에서 `./gradlew`. 앱 집중 테스트는 `./gradlew :test --tests '...'`, Mock 테스트는 `./gradlew :mock-gateway:test --tests '...'`. Docker가 실행 중이어야 한다.
 
 ## Review Focus
 

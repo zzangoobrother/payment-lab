@@ -22,7 +22,7 @@
 - 스키마: 앱은 `V4`부터(V1~V3 수정 금지), Mock은 `V2`부터.
 - 수치: 유효 기한 기본 5분(승인과 공유, `mockpg.authorization-window`), 취소 SENDING lease 10초(승인과 같은 `PaymentAttempt.SENDING_LEASE`), TX2 Unknown 첫 조회 5초, 조회 간격 5초 → 15초 → 1분 → 5분(상한) ±20% jitter, 장기 미확정 알림 30분, 반영 실패 격리 상한 `max-apply-failures` 기본 3, 반영 실패 백오프는 같은 표를 쓰되 **증가 전 실패 횟수**를 넘긴다(`RecoveryBackoff.nextDelay(applyFailureCount)`, 증가 전 값. 첫 실패 0 → 5초, 두 번째 1 → 15초, 2 → 60초, 3 이상 → 300초. 계획 리뷰 M-3). 승인 조회의 `retry_count + 1` 계산은 바꾸지 않는다. 운영 목록 `size` 상한 100.
 - 응답 코드(설계 §5.3): 취소 완료 200, 처리 중 202, 거절 422 `CANCEL_REJECTED`, 미확정·실패 결제 409 `PAYMENT_NOT_CANCELABLE`, POINT 포함 409 `CANCEL_NOT_SUPPORTED`, 같은 키 다른 결제 409 `IDEMPOTENCY_KEY_REUSED`. 운영 API 인증 실패 401.
-- 빌드 명령은 프로젝트 루트(`/Users/choeseongang/IdeaProjects/payment-lab`)에서 `./gradlew`. 앱 집중 테스트는 `./gradlew :test --tests '...'`, Mock 테스트는 `./gradlew :mock-gateway:test --tests '...'`. Docker가 실행 중이어야 한다.
+- 빌드 명령은 프로젝트 루트에서 `./gradlew`. 앱 집중 테스트는 `./gradlew :test --tests '...'`, Mock 테스트는 `./gradlew :mock-gateway:test --tests '...'`. Docker가 실행 중이어야 한다.
 - 작업 브랜치: `feature/phase2b-cancel`(현재 `feature/phase2a-recovery`의 `a9e6f41`에서 분기). 2a 브랜치가 `main`에 병합되면 `main` 위로 rebase한다.
 
 ## Review Focus

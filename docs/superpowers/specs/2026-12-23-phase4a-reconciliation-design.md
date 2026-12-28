@@ -1,6 +1,6 @@
 # Phase 4a 설계 — 매입 청구, 원천 적재, 승인·매입 대사
 
-2026-12-23 작성, 2026-12-24 범위 축소 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.4(I-05), p.13(SETTLEMENT), p.14(RECONCILIATION), p.15(BATCH PROCESSING), p.18(T09), p.19(Phase 4)
+2026-12-23 작성, 2026-12-24 범위 축소 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.4(I-05), p.13(SETTLEMENT), p.14(RECONCILIATION), p.15(BATCH PROCESSING), p.18(T09), p.19(Phase 4)
 
 ## 1. 목적과 위치
 

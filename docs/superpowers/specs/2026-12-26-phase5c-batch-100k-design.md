@@ -1,6 +1,6 @@
 # Phase 5c 설계 — 정산 배치 10만 건 측정과 개선
 
-2026-12-26 작성 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.15(BATCH PROCESSING), p.17(QUALITY & OBSERVABILITY), p.18(T10) · 앞 결정: `docs/spec/decisions.md`에서 "Phase 5에서 측정"으로 미룬 항목 · 앞 단계: 4a~4d 설계(이하 "4a 설계" 등)
+2026-12-26 작성 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.15(BATCH PROCESSING), p.17(QUALITY & OBSERVABILITY), p.18(T10) · 앞 결정: `docs/spec/decisions.md`에서 "Phase 5에서 측정"으로 미룬 항목 · 앞 단계: 4a~4d 설계(이하 "4a 설계" 등)
 
 ## 1. 목적과 위치
 

@@ -1,6 +1,6 @@
 # Phase 4d 설계 — 일별 체인 스케줄, 비동기 실행, 청구 작업 중단, 원천 파일 재검증, 실행 소유를 잃은 작업의 응답
 
-2026-12-25 작성 · 기준 문서: `~/Downloads/올리브영_통합결제플랫폼_아키텍처_제안서.pdf` p.15(BATCH PROCESSING), p.19(Phase 4) · 앞 단계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(이하 "4a 설계"), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(이하 "4b 설계"), `docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md`(이하 "4c 설계")
+2026-12-25 작성 · 기준 문서: 설계 제안서(PDF, 저장소에 없음) p.15(BATCH PROCESSING), p.19(Phase 4) · 앞 단계: `docs/superpowers/specs/2026-12-23-phase4a-reconciliation-design.md`(이하 "4a 설계"), `docs/superpowers/specs/2026-12-25-phase4b-payout-deposit-design.md`(이하 "4b 설계"), `docs/superpowers/specs/2026-12-25-phase4c-settlement-close-design.md`(이하 "4c 설계")
 
 ## 1. 목적과 위치
 

@@ -14,6 +14,10 @@ ACQUIRE = 'hikaricp_connections_acquire_seconds'
 PENDING = 'hikaricp_connections_pending'
 # 획득 시간 버킷을 정한 때보다 이만큼 넘게 늦게 읽으면 본 구간의 값으로 쓰지 않는다
 MAX_LATE_SECONDS = 2
+# 이웃한 경계 사이에서 늘어난 수가 거꾸로 줄어도 늘어난 전체(+Inf)의 이 비율까지는 받는다.
+# Micrometer의 PrometheusTimer는 전체 건수와 구간별 건수를 따로 더하고 수집할 때 전체를 먼저 읽어,
+# 부하 중에는 몇 건의 역전이 정상이다
+MAX_BUCKET_REVERSAL_RATIO = 0.01
 # 예열 뒤 본 구간의 첫 요청 표시를 기다리는 여유. k6가 VU를 미리 만드는 시간이 들어간다
 MARK_SLACK_SECONDS = 120
 # 본 구간의 결제. 예열의 주문은 번호로 가른다(load.js의 시작 번호)
@@ -45,7 +49,9 @@ def problem(load, failed):
         if part is None:
             continue
         merged = {**load, **part}
-        reason = measure.load_problem(merged) or measure.unfinished_problem(merged)
+        # 코드 0은 전송에 실패한 것이라 '응답이 있다'에는 세지 않는다. 끝나지 않은 요청의 비교에는 넣는다
+        answered = {key: count for key, count in part['responses'].items() if not key.startswith('0:')}
+        reason = measure.load_problem({**merged, 'responses': answered}) or measure.unfinished_problem(merged)
         if reason:
             return f'{channel}: {reason}'
         responded = sum(count for key, count in part['responses'].items() if key.endswith(':FAILED'))
@@ -98,12 +104,17 @@ def gauges(text, name, label):
 
 def bucket_reason(before, after):
     """두 버킷으로 늘어난 만큼을 계산할 수 없는 까닭. 없으면 None이다.
-    한쪽이 비었거나 경계가 다르면 예열까지 섞인 누적값이 되고, 누적 수가 줄었으면 앱이 다시 뜬 것이다."""
+    한쪽이 비었거나 경계가 다르면 예열까지 섞인 누적값이 되고, 누적 수가 줄었으면 앱이 다시 뜬 것이다.
+    늘어난 수가 경계 순으로 크게 줄면 서로 모순된 값이다."""
     inf = float('inf')
     if (set(before) != set(after) or inf not in after or len(after) < 2
             or any(after[bound] < before[bound] for bound in after)):
         return '버킷이 온전하지 않음'
-    return None if after[inf] > before[inf] else '늘어난 것이 없음'
+    added = [after[bound] - before[bound] for bound in sorted(after)]
+    allowed = added[-1] * MAX_BUCKET_REVERSAL_RATIO
+    if any(lower - upper > allowed for lower, upper in zip(added, added[1:])):
+        return '버킷이 온전하지 않음'
+    return None if added[-1] > 0 else '늘어난 것이 없음'
 
 
 def added_percentile_ms(before, after, ratio):

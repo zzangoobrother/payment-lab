@@ -743,6 +743,33 @@ class ChannelTest(unittest.TestCase):
             self.assertIsNone(channel.added_percentile_ms(start, end, 0.95), (start, end))
         self.assertEqual('늘어난 것이 없음', channel.bucket_reason(before, before))
 
+    def test_a_channel_that_got_no_answer_invalidates_the_run(self):
+        # 코드 0은 전송에 실패한 것이라 응답이 아니다
+        self.assertIn('응답이 없', self.problem(pos={'responses': {'0:NONE': 5}}))
+        self.assertIn('응답이 없', self.problem(online={'responses': {'0:NONE': 10}}, failed={'ONLINE': 0, 'POS': 0}))
+        # 일부만 실패한 것은 과부하의 결과다. 끝나지 않은 요청의 비교에는 0:NONE도 넣는다
+        self.assertIsNone(self.problem(pos={'responses': {'201:PAID': 4, '0:NONE': 1}}))
+        self.assertIn('끝나지 않은', self.problem(pos={'responses': {'201:PAID': 3, '0:NONE': 1}}))
+
+    def test_buckets_that_contradict_each_other_give_no_percentile(self):
+        inf = float('inf')
+        zero = {0.01: 0.0, 0.1: 0.0, 1.0: 0.0, inf: 0.0}
+        start, end = {0.01: 0.0, 0.1: 100.0, inf: 100.0}, {0.01: 100.0, 0.1: 150.0, inf: 150.0}
+        self.assertEqual('버킷이 온전하지 않음', channel.bucket_reason(start, end))
+        self.assertIsNone(channel.added_percentile_ms(start, end, 0.95))
+        # 전체와 구간별 건수를 따로 더하므로 부하 중의 작은 역전은 정상이다. 1000건 중 2건
+        before = {0.01: 0.0, 0.1: 0.0, inf: 0.0}
+        after = {0.01: 500.0, 0.1: 1000.0, inf: 998.0}
+        self.assertIsNone(channel.bucket_reason(before, after))
+        self.assertAlmostEqual(90.658, channel.added_percentile_ms(before, after, 0.95), places=2)
+        # 가운데 구간의 작은 역전. 역전한 경계가 기준 순위 앞이어도 0으로 나누거나 음수를 내지 않는다
+        self.assertAlmostEqual(910.891, channel.added_percentile_ms(
+            zero, {0.01: 500.0, 0.1: 495.0, 1.0: 1000.0, inf: 1000.0}, 0.95), places=2)
+        # 늘어난 전체의 1%까지는 받고 넘으면 버린다
+        self.assertIsNone(channel.bucket_reason(zero, {0.01: 500.0, 0.1: 490.0, 1.0: 1000.0, inf: 1000.0}))
+        self.assertEqual('버킷이 온전하지 않음', channel.bucket_reason(
+            zero, {0.01: 500.0, 0.1: 489.0, 1.0: 1000.0, inf: 1000.0}))
+
     def test_reaching_the_seeded_orders_is_rejected(self):
         # k6는 도착률 × 길이보다 한 건 더 보낼 수 있다
         def parse(*extra):

@@ -277,7 +277,9 @@ class ChannelLimitTest {
         // 모두 거절되거나 상한에 닿지 않고 끝난 실행이 통과하지 않게 센다
         AtomicInteger onlineCalls = new AtomicInteger();
         AtomicInteger posCalls = new AtomicInteger();
-        AtomicInteger onlineFull = new AtomicInteger();
+        // 두 한도의 거절은 결과가 같아, 온라인 상한에 닿았는지는 상한의 이벤트로 센다
+        AtomicInteger onlineRejected = new AtomicInteger();
+        onlineLimit().getEventPublisher().onCallRejected(event -> onlineRejected.incrementAndGet());
         PaymentGateway slow = new FakeGateway() {
             @Override
             public GatewayResult authorize(AuthorizationRequest request) {
@@ -310,10 +312,7 @@ class ChannelLimitTest {
                 futures.add(executor.submit(() -> {
                     start.await();
                     for (int i = 0; i < 200; i++) {
-                        GatewayResult outcome = concurrent.authorize(request);
-                        if (request.channel() == Channel.ONLINE && FULL.equals(outcome)) {
-                            onlineFull.incrementAndGet();
-                        }
+                        concurrent.authorize(request);
                     }
                     return null;
                 }));
@@ -328,7 +327,7 @@ class ChannelLimitTest {
 
         assertThat(onlineCalls.get()).isPositive();
         assertThat(posCalls.get()).isPositive();
-        assertThat(onlineFull.get()).isPositive();
+        assertThat(onlineRejected.get()).isPositive();
         assertThat(maxOnline.get()).isLessThanOrEqualTo(16);
         assertThat(maxTotal.get()).isLessThanOrEqualTo(20);
         assertThat(availableOnline()).isEqualTo(16);

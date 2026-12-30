@@ -72,12 +72,12 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 | `load.dropped`, `load.k6_exit_code`, `load.interrupted` | 두 채널을 합한 부하의 상태 |
 | `limit_failures.ONLINE`, `.POS` | `failed`, `limited`(모든 승인 시도가 `BULKHEAD_FULL`인 실패), `other_failed`, `limited_ratio`(= `limited` ÷ `started`), `failover_paid`(한 번 이상 `BULKHEAD_FULL`을 겪고 `PAID`), `rejected_by_provider`(결제사별 `BULKHEAD_FULL` 시도 수). `--pos 0`이면 `POS`가 없다 |
 | `connection_acquire_p95_ms` | 본 구간의 커넥션 획득 시간 p95. 앱의 히스토그램을 본 구간의 첫 요청 때와 `--seconds` 뒤에 읽어 늘어난 만큼으로 계산한다. 어느 한쪽이라도 2초 넘게 늦게 읽었거나 못 읽었거나 버킷이 온전하지 않으면 `null` |
-| `connection_acquire_reason` | 위의 값이 `null`인 까닭. `표시를 못 봄`(본 구간의 시작을 모름), `수집 실패`, `늦게 읽음`, `버킷이 온전하지 않음`(비었거나 두 시각의 경계가 다르거나 `+Inf`가 없거나 누적 수가 줄었음), `늘어난 것이 없음`. 값이 있으면 `null` |
+| `connection_acquire_reason` | 위의 값이 `null`인 까닭. `표시를 못 봄`(본 구간의 시작을 모름), `수집 실패`, `늦게 읽음`, `버킷이 온전하지 않음`(비었거나 두 시각의 경계가 다르거나 `+Inf`가 없거나 누적 수가 줄었거나, 이웃한 경계 사이에서 늘어난 수가 늘어난 전체의 1%를 넘게 거꾸로 줄었음. 부하 중의 작은 역전은 정상이라 받는다), `늘어난 것이 없음`. 값이 있으면 `null` |
 | `connection_window` | 위의 버킷을 실제로 읽은 두 시각(에포크 초) |
 | `connection_pending_max` | 본 구간의 15초 표본 중 커넥션 대기 수의 최댓값. 참고용 |
 | `reserved` | 매장 몫 |
 
-이 명령의 `passed`는 **유효**(`verdict.valid`)와 같다. 유효는 측정이 깨지지 않았다는 뜻이고 목표를 채웠다는 뜻이 아니다. 버려진 요청, 끝나지 않은 요청, 응답 0건, k6의 비정상 종료, DB의 `FAILED` 결제 수와 k6의 `FAILED` 응답 수의 불일치, 시계 차이 1초 초과, 검산 실패, 남은 복구 미완료, Prometheus 수집 90% 미만이면 무효이고 까닭은 `verdict.invalid_reason`에 남는다. `PAID`가 아닌 응답과 켜진 알림은 과부하의 결과라 `passed`를 바꾸지 않고 기록만 한다. 목표 판정은 여러 회차를 견줘야 하므로 도구가 하지 않는다.
+이 명령의 `passed`는 **유효**(`verdict.valid`)와 같다. 유효는 측정이 깨지지 않았다는 뜻이고 목표를 채웠다는 뜻이 아니다. 버려진 요청, 끝나지 않은 요청, 한 채널이 받은 응답 0건(전송에 실패한 코드 0은 응답으로 세지 않는다. 일부만 실패한 것은 무효가 아니다), k6의 비정상 종료, DB의 `FAILED` 결제 수와 k6의 `FAILED` 응답 수의 불일치, 시계 차이 1초 초과, 검산 실패, 남은 복구 미완료, Prometheus 수집 90% 미만이면 무효이고 까닭은 `verdict.invalid_reason`에 남는다. `PAID`가 아닌 응답과 켜진 알림은 과부하의 결과라 `passed`를 바꾸지 않고 기록만 한다. 목표 판정은 여러 회차를 견줘야 하므로 도구가 하지 않는다.
 
 ## 만들고 지우는 것
 

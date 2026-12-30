@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -34,6 +35,7 @@ PROXY_URL = f'http://127.0.0.1:{PROXY_PORT}'
 PROMETHEUS_URL = 'http://127.0.0.1:19090'
 HEAP = '2g'
 ORDERS = 200_000
+POS_ORDERS = 20_000
 MIN_FREE_BYTES = 10 * 1024 ** 3
 MAX_SKEW_SECONDS = 1.0
 
@@ -152,12 +154,17 @@ def reset_databases():
         + 'RESET BINARY LOGS AND GTIDS;', 'mysql')
 
 
-def seed_orders(count=ORDERS):
+def seed_orders(count=ORDERS, prefix='B-', channel='ONLINE'):
     sql(f'SET SESSION cte_max_recursion_depth = {count + 1};'
         'INSERT INTO orders (order_ref, channel, member_id, amount, created_at) '
         f'WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < {count - 1}) '
-        "SELECT CONCAT('B-', n), 'ONLINE', 1, 10000, UTC_TIMESTAMP(6) FROM s;"
+        f"SELECT CONCAT('{prefix}', n), '{channel}', 1, 10000, UTC_TIMESTAMP(6) FROM s;"
         'ANALYZE TABLE orders;')
+
+
+def seed_pos_orders():
+    """매장 주문. channel 명령에서만 넣는다."""
+    seed_orders(POS_ORDERS, 'P-', 'POS')
 
 
 def require_free_disk():
@@ -205,7 +212,9 @@ def require_free_ports(ports=(APP_PORT, MANAGEMENT_PORT, PROXY_PORT)):
 class App:
     """지정한 jar를 직접 띄운다. 신호는 직접 띄운 java 프로세스에만 보낸다."""
 
-    def __init__(self, jar, log, a_url):
+    def __init__(self, jar, log, a_url, options=()):
+        # options는 실행 인자에 덧붙인다
+        self.options = list(options)
         self.jar = pathlib.Path(jar).resolve()
         self.log = pathlib.Path(log)
         self.a_url = a_url
@@ -226,7 +235,7 @@ class App:
                    # 고정 토큰을 쓰므로 같은 호스트에서만 닿게 한다
                    '--server.address=127.0.0.1',
                    f'--payment.gateway.providers.A.base-url={self.a_url}',
-                   f'--payment.gateway.providers.B.base-url={MOCK_URL["B"]}']
+                   f'--payment.gateway.providers.B.base-url={MOCK_URL["B"]}', *self.options]
         self.log.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log, 'ab') as log:
             self.process = subprocess.Popen(command, cwd=WORK, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -262,12 +271,12 @@ class App:
 class Load:
     """k6를 띄운다. 멈출 때는 SIGINT를 보내 handleSummary까지 돌게 한다."""
 
-    def __init__(self, label, rate, seconds, warm=0):
+    def __init__(self, label, rate, seconds, warm=0, pos_rate=0, mark=False):
         self.summary_file = WORK / f'{label}.k6-summary.json'
         self.console_file = WORK / f'{label}.k6-console.log'
         self.log_file = WORK / f'{label}.k6.log'
         self.env = {'RATE': str(rate), 'SECONDS': str(seconds), 'WARM': str(warm), 'BASE': APP_URL,
-                    'SUMMARY': str(self.summary_file)}
+                    'SUMMARY': str(self.summary_file), 'POS_RATE': str(pos_rate), 'MARK': '1' if mark else ''}
         self.process = None
         self.interrupted = False
 
@@ -302,6 +311,13 @@ class Load:
         """요약에서 뽑은 값과 k6의 종료 상태."""
         return {**measure.load_summary(self.summary()), 'k6_exit_code': self.process.returncode,
                 'interrupted': self.interrupted}
+
+    def main_started(self):
+        """본 구간의 첫 요청 시각(에포크 초). 아직 없으면 None이다. mark=True로 띄운 부하만 남긴다."""
+        if not self.console_file.exists():
+            return None
+        found = re.search(r'MAIN_STARTED (\d+)\D', self.console_file.read_text(errors='replace'))
+        return int(found[1]) / 1000 if found else None
 
     def unknown_payments(self):
         """본문의 status가 UNKNOWN이던 응답의 결제 ID."""

@@ -64,11 +64,11 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 
 도착률 × 예열(또는 본 구간)의 길이가 미리 넣은 주문(온라인 10만, 매장 1만)과 같거나 넘으면 시작하지 않는다. k6가 한 건 더 보낼 수 있기 때문이다. `--warm`은 0 이상이다. jar에는 Phase 6a의 설정과 지표가 있어야 한다.
 
-결과에는 위의 공통 항목에 더해 다음이 들어간다. **DB에서 세는 값과 채널별 k6 값은 본 구간의 것이다**(`load.dropped`는 예열을 포함한다).
+결과에는 위의 공통 항목에 더해 다음이 들어간다. **`limit_failures`와 채널별 k6 값은 본 구간의 것이다.** `load.dropped`와 검산(`audit`)은 예열을 포함한다.
 
 | 키 | 내용 |
 |---|---|
-| `load.online`, `load.pos` | 채널별 `started`, `responses`, `PAID` 응답의 `p50`·`p95`·`p99`·`max`(ms). `--pos 0`이면 `pos`는 `null` |
+| `load.online`, `load.pos` | 채널별 `started`, `responses`, `201`·`PAID` 응답의 `p50`·`p95`·`p99`·`max`(ms). `--pos 0`이면 `pos`는 `null` |
 | `load.dropped`, `load.k6_exit_code`, `load.interrupted` | 두 채널을 합한 부하의 상태 |
 | `limit_failures.ONLINE`, `.POS` | `failed`, `limited`(모든 승인 시도가 `BULKHEAD_FULL`인 실패), `other_failed`, `limited_ratio`(= `limited` ÷ `started`), `failover_paid`(한 번 이상 `BULKHEAD_FULL`을 겪고 `PAID`), `rejected_by_provider`(결제사별 `BULKHEAD_FULL` 시도 수). `--pos 0`이면 `POS`가 없다 |
 | `connection_acquire_p95_ms` | 본 구간의 커넥션 획득 시간 p95. 앱의 히스토그램을 본 구간의 첫 요청 때와 `--seconds` 뒤에 읽어 늘어난 만큼으로 계산한다. 어느 한쪽이라도 2초 넘게 늦게 읽었거나 못 읽었거나 버킷이 온전하지 않으면 `null` |

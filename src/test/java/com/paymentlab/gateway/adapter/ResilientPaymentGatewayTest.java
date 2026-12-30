@@ -14,6 +14,7 @@ import com.paymentlab.gateway.port.NotSentReason;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.gateway.routing.ResilienceProperties;
+import com.paymentlab.shared.Channel;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import java.time.Duration;
 import java.time.Instant;
@@ -32,7 +33,7 @@ import org.junit.jupiter.api.Test;
 class ResilientPaymentGatewayTest {
 
     private static final AuthorizationRequest REQUEST =
-            new AuthorizationRequest("A", "req-1", null, "token", Instant.EPOCH);
+            new AuthorizationRequest("A", "req-1", null, "token", Instant.EPOCH, Channel.ONLINE);
 
     private final FakeGateway delegate = new FakeGateway();
     private final ExecutorService executor = Executors.newCachedThreadPool();
@@ -44,7 +45,7 @@ class ResilientPaymentGatewayTest {
     }
 
     private static ResilienceProperties props(Duration openWait, int bulkheadMax) {
-        return new ResilienceProperties(20, 10, 50, openWait, 3, bulkheadMax);
+        return new ResilienceProperties(20, 10, 50, openWait, 3, bulkheadMax, 0);
     }
 
     private ResilientPaymentGateway gateway(ProviderCircuits circuits) {
@@ -266,7 +267,7 @@ class ResilientPaymentGatewayTest {
         ProviderCircuits circuits = circuits(props(Duration.ofSeconds(30), 1));
         ResilientPaymentGateway gateway = gateway(circuits);
         circuits.circuitBreaker("A").transitionToOpenState();
-        AuthorizationRequest requestB = new AuthorizationRequest("B", "req-b", null, "token", Instant.EPOCH);
+        AuthorizationRequest requestB = new AuthorizationRequest("B", "req-b", null, "token", Instant.EPOCH, Channel.ONLINE);
 
         assertThat(gateway.authorize(REQUEST)).isEqualTo(new GatewayResult.NotSent(NotSentReason.CIRCUIT_OPEN));
         assertThat(gateway.authorize(requestB)).isInstanceOf(GatewayResult.Approved.class);

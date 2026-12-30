@@ -27,6 +27,7 @@ import com.paymentlab.gateway.port.InquiryResult.Failed;
 import com.paymentlab.gateway.port.InquiryResult.NotFound;
 import com.paymentlab.gateway.port.InquiryResult.NotFoundFinal;
 import com.paymentlab.gateway.port.InquiryResult.Pending;
+import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import java.io.IOException;
 import java.io.InputStream;
@@ -71,7 +72,7 @@ class HttpPaymentGatewayTest {
     private static final String URL = BASE_URL + "/v1/authorizations";
     private static final AuthorizationRequest REQUEST =
             new AuthorizationRequest("A", "r-1", Money.won(1000), "mock-token-1",
-                    Instant.parse("2026-12-18T00:00:00Z"));
+                    Instant.parse("2026-12-18T00:00:00Z"), Channel.ONLINE);
 
     private final RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
     private final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
@@ -508,8 +509,20 @@ class HttpPaymentGatewayTest {
     }
 
     @Test
+    void channelIsNotSentToTheProvider() {
+        server.expect(requestTo(URL))
+                .andExpect(jsonPath("$.channel").doesNotHaveJsonPath())
+                .andRespond(json(HttpStatus.OK, "{\"requestId\":\"r-1\",\"status\":\"APPROVED\",\"extTxId\":\"A-000001\"}"));
+
+        gateway.authorize(REQUEST);
+
+        server.verify();
+    }
+
+    @Test
     void unconfiguredProviderIsConfigurationBug() {
-        AuthorizationRequest other = new AuthorizationRequest("Z", "r-1", Money.won(1000), "t", Instant.parse("2026-12-18T00:00:00Z"));
+        AuthorizationRequest other = new AuthorizationRequest("Z", "r-1", Money.won(1000), "t", Instant.parse("2026-12-18T00:00:00Z"),
+                Channel.ONLINE);
         assertThatThrownBy(() -> gateway.authorize(other)).isInstanceOf(IllegalStateException.class);
     }
 

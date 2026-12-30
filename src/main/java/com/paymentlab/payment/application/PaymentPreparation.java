@@ -155,7 +155,7 @@ public class PaymentPreparation {
 
         return new PreparedPayment(payment.id(), true, attempt.id(),
                 new AuthorizationRequest(provider, merchantRequestId, card.amount(), command.authToken(),
-                        attempt.createdAt()),
+                        attempt.createdAt(), command.channel()),
                 route.policyVersion(), route.candidates().subList(1, route.candidates().size()));
     }
 

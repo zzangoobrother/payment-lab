@@ -22,6 +22,7 @@ import com.paymentlab.gateway.port.SettlementFileResult;
 import com.paymentlab.gateway.port.SettlementGateway;
 import com.paymentlab.gateway.routing.ProviderCircuits;
 import com.paymentlab.gateway.routing.ResilienceProperties;
+import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.MeterProbe;
 import io.micrometer.core.instrument.Meter;
@@ -45,7 +46,7 @@ class MeteredGatewayTest {
     private static final Instant NOW = Instant.parse("2026-12-18T00:00:00Z");
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
     private static final AuthorizationRequest AUTHORIZE =
-            new AuthorizationRequest("A", "r-1", Money.won(1000), "mock-token-1", NOW);
+            new AuthorizationRequest("A", "r-1", Money.won(1000), "mock-token-1", NOW, Channel.ONLINE);
     private static final InquiryRequest INQUIRY = new InquiryRequest("A", "r-1", NOW);
     private static final CancellationRequest CANCEL =
             new CancellationRequest("A", "c-1", "A-1", Money.won(1000), NOW);
@@ -183,7 +184,7 @@ class MeteredGatewayTest {
     @Test
     void openCircuitDoesNotReachTimer() {
         ProviderCircuits circuits =
-                new ProviderCircuits(Set.of("A"), new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 20));
+                new ProviderCircuits(Set.of("A"), new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 20, 0));
         circuits.circuitBreaker("A").transitionToOpenState();
 
         GatewayResult result = new ResilientPaymentGateway(metered(registry), circuits).authorize(AUTHORIZE);

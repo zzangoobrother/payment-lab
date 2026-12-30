@@ -42,7 +42,7 @@ python3 bench/payment/bench.py down
 | `restart` | 100 TPS 10초째에 앱을 `SIGKILL`하고 같은 jar로 다시 띄운다 | R-5 | 87초 |
 | `backlog --rows 400` | SQL로 밀린 미확정을 넣고 앱을 띄운다. `NO_RESPONSE`를 읽는 jar(Phase 5d 개선 후)만 된다 | R-6 | 재지 않았다 |
 | `slow` | A 요청의 20%만 응답을 3초 늦추고 100 TPS를 60초 | P-1 | 162초 |
-| `channel --online 100\|200\|300\|400\|500 --pos 0\|5 --reserved 0\|4 [--warm 15] [--seconds 120]` | 온라인과 매장을 섞은 부하(아래 "채널 격리 측정") | [Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.1 | 20초 부하가 82~92초 |
+| `channel --online 100\|200\|300\|400\|500 --pos 0\|5 --reserved 0\|4 [--warm 15] [--seconds 120]` | 온라인과 매장을 섞은 부하(아래 "채널 격리 측정") | [Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.1 | 20초 부하가 82~92초(다른 행과 달리 Phase 6a jar를 배터리 전원에서 잰 값) |
 | `audit` | 지금 DB에 검산만 한다. 아무것도 초기화하지 않고 앱이 없어도 된다 | 6.1 | 몇 초 |
 
 걸리는 시간은 개선 전 jar를 Apple M2 Pro에서 한 번씩 돌린 값이다(`single`은 30초 대기를 넣기 전의 37초에 더한 추정). 수집 확인과 알림을 읽기 전의 30초 대기가 들어 있다. 장애가 길거나 확정이 늦으면 판정 대기(최대 10분)와 검산 전의 남은 복구 대기(최대 10분)만큼 늘어난다.
@@ -62,7 +62,7 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 | `--reserved` | 매장 몫. 앱에 `--payment.gateway.resilience.pos-reserved-concurrent-calls`로 넘긴다. 부하를 걸기 전에 지표 `payment_gateway_bulkhead_online_available`이 A·B 모두 `20 − 매장 몫`인지 보고 아니면 멈춘다 |
 | `--warm`, `--seconds` | 예열과 본 구간의 길이(초) |
 
-도착률 × 예열(또는 본 구간)의 길이가 미리 넣은 주문(온라인 10만, 매장 1만)을 넘으면 시작하지 않는다. jar에는 Phase 6a의 설정과 지표가 있어야 한다.
+도착률 × 예열(또는 본 구간)의 길이가 미리 넣은 주문(온라인 10만, 매장 1만)과 같거나 넘으면 시작하지 않는다. k6가 한 건 더 보낼 수 있기 때문이다. `--warm`은 0 이상이다. jar에는 Phase 6a의 설정과 지표가 있어야 한다.
 
 결과에는 위의 공통 항목에 더해 다음이 들어간다. **DB에서 세는 값과 채널별 k6 값은 본 구간의 것이다**(`load.dropped`는 예열을 포함한다).
 
@@ -71,7 +71,8 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 | `load.online`, `load.pos` | 채널별 `started`, `responses`, `PAID` 응답의 `p50`·`p95`·`p99`·`max`(ms). `--pos 0`이면 `pos`는 `null` |
 | `load.dropped`, `load.k6_exit_code`, `load.interrupted` | 두 채널을 합한 부하의 상태 |
 | `limit_failures.ONLINE`, `.POS` | `failed`, `limited`(모든 승인 시도가 `BULKHEAD_FULL`인 실패), `other_failed`, `limited_ratio`(= `limited` ÷ `started`), `failover_paid`(한 번 이상 `BULKHEAD_FULL`을 겪고 `PAID`), `rejected_by_provider`(결제사별 `BULKHEAD_FULL` 시도 수). `--pos 0`이면 `POS`가 없다 |
-| `connection_acquire_p95_ms` | 본 구간의 커넥션 획득 시간 p95. 앱의 히스토그램을 본 구간의 첫 요청 때와 `--seconds` 뒤에 읽어 늘어난 만큼으로 계산한다. 어느 한쪽이라도 2초 넘게 늦게 읽었거나 못 읽었으면 `null` |
+| `connection_acquire_p95_ms` | 본 구간의 커넥션 획득 시간 p95. 앱의 히스토그램을 본 구간의 첫 요청 때와 `--seconds` 뒤에 읽어 늘어난 만큼으로 계산한다. 어느 한쪽이라도 2초 넘게 늦게 읽었거나 못 읽었거나 버킷이 온전하지 않으면 `null` |
+| `connection_acquire_reason` | 위의 값이 `null`인 까닭. `표시를 못 봄`(본 구간의 시작을 모름), `수집 실패`, `늦게 읽음`, `버킷이 온전하지 않음`(비었거나 두 시각의 경계가 다르거나 `+Inf`가 없거나 누적 수가 줄었음), `늘어난 것이 없음`. 값이 있으면 `null` |
 | `connection_window` | 위의 버킷을 실제로 읽은 두 시각(에포크 초) |
 | `connection_pending_max` | 본 구간의 15초 표본 중 커넥션 대기 수의 최댓값. 참고용 |
 | `reserved` | 매장 몫 |
@@ -107,7 +108,7 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 - 장애가 실제로 걸리지 않았으면(`lost`·`single`은 프록시가 버린 요청 0건, `slow`는 늦춘 요청 0건) 무효다.
 - `not_sent`는 판정을 고정한 때의 값이다. 남은 복구를 기다린 뒤에 본 값은 `not_sent_after_drain`, `without_result_seconds_after_drain`이다.
 - 버려진 요청이 있거나, 응답이 0건이거나, k6가 비정상 종료했거나(`SIGINT`로 끊은 것은 제외), 시계가 1초 넘게 다르면 무효다.
-- 부하를 끊지 않고 끝까지 기다리는 측정(`load`, `soak`, `slow`, `channel`)은 본 구간에서 보낸 요청 수(`load.started`)와 응답 합계가 다르면 끝나지 않은 요청이 있는 것이라 무효다. 부하를 `SIGINT`로 끊는 측정(`recover`, `restart`)은 처리 중인 요청이 남는 것이 정상이라 이 기준을 적용하지 않고 수만 남긴다.
+- 부하를 끊지 않고 끝까지 기다리는 측정(`load`, `soak`, `slow`, `channel`)은 본 구간에서 보낸 요청 수(`load.started`, `channel`은 `load.online.started`와 `load.pos.started`를 채널별로)와 응답 합계가 다르면 끝나지 않은 요청이 있는 것이라 무효다. 부하를 `SIGINT`로 끊는 측정(`recover`, `restart`)은 처리 중인 요청이 남는 것이 정상이라 이 기준을 적용하지 않고 수만 남긴다.
 - 판정의 확정 시각은 상한(10분)까지의 것만 쓴다. 그보다 나중에 확정된 것은 미확정으로 센다.
 - 어느 명령이든 남은 복구를 기다린 뒤에 검산한다. 판정값은 기다리기 전에 고정한 것이다.
 - 검산은 앱 승인 원장과 Mock `APPROVED` 기록의 양방향 일대일(결제사, 요청 ID, 거래 ID, 금액), 원장의 `leg_id`와 그 시도의 `leg_id`가 같은지, PAID 결제와 승인 원장의 일대일, 결제당 결제사 승인 하나, 남은 미확정 0건을 본다.

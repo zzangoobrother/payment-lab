@@ -621,9 +621,16 @@ class MeasurementTest(unittest.TestCase):
         made = {call[0]: call for call in calls if isinstance(call, tuple)}
         self.assertNotIn('Proxy', made)
         _, args, kwargs = made['App']
+        self.assertEqual(environment.MOCK_URL['A'], args[2])
         self.assertIn('--payment.gateway.resilience.pos-reserved-concurrent-calls=4',
                       [*args, *kwargs.values()][3])
         self.assertIn('seed_pos_orders', calls)
+
+    def test_other_commands_start_the_app_without_the_channel_options(self):
+        _, _, calls = self.measure('load', {'valid': True, 'passed': True})
+        _, args, kwargs = next(call for call in calls if isinstance(call, tuple) and call[0] == 'App')
+        self.assertEqual([], [*args, *kwargs.values()][3])
+        self.assertNotIn('seed_pos_orders', calls)
 
 
 class ChannelTest(unittest.TestCase):
@@ -709,9 +716,134 @@ class ChannelTest(unittest.TestCase):
                     mock.patch.object(channel, 'scrape', side_effect=list(texts)), \
                     mock.patch.object(channel.time, 'time', side_effect=[1000.0, read_at[0], 1000.0, read_at[1]]), \
                     mock.patch.object(channel.time, 'sleep'):
-                main_start, window, before, after = channel.read_window(load, 0, 10)
+                main_start, window, before, after, reason = channel.read_window(load, 0, 10)
             self.assertEqual((1000.0, list(read_at)), (main_start, window))
             self.assertEqual(used, before is not None and after is not None, read_at)
+            self.assertEqual(None if used else '늦게 읽음', reason, read_at)
+
+    def test_the_acquire_window_says_why_it_could_not_be_read(self):
+        load = mock.Mock(**{'main_started.return_value': None, 'process.poll.return_value': 1})
+        self.assertEqual((None, None, None, None, '표시를 못 봄'), channel.read_window(load, 0, 10))
+        load = mock.Mock(**{'main_started.return_value': time.time()})
+        with mock.patch.object(channel, 'scrape', side_effect=OSError), mock.patch.object(channel.time, 'sleep'):
+            _, window, before, after, reason = channel.read_window(load, 0, 0)
+        self.assertEqual((2, None, None, '수집 실패'), (len(window), before, after, reason))
+
+    def test_incomplete_or_shrunken_buckets_give_no_percentile(self):
+        inf = float('inf')
+        before = {0.01: 1.0, 0.1: 2.0, inf: 2.0}
+        after = {0.01: 11.0, 0.1: 12.0, inf: 12.0}
+        self.assertIsNone(channel.bucket_reason(before, after))
+        broken = (({}, after), (before, {}), ({0.01: 1.0, inf: 2.0}, after), (before, {0.01: 11.0, inf: 12.0}),
+                  ({0.01: 1.0, 0.1: 2.0}, {0.01: 11.0, 0.1: 12.0}), ({inf: 1.0}, {inf: 5.0}),
+                  # 앱이 다시 떠 누적 수가 줄었다
+                  (after, before), ({0.01: 5.0, 0.1: 5.0, inf: 5.0}, {0.01: 4.0, 0.1: 20.0, inf: 20.0}))
+        for start, end in broken:
+            self.assertEqual('버킷이 온전하지 않음', channel.bucket_reason(start, end), (start, end))
+            self.assertIsNone(channel.added_percentile_ms(start, end, 0.95), (start, end))
+        self.assertEqual('늘어난 것이 없음', channel.bucket_reason(before, before))
+
+    def test_reaching_the_seeded_orders_is_rejected(self):
+        # k6는 도착률 × 길이보다 한 건 더 보낼 수 있다
+        def parse(*extra):
+            return bench.parse(['channel', '--jar', 'x', '--label', 'x', '--reserved', '0', *extra])
+
+        def rejected(*extra):
+            errors = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(errors):
+                parse(*extra)
+            return errors.getvalue()
+
+        for option in ('--seconds', '--warm'):
+            self.assertIn('온라인', rejected('--online', '500', '--pos', '0', option, '200'))
+            parse('--online', '500', '--pos', '0', option, '199')
+        # 매장 한도만 넘기려면 상수를 바꿔 끼워야 한다. 본 구간 15초의 매장 요청은 75건이다
+        with mock.patch.object(environment, 'POS_ORDERS', 150):
+            self.assertIn('매장', rejected('--online', '100', '--pos', '5', '--seconds', '15'))
+        with mock.patch.object(environment, 'POS_ORDERS', 152):
+            parse('--online', '100', '--pos', '5', '--seconds', '15')
+
+    def test_a_negative_warm_up_is_rejected(self):
+        argv = ['channel', '--jar', 'x', '--label', 'x', '--online', '100', '--pos', '0', '--reserved', '0']
+        self.assertEqual(0, bench.parse([*argv, '--warm', '0']).warm)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parse([*argv, '--warm', '-1'])
+
+    def test_a_reason_from_both_channels_names_no_channel(self):
+        for load in ({'dropped': 1}, {'k6_exit_code': 99}):
+            self.assertNotRegex(self.problem(load=load), 'ONLINE|POS')
+        self.assertTrue(self.problem(pos={'started': 6}).startswith('POS: '))
+
+
+class ChannelRunTest(unittest.TestCase):
+    """run()의 조립. 앱의 지표, k6, DB, Prometheus만 바꿔 끼운다."""
+
+    @staticmethod
+    def scraped(available, acquired):
+        return ''.join(f'payment_gateway_bulkhead_online_available{{provider="{p}"}} {available}\n' for p in 'AB') \
+            + ''.join(f'hikaricp_connections_acquire_seconds_bucket{{pool="p",le="{le}"}} {acquired}\n'
+                      for le in ('0.01', '+Inf'))
+
+    def run_channel(self, pos, available=16):
+        def counter(count):
+            return {'values': {'count': count}}
+
+        metrics = {'resp_201_PAID': counter(9), 'resp_201_FAILED': counter(1), 'started': counter(10)}
+        rows = [['ONLINE', 'PAID', '1', '0', '9'], ['ONLINE', 'FAILED', '2', '2', '1']]
+        if pos:
+            metrics.update(pos_resp_201_PAID=counter(4), pos_resp_201_FAILED=counter(1), pos_started=counter(5))
+            rows += [['POS', 'PAID', '1', '0', '4'], ['POS', 'FAILED', '1', '1', '1']]
+        load = mock.MagicMock(**{'main_started.return_value': time.time(), 'summary.return_value': {'metrics': metrics},
+                                 'process.returncode': 0, 'interrupted': False})
+        load.__enter__.return_value = load
+        calls = []
+        texts = iter([self.scraped(available, 0), self.scraped(available, 0), self.scraped(available, 100)])
+
+        def scrape():
+            calls.append('scrape')
+            return next(texts)
+
+        def sql(text):
+            return {channel.PAYMENTS_SQL: rows, channel.REJECTED_SQL: [['ONLINE', 'A', '2']]}[text]
+
+        args = bench.parse(['channel', '--jar', 'x', '--label', 'unit', '--online', '100', '--pos', str(pos),
+                            '--reserved', '4', '--seconds', '1', '--warm', '0'])
+        with mock.patch.object(channel, 'scrape', side_effect=scrape), \
+                mock.patch.object(channel.time, 'sleep'), \
+                mock.patch.object(channel, 'pending_max', return_value=3.0), \
+                mock.patch.object(environment, 'sql', side_effect=sql), \
+                mock.patch.object(environment, 'Load',
+                                  side_effect=lambda *a, **k: calls.append(('Load', a, k)) or load):
+            try:
+                return channel.run(args, None, None), calls
+            except SystemExit:
+                return None, calls
+
+    def test_the_result_is_assembled_per_channel(self):
+        for pos, names in ((5, {'ONLINE', 'POS'}), (0, {'ONLINE'})):
+            (extra, verdict, ids), calls = self.run_channel(pos)
+            self.assertEqual({'valid': True, 'passed': True, 'invalid_reason': None}, verdict, pos)
+            self.assertIsNone(ids)
+            self.assertEqual({'load', 'limit_failures', 'connection_acquire_p95_ms', 'connection_acquire_reason',
+                              'connection_pending_max', 'connection_window', 'reserved'}, set(extra))
+            self.assertEqual({'online', 'pos', 'dropped', 'k6_exit_code', 'interrupted'}, set(extra['load']))
+            self.assertEqual(pos == 0, extra['load']['pos'] is None)
+            self.assertEqual(names, set(extra['limit_failures']))
+            self.assertEqual(0.1, extra['limit_failures']['ONLINE']['limited_ratio'])
+            if pos:
+                self.assertEqual(0.2, extra['limit_failures']['POS']['limited_ratio'])
+            self.assertAlmostEqual(9.5, extra['connection_acquire_p95_ms'])
+            self.assertEqual((None, 3.0, 4, 2), (extra['connection_acquire_reason'], extra['connection_pending_max'],
+                                                 extra['reserved'], len(extra['connection_window'])))
+            # 매장 몫을 확인한 수집이 부하 시작보다 앞선다
+            self.assertEqual('scrape', calls[0])
+            _, args, kwargs = calls[1]
+            self.assertEqual((('unit', 100, 1, 0), {'pos_rate': pos, 'mark': True}), (args, kwargs))
+
+    def test_no_load_is_started_when_the_reservation_did_not_take_effect(self):
+        result, calls = self.run_channel(5, available=20)
+        self.assertIsNone(result)
+        self.assertEqual(['scrape'], calls)
 
 
 class ClockTest(unittest.TestCase):

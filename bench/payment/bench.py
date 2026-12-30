@@ -87,12 +87,14 @@ def parse(argv):
     root = parser()
     args = root.parse_args(argv)
     if args.command == 'channel':
-        # 예열과 본 구간은 시작 번호가 달라 각각 이 건수까지 주문이 있다
+        if args.warm < 0:
+            root.error(f'--warm은 0 이상이어야 합니다: {args.warm}')
+        # 예열과 본 구간은 시작 번호가 달라 각각 이 건수까지 주문이 있다. k6는 도착률 × 길이보다 한 건 더 보낼 수 있다
         longest = max(args.warm, args.seconds)
         for rate, limit, label in ((args.online, environment.ORDERS // 2, '온라인'),
                                    (args.pos, environment.POS_ORDERS // 2, '매장')):
-            if rate * longest > limit:
-                root.error(f'{label} 요청 {rate * longest}건이 미리 넣는 주문 {limit}건을 넘습니다')
+            if rate * longest >= limit:
+                root.error(f'{label} 요청 {rate * longest}건이 미리 넣는 주문 {limit}건과 같거나 넘습니다')
     return args
 
 

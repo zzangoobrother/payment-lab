@@ -37,6 +37,10 @@ REJECTED_SQL = (
 def problem(load, failed):
     """측정이 깨진 까닭. 없으면 None이다. failed는 채널별 DB의 FAILED 결제 수다.
     FAILED 응답은 과부하의 결과라 까닭이 아니지만, DB와 수가 다르면 어느 한쪽을 잘못 센 것이다."""
+    # 버려진 요청과 k6의 종료 상태는 두 채널을 합한 값이라 채널을 붙이지 않는다. 채널별 응답 유무는 아래에서 본다
+    reason = measure.load_problem({**load, 'responses': {'합계': 1}})
+    if reason:
+        return reason
     for channel, part in (('ONLINE', load['online']), ('POS', load['pos'])):
         if part is None:
             continue
@@ -92,12 +96,22 @@ def gauges(text, name, label):
     return {labels[label]: value for labels, value in _samples(text, name)}
 
 
+def bucket_reason(before, after):
+    """두 버킷으로 늘어난 만큼을 계산할 수 없는 까닭. 없으면 None이다.
+    한쪽이 비었거나 경계가 다르면 예열까지 섞인 누적값이 되고, 누적 수가 줄었으면 앱이 다시 뜬 것이다."""
+    inf = float('inf')
+    if (set(before) != set(after) or inf not in after or len(after) < 2
+            or any(after[bound] < before[bound] for bound in after)):
+        return '버킷이 온전하지 않음'
+    return None if after[inf] > before[inf] else '늘어난 것이 없음'
+
+
 def added_percentile_ms(before, after, ratio):
     """두 시각 사이에 늘어난 만큼의 백분위(ms). Prometheus의 histogram_quantile처럼 구간 안을 직선으로 보고,
-    마지막(+Inf) 구간이면 가장 큰 유한 경계를 쓴다. 늘어난 것이 없으면 None이다."""
-    added = sorted((bound, count - before.get(bound, 0.0)) for bound, count in after.items())
-    if not added or added[-1][1] <= 0:
+    마지막(+Inf) 구간이면 가장 큰 유한 경계를 쓴다. bucket_reason이 있으면 None이다."""
+    if bucket_reason(before, after):
         return None
+    added = sorted((bound, count - before[bound]) for bound, count in after.items())
     rank = ratio * added[-1][1]
     lower, below = 0.0, 0.0
     for bound, count in added:
@@ -106,7 +120,7 @@ def added_percentile_ms(before, after, ratio):
                 break
             return (lower + (bound - lower) * (rank - below) / (count - below)) * 1000
         lower, below = bound, count
-    return lower * 1000 if lower else None
+    return lower * 1000
 
 
 def require_reserved(seen, reserved):
@@ -124,26 +138,30 @@ def scrape():
 
 def read_window(load, warm, seconds):
     """본 구간의 첫 요청과 그로부터 seconds가 지난 때에 획득 시간 버킷을 읽는다.
-    (첫 요청 시각, 읽은 두 시각, 앞 버킷, 뒤 버킷)을 돌려준다. 늦었거나 읽지 못한 버킷은 None이다."""
+    (첫 요청 시각, 읽은 두 시각, 앞 버킷, 뒤 버킷, 못 쓰는 까닭)을 돌려준다.
+    늦었거나 읽지 못한 버킷은 None이고, 까닭은 먼저 생긴 것이다."""
     deadline = time.monotonic() + warm + MARK_SLACK_SECONDS
     while True:
         main_start = load.main_started()
         if main_start is not None:
             break
         if load.process.poll() is not None or time.monotonic() >= deadline:
-            return None, None, None, None
+            return None, None, None, None, '표시를 못 봄'
         time.sleep(0.1)
-    window, found = [], []
+    window, found, reason = [], [], None
     for due in (main_start, main_start + seconds):
         time.sleep(max(0.0, due - time.time()))
         try:
-            text = scrape()
+            text, failed = scrape(), None
         except OSError:
-            text = None
+            text, failed = None, '수집 실패'
         read_at = time.time()
         window.append(read_at)
-        found.append(None if text is None or read_at - due > MAX_LATE_SECONDS else buckets(text, ACQUIRE))
-    return main_start, window, found[0], found[1]
+        if not failed and read_at - due > MAX_LATE_SECONDS:
+            failed = '늦게 읽음'
+        found.append(None if failed else buckets(text, ACQUIRE))
+        reason = reason or failed
+    return main_start, window, found[0], found[1], reason
 
 
 def pending_max(start, seconds):
@@ -165,7 +183,7 @@ def channel_load(summary, prefix):
 def run(args, app, proxy):
     require_reserved(gauges(scrape(), ONLINE_GAUGE, 'provider'), args.reserved)
     with environment.Load(args.label, args.online, args.seconds, args.warm, pos_rate=args.pos, mark=True) as load:
-        main_start, window, before, after = read_window(load, args.warm, args.seconds)
+        main_start, window, before, after, acquire_reason = read_window(load, args.warm, args.seconds)
         load.wait(args.warm + args.seconds + 120)
     summary = load.summary()
     combined = {'online': channel_load(summary, ''), 'pos': channel_load(summary, 'pos_') if args.pos else None,
@@ -180,9 +198,10 @@ def run(args, app, proxy):
     failures = limit_failures(rows, rejected, started)
     reason = problem(combined, {name: found['failed'] for name, found in failures.items()})
     verdict = {'valid': reason is None, 'passed': reason is None, 'invalid_reason': reason}
+    acquire_reason = acquire_reason or bucket_reason(before, after)
     extra = {'load': combined, 'limit_failures': failures,
-             'connection_acquire_p95_ms': None if before is None or after is None
-             else added_percentile_ms(before, after, 0.95),
+             'connection_acquire_p95_ms': None if acquire_reason else added_percentile_ms(before, after, 0.95),
+             'connection_acquire_reason': acquire_reason,
              'connection_pending_max': None if main_start is None else pending_max(main_start, args.seconds),
              'connection_window': window, 'reserved': args.reserved}
     return extra, verdict, None

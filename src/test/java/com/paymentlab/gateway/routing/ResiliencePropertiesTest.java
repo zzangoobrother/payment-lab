@@ -12,6 +12,17 @@ import org.springframework.context.annotation.Configuration;
 
 class ResiliencePropertiesTest {
 
+    private static final String POS_RESERVED = "payment.gateway.resilience.pos-reserved-concurrent-calls";
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(ResilienceProperties.class)
+    static class PropertiesOnly {
+    }
+
+    private static ResilienceProperties reserved(int posReserved) {
+        return new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 20, posReserved);
+    }
+
     @Test
     void bulkheadMaxConcurrentCallsOfZeroIsRejected() {
         assertThatThrownBy(() -> new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 0, 0))
@@ -24,17 +35,6 @@ class ResiliencePropertiesTest {
     void negativeBulkheadIsRejected() {
         assertThatThrownBy(() -> new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, -1, 0))
                 .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    private static final String POS_RESERVED = "payment.gateway.resilience.pos-reserved-concurrent-calls";
-
-    @Configuration(proxyBeanMethods = false)
-    @EnableConfigurationProperties(ResilienceProperties.class)
-    static class PropertiesOnly {
-    }
-
-    private static ResilienceProperties reserved(int posReserved) {
-        return new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 20, posReserved);
     }
 
     @Test

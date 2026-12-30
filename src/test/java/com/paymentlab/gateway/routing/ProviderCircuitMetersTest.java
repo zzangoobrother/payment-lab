@@ -30,6 +30,11 @@ class ProviderCircuitMetersTest {
             new ResilienceProperties(MINIMUM_CALLS, MINIMUM_CALLS, 50, Duration.ofSeconds(30), 3, 5, 0));
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
 
+    private static ProviderCircuits fiveSlots(int posReserved) {
+        return new ProviderCircuits(List.of("A"),
+                new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 5, posReserved));
+    }
+
     private void fail(String provider) {
         CircuitBreaker circuitBreaker = circuits.circuitBreaker(provider);
         for (int i = 0; i < MINIMUM_CALLS; i++) {
@@ -91,11 +96,6 @@ class ProviderCircuitMetersTest {
 
         bulkhead.onComplete();
         assertThat(MeterProbe.gauge(registry, BULKHEAD, "provider", "A")).hasValue(5);
-    }
-
-    private static ProviderCircuits fiveSlots(int posReserved) {
-        return new ProviderCircuits(List.of("A"),
-                new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 5, posReserved));
     }
 
     @Test

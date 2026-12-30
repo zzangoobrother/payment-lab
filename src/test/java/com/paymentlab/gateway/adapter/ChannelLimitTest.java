@@ -1,6 +1,7 @@
 package com.paymentlab.gateway.adapter;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.paymentlab.gateway.adapter.ResilientPaymentGatewayTest.FakeGateway;
 import com.paymentlab.gateway.port.AuthorizationRequest;
@@ -199,12 +200,9 @@ class ChannelLimitTest {
         }
         circuits.resetAll();
         delegate.failure = new IllegalStateException("boom");
-        try {
-            gateway.authorize(online);
-            throw new AssertionError("예외가 전파돼야 한다");
-        } catch (IllegalStateException expected) {
-            assertThat(expected).hasMessage("boom");
-        }
+        assertThatThrownBy(() -> gateway.authorize(online))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("boom");
 
         assertThat(delegate.authorizeCalls.get()).isEqualTo(5);
         assertThat(availableOnline()).isEqualTo(16);
@@ -221,6 +219,8 @@ class ChannelLimitTest {
         assertThat(outcome.thrown()).isInstanceOf(ProviderCallInterruptedException.class);
         assertThat(outcome.interruptedAfter()).isTrue();
         assertThat(availableOnline()).isEqualTo(16);
+        assertThat(availableTotal()).isEqualTo(20);
+        assertThat(delegate.authorizeCalls.get()).isZero();
         assertHalfOpenPermitsLeft(circuits, 3);
     }
 
@@ -274,10 +274,15 @@ class ChannelLimitTest {
         AtomicInteger inFlightTotal = new AtomicInteger();
         AtomicInteger maxOnline = new AtomicInteger();
         AtomicInteger maxTotal = new AtomicInteger();
+        // 모두 거절되거나 상한에 닿지 않고 끝난 실행이 통과하지 않게 센다
+        AtomicInteger onlineCalls = new AtomicInteger();
+        AtomicInteger posCalls = new AtomicInteger();
+        AtomicInteger onlineFull = new AtomicInteger();
         PaymentGateway slow = new FakeGateway() {
             @Override
             public GatewayResult authorize(AuthorizationRequest request) {
                 boolean isOnline = request.channel() == Channel.ONLINE;
+                (isOnline ? onlineCalls : posCalls).incrementAndGet();
                 if (isOnline) {
                     maxOnline.accumulateAndGet(inFlightOnline.incrementAndGet(), Math::max);
                 }
@@ -305,7 +310,10 @@ class ChannelLimitTest {
                 futures.add(executor.submit(() -> {
                     start.await();
                     for (int i = 0; i < 200; i++) {
-                        concurrent.authorize(request);
+                        GatewayResult outcome = concurrent.authorize(request);
+                        if (request.channel() == Channel.ONLINE && FULL.equals(outcome)) {
+                            onlineFull.incrementAndGet();
+                        }
                     }
                     return null;
                 }));
@@ -318,6 +326,9 @@ class ChannelLimitTest {
             executor.shutdownNow();
         }
 
+        assertThat(onlineCalls.get()).isPositive();
+        assertThat(posCalls.get()).isPositive();
+        assertThat(onlineFull.get()).isPositive();
         assertThat(maxOnline.get()).isLessThanOrEqualTo(16);
         assertThat(maxTotal.get()).isLessThanOrEqualTo(20);
         assertThat(availableOnline()).isEqualTo(16);

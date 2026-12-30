@@ -18,7 +18,8 @@ class AuthorizationRequestTest {
         assertThat(request.toString())
                 .doesNotContain("mock-token-1")
                 .contains("****")
-                .contains("2026-12-18T00:00:00Z");
+                .contains("2026-12-18T00:00:00Z")
+                .contains("channel=ONLINE");
     }
 
     @Test

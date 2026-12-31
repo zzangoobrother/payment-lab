@@ -17,11 +17,20 @@ import com.paymentlab.support.EarnRaceGate;
 import com.paymentlab.support.IntegrationTest;
 import com.paymentlab.support.PointInvariants;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -368,11 +377,13 @@ class OpsPointApiTest extends IntegrationTest {
     @Test
     void concurrentSameEarnRefDifferentNewMembersIs201And409() throws Exception {
         Instant expiresAt = inDays(30);
+        // 다른 테스트가 쓰지 않는 번호다. DELETE가 남긴 삭제 표시 행이 있으면 교착 재시도가 끼어 조회 횟수가 달라진다
+        String earnRef = "E-new-members";
         AtomicInteger lookups = EarnRaceGate.arm(lots);
 
         List<MockHttpServletResponse> responses = EarnRaceGate.together(
-                () -> earn(MEMBER, 10_000, expiresAt, "E-1").andReturn().getResponse(),
-                () -> earn(MEMBER + 1, 10_000, expiresAt, "E-1").andReturn().getResponse());
+                () -> earn(MEMBER, 10_000, expiresAt, earnRef).andReturn().getResponse(),
+                () -> earn(MEMBER + 1, 10_000, expiresAt, earnRef).andReturn().getResponse());
 
         long winner = assertOneCreatedOneConflict(responses, "$.memberId");
         assertThat(lookups).hasValue(3);
@@ -397,6 +408,76 @@ class OpsPointApiTest extends IntegrationTest {
         assertThat(count("SELECT balance FROM point_account")).isEqualTo(winner);
         assertThat(rowCounts()).containsExactly(1L, 1L, 1L, 1L);
         PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    @Test
+    void rolledBackFirstEarnLeavesDifferentMembersAs201And409() throws Exception {
+        Instant expiresAt = inDays(30);
+        String earnRef = "E-rollback";
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (Connection first = mockDbConnection(MYSQL.getDatabaseName());
+                Connection watch = mockDbConnection(MYSQL.getDatabaseName())) {
+            long deadlocksBefore = deadlocks(watch);
+            first.setAutoCommit(false);
+            List<Future<MockHttpServletResponse>> futures = new ArrayList<>();
+            try {
+                // 같은 earnRef를 먼저 넣고 커밋하지 않은 트랜잭션. 두 회원의 적립이 이 행의 유일 제약에서 기다린다
+                try (Statement statement = first.createStatement()) {
+                    statement.executeUpdate("INSERT INTO point_lot (member_id, earn_ref, earned_amount, remaining,"
+                            + " reserved, expires_at, created_at) VALUES (99, '" + earnRef
+                            + "', 1, 1, 0, '2030-01-01', '2026-01-01')");
+                }
+                for (long memberId : new long[] {MEMBER, MEMBER + 1}) {
+                    futures.add(executor.submit(
+                            () -> earn(memberId, 10_000, expiresAt, earnRef).andReturn().getResponse()));
+                }
+                awaitLotLockWaiters(watch, 2);
+            } finally {
+                first.rollback();
+            }
+            List<MockHttpServletResponse> responses = new ArrayList<>();
+            for (Future<MockHttpServletResponse> future : futures) {
+                responses.add(future.get(30, TimeUnit.SECONDS));
+            }
+
+            long winner = assertOneCreatedOneConflict(responses, "$.memberId");
+            // 교착이 실제로 나지 않았다면 이 테스트는 아무것도 확인하지 못한다
+            assertThat(deadlocks(watch)).isGreaterThan(deadlocksBefore);
+            assertThat(count("SELECT member_id FROM point_account")).isEqualTo(winner);
+            assertThat(rowCounts()).containsExactly(1L, 1L, 1L, 1L);
+            PointInvariants.check(jdbcTemplate, winner);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /** InnoDB가 지금까지 감지한 교착 수. */
+    private static long deadlocks(Connection root) throws SQLException {
+        return queryLong(root,
+                "SELECT `COUNT` FROM information_schema.INNODB_METRICS WHERE NAME = 'lock_deadlocks'");
+    }
+
+    /** point_lot에서 잠금을 기다리는 트랜잭션이 기대한 수가 될 때까지 확인한다. */
+    private static void awaitLotLockWaiters(Connection root, int expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        long waiting = 0;
+        while (System.nanoTime() < deadline) {
+            waiting = queryLong(root, "SELECT COUNT(*) FROM performance_schema.data_locks"
+                    + " WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = 'point_lot' AND LOCK_STATUS = 'WAITING'");
+            if (waiting == expected) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        assertThat(waiting).as("point_lot 잠금 대기 수").isEqualTo(expected);
+    }
+
+    private static long queryLong(Connection connection, String sql) throws SQLException {
+        try (Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery(sql)) {
+            rs.next();
+            return rs.getLong(1);
+        }
     }
 
     /** 계정·Lot·EARN·감사 로그의 행 수. */

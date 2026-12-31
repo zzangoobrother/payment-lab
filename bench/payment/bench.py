@@ -15,6 +15,7 @@ import urllib.request
 import uuid
 
 import audit
+import channel
 import environment
 import faults
 import measure
@@ -28,8 +29,10 @@ JUDGE_SECONDS = 600
 LOAD_SLACK_SECONDS = JUDGE_SECONDS + 180
 # 알림을 읽기 전에 마지막 수집과 평가(각 15초)를 기다리는 시간
 ALERT_SETTLE_SECONDS = 30
-# 프록시를 거치지 않는 측정
-DIRECT = ('load', 'soak')
+# 프록시를 거치지 않는 측정. Prometheus 수집이 모자라면 측정 전체가 무효다
+DIRECT = ('load', 'soak', 'channel')
+# 정상 부하로 판정하는 측정. 알림이 켜지면 불합격이다
+NORMAL = ('load', 'soak')
 
 
 def name(value):
@@ -71,7 +74,29 @@ def parser():
     measured('restart', '100 TPS 도중에 앱을 SIGKILL하고 다시 띄운다')
     measured('backlog', '밀린 미확정을 넣고 앱을 띄운다').add_argument('--rows', type=positive, required=True)
     measured('slow', 'A 요청의 20%%만 3초 늦추고 100 TPS 60초')
+    mixed = measured('channel', '온라인과 매장을 섞은 부하')
+    mixed.add_argument('--online', type=int, choices=(50, 100, 150, 200, 300, 400, 500), required=True)
+    mixed.add_argument('--pos', type=int, choices=(0, 5), required=True)
+    mixed.add_argument('--reserved', type=int, choices=(0, 4), required=True)
+    mixed.add_argument('--delay', type=int, choices=(100, 300), default=100, help='결제사 응답 지연(ms)')
+    mixed.add_argument('--warm', type=int, default=15)
+    mixed.add_argument('--seconds', type=positive, default=120)
     return root
+
+
+def parse(argv):
+    root = parser()
+    args = root.parse_args(argv)
+    if args.command == 'channel':
+        if args.warm < 0:
+            root.error(f'--warm은 0 이상이어야 합니다: {args.warm}')
+        # 예열과 본 구간은 시작 번호가 달라 각각 이 건수까지 주문이 있다. k6는 도착률 × 길이보다 한 건 더 보낼 수 있다
+        longest = max(args.warm, args.seconds)
+        for rate, limit, label in ((args.online, environment.ORDERS // 2, '온라인'),
+                                   (args.pos, environment.POS_ORDERS // 2, '매장')):
+            if rate * longest >= limit:
+                root.error(f'{label} 요청 {rate * longest}건이 미리 넣는 주문 {limit}건과 같거나 넘습니다')
+    return args
 
 
 # ---- 명령 ----
@@ -284,7 +309,7 @@ def slow(args, app, proxy):
 
 
 MEASUREMENTS = {'load': steady, 'soak': steady, 'recover': recover, 'single': single, 'restart': restart,
-                'backlog': backlog, 'slow': slow}
+                'backlog': backlog, 'slow': slow, 'channel': channel.run}
 
 
 def collect_alerts(start, end, down):
@@ -324,11 +349,14 @@ def measurement(args):
     try:
         if proxy:
             proxy.__enter__()
-        with environment.App(args.jar, app_log, a_url) as app:
+        options = [f'{channel.RESERVED_OPTION}{args.reserved}'] if args.command == 'channel' else []
+        with environment.App(args.jar, app_log, a_url, options) as app:
             app.start()
             environment.fresh_prometheus()
             environment.wait_scraped()
             environment.seed_orders()
+            if args.command == 'channel':
+                environment.seed_pos_orders()
             described = environment.describe(args.jar)
             payments = int(environment.scalar('SELECT COUNT(*) FROM payment'))
             started = time.time()
@@ -349,11 +377,14 @@ def measurement(args):
     end_skew = environment.clock_skew()
     if abs(end_skew) > environment.MAX_SKEW_SECONDS:
         verdict.update(valid=False, passed=False, invalid_reason='시계 차이가 1초를 넘었습니다')
-    # 정상 부하는 알림이 켜지지 않는 것도 합격 조건이라, 수집이 모자라 알 수 없으면 측정 전체가 무효다
+    # 프록시를 거치지 않는 측정은 수집이 모자라 앱의 상태를 알 수 없으면 측정 전체가 무효다
     if args.command in DIRECT and not alerts['valid']:
         reject(verdict, alerts['reason'])
-    # 프록시를 거치지 않는 측정은 정상 부하라 알림이 하나라도 켜지면 불합격이다. 장애 측정은 알림이 켜지는 것이 정상이다
-    firing = measure.firing_alerts(alerts['alerts']) if args.command in DIRECT else []
+    # channel의 verdict.valid는 설계의 '유효'라 검산과 남은 복구까지 담는다
+    if args.command == 'channel' and verdict['valid'] and not (checked['passed'] and drained):
+        reject(verdict, '검산에 실패했습니다' if not checked['passed'] else '남은 복구가 끝나지 않았습니다')
+    # 정상 부하는 알림이 하나라도 켜지면 불합격이다. 장애 측정과 과부하 측정(channel)은 알림이 켜질 수 있다
+    firing = measure.firing_alerts(alerts['alerts']) if args.command in NORMAL else []
     if firing:
         verdict.update(passed=False, firing_alerts=firing,
                        failed_reason=f'정상 부하에서 알림이 켜졌습니다: {", ".join(firing)}')
@@ -364,6 +395,8 @@ def measurement(args):
               'recovery_backlog': sampler.result(),
               'circuit_transitions': measure.circuit_transitions(app_log.read_text(errors='replace')),
               'alerts': alerts}
+    if args.command == 'channel':
+        result['delay_ms'] = args.delay
     RESULTS.mkdir(parents=True, exist_ok=True)
     result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2))
     summarize(result, result_file)
@@ -383,7 +416,7 @@ def summarize(result, result_file):
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    args = parse(argv)
     held = environment.lock()
     try:
         if args.command == 'up':

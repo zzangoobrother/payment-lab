@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import org.slf4j.Logger;
@@ -15,6 +16,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 결제사마다 Circuit Breaker 하나와 Bulkhead 하나를 들고 있다. 인스턴스 이름은 결제사 이름이다.
+ * 매장 몫이 있으면 온라인 승인에만 거는 상한 Bulkhead를 하나 더 둔다(얻는 순서는 ResilientPaymentGateway 설명 참고).
  * OPEN은 트래픽 없이도 OPEN 유지 시간 뒤 HALF_OPEN으로 자동 전이한다(라우터·취소가 회로 상태만 읽기 때문).
  */
 public class ProviderCircuits {
@@ -23,6 +25,7 @@ public class ProviderCircuits {
 
     private final Map<String, CircuitBreaker> circuitBreakers = new TreeMap<>();
     private final Map<String, Bulkhead> bulkheads = new TreeMap<>();
+    private final Map<String, Bulkhead> onlineLimits = new TreeMap<>();
 
     public ProviderCircuits(Collection<String> providers, ResilienceProperties properties) {
         CircuitBreakerConfig circuitConfig = CircuitBreakerConfig.custom()
@@ -42,6 +45,11 @@ public class ProviderCircuits {
                 .maxConcurrentCalls(properties.bulkheadMaxConcurrentCalls())
                 .maxWaitDuration(Duration.ZERO)
                 .build();
+        // 매장 몫이 0이면 상한을 만들지 않는다. 같은 크기를 겹쳐 두면 두 허가 사이에 없던 거절이 생길 수 있다
+        BulkheadConfig onlineConfig = properties.posReservedConcurrentCalls() == 0 ? null : BulkheadConfig.custom()
+                .maxConcurrentCalls(properties.bulkheadMaxConcurrentCalls() - properties.posReservedConcurrentCalls())
+                .maxWaitDuration(Duration.ZERO)
+                .build();
         for (String provider : providers) {
             CircuitBreaker circuitBreaker = CircuitBreaker.of(provider, circuitConfig);
             // 값(URL 등)은 남기지 않고 결제사 이름과 상태만 남긴다
@@ -49,6 +57,9 @@ public class ProviderCircuits {
                     provider, event.getStateTransition().getFromState(), event.getStateTransition().getToState()));
             circuitBreakers.put(provider, circuitBreaker);
             bulkheads.put(provider, Bulkhead.of(provider, bulkheadConfig));
+            if (onlineConfig != null) {
+                onlineLimits.put(provider, Bulkhead.of(provider, onlineConfig));
+            }
         }
     }
 
@@ -82,6 +93,13 @@ public class ProviderCircuits {
             throw new IllegalStateException("결제사 Bulkhead가 설정되지 않았습니다: " + provider);
         }
         return bulkhead;
+    }
+
+    /** 온라인 승인에만 거는 상한. 매장 몫이 0이면 없다. */
+    public Optional<Bulkhead> onlineLimit(String provider) {
+        // 설정에 없는 결제사를 "상한 없음"으로 답하지 않는다
+        bulkhead(provider);
+        return Optional.ofNullable(onlineLimits.get(provider));
     }
 
     /**

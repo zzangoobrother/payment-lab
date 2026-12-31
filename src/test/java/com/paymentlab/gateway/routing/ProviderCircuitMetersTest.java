@@ -23,11 +23,17 @@ class ProviderCircuitMetersTest {
     private static final String STATE = "payment.gateway.circuit.state";
     private static final String TRANSITIONS = "payment.gateway.circuit.transitions";
     private static final String BULKHEAD = "payment.gateway.bulkhead.available";
+    private static final String ONLINE_BULKHEAD = "payment.gateway.bulkhead.online.available";
     private static final int MINIMUM_CALLS = 4;
 
     private final ProviderCircuits circuits = new ProviderCircuits(List.of("A", "B"),
-            new ResilienceProperties(MINIMUM_CALLS, MINIMUM_CALLS, 50, Duration.ofSeconds(30), 3, 5));
+            new ResilienceProperties(MINIMUM_CALLS, MINIMUM_CALLS, 50, Duration.ofSeconds(30), 3, 5, 0));
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+    private static ProviderCircuits fiveSlots(int posReserved) {
+        return new ProviderCircuits(List.of("A"),
+                new ResilienceProperties(20, 10, 50, Duration.ofSeconds(30), 3, 5, posReserved));
+    }
 
     private void fail(String provider) {
         CircuitBreaker circuitBreaker = circuits.circuitBreaker(provider);
@@ -90,6 +96,31 @@ class ProviderCircuitMetersTest {
 
         bulkhead.onComplete();
         assertThat(MeterProbe.gauge(registry, BULKHEAD, "provider", "A")).hasValue(5);
+    }
+
+    @Test
+    void onlineGaugeFollowsTheOnlineLimit() {
+        ProviderCircuits reserved = fiveSlots(2);
+        new ProviderCircuitMeters(reserved).bindTo(registry);
+        assertThat(MeterProbe.gauge(registry, ONLINE_BULKHEAD, "provider", "A")).hasValue(3);
+        Bulkhead online = reserved.onlineLimit("A").orElseThrow();
+
+        assertThat(online.tryAcquirePermission()).isTrue();
+        assertThat(MeterProbe.gauge(registry, ONLINE_BULKHEAD, "provider", "A")).hasValue(2);
+
+        online.onComplete();
+        assertThat(MeterProbe.gauge(registry, ONLINE_BULKHEAD, "provider", "A")).hasValue(3);
+    }
+
+    @Test
+    void onlineGaugeEqualsTheTotalWithoutReservation() {
+        ProviderCircuits unreserved = fiveSlots(0);
+        new ProviderCircuitMeters(unreserved).bindTo(registry);
+
+        assertThat(unreserved.bulkhead("A").tryAcquirePermission()).isTrue();
+
+        assertThat(MeterProbe.gauge(registry, BULKHEAD, "provider", "A")).hasValue(4);
+        assertThat(MeterProbe.gauge(registry, ONLINE_BULKHEAD, "provider", "A")).hasValue(4);
     }
 
     @Test

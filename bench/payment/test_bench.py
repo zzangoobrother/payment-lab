@@ -14,6 +14,7 @@ from unittest import mock
 
 import audit
 import bench
+import channel
 import environment
 import faults
 import measure
@@ -492,7 +493,7 @@ class VerdictTest(unittest.TestCase):
 class MeasurementTest(unittest.TestCase):
     """measurement()의 순서와 최종 합격. 바깥 세계는 모두 바꿔 끼운다."""
 
-    def measure(self, command, verdict, up=10, drained=True, audited=True, alerts=()):
+    def measure(self, command, verdict, up=10, drained=True, audited=True, alerts=(), extra_argv=()):
         calls = []
 
         def record(name, value=None):
@@ -509,20 +510,26 @@ class MeasurementTest(unittest.TestCase):
             argv += ['--rps', '10']
         if command == 'recover':
             argv += ['--fault', 'lost', '--seconds', '10']
+        if command == 'channel':
+            argv += ['--online', '100', '--pos', '5', '--reserved', '4']
+        argv += extra_argv
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             patches = [mock.patch.object(environment, name, side_effect=record(name, value)) for name, value in (
                 ('require_k6', None), ('require_free_ports', None), ('require_free_disk', None),
                 ('require_mocks', None), ('clock_skew', 0.0), ('reset_databases', None), ('fresh_prometheus', None),
-                ('wait_scraped', None), ('seed_orders', None), ('describe', {}), ('scalar', '0'))]
+                ('wait_scraped', None), ('seed_orders', None), ('seed_pos_orders', None), ('describe', {}), ('scalar', '0'))]
             app = mock.MagicMock()
             app.__enter__.return_value = app
             now = iter(range(0, 10_000_000, 150))
             patches += [
-                mock.patch.object(environment, 'App', return_value=app),
+                # App과 Proxy는 만든 인자까지 calls에 남긴다
+                mock.patch.object(environment, 'App',
+                                  side_effect=lambda *args, **kwargs: calls.append(('App', args, kwargs)) or app),
                 mock.patch.object(environment, 'WORK', tmp),
                 mock.patch.object(bench, 'RESULTS', tmp),
-                mock.patch.object(faults, 'Proxy'),
+                mock.patch.object(faults, 'Proxy', side_effect=lambda *args, **kwargs:
+                                  calls.append(('Proxy', args, kwargs)) or mock.MagicMock()),
                 mock.patch.object(faults, 'OverdueSampler', return_value=mock.MagicMock(**{
                     '__enter__.return_value.result.return_value': {},
                     '__exit__.side_effect': record('sampler_stopped', False)})),
@@ -598,6 +605,300 @@ class MeasurementTest(unittest.TestCase):
                                        alerts=[self.alert('CircuitOpened', 'firing')])
         self.assertEqual((0, True), (code, result['passed']))
         self.assertNotIn('firing_alerts', result['verdict'])
+
+    def test_a_firing_alert_does_not_fail_the_channel_run(self):
+        code, result, _ = self.measure('channel', {'valid': True, 'passed': True},
+                                       alerts=[self.alert('CircuitOpened', 'firing')])
+        self.assertEqual((0, True), (code, result['passed']))
+        self.assertNotIn('failed_reason', result['verdict'])
+
+    def test_missing_scrapes_or_a_failed_audit_invalidate_the_channel_run(self):
+        for options in ({'up': 1}, {'audited': False}, {'drained': False}):
+            code, result, _ = self.measure('channel', {'valid': True, 'passed': True}, **options)
+            self.assertEqual((1, False, False), (code, result['passed'], result['verdict']['valid']), options)
+
+    def test_the_channel_run_bypasses_the_proxy_and_passes_the_reservation(self):
+        _, _, calls = self.measure('channel', {'valid': True, 'passed': True})
+        made = {call[0]: call for call in calls if isinstance(call, tuple)}
+        self.assertNotIn('Proxy', made)
+        _, args, kwargs = made['App']
+        self.assertEqual(environment.MOCK_URL['A'], args[2])
+        self.assertIn('--payment.gateway.resilience.pos-reserved-concurrent-calls=4',
+                      [*args, *kwargs.values()][3])
+        self.assertIn('seed_pos_orders', calls)
+
+    def test_other_commands_start_the_app_without_the_channel_options(self):
+        _, _, calls = self.measure('load', {'valid': True, 'passed': True})
+        _, args, kwargs = next(call for call in calls if isinstance(call, tuple) and call[0] == 'App')
+        self.assertEqual([], [*args, *kwargs.values()][3])
+        self.assertNotIn('seed_pos_orders', calls)
+
+    def test_the_channel_result_records_the_provider_delay(self):
+        for extra_argv, delay in (((), 100), (('--delay', '300'), 300)):
+            _, result, _ = self.measure('channel', {'valid': True, 'passed': True}, extra_argv=extra_argv)
+            self.assertEqual(delay, result['delay_ms'], extra_argv)
+
+
+class ChannelTest(unittest.TestCase):
+    ONLINE = {'started': 10, 'responses': {'201:PAID': 8, '201:FAILED': 2}, 'p95': 120.0}
+    POS = {'started': 5, 'responses': {'201:PAID': 5}, 'p95': 110.0}
+    CLEAN = {'dropped': 0, 'k6_exit_code': 0, 'interrupted': False}
+
+    def problem(self, online=None, pos=None, load=None, failed=None):
+        return channel.problem({**self.CLEAN, **(load or {}), 'online': {**self.ONLINE, **(online or {})},
+                                'pos': None if pos is False else {**self.POS, **(pos or {})}},
+                               failed or {'ONLINE': 2, 'POS': 0})
+
+    def test_failed_payments_do_not_invalidate_the_run(self):
+        self.assertIsNone(self.problem())
+        self.assertIsNone(self.problem(pos=False, failed={'ONLINE': 2}))
+
+    def test_problems_of_either_channel_invalidate_the_run(self):
+        self.assertIn('버려진', self.problem(load={'dropped': 1}))
+        self.assertIn('비정상', self.problem(load={'k6_exit_code': 99}))
+        self.assertIn('끝나지 않은', self.problem(online={'started': 11}))
+        self.assertIn('끝나지 않은', self.problem(pos={'started': 6}))
+        self.assertIn('응답이 없', self.problem(pos={'started': 0, 'responses': {}}))
+        self.assertIn('FAILED', self.problem(failed={'ONLINE': 3, 'POS': 0}))
+        self.assertIn('FAILED', self.problem(failed={'ONLINE': 2, 'POS': 1}))
+
+    def test_only_payments_whose_every_attempt_hit_the_limit_are_limit_failures(self):
+        # (채널, 결제 상태, 시도 수, BULKHEAD_FULL 시도 수, 결제 수)
+        rows = [('ONLINE', 'PAID', 1, 0, 90), ('ONLINE', 'PAID', 2, 1, 4), ('ONLINE', 'FAILED', 2, 2, 5),
+                ('ONLINE', 'FAILED', 2, 1, 1), ('POS', 'FAILED', 0, 0, 1)]
+        # (채널, 결제사, BULKHEAD_FULL 시도 수)
+        rejected = [('ONLINE', 'A', 10), ('ONLINE', 'B', 5)]
+        counts = channel.limit_failures(rows, rejected, {'ONLINE': 100, 'POS': 10})
+        self.assertEqual({'failed': 6, 'limited': 5, 'other_failed': 1, 'limited_ratio': 0.05, 'failover_paid': 4,
+                          'rejected_by_provider': {'A': 10, 'B': 5}}, counts['ONLINE'])
+        self.assertEqual({'failed': 1, 'limited': 0, 'other_failed': 1, 'limited_ratio': 0.0, 'failover_paid': 0,
+                          'rejected_by_provider': {'A': 0, 'B': 0}}, counts['POS'])
+
+    def test_acquire_p95_uses_only_what_the_window_added(self):
+        before = {0.01: 1000.0, 0.1: 1000.0, float('inf'): 1000.0}
+        after = {0.01: 1090.0, 0.1: 1100.0, float('inf'): 1100.0}
+        # 늘어난 100건의 95번째는 0.01~0.1초 구간의 절반 지점이다
+        self.assertAlmostEqual(55.0, channel.added_percentile_ms(before, after, 0.95))
+        self.assertIsNone(channel.added_percentile_ms(before, before, 0.95))
+
+    def test_buckets_and_gauges_are_read_from_the_scrape(self):
+        text = ('hikaricp_connections_acquire_seconds_bucket{pool="HikariPool-1",le="0.01"} 3\n'
+                'hikaricp_connections_acquire_seconds_bucket{pool="HikariPool-1",le="+Inf"} 4\n'
+                'payment_gateway_bulkhead_online_available{provider="A"} 16.0\n')
+        self.assertEqual({0.01: 3.0, float('inf'): 4.0},
+                         channel.buckets(text, 'hikaricp_connections_acquire_seconds'))
+        self.assertEqual({'A': 16.0}, channel.gauges(text, 'payment_gateway_bulkhead_online_available', 'provider'))
+
+    def test_a_reservation_that_did_not_take_effect_stops_the_run(self):
+        channel.require_reserved({'A': 16.0, 'B': 16.0}, 4)
+        channel.require_reserved({'A': 20.0, 'B': 20.0}, 0)
+        for seen in ({'A': 20.0, 'B': 20.0}, {'A': 16.0}, {}):
+            with self.assertRaises(SystemExit):
+                channel.require_reserved(seen, 4)
+
+    def test_more_load_than_seeded_orders_is_rejected(self):
+        for extra in (['--seconds', '201'], ['--warm', '201']):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                bench.parse(['channel', '--jar', 'x', '--label', 'x', '--online', '500', '--pos', '5',
+                             '--reserved', '0', *extra])
+
+    def test_pos_metrics_are_read_apart_from_online(self):
+        def counter(count):
+            return {'values': {'count': count}}
+
+        summary = {'metrics': {'resp_201_PAID': counter(10), 'pos_resp_201_PAID': counter(5),
+                               'started': counter(10), 'pos_started': counter(5),
+                               'paid_ms': {'values': {'p(95)': 120.0}}, 'pos_paid_ms': {'values': {'p(95)': 90.0}}}}
+        online, pos = measure.load_summary(summary), measure.load_summary(summary, 'pos_')
+        self.assertEqual((10, {'201:PAID': 10}, 120.0), (online['started'], online['responses'], online['p95']))
+        self.assertEqual((5, {'201:PAID': 5}, 90.0), (pos['started'], pos['responses'], pos['p95']))
+
+    def test_the_acquire_window_read_late_is_not_used(self):
+        texts = ['x_bucket{le="+Inf"} 0\n', 'x_bucket{le="+Inf"} 10\n']
+        load = mock.Mock(**{'main_started.return_value': 1000.0})
+        # (읽은 시각 두 개, 본 구간 10초의 획득 시간을 쓰는가)
+        for read_at, used in (((1001.0, 1011.0), True), ((1003.0, 1011.0), False), ((1001.0, 1012.5), False)):
+            with mock.patch.object(channel, 'ACQUIRE', 'x'), \
+                    mock.patch.object(channel, 'scrape', side_effect=list(texts)), \
+                    mock.patch.object(channel.time, 'time', side_effect=[1000.0, read_at[0], 1000.0, read_at[1]]), \
+                    mock.patch.object(channel.time, 'sleep'):
+                main_start, window, before, after, reason = channel.read_window(load, 0, 10)
+            self.assertEqual((1000.0, list(read_at)), (main_start, window))
+            self.assertEqual(used, before is not None and after is not None, read_at)
+            self.assertEqual(None if used else '늦게 읽음', reason, read_at)
+
+    def test_the_acquire_window_says_why_it_could_not_be_read(self):
+        load = mock.Mock(**{'main_started.return_value': None, 'process.poll.return_value': 1})
+        self.assertEqual((None, None, None, None, '표시를 못 봄'), channel.read_window(load, 0, 10))
+        load = mock.Mock(**{'main_started.return_value': time.time()})
+        with mock.patch.object(channel, 'scrape', side_effect=OSError), mock.patch.object(channel.time, 'sleep'):
+            _, window, before, after, reason = channel.read_window(load, 0, 0)
+        self.assertEqual((2, None, None, '수집 실패'), (len(window), before, after, reason))
+
+    def test_incomplete_or_shrunken_buckets_give_no_percentile(self):
+        inf = float('inf')
+        before = {0.01: 1.0, 0.1: 2.0, inf: 2.0}
+        after = {0.01: 11.0, 0.1: 12.0, inf: 12.0}
+        self.assertIsNone(channel.bucket_reason(before, after))
+        broken = (({}, after), (before, {}), ({0.01: 1.0, inf: 2.0}, after), (before, {0.01: 11.0, inf: 12.0}),
+                  ({0.01: 1.0, 0.1: 2.0}, {0.01: 11.0, 0.1: 12.0}), ({inf: 1.0}, {inf: 5.0}),
+                  # 앱이 다시 떠 누적 수가 줄었다
+                  (after, before), ({0.01: 5.0, 0.1: 5.0, inf: 5.0}, {0.01: 4.0, 0.1: 20.0, inf: 20.0}))
+        for start, end in broken:
+            self.assertEqual('버킷이 온전하지 않음', channel.bucket_reason(start, end), (start, end))
+            self.assertIsNone(channel.added_percentile_ms(start, end, 0.95), (start, end))
+        self.assertEqual('늘어난 것이 없음', channel.bucket_reason(before, before))
+
+    def test_a_channel_that_got_no_answer_invalidates_the_run(self):
+        # 코드 0은 전송에 실패한 것이라 응답이 아니다
+        self.assertIn('응답이 없', self.problem(pos={'responses': {'0:NONE': 5}}))
+        self.assertIn('응답이 없', self.problem(online={'responses': {'0:NONE': 10}}, failed={'ONLINE': 0, 'POS': 0}))
+        # 일부만 실패한 것은 과부하의 결과다. 끝나지 않은 요청의 비교에는 0:NONE도 넣는다
+        self.assertIsNone(self.problem(pos={'responses': {'201:PAID': 4, '0:NONE': 1}}))
+        self.assertIn('끝나지 않은', self.problem(pos={'responses': {'201:PAID': 3, '0:NONE': 1}}))
+
+    def test_buckets_that_contradict_each_other_give_no_percentile(self):
+        inf = float('inf')
+        zero = {0.01: 0.0, 0.1: 0.0, 1.0: 0.0, inf: 0.0}
+        start, end = {0.01: 0.0, 0.1: 100.0, inf: 100.0}, {0.01: 100.0, 0.1: 150.0, inf: 150.0}
+        self.assertEqual('버킷이 온전하지 않음', channel.bucket_reason(start, end))
+        self.assertIsNone(channel.added_percentile_ms(start, end, 0.95))
+        # 전체와 구간별 건수를 따로 더하므로 부하 중의 작은 역전은 정상이다. 1000건 중 2건
+        before = {0.01: 0.0, 0.1: 0.0, inf: 0.0}
+        after = {0.01: 500.0, 0.1: 1000.0, inf: 998.0}
+        self.assertIsNone(channel.bucket_reason(before, after))
+        self.assertAlmostEqual(90.658, channel.added_percentile_ms(before, after, 0.95), places=2)
+        # 가운데 구간의 작은 역전. 역전한 경계가 기준 순위 앞이어도 0으로 나누거나 음수를 내지 않는다
+        self.assertAlmostEqual(910.891, channel.added_percentile_ms(
+            zero, {0.01: 500.0, 0.1: 495.0, 1.0: 1000.0, inf: 1000.0}, 0.95), places=2)
+        # 늘어난 전체의 1%까지는 받고 넘으면 버린다
+        self.assertIsNone(channel.bucket_reason(zero, {0.01: 500.0, 0.1: 490.0, 1.0: 1000.0, inf: 1000.0}))
+        self.assertEqual('버킷이 온전하지 않음', channel.bucket_reason(
+            zero, {0.01: 500.0, 0.1: 489.0, 1.0: 1000.0, inf: 1000.0}))
+
+    def test_reaching_the_seeded_orders_is_rejected(self):
+        # k6는 도착률 × 길이보다 한 건 더 보낼 수 있다
+        def parse(*extra):
+            return bench.parse(['channel', '--jar', 'x', '--label', 'x', '--reserved', '0', *extra])
+
+        def rejected(*extra):
+            errors = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(errors):
+                parse(*extra)
+            return errors.getvalue()
+
+        for option in ('--seconds', '--warm'):
+            self.assertIn('온라인', rejected('--online', '500', '--pos', '0', option, '200'))
+            parse('--online', '500', '--pos', '0', option, '199')
+        # 매장 한도만 넘기려면 상수를 바꿔 끼워야 한다. 본 구간 15초의 매장 요청은 75건이다
+        with mock.patch.object(environment, 'POS_ORDERS', 150):
+            self.assertIn('매장', rejected('--online', '100', '--pos', '5', '--seconds', '15'))
+        with mock.patch.object(environment, 'POS_ORDERS', 152):
+            parse('--online', '100', '--pos', '5', '--seconds', '15')
+
+    def test_a_negative_warm_up_is_rejected(self):
+        argv = ['channel', '--jar', 'x', '--label', 'x', '--online', '100', '--pos', '0', '--reserved', '0']
+        self.assertEqual(0, bench.parse([*argv, '--warm', '0']).warm)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parse([*argv, '--warm', '-1'])
+
+    def test_low_online_rates_are_accepted(self):
+        for rate in (50, 150):
+            args = bench.parse(['channel', '--jar', 'x', '--label', 'x', '--online', str(rate), '--pos', '0',
+                                '--reserved', '0'])
+            self.assertEqual(rate, args.online)
+
+    def test_the_provider_delay_is_100_or_300(self):
+        argv = ['channel', '--jar', 'x', '--label', 'x', '--online', '100', '--pos', '0', '--reserved', '0']
+        self.assertEqual(100, bench.parse(argv).delay)
+        self.assertEqual(300, bench.parse([*argv, '--delay', '300']).delay)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parse([*argv, '--delay', '200'])
+
+    def test_the_load_always_tells_k6_the_provider_delay(self):
+        # 다른 명령은 delay를 주지 않고 Load를 만든다
+        self.assertEqual('100', environment.Load('x', 10, 1).env['DELAY'])
+        self.assertEqual('300', environment.Load('x', 10, 1, delay=300).env['DELAY'])
+
+    def test_a_reason_from_both_channels_names_no_channel(self):
+        for load in ({'dropped': 1}, {'k6_exit_code': 99}):
+            self.assertNotRegex(self.problem(load=load), 'ONLINE|POS')
+        self.assertTrue(self.problem(pos={'started': 6}).startswith('POS: '))
+
+
+class ChannelRunTest(unittest.TestCase):
+    """run()의 조립. 앱의 지표, k6, DB, Prometheus만 바꿔 끼운다."""
+
+    @staticmethod
+    def scraped(available, acquired):
+        return ''.join(f'payment_gateway_bulkhead_online_available{{provider="{p}"}} {available}\n' for p in 'AB') \
+            + ''.join(f'hikaricp_connections_acquire_seconds_bucket{{pool="p",le="{le}"}} {acquired}\n'
+                      for le in ('0.01', '+Inf'))
+
+    def run_channel(self, pos, available=16, extra_argv=()):
+        def counter(count):
+            return {'values': {'count': count}}
+
+        metrics = {'resp_201_PAID': counter(9), 'resp_201_FAILED': counter(1), 'started': counter(10)}
+        rows = [['ONLINE', 'PAID', '1', '0', '9'], ['ONLINE', 'FAILED', '2', '2', '1']]
+        if pos:
+            metrics.update(pos_resp_201_PAID=counter(4), pos_resp_201_FAILED=counter(1), pos_started=counter(5))
+            rows += [['POS', 'PAID', '1', '0', '4'], ['POS', 'FAILED', '1', '1', '1']]
+        load = mock.MagicMock(**{'main_started.return_value': time.time(), 'summary.return_value': {'metrics': metrics},
+                                 'process.returncode': 0, 'interrupted': False})
+        load.__enter__.return_value = load
+        calls = []
+        texts = iter([self.scraped(available, 0), self.scraped(available, 0), self.scraped(available, 100)])
+
+        def scrape():
+            calls.append('scrape')
+            return next(texts)
+
+        def sql(text):
+            return {channel.PAYMENTS_SQL: rows, channel.REJECTED_SQL: [['ONLINE', 'A', '2']]}[text]
+
+        args = bench.parse(['channel', '--jar', 'x', '--label', 'unit', '--online', '100', '--pos', str(pos),
+                            '--reserved', '4', '--seconds', '1', '--warm', '0', *extra_argv])
+        with mock.patch.object(channel, 'scrape', side_effect=scrape), \
+                mock.patch.object(channel.time, 'sleep'), \
+                mock.patch.object(channel, 'pending_max', return_value=3.0), \
+                mock.patch.object(environment, 'sql', side_effect=sql), \
+                mock.patch.object(environment, 'Load',
+                                  side_effect=lambda *a, **k: calls.append(('Load', a, k)) or load):
+            try:
+                return channel.run(args, None, None), calls
+            except SystemExit:
+                return None, calls
+
+    def test_the_result_is_assembled_per_channel(self):
+        for pos, names in ((5, {'ONLINE', 'POS'}), (0, {'ONLINE'})):
+            (extra, verdict, ids), calls = self.run_channel(pos)
+            self.assertEqual({'valid': True, 'passed': True, 'invalid_reason': None}, verdict, pos)
+            self.assertIsNone(ids)
+            self.assertEqual({'load', 'limit_failures', 'connection_acquire_p95_ms', 'connection_acquire_reason',
+                              'connection_pending_max', 'connection_window', 'reserved'}, set(extra))
+            self.assertEqual({'online', 'pos', 'dropped', 'k6_exit_code', 'interrupted'}, set(extra['load']))
+            self.assertEqual(pos == 0, extra['load']['pos'] is None)
+            self.assertEqual(names, set(extra['limit_failures']))
+            self.assertEqual(0.1, extra['limit_failures']['ONLINE']['limited_ratio'])
+            if pos:
+                self.assertEqual(0.2, extra['limit_failures']['POS']['limited_ratio'])
+            self.assertAlmostEqual(9.5, extra['connection_acquire_p95_ms'])
+            self.assertEqual((None, 3.0, 4, 2), (extra['connection_acquire_reason'], extra['connection_pending_max'],
+                                                 extra['reserved'], len(extra['connection_window'])))
+            # 매장 몫을 확인한 수집이 부하 시작보다 앞선다
+            self.assertEqual('scrape', calls[0])
+            _, args, kwargs = calls[1]
+            self.assertEqual((('unit', 100, 1, 0), {'pos_rate': pos, 'mark': True}), (args, kwargs))
+
+    def test_the_provider_delay_reaches_the_load(self):
+        _, calls = self.run_channel(5, extra_argv=('--delay', '300'))
+        self.assertEqual(300, calls[1][2]['delay'])
+
+    def test_no_load_is_started_when_the_reservation_did_not_take_effect(self):
+        result, calls = self.run_channel(5, available=20)
+        self.assertIsNone(result)
+        self.assertEqual(['scrape'], calls)
 
 
 class ClockTest(unittest.TestCase):

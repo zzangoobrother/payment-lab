@@ -13,6 +13,10 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param waitDurationInOpenState OPEN 유지 시간(지나면 트래픽 없이 HALF_OPEN으로 자동 전이)
  * @param permittedNumberOfCallsInHalfOpenState HALF_OPEN에서 허용하는 호출 수
  * @param bulkheadMaxConcurrentCalls 결제사별 동시 승인 호출 수(대기 없음)
+ * @param posReservedConcurrentCalls 결제사마다 매장 몫으로 남길 자리 수. 0이면 온라인 상한을 두지 않는다.
+ *        0보다 크면 온라인 승인은 (전체 − 매장 몫) 상한과 전체 한도를 모두 얻어야 한다.
+ *        상한을 먼저 얻고 전체를 얻으며 돌려줄 때는 전체를 먼저 돌려준다. 거꾸로 하면 상한에 걸릴 온라인 요청이
+ *        전체 자리를 잠깐 쥐어 매장이 거절될 수 있다
  */
 @ConfigurationProperties("payment.gateway.resilience")
 public record ResilienceProperties(
@@ -21,7 +25,8 @@ public record ResilienceProperties(
         @DefaultValue("50") int failureRateThreshold,
         @DefaultValue("30s") Duration waitDurationInOpenState,
         @DefaultValue("3") int permittedNumberOfCallsInHalfOpenState,
-        @DefaultValue("20") int bulkheadMaxConcurrentCalls) {
+        @DefaultValue("20") int bulkheadMaxConcurrentCalls,
+        @DefaultValue("0") int posReservedConcurrentCalls) {
 
     public ResilienceProperties {
         requirePositive(slidingWindowSize, "sliding-window-size");
@@ -34,6 +39,10 @@ public record ResilienceProperties(
             throw new IllegalArgumentException("payment.gateway.resilience.wait-duration-in-open-state: 양수여야 합니다");
         }
         requirePositive(bulkheadMaxConcurrentCalls, "bulkhead-max-concurrent-calls");
+        if (posReservedConcurrentCalls < 0 || posReservedConcurrentCalls >= bulkheadMaxConcurrentCalls) {
+            throw new IllegalArgumentException("payment.gateway.resilience.pos-reserved-concurrent-calls: "
+                    + "0 이상이고 bulkhead-max-concurrent-calls보다 작아야 합니다");
+        }
     }
 
     private static void requirePositive(int value, String name) {

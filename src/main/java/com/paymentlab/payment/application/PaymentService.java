@@ -93,7 +93,7 @@ public class PaymentService {
                     }
                     attemptId = start.get().attemptId();
                     request = new AuthorizationRequest(nextProvider, start.get().merchantRequestId(),
-                            request.amount(), request.authToken(), start.get().createdAt());
+                            request.amount(), request.authToken(), start.get().createdAt(), request.channel());
                     continue;
                 }
             }

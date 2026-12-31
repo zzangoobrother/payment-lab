@@ -736,6 +736,15 @@
           },
           "expr": "payment_gateway_bulkhead_available{provider=~\"$provider\"}",
           "legendFormat": "{{instance}} {{provider}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "payment_gateway_bulkhead_online_available{provider=~\"$provider\"}",
+          "legendFormat": "{{instance}} {{provider}} 온라인"
         }
       ]
     },

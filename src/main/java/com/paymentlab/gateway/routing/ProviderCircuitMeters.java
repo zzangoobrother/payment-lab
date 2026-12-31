@@ -32,6 +32,12 @@ public class ProviderCircuitMeters implements MeterBinder {
                             (Bulkhead bulkhead) -> bulkhead.getMetrics().getAvailableConcurrentCalls())
                     .tags("provider", provider)
                     .register(registry);
+            // 상한이 없으면(매장 몫 0) 온라인이 쓸 수 있는 자리는 전체의 남은 자리와 같다
+            Gauge.builder("payment.gateway.bulkhead.online.available",
+                            circuits.onlineLimit(provider).orElseGet(() -> circuits.bulkhead(provider)),
+                            (Bulkhead bulkhead) -> bulkhead.getMetrics().getAvailableConcurrentCalls())
+                    .tags("provider", provider)
+                    .register(registry);
         }
     }
 

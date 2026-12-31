@@ -126,17 +126,18 @@ def window_violations(rows):
                  or resolved is None or resolved - created < WINDOW_SECONDS)]
 
 
-def load_summary(summary):
-    """k6의 handleSummary 결과에서 판정에 쓰는 값만 뽑는다."""
+def load_summary(summary, prefix=''):
+    """k6의 handleSummary 결과에서 판정에 쓰는 값만 뽑는다. prefix가 pos_면 매장 지표를 읽는다.
+    버려진 요청 수는 채널을 가리지 않은 합이다."""
     metrics = summary['metrics']
     responses = {}
     for name, metric in metrics.items():
-        if name.startswith('resp_') and metric['values']['count']:
-            code, state = name[len('resp_'):].split('_', 1)
+        if name.startswith(f'{prefix}resp_') and metric['values']['count']:
+            code, state = name[len(prefix) + len('resp_'):].split('_', 1)
             responses[f'{code}:{state}'] = metric['values']['count']
-    paid = metrics.get('paid_ms', {}).get('values', {})
+    paid = metrics.get(f'{prefix}paid_ms', {}).get('values', {})
     return {'dropped': metrics.get('dropped_iterations', {}).get('values', {}).get('count', 0),
-            'started': metrics.get('started', {}).get('values', {}).get('count', 0), 'responses': responses, 'p50': paid.get('p(50)'), 'p95': paid.get('p(95)'),
+            'started': metrics.get(f'{prefix}started', {}).get('values', {}).get('count', 0), 'responses': responses, 'p50': paid.get('p(50)'), 'p95': paid.get('p(95)'),
             'p99': paid.get('p(99)'), 'max': paid.get('max')}
 
 

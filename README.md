@@ -78,8 +78,11 @@ TX1, TX2는 결제사 호출 앞뒤의 DB 트랜잭션이다.
 | 100 TPS 정상 결제 p95 (카드, Mock 지연 100ms) | 3회 중앙값 126.4ms (목표 500ms) | [5d](docs/performance/phase5d-payment-load-recovery.md#정상-부하) |
 | 정산 10만 건의 원천 파일 적재, 대사, 마감 | 3회 중앙값 56.06초 (목표 600초). 그 앞의 매입 청구 생성·전송은 따로 829.85초(1회) | [5c](docs/performance/phase5c-settlement-batch.md#개선-전후-정상-10만-건) |
 | 중복 승인·원장 불일치 | 결제·복구 측정 46회 모두 0건 | [5d](docs/performance/phase5d-payment-load-recovery.md#결론) |
+| 결제사 응답 300ms, 온라인 초당 150건에 매장 5건. 매장 몫 4를 남겼을 때 매장의 한도 실패(각 3회 합) | 486/1,802건 → 0/1,801건. 대가로 온라인 `PAID` 16.8% 감소. **설정은 기본 꺼짐** | [6a](docs/performance/phase6a-channel-isolation.md#2단계-전후-비교) |
 
-자동 테스트 2,016건(앱 1,864건, Mock 152건)은 실패 0이다. 무엇을 어떤 테스트로 확인했는지는 [테스트 리포트](docs/test-report.md)에 있다.
+매장 몫을 기본으로 켜지 않은 까닭은, 지연 100ms·온라인 초당 200건에서 끔은 모두 승인됐지만 켬은 온라인 15건이 한도 때문에 실패했기 때문이다([ADR 0011](docs/adr/0011-reserve-slots-for-pos.md)).
+
+자동 테스트 2,035건(앱 1,883건, Mock 152건)은 실패 0이다(커밋 `e04aed5`에서 전체 실행). 무엇을 어떤 테스트로 확인했는지는 [테스트 리포트](docs/test-report.md)에 있다.
 
 ## 시연
 
@@ -123,7 +126,7 @@ macOS에서 확인했다. Windows는 지원하지 않는다(파이썬의 POSIX �
 |---|---|
 | 결제 | 카드, 카드+포인트, 포인트 단독, 전액 취소. 멱등 키, 주문 중복 차단, 호출자별 소유권 |
 | 복구 | 미확정 승인·취소를 조회로 확정, 반복 실패 작업의 격리와 운영자 재시도 |
-| 라우팅 | 결제사별 Circuit Breaker·Bulkhead, 보내지 않은 것이 확실할 때만 다른 결제사로 우회 |
+| 라우팅 | 결제사별 Circuit Breaker·Bulkhead, 보내지 않은 것이 확실할 때만 다른 결제사로 우회, 승인 한도의 매장 몫 예약(설정, 기본 꺼짐) |
 | 포인트 | 적립, 예약, 사용, 복원, 확정할 수 없을 때 카드 보상 취소 |
 | 정산 | 매입 청구, 원천 파일 적재, 승인·매입·입금 대사, 영업일 마감, 조정 |
 | 운영 | 운영 API, Prometheus 지표, Grafana 대시보드, 알림 규칙 |
@@ -138,7 +141,8 @@ macOS에서 확인했다. Windows는 지원하지 않는다(파이썬의 POSIX �
 - 전체 정지 5분은 여유가 작다. 회차마다 3건이 늦게 확정됐고, 셋 다 1분을 넘으면 93%(40/43)로 목표에 못 미친다(계산).
 - 회로가 열리지 않는 부분 장애에서는 미확정이 쌓여 1분을 넘을 수 있다.
 - 주문 서비스는 없다. 주문은 DB에 직접 넣는다.
-- 100 TPS를 넘는 처리량과 취소의 1분 내 확정 비율은 재지 않았다. 정산은 10만 건까지만 확인했다.
+- 처리량은 지연 100ms에서 온라인 초당 200건까지 모두 승인되는 것을 확인했고, 초당 약 250건에서 DB 커넥션 풀(10개)이 먼저 막혔다. 풀을 늘리면 어디까지 가는지는 재지 않았다. 그 부하에서 매장 몫이 매장 결제를 지키는지도 재지 않았다([6a](docs/performance/phase6a-channel-isolation.md#한계)).
+- 취소의 1분 내 확정 비율은 재지 않았다. 정산은 10만 건까지만 확인했다.
 - 프로세스 강제 종료는 자동 테스트가 아니라 측정에서 확인했다.
 
 전체 목록은 [테스트 리포트의 한계](docs/test-report.md#6-검증하지-않은-것과-한계)에 있다.
@@ -155,7 +159,7 @@ JDK 21과 Docker가 필요하다. Testcontainers로 MySQL과 Mock 컨테이너�
 
 | 문서 | 내용 |
 |---|---|
-| [결정 기록(ADR) 10건](docs/adr/README.md) | 중요한 선택, 검토한 대안, 치른 값 |
+| [결정 기록(ADR) 11건](docs/adr/README.md) | 중요한 선택, 검토한 대안, 치른 값 |
 | [테스트 리포트](docs/test-report.md) | 불변식·시나리오와 테스트의 대응, 실패에서 고친 것 |
 | [운영 안내](docs/operations.md) | 실행, API, 설정, 점검 절차 |
 | [명세 기준과 확정 결정](docs/spec/decisions.md) | 시간순 전체 결정 기록 |
@@ -181,3 +185,4 @@ JDK 21과 Docker가 필요하다. Testcontainers로 MySQL과 Mock 컨테이너�
 | 5c | 정산 10만 건 | [설계](docs/superpowers/specs/2026-12-26-phase5c-batch-100k-design.md), [계획](docs/superpowers/plans/2026-12-26-phase5c-batch-100k.md), [측정](docs/performance/phase5c-settlement-batch.md) |
 | 5d | 부하와 복구 시간 | [설계](docs/superpowers/specs/2026-12-27-phase5d-load-recovery-design.md), [계획](docs/superpowers/plans/2026-12-27-phase5d-load-recovery.md), [측정](docs/performance/phase5d-payment-load-recovery.md) |
 | 5e | 리포트, ADR, 시연 | [설계](docs/superpowers/specs/2026-12-28-phase5e-report-adr-demo-design.md), [계획](docs/superpowers/plans/2026-12-28-phase5e-report-adr-demo.md) |
+| 6a | 매장 결제 격리 | [설계](docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md), [계획](docs/superpowers/plans/2026-12-30-phase6a-channel-isolation.md), [측정](docs/performance/phase6a-channel-isolation.md) |

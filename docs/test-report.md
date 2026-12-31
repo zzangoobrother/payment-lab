@@ -6,10 +6,10 @@
 
 | 항목 | 값 |
 |---|---|
-| 자동 테스트 | 2,016건(앱 1,864건, mock-gateway 152건). 실패 0, 오류 0, 건너뜀 0 |
-| 실행 | 2026-12-28 20:35~20:42(7분 1초), 커밋 `b600d72`. 그 뒤로는 문서와 `demo/`만 바뀐다 |
-| 명령 | `./gradlew --offline :mock-gateway:test --rerun :test --rerun` |
-| 측정 도구의 파이썬 테스트 | `bench/payment` 61건, `bench/settlement` 58건 통과 |
+| 자동 테스트 | 2,035건(앱 1,883건, mock-gateway 152건). 실패 0, 오류 0, 건너뜀 0 |
+| 실행 | 2026-12-31 00:16~00:23, 커밋 `e04aed5`. 그 뒤의 `0134e1a`, `f25f985`는 기존 테스트 클래스 안의 단언만 바꿨고 그 클래스를 다시 돌려 통과했다(전체를 다시 돌리지는 않았다). `src/main`은 `e04aed5` 뒤로 바뀌지 않았다 |
+| 명령 | `caffeinate -is ./gradlew --offline --parallel -I <힙 2GB init 스크립트> :mock-gateway:test --rerun :test --rerun` |
+| 측정 도구의 파이썬 테스트 | `bench/payment` 88건 통과(2026-12-31), `bench/settlement` 58건 통과(2026-12-28) |
 
 - I-01\~I-06과 T01\~T11에 이어지는 테스트가 있다. 다만 명세의 조건을 일부만, 또는 다른 방법으로 확인한 곳이 있다(2, 3절).
 - 프로세스를 강제로 끝내는 시험은 자동 테스트에 없다. 5c·5d의 측정에서 확인했다.
@@ -68,6 +68,19 @@
 | 중복 승인·원장 불일치 | 46회 모두 검산 통과 | [5d](performance/phase5d-payment-load-recovery.md) |
 | 정산 10만 건, 원천 파일 적재부터 마감까지 | 중앙값 56.06초(목표 600초) | [5c](performance/phase5c-settlement-batch.md) |
 
+### 채널 격리 (Phase 6a)
+
+승인 한도(결제사마다 20건)에 매장 몫 4를 남기는 설정의 전후 비교다. 결제사 응답 300ms, 온라인 초당 150건(과부하), 매장 5건이고 각 3회 합이다. **설정은 기본 꺼짐이다**([ADR 0011](adr/0011-reserve-slots-for-pos.md)).
+
+| 항목 | 끔 | 켬 | 근거 |
+|---|---|---|---|
+| 매장의 한도 실패 | 486건 / 1,802건(27.0%) | 0건 / 1,801건 | [6a](performance/phase6a-channel-isolation.md#2단계-전후-비교) |
+| 온라인 `PAID` | 44,737건 | 37,219건(−16.8%) | [6a](performance/phase6a-channel-isolation.md#대가) |
+| 회귀 확인(지연 100ms, 온라인 200건, 1회)의 온라인 한도 실패 | 0건 | 15건 / 24,001건(0.06%) | [6a](performance/phase6a-channel-isolation.md#회귀-확인) |
+
+- 다섯 판정 가운데 "회귀 없음"이 거짓이다([결론](performance/phase6a-channel-isolation.md#결론)).
+- 22회 모두 검산을 통과했고 중복 승인, 원장 불일치, 격리는 0건이다.
+
 ## 5. 실패에서 고친 것
 
 측정값의 조건은 4절과 같다. 노트북 한 대의 값이며 운영 성능이 아니다.
@@ -115,7 +128,8 @@
 
 **결제와 복구**
 
-- 100 TPS를 넘는 한계 처리량은 찾지 않았다.
+- 지연 100ms에서는 온라인 초당 약 250건에서 DB 커넥션 풀(10개)이 먼저 막혔다. 풀을 늘렸을 때의 한계 처리량은 찾지 않았다.
+- 매장 몫의 전후 비교는 결제사 응답이 300ms로 느릴 때의 결과다. 지연 100ms에서 풀이 막히는 부하의 격리, 4가 아닌 매장 몫, 매장이 몰리는 경우, 포인트를 쓰는 결제는 재지 않았다.
 - 전체 정지 5분에서 늦은 세 건이 모두 1분을 넘으면 93%로 목표에 못 미친다(계산).
 - 부분 장애에서 회로가 열리지 않으면 미확정이 쌓여 1분을 넘을 수 있다.
 - 취소의 1분 내 확정 비율은 재지 않았다.
@@ -127,4 +141,4 @@
 - 10만 건을 넘는 규모는 확인하지 않았다. 그룹 하나는 한 트랜잭션이라 수십만 건이면 1분을 넘을 수 있다.
 - 청구 전송 단계(①)는 1회만 쟀다(829.85초).
 
-측정의 전체 한계는 [5d](performance/phase5d-payment-load-recovery.md#한계)와 [5c](performance/phase5c-settlement-batch.md#한계) 문서에 있다.
+측정의 전체 한계는 [5d](performance/phase5d-payment-load-recovery.md#한계), [5c](performance/phase5c-settlement-batch.md#한계), [6a](performance/phase6a-channel-isolation.md#한계) 문서에 있다.

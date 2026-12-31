@@ -401,7 +401,7 @@ Docker Desktop(macOS에서 확인)의 컨테이너는 `host.docker.internal`로 
 | 결제사 호출(실제로 나간 HTTP만) | `payment.gateway.calls` | `provider`, `operation`, `outcome`, `reason` |
 | 결제사·채널별 지연 | `payment.attempt.call` | `provider`, `channel`, `operation` |
 | 외부 API 타임아웃 | `payment.gateway.calls`의 `reason="RESPONSE_TIMEOUT"` | |
-| 회로와 Bulkhead | `payment.gateway.circuit.state`, `payment.gateway.circuit.transitions`, `payment.gateway.bulkhead.available` | `provider`, `state` 또는 `to` |
+| 회로와 Bulkhead | `payment.gateway.circuit.state`, `payment.gateway.circuit.transitions`, `payment.gateway.bulkhead.available`, `payment.gateway.bulkhead.online.available` | `provider`, `state` 또는 `to` |
 | DB 풀 | `hikaricp.connections.*` | `pool` |
 | 행 잠금 대기(**MySQL 서버 전체**) | `mysql.row.lock.waits`, `mysql.row.lock.time`, `mysql.row.lock.current.waits` | |
 | 복구 작업 수와 적체 | `payment.recovery.tasks`, `payment.recovery.overdue`, `payment.recovery.overdue.age.max` | `task_type`(`tasks`는 `state`도) |
@@ -600,10 +600,32 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | OPEN 유지 | 30초 |
 | HALF_OPEN 허용 호출 | 3 |
 | Bulkhead 동시 호출 | 20, 대기 없음 |
+| 매장 몫(`pos-reserved-concurrent-calls`) | 0(끔). 아래 "매장 몫 예약" |
 
 집계 기준: 승인·거절(정상 응답)은 성공, Unknown(응답 timeout, 5xx, 형식 오류 등)과 연결 실패는 실패다. 회로·Bulkhead 거절은 호출하지 않았으므로 집계하지 않는다. 조회는 회로가 막지도 집계하지도 않는다. 회로가 `HALF_OPEN`에서 `CLOSED`가 되면 그 결제사의 복구 루프가 살아남으로 본다(위 "결제사별 루프, 정찰, 앞당기기"). 취소는 원승인 결제사 회로가 OPEN이면 접수 전 503으로 거절하지만, Bulkhead와 집계에서는 빠진다(허가를 쓰지 않는다). 작업자가 보내는 보상 취소는 회로 상태를 보지 않는다. 상태 전이는 WARN 로그(`회로 상태 전이 provider from to`)로 남는다. 상태는 인스턴스 메모리에 있어 인스턴스마다 따로 판단한다.
 
 **자동 전이**: OPEN은 승인 트래픽이 없어도 30초 뒤 HALF_OPEN이 된다(라우터와 취소가 회로 상태만 읽으므로 트래픽을 기다리면 영영 닫히지 않는다). HALF_OPEN에서 승인은 후보로 남아 3건까지만 실제로 호출되고 그 결과로 CLOSED 또는 OPEN이 정해진다. 취소는 HALF_OPEN이면 진행하며 허가를 쓰지 않는다. 운영자나 테스트가 강제로 연 `FORCED_OPEN`은 자동으로 풀리지 않는다.
+
+#### 매장 몫 예약 (Phase 6a, 기본 꺼짐)
+
+**하는 일.** `payment.gateway.resilience.pos-reserved-concurrent-calls`는 결제사마다 Bulkhead 안에서 매장(POS) 몫으로 남길 자리 수다. 0보다 크면 온라인 승인은 (동시 호출 상한 − 매장 몫)까지만 나가고, 매장 승인은 전체 상한까지 쓴다. 온라인 상한에 걸린 승인도 사유는 `BULKHEAD_FULL`이고, 다음 결제사로 우회하며 보낼 곳이 없으면 `FAILED`다.
+
+**켜는 법.** 기본값은 0이고 `application.yml`에도 적지 않았다. 앱을 띄울 때 인자 `--payment.gateway.resilience.pos-reserved-concurrent-calls=4`를 주거나 `application.yml`의 같은 이름에 적는다. 0 이상이고 `bulkhead-max-concurrent-calls`보다 작지 않으면 앱이 기동하지 않는다. 0으로 되돌리면 온라인 상한이 없어진다.
+
+**기본으로 켜지 않은 까닭과 대가**(개발용 노트북 한 대의 실측이며 운영 성능이 아니다. [측정 결과](performance/phase6a-channel-isolation.md), [ADR 0011](adr/0011-reserve-slots-for-pos.md))
+
+- 결제사 응답 300ms, 온라인 초당 150건, 매장 5건: 매장 몫 4로 매장의 한도 실패가 486건(1,802건 중)에서 0건(1,801건 중)이 됐고, **온라인 `PAID`는 16.8% 줄었다**(44,737건에서 37,219건, 각 3회 합).
+- 지연 100ms, 온라인 200건: 매장 몫 0은 모두 승인됐고, 4는 온라인 15건(0.06%)이 한도 때문에 실패했다(각 1회).
+- **커넥션 풀이 병목이면 도움이 되지 않는다.** 지연 100ms에서는 온라인 초당 약 250건에서 DB 커넥션 풀(기본 10개)이 승인 한도보다 먼저 막히고, 매장도 같은 줄에서 기다린다.
+
+**볼 것.**
+
+- `payment.gateway.bulkhead.online.available{provider}`(Prometheus: `payment_gateway_bulkhead_online_available`)는 온라인 상한의 남은 자리다. 매장 몫이 0이면 전체의 남은 자리와 같은 값이다. Grafana의 "Bulkhead 남은 자리" 패널에도 있다.
+- `payment.attempt.results`의 `channel`, `result="NOT_SENT"`, `reason="BULKHEAD_FULL"`로 채널별 한도 거절을 본다.
+- 알림 `AuthorizationFailureRatioHigh`는 한도에 걸려 보내지 않은 시도도 실패로 센다.
+- 커넥션 풀은 `hikaricp.connections.*`로 함께 본다.
+
+매장 몫은 인스턴스마다 따로 적용된다. 인스턴스가 N개면 결제사로 가는 동시 승인은 최대 20 × N건이다.
 
 ### 연결 실패 우회와 직접 연결 전제
 
@@ -618,7 +640,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | 상황 | 응답 | 같은 키 재요청 |
 |---|---|---|
 | 승인 경로 없음: 정책 후보가 모두 OPEN(`FORCED_OPEN` 포함) | 503 `PROVIDER_UNAVAILABLE`, 결제·멱등 행 없음 | 다시 처리된다(회로가 회복되면 같은 키로 승인된다) |
-| 결제 생성 뒤 모든 후보가 NotSent(연결 실패, HALF_OPEN 허가 소진, Bulkhead 포화) | 201 FAILED. `orders.active_payment_id`는 그대로지만 그 결제가 FAILED라 새 결제가 허용되고 그때 교체된다. 이유는 시도들의 `not_sent_reason` | FAILED 재생. 다시 결제하려면 새 키 |
+| 결제 생성 뒤 모든 후보가 NotSent(연결 실패, HALF_OPEN 허가 소진, Bulkhead 포화. 매장 몫을 켰으면 온라인 상한 포화도) | 201 FAILED. `orders.active_payment_id`는 그대로지만 그 결제가 FAILED라 새 결제가 허용되고 그때 교체된다. 이유는 시도들의 `not_sent_reason` | FAILED 재생. 다시 결제하려면 새 키 |
 | 취소 대상(원승인) 결제사 회로 OPEN | 503 `PROVIDER_UNAVAILABLE`, 상태 변경 없음 | 회로가 회복되면 같은 키로 취소된다 |
 
 503은 "새 결제나 새 취소를 만들려 했으나 보낼 곳이 없다"는 경우에만 나간다. 멱등 재생, 입력 검증, 활성 결제 검사, 취소 상태 판정이 503보다 먼저라서 장애 중에도 같은 키 재요청은 저장된 결과로, 없는 주문은 404로 응답한다. 취소 결제사는 활성 시도가 아니라 승인 원장에 연결된 시도로 정한다.

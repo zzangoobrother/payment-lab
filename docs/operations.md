@@ -434,7 +434,7 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 
 규칙 파일은 `monitoring/prometheus/rules/payment-lab.rules.yml`이다. 수치의 근거는 둘로 나뉜다.
 
-- **실측과 대조한 여섯 개**(`RecoveryStuck`, `RecoveryClaimFailing`, `CircuitOpened`, `AuthorizationFailureRatioHigh`, `PaymentApiSlow`, `ConnectionPoolExhausted`): Phase 5d에서 대조했고 수치를 바꾸지 않았다. 측정에서 켜지는 것까지 본 것은 `CircuitOpened`와 `AuthorizationFailureRatioHigh`뿐이고, 나머지는 켜지지 않는 것만 확인했다. `RecoveryStuck`은 5분 장애에서 식의 최댓값이 58.0초로 기준 60초와 2초 차이였다([측정 결과](performance/phase5d-payment-load-recovery.md)의 "알림 대조").
+- **실측과 대조한 여섯 개**(`RecoveryStuck`, `RecoveryClaimFailing`, `CircuitOpened`, `AuthorizationFailureRatioHigh`, `PaymentApiSlow`, `ConnectionPoolExhausted`): Phase 5d에서 대조했고 수치를 바꾸지 않았다. 측정에서 켜지는 것까지 본 것은 `CircuitOpened`, `AuthorizationFailureRatioHigh`, `ConnectionPoolExhausted`(Phase 6a의 온라인 초당 300건)이고, 나머지는 켜지지 않는 것만 확인했다. `RecoveryStuck`은 5분 장애에서 식의 최댓값이 58.0초로 기준 60초와 2초 차이였다([측정 결과](performance/phase5d-payment-load-recovery.md)의 "알림 대조").
 - **나머지**: 실측하지 않았다. 규칙(30분 미확정, 정산의 시간 규칙, 집계·수집 간격)에서 나온 값이다.
 
 | 알림(등급) | 뜻 | 먼저 볼 것 |
@@ -610,7 +610,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 
 **하는 일.** `payment.gateway.resilience.pos-reserved-concurrent-calls`는 결제사마다 Bulkhead 안에서 매장(POS) 몫으로 남길 자리 수다. 0보다 크면 온라인 승인은 (동시 호출 상한 − 매장 몫)까지만 나가고, 매장 승인은 전체 상한까지 쓴다. 온라인 상한에 걸린 승인도 사유는 `BULKHEAD_FULL`이고, 다음 결제사로 우회하며 보낼 곳이 없으면 `FAILED`다.
 
-**켜는 법.** 기본값은 0이고 `application.yml`에도 적지 않았다. 앱을 띄울 때 인자 `--payment.gateway.resilience.pos-reserved-concurrent-calls=4`를 주거나 `application.yml`의 같은 이름에 적는다. 0 이상이고 `bulkhead-max-concurrent-calls`보다 작지 않으면 앱이 기동하지 않는다. 0으로 되돌리면 온라인 상한이 없어진다.
+**켜는 법.** 기본값은 0이고 `application.yml`에도 적지 않았다. 앱을 띄울 때 인자 `--payment.gateway.resilience.pos-reserved-concurrent-calls=4`를 주거나 `application.yml`의 같은 이름에 적는다. 0 이상이고 `bulkhead-max-concurrent-calls`보다 작아야 하며, 아니면 앱이 기동하지 않는다. 0으로 되돌리면 온라인 상한이 없어진다.
 
 **기본으로 켜지 않은 까닭과 대가**(개발용 노트북 한 대의 실측이며 운영 성능이 아니다. [측정 결과](performance/phase6a-channel-isolation.md), [ADR 0011](adr/0011-reserve-slots-for-pos.md))
 

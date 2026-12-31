@@ -133,7 +133,7 @@
 - 전체 정지 5분에서 늦은 세 건이 모두 1분을 넘으면 93%로 목표에 못 미친다(계산).
 - 부분 장애에서 회로가 열리지 않으면 미확정이 쌓여 1분을 넘을 수 있다.
 - 취소의 1분 내 확정 비율은 재지 않았다.
-- 알림 `RecoveryStuck`, `RecoveryClaimFailing`, `PaymentApiSlow`, `ConnectionPoolExhausted`는 실측에서 켜지는 것을 확인하지 않았다.
+- 알림 `RecoveryStuck`, `RecoveryClaimFailing`, `PaymentApiSlow`는 실측에서 켜지는 것을 확인하지 않았다. `ConnectionPoolExhausted`는 Phase 6a의 온라인 초당 300건에서 켜지는 것을 봤다.
 - "기록 없음"을 미처리로 확정하는 것은 결제사의 승인 기록이 끊김 없이 보존된다는 전제 위에 있다. 기록이 유실되거나 승인 전 시점으로 복원되면, 유효 기한(5분)이 지난 조회가 실제 승인을 찾지 못해 FAILED로 확정하고 재결제를 허용한다. 이때 이중 승인이 될 수 있다. 의심되면 복구 작업자와 신규 결제를 멈추고 기록을 대조해야 한다([결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)).
 
 **정산**

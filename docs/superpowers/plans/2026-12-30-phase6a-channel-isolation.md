@@ -450,6 +450,36 @@ git add src/main/resources/application.yml docs README.md && git commit -m "docs
 
 ---
 
+### Task 5: 지연과 낮은 부하를 재는 인자
+
+설계 6.6. **순서는 Task 3의 Step 3에서 멈춘 뒤, 아래 "바뀐 측정" 앞이다.** 앱 코드와 Mock은 바꾸지 않는다.
+
+**Files:**
+- Modify: `bench/payment/bench.py`, `channel.py`, `environment.py`, `load.js`, `test_bench.py`(추가), `README.md`
+
+**Interfaces:**
+- Produces: `bench.py channel … --online 50|100|150|200|300|400|500 … [--delay 100|300]`. `--delay`의 기본값은 100이다. 결과 JSON에 `delay_ms`(정수)를 담는다.
+
+- [ ] **Step 1: 실패하는 테스트를 쓴다.**
+  - `parse`: `--online 50`과 `150`을 받는다. `--delay`가 없으면 100이고 300을 받으며 200은 거부한다.
+  - `Load`: `delay=300`이면 k6 환경 변수 `DELAY`가 `300`이고, 주지 않으면 `100`이다. 기존 명령이 만드는 `Load`도 `100`이다.
+  - `run`: `--delay 300`이 `Load`까지 가고 결과의 `delay_ms`가 300이다.
+- [ ] **Step 2: 실패를 확인한다.** Run: `cd bench/payment && python3 -m unittest`. Expected: 새 테스트만 실패한다.
+- [ ] **Step 3: 구현한다.** `load.js`의 토큰은 `mock-delay-${DELAY}`이고 `DELAY`가 없으면 100이다. `Load`는 `POS_RATE`처럼 늘 명시해 넘긴다. 기존 명령이 보내는 요청은 그대로다(`mock-delay-100`).
+- [ ] **Step 4: 통과를 확인하고 짧게 돌려 본다.** `python3 -m unittest`가 종료 코드 0. 이어서 `up`, `channel --label smoke-delay --online 50 --pos 5 --reserved 4 --delay 300 --warm 5 --seconds 20`, `down`. Expected: 종료 코드 0, 두 채널 모두 `201:PAID`, p50이 300ms 이상, `delay_ms`가 300.
+- [ ] **Step 5: README의 인자와 결과 항목을 고치고 커밋한다.** `git commit -m "feat: channel 측정에 결제사 지연과 낮은 부하를 더한다"`
+
+### 바뀐 측정 (Task 3의 Step 2~7을 대신한다)
+
+무효인 회차와 멈출 때의 규칙, 문서의 형식은 Task 3 그대로다. 도구가 바뀌었으므로 측정 앞에 도구의 Codex 리뷰를 받고, jar의 커밋과 앱 코드가 같은지 다시 본다.
+
+- [ ] **1단계(다시):** 온라인 50, 100, 150, 200을 차례로 한 번씩, `--pos 0 --reserved 0 --delay 300 --label s1d300-<온라인>`. 약 13분. 갈림길은 설계 6.6을 따른다.
+- [ ] **2단계:** Task 3 Step 4의 순서표에서 100을 50으로 읽는다. 모두 `--pos 5 --delay 300`, 라벨은 `s2-<묶음>-<온라인>-<매장 몫>`. 12회, 약 39분.
+- [ ] **회귀 확인 한 회:** 2단계 뒤에 `--online 200 --pos 5 --reserved 4 --delay 100 --label s3-200-4`.
+- [ ] **판정과 문서:** Task 3 Step 5~7을 따른다. "회귀 없음"에는 위의 한 회를 넣는다. 결과 문서는 이미 있는 1단계 기록을 지우지 않고 뒤에 잇는다.
+
+---
+
 ## 완료 뒤
 
 - 코드가 테스트를 통과한 뒤 메인 스레드에서 Codex 리뷰를 받는다(최대 3회). 대상은 Task 1·2의 코드다. 측정 전에 받아야 고친 코드로 다시 재는 일을 피할 수 있으므로 **Task 2 뒤, Task 3 앞에** 한다. 리뷰로 앱이나 도구가 바뀌면 jar를 다시 만든다. 문서는 Task 4 뒤에 따로 받는다.

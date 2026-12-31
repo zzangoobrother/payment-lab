@@ -42,7 +42,7 @@ python3 bench/payment/bench.py down
 | `restart` | 100 TPS 10초째에 앱을 `SIGKILL`하고 같은 jar로 다시 띄운다 | R-5 | 87초 |
 | `backlog --rows 400` | SQL로 밀린 미확정을 넣고 앱을 띄운다. `NO_RESPONSE`를 읽는 jar(Phase 5d 개선 후)만 된다 | R-6 | 재지 않았다 |
 | `slow` | A 요청의 20%만 응답을 3초 늦추고 100 TPS를 60초 | P-1 | 162초 |
-| `channel --online 100\|200\|300\|400\|500 --pos 0\|5 --reserved 0\|4 [--warm 15] [--seconds 120]` | 온라인과 매장을 섞은 부하(아래 "채널 격리 측정") | [Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.1 | 20초 부하가 82~92초(다른 행과 달리 Phase 6a jar를 배터리 전원에서 잰 값) |
+| `channel --online 50\|100\|150\|200\|300\|400\|500 --pos 0\|5 --reserved 0\|4 [--delay 100\|300] [--warm 15] [--seconds 120]` | 온라인과 매장을 섞은 부하(아래 "채널 격리 측정") | [Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.1 | 20초 부하가 82~92초(다른 행과 달리 Phase 6a jar를 배터리 전원에서 잰 값) |
 | `audit` | 지금 DB에 검산만 한다. 아무것도 초기화하지 않고 앱이 없어도 된다 | 6.1 | 몇 초 |
 
 걸리는 시간은 개선 전 jar를 Apple M2 Pro에서 한 번씩 돌린 값이다(`single`은 30초 대기를 넣기 전의 37초에 더한 추정). 수집 확인과 알림을 읽기 전의 30초 대기가 들어 있다. 장애가 길거나 확정이 늦으면 판정 대기(최대 10분)와 검산 전의 남은 복구 대기(최대 10분)만큼 늘어난다.
@@ -60,6 +60,7 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 | `--online` | 온라인 도착률(초당). 주문은 `B-<n>` |
 | `--pos` | 매장 도착률(초당). 0이면 매장 부하가 없다. 주문은 `P-<n>`이고 `channel`에서만 `POS` 주문 2만 건을 더 넣는다 |
 | `--reserved` | 매장 몫. 앱에 `--payment.gateway.resilience.pos-reserved-concurrent-calls`로 넘긴다. 부하를 걸기 전에 지표 `payment_gateway_bulkhead_online_available`이 A·B 모두 `20 − 매장 몫`인지 보고 아니면 멈춘다 |
+| `--delay` | 결제사 응답 지연(ms). 100(기본값) 또는 300. 두 채널의 결제가 `mock-delay-<값>` 토큰을 보낸다([Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.6). 다른 명령은 100이다 |
 | `--warm`, `--seconds` | 예열과 본 구간의 길이(초) |
 
 도착률 × 예열(또는 본 구간)의 길이가 미리 넣은 주문(온라인 10만, 매장 1만)과 같거나 넘으면 시작하지 않는다. k6가 한 건 더 보낼 수 있기 때문이다. `--warm`은 0 이상이다. jar에는 Phase 6a의 설정과 지표가 있어야 한다.
@@ -76,6 +77,7 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 | `connection_window` | 위의 버킷을 실제로 읽은 두 시각(에포크 초) |
 | `connection_pending_max` | 본 구간의 15초 표본 중 커넥션 대기 수의 최댓값. 참고용 |
 | `reserved` | 매장 몫 |
+| `delay_ms` | 결제사 응답 지연(ms) |
 
 이 명령의 `passed`는 **유효**(`verdict.valid`)와 같다. 유효는 측정이 깨지지 않았다는 뜻이고 목표를 채웠다는 뜻이 아니다. 버려진 요청, 끝나지 않은 요청, 한 채널이 받은 응답 0건(전송에 실패한 코드 0은 응답으로 세지 않는다. 일부만 실패한 것은 무효가 아니다), k6의 비정상 종료, DB의 `FAILED` 결제 수와 k6의 `FAILED` 응답 수의 불일치, 시계 차이 1초 초과, 검산 실패, 남은 복구 미완료, Prometheus 수집 90% 미만이면 무효이고 까닭은 `verdict.invalid_reason`에 남는다. `PAID`가 아닌 응답과 켜진 알림은 과부하의 결과라 `passed`를 바꾸지 않고 기록만 한다. 목표 판정은 여러 회차를 견줘야 하므로 도구가 하지 않는다.
 

@@ -193,7 +193,10 @@ def channel_load(summary, prefix):
 
 def run(args, app, proxy):
     require_reserved(gauges(scrape(), ONLINE_GAUGE, 'provider'), args.reserved)
-    with environment.Load(args.label, args.online, args.seconds, args.warm, pos_rate=args.pos, mark=True) as load:
+    # 지연은 기본값(100ms)과 다를 때만 넘긴다. 기본값은 Load가 갖고 있다
+    delay = {} if args.delay == 100 else {'delay': args.delay}
+    with environment.Load(args.label, args.online, args.seconds, args.warm, pos_rate=args.pos, mark=True,
+                          **delay) as load:
         main_start, window, before, after, acquire_reason = read_window(load, args.warm, args.seconds)
         load.wait(args.warm + args.seconds + 120)
     summary = load.summary()

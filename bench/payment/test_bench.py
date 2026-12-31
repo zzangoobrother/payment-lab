@@ -493,7 +493,7 @@ class VerdictTest(unittest.TestCase):
 class MeasurementTest(unittest.TestCase):
     """measurement()의 순서와 최종 합격. 바깥 세계는 모두 바꿔 끼운다."""
 
-    def measure(self, command, verdict, up=10, drained=True, audited=True, alerts=()):
+    def measure(self, command, verdict, up=10, drained=True, audited=True, alerts=(), extra_argv=()):
         calls = []
 
         def record(name, value=None):
@@ -512,6 +512,7 @@ class MeasurementTest(unittest.TestCase):
             argv += ['--fault', 'lost', '--seconds', '10']
         if command == 'channel':
             argv += ['--online', '100', '--pos', '5', '--reserved', '4']
+        argv += extra_argv
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             patches = [mock.patch.object(environment, name, side_effect=record(name, value)) for name, value in (
@@ -631,6 +632,11 @@ class MeasurementTest(unittest.TestCase):
         _, args, kwargs = next(call for call in calls if isinstance(call, tuple) and call[0] == 'App')
         self.assertEqual([], [*args, *kwargs.values()][3])
         self.assertNotIn('seed_pos_orders', calls)
+
+    def test_the_channel_result_records_the_provider_delay(self):
+        for extra_argv, delay in (((), 100), (('--delay', '300'), 300)):
+            _, result, _ = self.measure('channel', {'valid': True, 'passed': True}, extra_argv=extra_argv)
+            self.assertEqual(delay, result['delay_ms'], extra_argv)
 
 
 class ChannelTest(unittest.TestCase):
@@ -796,6 +802,24 @@ class ChannelTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             bench.parse([*argv, '--warm', '-1'])
 
+    def test_low_online_rates_are_accepted(self):
+        for rate in (50, 150):
+            args = bench.parse(['channel', '--jar', 'x', '--label', 'x', '--online', str(rate), '--pos', '0',
+                                '--reserved', '0'])
+            self.assertEqual(rate, args.online)
+
+    def test_the_provider_delay_is_100_or_300(self):
+        argv = ['channel', '--jar', 'x', '--label', 'x', '--online', '100', '--pos', '0', '--reserved', '0']
+        self.assertEqual(100, bench.parse(argv).delay)
+        self.assertEqual(300, bench.parse([*argv, '--delay', '300']).delay)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parse([*argv, '--delay', '200'])
+
+    def test_the_load_always_tells_k6_the_provider_delay(self):
+        # 다른 명령은 delay를 주지 않고 Load를 만든다
+        self.assertEqual('100', environment.Load('x', 10, 1).env['DELAY'])
+        self.assertEqual('300', environment.Load('x', 10, 1, delay=300).env['DELAY'])
+
     def test_a_reason_from_both_channels_names_no_channel(self):
         for load in ({'dropped': 1}, {'k6_exit_code': 99}):
             self.assertNotRegex(self.problem(load=load), 'ONLINE|POS')
@@ -811,7 +835,7 @@ class ChannelRunTest(unittest.TestCase):
             + ''.join(f'hikaricp_connections_acquire_seconds_bucket{{pool="p",le="{le}"}} {acquired}\n'
                       for le in ('0.01', '+Inf'))
 
-    def run_channel(self, pos, available=16):
+    def run_channel(self, pos, available=16, extra_argv=()):
         def counter(count):
             return {'values': {'count': count}}
 
@@ -834,7 +858,7 @@ class ChannelRunTest(unittest.TestCase):
             return {channel.PAYMENTS_SQL: rows, channel.REJECTED_SQL: [['ONLINE', 'A', '2']]}[text]
 
         args = bench.parse(['channel', '--jar', 'x', '--label', 'unit', '--online', '100', '--pos', str(pos),
-                            '--reserved', '4', '--seconds', '1', '--warm', '0'])
+                            '--reserved', '4', '--seconds', '1', '--warm', '0', *extra_argv])
         with mock.patch.object(channel, 'scrape', side_effect=scrape), \
                 mock.patch.object(channel.time, 'sleep'), \
                 mock.patch.object(channel, 'pending_max', return_value=3.0), \
@@ -866,6 +890,10 @@ class ChannelRunTest(unittest.TestCase):
             self.assertEqual('scrape', calls[0])
             _, args, kwargs = calls[1]
             self.assertEqual((('unit', 100, 1, 0), {'pos_rate': pos, 'mark': True}), (args, kwargs))
+
+    def test_the_provider_delay_reaches_the_load(self):
+        _, calls = self.run_channel(5, extra_argv=('--delay', '300'))
+        self.assertEqual(300, calls[1][2]['delay'])
 
     def test_no_load_is_started_when_the_reservation_did_not_take_effect(self):
         result, calls = self.run_channel(5, available=20)

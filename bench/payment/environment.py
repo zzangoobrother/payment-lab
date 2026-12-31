@@ -271,12 +271,13 @@ class App:
 class Load:
     """k6를 띄운다. 멈출 때는 SIGINT를 보내 handleSummary까지 돌게 한다."""
 
-    def __init__(self, label, rate, seconds, warm=0, pos_rate=0, mark=False):
+    def __init__(self, label, rate, seconds, warm=0, pos_rate=0, mark=False, delay=100):
         self.summary_file = WORK / f'{label}.k6-summary.json'
         self.console_file = WORK / f'{label}.k6-console.log'
         self.log_file = WORK / f'{label}.k6.log'
         self.env = {'RATE': str(rate), 'SECONDS': str(seconds), 'WARM': str(warm), 'BASE': APP_URL,
-                    'SUMMARY': str(self.summary_file), 'POS_RATE': str(pos_rate), 'MARK': '1' if mark else ''}
+                    'SUMMARY': str(self.summary_file), 'POS_RATE': str(pos_rate), 'MARK': '1' if mark else '',
+                    'DELAY': str(delay)}
         self.process = None
         self.interrupted = False
 

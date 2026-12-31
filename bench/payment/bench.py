@@ -75,9 +75,10 @@ def parser():
     measured('backlog', '밀린 미확정을 넣고 앱을 띄운다').add_argument('--rows', type=positive, required=True)
     measured('slow', 'A 요청의 20%%만 3초 늦추고 100 TPS 60초')
     mixed = measured('channel', '온라인과 매장을 섞은 부하')
-    mixed.add_argument('--online', type=int, choices=(100, 200, 300, 400, 500), required=True)
+    mixed.add_argument('--online', type=int, choices=(50, 100, 150, 200, 300, 400, 500), required=True)
     mixed.add_argument('--pos', type=int, choices=(0, 5), required=True)
     mixed.add_argument('--reserved', type=int, choices=(0, 4), required=True)
+    mixed.add_argument('--delay', type=int, choices=(100, 300), default=100, help='결제사 응답 지연(ms)')
     mixed.add_argument('--warm', type=int, default=15)
     mixed.add_argument('--seconds', type=positive, default=120)
     return root
@@ -394,6 +395,8 @@ def measurement(args):
               'recovery_backlog': sampler.result(),
               'circuit_transitions': measure.circuit_transitions(app_log.read_text(errors='replace')),
               'alerts': alerts}
+    if args.command == 'channel':
+        result['delay_ms'] = args.delay
     RESULTS.mkdir(parents=True, exist_ok=True)
     result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2))
     summarize(result, result_file)

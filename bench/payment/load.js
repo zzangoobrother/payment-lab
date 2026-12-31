@@ -8,6 +8,8 @@ const WARM = Number(__ENV.WARM || 0);
 const SECONDS = Number(__ENV.SECONDS);
 // 매장 도착률. 없거나 0이면 매장 시나리오와 지표를 만들지 않는다
 const POS_RATE = Number(__ENV.POS_RATE || 0);
+// Mock 결제사의 응답 지연(ms). 토큰에 실어 보낸다
+const DELAY = Number(__ENV.DELAY || 100);
 // 예열과 본 구간의 주문 번호가 겹치지 않게 하는 시작 번호
 const MAIN_OFFSET = 100000;
 const POS_MAIN_OFFSET = 10000;
@@ -78,7 +80,7 @@ function pay(channel, main) {
     orderRef: `${channel.orderPrefix}${n}`,
     channel: channel.name,
     legs: [{ method: 'CARD', amount: 10000 }],
-    authToken: 'mock-delay-100',
+    authToken: `mock-delay-${DELAY}`,
   }), {
     headers: {
       'Content-Type': 'application/json',

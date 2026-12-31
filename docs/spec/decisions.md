@@ -1481,4 +1481,5 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 #### 전체 확인
 
 - 전체 테스트(2026-12-31 00:16~00:23, 커밋 `e04aed5`): 앱 1,883건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0. 그 뒤의 `0134e1a`, `f25f985`는 기존 테스트의 단언과 그에 쓰는 관측 코드를 보강하고 도우미를 옮긴 것이며, 바뀐 클래스를 다시 돌려 통과했다. `src/main`은 `e04aed5` 뒤로 바뀌지 않았다.
+- 마지막 전체 실행(2026-12-31 23:58, 커밋 `dbe5a57`): 2,035건 중 1건 실패. 4c와 5a에서 본 `OpsPointApiTest.concurrentSameEarnRefDifferentNewMembersIs201And409`의 `point_lot` 삽입 교착이 다시 났다. 그 클래스를 세 번 다시 돌리니 모두 통과했다. 원인은 아직 고치지 않았다.
 - 측정 도구의 단위 테스트: `bench/payment` 88건 통과(2026-12-31).

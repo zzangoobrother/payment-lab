@@ -466,7 +466,7 @@ git add src/main/resources/application.yml docs README.md && git commit -m "docs
   - `run`: `--delay 300`이 `Load`까지 가고 결과의 `delay_ms`가 300이다.
 - [ ] **Step 2: 실패를 확인한다.** Run: `cd bench/payment && python3 -m unittest`. Expected: 새 테스트만 실패한다.
 - [ ] **Step 3: 구현한다.** `load.js`의 토큰은 `mock-delay-${DELAY}`이고 `DELAY`가 없으면 100이다. `Load`는 `POS_RATE`처럼 늘 명시해 넘긴다. 기존 명령이 보내는 요청은 그대로다(`mock-delay-100`).
-- [ ] **Step 4: 통과를 확인하고 짧게 돌려 본다.** `python3 -m unittest`가 종료 코드 0. 이어서 `up`, `channel --label smoke-delay --online 50 --pos 5 --reserved 4 --delay 300 --warm 5 --seconds 20`, `down`. Expected: 종료 코드 0, 두 채널 모두 `201:PAID`, p50이 300ms 이상, `delay_ms`가 300.
+- [ ] **Step 4: 통과를 확인하고 짧게 돌려 본다.** `python3 -m unittest`가 종료 코드 0. 이어서 `up`, `channel --jar bench/payment/work/6a.jar --label smoke-delay --online 50 --pos 5 --reserved 4 --delay 300 --warm 5 --seconds 20`, `down`. Expected: 종료 코드 0, 두 채널 모두 `201:PAID`, p50이 300ms 이상, `delay_ms`가 300.
 - [ ] **Step 5: README의 인자와 결과 항목을 고치고 커밋한다.** `git commit -m "feat: channel 측정에 결제사 지연과 낮은 부하를 더한다"`
 
 ### 바뀐 측정 (Task 3의 Step 2~7을 대신한다)

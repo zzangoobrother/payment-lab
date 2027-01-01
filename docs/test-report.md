@@ -59,7 +59,7 @@
 | C-11 | 일부 취소 뒤 본문 없는 취소는 남은 것만 | `PartialCancelTest.cancelWithoutBodyCancelsOnlyWhatIsLeft` |
 | C-12 | 카드 몫이 0이면 결제사 호출 없이 완료, 회로가 열려도 된다 | `PartialCancelTest.itemsOfPointOnlyPaymentAreCanceledLocally`, `openCircuitBlocksOnlyItemsWithCardShare` |
 | C-12a | 카드나 포인트가 먼저 다 취소되는 순서 | `PartialCancelTest.pointLegFinishesFirst`, `cardLegFinishesFirst` |
-| C-12b | 낼 금액이 0인 품목은 마지막 취소에 함께, 혼자는 422 | `PartialCancelTest.freeItemIsCanceledWithTheLastPaidItem`, `CancelPlannerTest.lastPaidItemTakesFreeItemsWithIt`, `row5OnlyFreeItemsHaveNothingToCancel` |
+| C-12b | 남아 있는 낼 금액 0인 품목은 마지막 취소에 함께, 혼자는 422 | `PartialCancelTest.freeItemIsCanceledWithTheLastPaidItem`, `CancelPlannerTest.lastPaidItemTakesFreeItemsWithIt`, `row5OnlyFreeItemsHaveNothingToCancel` |
 | C-13 | DB 제약이 겹친 취소, 중복 완료, 중복 원장·복원을 막는다 | `SchemaConstraintTest.canceledAmountCannotLeaveLegAmount`, `onlyOneCancelInProgressPerPayment`, `lineCanBeCompletedOnlyOnce`, `oneEntryPerCancel`, `onlyOneCompensationEntryPerLeg`, `onePointRestorePerCancelAndLot`, `restoredAmountCannotLeaveReservedAmount` |
 | C-14 | 판정 표의 응답, 멱등 행의 유무, 품목 이름의 대소문자 | `CancelPlannerTest.row4UnknownItemIsRefusedAndRefsAreCaseSensitive`, `PartialCancelApiTest.rowsAfterStartFollowTheDecisionTable`, `refusalsBeforeStartLeaveNoIdempotencyRow`, `rejectionAfterStartKeepsTheIdempotencyRow`, `sameKeyFinishedWhileWaitingIsReplayedInsteadOfRefused` |
 | C-15 | 매입 전·후 부분 취소, 나눠서 전액 취소의 청구와 지급, 마감 | `SettlementAcceptanceTest.c15_partialCancelBeforeAcquisitionStillClaimsTheRest`, `c15_partialCancelAfterAcquisitionIsRefunded`, `c15_stepwiseFullCancelBeforeAcquisitionIsNetted`, `c15_mixedCancelsReconcileThroughDepositAndClose` |

@@ -44,14 +44,16 @@
 | 결제 생성, 결과가 비최종 상태(PROCESSING/UNKNOWN/RECOVERING) | 202 |
 | 같은 Idempotency-Key 재요청 | 현재 상태가 최종이면 200, 비최종이면 202 |
 | 같은 Idempotency-Key에 다른 내용 | 409 |
-| 취소(`POST /v1/payments/{id}/cancel`), 결과가 CANCELED이거나 이미 CANCELED | 200 |
-| 취소, 처리 중(CANCELING): 결제사 미확정(`Unknown`·금액 불일치), 이미 진행 중인 취소를 만남 | 202 |
-| 취소, 결제사가 거절(`Rejected`). 같은 키 재요청이 거절·미처리로 PAID에 돌아온 것을 볼 때도 같다(다시 취소하려면 새 키) | 422 `CANCEL_REJECTED` (본문에 결제사 거절 코드는 넣지 않는다) |
+| 취소(`POST /v1/payments/{id}/cancel`), 이 취소가 완료됐거나, 본문 없는 요청이 이미 CANCELED인 결제를 만남. 결제는 전액 취소면 CANCELED, 부분 취소면 PAID이며, 그사이 다음 취소가 시작됐으면 CANCELING일 수 있다(Phase 6b) | 200 |
+| 취소, 처리 중(CANCELING): 결제사 미확정(`Unknown`·금액 불일치), 같은 대상의 진행 중인 취소를 만남(Phase 6b부터 다른 대상이면 409 `CANCEL_IN_PROGRESS`) | 202 |
+| 취소, 결제사가 거절(`Rejected`). 같은 키 재요청의 취소 건이 거절·미처리로 닫혔을 때도 같다(다시 취소하려면 새 키. 취소 건이 없는 V15 이전의 키는 지금의 결제 상태로 답한다) | 422 `CANCEL_REJECTED` (본문에 결제사 거절 코드는 넣지 않는다) |
 | 취소, PROCESSING·UNKNOWN·RECOVERING·FAILED 결제 (PDF "미확정 결제에 대한 취소 409") | 409 `PAYMENT_NOT_CANCELABLE` |
-| 취소, 포인트 단독 결제(결제사 호출 없이 한 트랜잭션에서 복원, Phase 3) | 200 CANCELED |
+| 취소, 포인트 단독 결제(결제사 호출 없이 한 트랜잭션에서 복원, Phase 3) | 200. 전액 취소면 CANCELED, 부분 취소면 PAID |
 | 결제 생성, 포인트 부족(계정 없음, 사용 가능 잔액 부족, 유효 Lot 가용액 부족). 결제·멱등 행을 만들지 않아 같은 키로 재시도할 수 있다(Phase 3) | 422 `INSUFFICIENT_POINTS` |
 | 취소, 같은 Idempotency-Key에 다른 paymentId | 409 `IDEMPOTENCY_KEY_REUSED` |
 | 결제 API, 신원이 없거나 틀림(Phase 5a) | 401 `UNAUTHENTICATED` |
+| 취소, 품목을 고를 수 없는 결제 / 다른 취소가 진행 중 / 이미 취소한 품목(Phase 6b) | 409 `PARTIAL_CANCEL_NOT_SUPPORTED` / `CANCEL_IN_PROGRESS` / `ITEM_ALREADY_CANCELED` |
+| 취소, 결제에 없는 품목 / 대상의 낼 금액이 0(Phase 6b) | 422 `UNKNOWN_ITEM` / `NOTHING_TO_CANCEL` |
 | 결제 생성, 호출자의 주문이 아니거나 호출자의 채널이 아님(Phase 5a) | 404 `ORDER_NOT_FOUND` (없는 주문과 같은 본문) |
 | 조회·취소, 호출자의 결제가 아님(Phase 5a) | 404 `PAYMENT_NOT_FOUND` (없는 결제와 같은 본문) |
 
@@ -200,13 +202,13 @@
 설계 문서: `docs/superpowers/specs/2026-12-19-phase2b-cancel-design.md`. 취소 응답 코드는 위 "HTTP 응답 코드" 표에 합쳤고, 결제사 응답 검증 사유 코드는 Phase 2a의 사유 표를 그대로 쓴다(새 코드 없음).
 
 - **Leg 활성 시도의 의미 확장(5.2)**: `payment_leg.active_attempt_id`는 "그 Leg에서 마지막으로 시작한 외부 호출"이다. 취소 TX1이 새 취소 Attempt로 바꾸고, 거절·미처리로 닫혀도 되돌리지 않는다. TX2와 작업자의 "활성 시도" 검사를 취소에도 그대로 쓰기 위해서다. 승인 Attempt는 AUTHORIZE 원장의 `attempt_id`로 찾는다.
-- **원장 `U(leg_id, action)`(5.2)**: V4가 `payment_entry`에 `(leg_id, action)` 유일 제약을 더해 Leg당 AUTHORIZE 1건과 CANCEL 1건을 넘기지 못하게 한다(I-03 2차 방어선). 부분 취소·포인트 원장(Phase 3)에서 맞지 않으면 그때 바꾼다.
+- **원장 `U(leg_id, action)`(5.2)**: V4가 `payment_entry`에 `(leg_id, action)` 유일 제약을 더해 Leg당 AUTHORIZE 1건과 CANCEL 1건을 넘기지 못하게 한다(I-03 2차 방어선). 부분 취소·포인트 원장(Phase 3)에서 맞지 않으면 그때 바꾼다. (Phase 6b에서 바꿨다. 유일 제약은 `(leg_id, action, cancel_key)`이고 CANCEL 원장은 취소 건마다 1건이다.)
 - **CANCELED 주문의 재결제 금지(5.2)**: CANCELED 결제는 주문의 활성 결제로 남아 같은 주문의 새 결제는 409다. 확정 원장을 가진 결제가 한 주문에 여럿 생기면 Phase 4 대사가 복잡해지기 때문이다. 다시 결제하려면 새 주문을 만든다.
-- **`ALREADY_CANCELED`는 Unknown, `CONFLICTED` 행으로 고정(5.1, 리뷰 H-1)**: 원거래가 다른 취소 ID로 이미 취소됐으면 Mock은 409 `ALREADY_CANCELED`를 주고 요청 ID 행을 `CONFLICTED`로 저장한다. 앱은 이 응답을 확정으로 보지 않고 Unknown으로 둔다. Mock은 원거래를 잠그고 충돌을 기한 판정보다 먼저 검사하며, 조회 요청에는 `originalExtTxId`가 실려 기한 뒤에도 `NOT_FOUND_FINAL`이 아니라 `CONFLICT`가 나온다. 그래야 다른 곳에서 이미 취소된 건이 "미처리 확정 → PAID 복귀"로 잘못 돌아가지 않는다. `CONFLICT`는 CANCELING을 유지하고 `last_outcome = CANCEL_CONFLICT`로 남기며 그 상태에 들어올 때 WARN을 한 번 남긴다. 앱과 결제사 기록이 어긋난 것이라 격리하지 않고 운영자가 대조한다(README "CONFLICT 건 운영자 대조").
+- **`ALREADY_CANCELED`는 Unknown, `CONFLICTED` 행으로 고정(5.1, 리뷰 H-1)**: 원거래가 다른 취소 ID로 이미 취소됐으면 Mock은 409 `ALREADY_CANCELED`를 주고 요청 ID 행을 `CONFLICTED`로 저장한다. 앱은 이 응답을 확정으로 보지 않고 Unknown으로 둔다. Mock은 원거래를 잠그고 충돌을 기한 판정보다 먼저 검사하며, 조회 요청에는 `originalExtTxId`가 실려 기한 뒤에도 `NOT_FOUND_FINAL`이 아니라 `CONFLICT`가 나온다. 그래야 다른 곳에서 이미 취소된 건이 "미처리 확정 → PAID 복귀"로 잘못 돌아가지 않는다. `CONFLICT`는 CANCELING을 유지하고 `last_outcome = CANCEL_CONFLICT`로 남기며 그 상태에 들어올 때 WARN을 한 번 남긴다. 앱과 결제사 기록이 어긋난 것이라 격리하지 않고 운영자가 대조한다(README "CONFLICT 건 운영자 대조"). (Phase 6b에서 충돌 조건이 "다른 취소가 있다"에서 "남은 금액보다 많이 취소하려 한다"로 바뀌었다. 아래 "Phase 6b 부분 취소 결정".)
 - **거절 응답의 금액 계약 통일(5.1, 리뷰 M-4)**: 취소 응답·취소 조회의 `REJECTED`도 `CANCELED`처럼 양의 정수 `amount`를 싣고, 앱은 취소 Attempt 금액과 대조한다. 다르면 확정하지 않고 UNKNOWN을 유지한다. 비어 있지 않은 `rejectCode`도 필수다(없거나 공백이면 `INVALID_DECLINE_CODE`).
 - **PARKED 작업에 늦게 도착한 TX2(5.3, 리뷰 H-2)**: 확정 결과(금액 일치한 성공·거절)는 도메인 전이와 원장을 기록하고 같은 트랜잭션에서 작업을 DONE으로 바꾼다. `apply_failure_count`는 0으로 돌리고 `parked_at`·`last_failure`는 이력으로 남긴다. Unknown·금액 불일치는 작업을 PARKED로 두고 `next_run_at`·`retry_count`를 바꾸지 않으며 자동 재예약하지 않는다. DONE 작업에 도달한 TX2는 아무것도 바꾸지 않는다.
 - **작업 유형과 operation 일치 검사(5.5, 리뷰 M-2)**: `INQUIRE_AUTHORIZATION`은 AUTHORIZE, `INQUIRE_CANCELLATION`은 CANCEL Attempt에만 쓸 수 있다. 어긋나면 조회 전에 `TASK_OPERATION_MISMATCH`로 버리고 반영 실패로 센다(승인 조회가 취소 Attempt를 확정하는 일을 막는다). 알 수 없는 작업 유형도 반영 실패다.
-- **동시 취소의 보장 범위(5.3, 리뷰 M-1)**: 진행 중(SENDING/UNKNOWN)인 취소 Attempt는 결제당 최대 1개다. 키가 다른 두 요청은 Payment 잠금으로 직렬화되고 응답은 경로에 따라 정해진다. 직접 시작한 요청은 자기 TX2 결과, 새 키가 이미 CANCELING·CANCELED를 만나면 잠금을 얻은 시점의 상태(202·200), 같은 키 재요청은 현재 상태다. 첫 요청이 거절·미처리로 PAID에 돌아간 뒤라면 두 번째는 새 취소로 진행한다.
+- **동시 취소의 보장 범위(5.3, 리뷰 M-1)**: 진행 중(SENDING/UNKNOWN)인 취소 Attempt는 결제당 최대 1개다. 키가 다른 두 요청은 Payment 잠금으로 직렬화되고 응답은 경로에 따라 정해진다. 직접 시작한 요청은 자기 TX2 결과, 새 키가 이미 CANCELING·CANCELED를 만나면 잠금을 얻은 시점의 상태(202·200), 같은 키 재요청은 현재 상태다. 첫 요청이 거절·미처리로 PAID에 돌아간 뒤라면 두 번째는 새 취소로 진행한다. (Phase 6b부터 같은 키 재요청은 그 취소 건의 상태로 답한다.)
 - **취소 API의 scope와 소유자 확인 부재(5.3)**: 멱등 행의 `client_scope`는 대상 결제의 channel, payload 해시는 paymentId다(본문이 없다). 지금은 `GET /v1/payments/{id}`에도 소유자 확인이 없어 취소도 같은 수준이며, paymentId만 알면 취소할 수 있다. 인증을 도입할 때 조회와 취소를 함께 막는다. (5a에서 해소: 조회·취소·생성이 호출자의 소유권을 검사하고, 범위는 호출자별이다.)
 - **조회 예외를 반영 실패로 세는 이유(5.6)**: 어댑터는 timeout·연결 실패·4xx/5xx·검증 실패를 모두 `Failed`로 바꿔 돌려주므로, 조회가 예외를 던지면 결제사 상태가 아니라 앱 쪽 결함이다. 그래서 `INQUIRY_EXCEPTION`으로 센다.
 - **반영 실패의 범위와 격리(5.6)**: 반영 트랜잭션 롤백(`APPLY_ROLLBACK`), 불변식 폐기(`TASK_ATTEMPT_MISMATCH`, `TASK_OPERATION_MISMATCH`, `REQUEST_MISMATCH`, `MEMBERSHIP_MISMATCH`, `ATTEMPT_RESOLVED`, `PAYMENT_OR_LEG_NOT_OPEN`, 알 수 없는 유형), 조회 예외가 반영 실패다. `VERSION_CHANGED`·`OWNER_CHANGED`·`TASK_NOT_PENDING` 같은 정상 경합과 결제사 미해결(NOT_FOUND, PENDING, Failed, CONFLICT, AMOUNT_MISMATCH)은 세지 않고 격리하지 않는다. `RecoveryFailureRecorder`가 별도 짧은 트랜잭션에서 횟수와 사유를 기록하고 5초 → 15초 백오프로 재예약하며 3회(`max-apply-failures`)에 PARKED로 격리한다. 격리는 작업 행만 바꿔 Payment·Leg·Attempt는 격리 시점 상태 그대로 남는다. 반영 트랜잭션이 커밋되면(확정이든 재예약이든) 횟수는 0이 된다.
@@ -219,7 +221,7 @@
 - **취소 원장 `source_ref` 형식**: `CANCEL:<provider>:<cancelExtTxId>`다(설계 문서의 `<provider>:CANCEL:<id>`를 바꿨다). 결제사 이름은 `^[A-Za-z0-9_-]{1,16}$`를 따라야 하고 `CANCEL`은 예약어라 결제사 이름으로 쓸 수 없다. 승인 `source_ref`(`<provider>:<extTxId>`)와 접두어로 구분돼 충돌하지 않는다.
 - **반영 실패 백오프는 증가 전의 횟수를 쓴다**: 첫 실패는 5초, 둘째는 15초이며 셋째에서 격리한다.
 - **재시도 시각은 MICROS로 절삭한다**: `DATETIME(6)` 저장과 응답·감사 로그의 시각이 어긋나지 않게 한다.
-- **취소 응답은 경로별로 정한다**: 직접 시작한 요청은 자기 TX2 결과, 새 키가 CANCELING·CANCELED를 만나면 잠금 시점의 상태, 같은 키 재요청은 현재 상태다(위 "동시 취소의 보장 범위").
+- **취소 응답은 경로별로 정한다**: 직접 시작한 요청은 자기 TX2 결과, 새 키가 CANCELING·CANCELED를 만나면 잠금 시점의 상태, 같은 키 재요청은 현재 상태다(위 "동시 취소의 보장 범위"). (Phase 6b부터 같은 키 재요청은 취소 건의 상태로 답한다.)
 - **운영 목록 조회 입력 규칙(최종 리뷰 2차 M-1, M-2, L-1)**: `from`/`to`는 원본 값으로 `from <= to`를 검증한 뒤 마이크로초로 올림해 `from <= created_at < to`로 비교한다(절삭 금지). 올림 후 `1000-01-01T00:00:00Z` ~ `9999-12-31T23:59:59.999999Z` 밖이면 조회 전에 400이다. `state`/`outcome`을 빈 값으로 보내면 400, 생략하면 필터 없음이다.
 - **운영 헤더는 각각 정확히 한 번**: `X-Ops-Token`과 `X-Operator-Id`가 중복되면 인증 실패(401)다.
 - **존재하지 않는 운영 경로(최종 리뷰 F-1)**: 인증이 라우팅보다 먼저라 `/v1/ops/**`의 없는 경로도 토큰이 없으면 401(`OPS_UNAUTHORIZED`), 유효한 토큰이면 404다. 매칭 컨트롤러가 없으면 컨트롤러 예외 처리기가 동작하지 않아 인터셉터가 401 ProblemDetail을 직접 쓴다(본문은 컨트롤러 경로와 같은 공용 생성 지점을 쓰고 토큰은 담지 않는다). 이전에는 이 경우 500이 나갔다.
@@ -320,7 +322,16 @@
 | EXPIRE(복원 직후 만료) | `RESTORE_LOT` | `point_reservation_lot.id` | 없음 |
 
 - 원장은 `uk_point_ledger_ref_action (ref_type, ref_id, action)`으로 참조당 1건이다. POINT Leg의 `payment_entry.attempt_id`는 NULL이고, 기존 `(leg_id, action)` 유일 제약이 POINT Leg에도 그대로 맞는다.
-- `POINT`는 `CANCEL`처럼 결제사 이름 예약어다(대소문자 무시, `GatewayProperties.isReservedProviderName`). 설정 검증과 `RoutePolicyLoader`가 함께 쓴다.
+- (위 표의 RESTORE·EXPIRE 행과 아래 첫 항목의 `(leg_id, action)`은 Phase 3 당시의 형식이다. Phase 6b부터 새 행은 아래처럼 남기고 옛 행은 바꾸지 않는다.)
+
+| action | `ref_type` | `ref_id` | `payment_entry` |
+|---|---|---|---|
+| RESTORE | `PAYMENT_CANCEL` | 취소 건 ID | CANCEL, `POINT:RESTORE:<legId>:<cancelId>` |
+| EXPIRE(복원 직후 만료) | `CANCEL_RESTORE` | `point_restore_lot.id` | 없음 |
+
+- `payment_entry`의 유일 제약은 `(leg_id, action, cancel_key)`(`uk_payment_entry_leg_action_cancel`)다. `cancel_key`는 취소 건이 없으면(승인, 보상 취소, 옛 취소) 0이다.
+
+`POINT`는 `CANCEL`처럼 결제사 이름 예약어다(대소문자 무시, `GatewayProperties.isReservedProviderName`). 설정 검증과 `RoutePolicyLoader`가 함께 쓴다.
 
 **설계자 판단**
 
@@ -380,7 +391,7 @@
 - `point_ledger.action`·`ref_type` 컬럼의 정렬 규칙(지금은 테이블 기본값이라 대소문자를 구분하지 않음) → 다음 마이그레이션 후보.
 - V8이 위반 데이터에서 실패하는지 검증하는 마이그레이션 테스트.
 - 테스트 격리: 메서드 필터로 `ProviderReferenceGuardTest` 일부만 실행하면 SENDING 행이 남아 뒤 컨텍스트 기동이 실패할 수 있다(전체 실행은 통과).
-- 만료 배치와 만료 임박 예약 우선 조회, 예약 TTL 해제, 부분 취소와 환불 배분 순서, 포인트 지표(Phase 5). 설계 §9 그대로다. (포인트 지표는 Phase 5b에서 해소.)
+- 만료 배치와 만료 임박 예약 우선 조회, 예약 TTL 해제, 부분 취소와 환불 배분 순서, 포인트 지표(Phase 5). 설계 §9 그대로다. (포인트 지표는 Phase 5b에서, 부분 취소와 환불 배분 순서는 Phase 6b에서 해소.)
 
 ### Phase 4a 정산 대사 결정 (2026-12-24)
 
@@ -424,7 +435,7 @@
 #### 매입 청구
 
 - 청구 단위는 카드 원장 한 줄이다(`ACQ-{payment_entry_id}`). 승인 원장은 `PURCHASE`, 취소 원장은 `REFUND`이고 포인트 원장은 청구하지 않는다.
-- 매입 전에 취소된 건은 보내지 않고 `NETTED`로 둔다. 단 `submit_count = 0`일 때만이다. 한 번이라도 보냈으면 결제사가 접수했을 수 있다.
+- 매입 전에 취소된 건은 보내지 않고 `NETTED`로 둔다. 단 `submit_count = 0`일 때만이다. 한 번이라도 보냈으면 결제사가 접수했을 수 있다. (Phase 6b부터 "취소된"은 **전액** 취소를 뜻한다.)
 - 응답을 잃은 청구는 조회 API 없이 같은 `requestId`로 다시 보내 확정한다. 전제는 Mock의 `requestId` 멱등이다.
 
 #### 대사와 이슈
@@ -637,7 +648,7 @@
 - **Phase 4d**: 스케줄·비동기 실행, 4a가 넘긴 해제 수단들. (4d에서 해소: 구현했다.)
 - 지급 보류의 해제. 같은 그룹의 상태가 바뀐 행은 지금 규칙으로는 `SOURCE_CONFLICT`다.
 - 음수 지급의 상계, 은행의 입금 반환(음수 입금), 예정일보다 늦은 입금의 분류.
-- 주말·공휴일 영업일 달력(지급 예정일은 달력일이다), 다중 가맹점·통화·계좌, 부분 취소.
+- 주말·공휴일 영업일 달력(지급 예정일은 달력일이다), 다중 가맹점·통화·계좌, 부분 취소. (부분 취소는 Phase 6b에서 구현했다.)
 - 최종본이 앞서 받은 행을 빠뜨린 것을 찾는 것. 빠진 행들이 서로 상쇄되어 금액이 맞으면 4b의 이슈로 드러나지 않는다.
 - 거래 내역 파일의 자정 전제(4a 설계 5.3). 닫기는 매입 결과와 지급 예정에만 적용된다.
 - 지급 예정일 경과 미입금, 차이 금액, 이슈 평균 처리시간 지표(PDF p.17)와 10만 건 배치 측정 → Phase 5. (지표는 Phase 5b에서 해소. 10만 건 측정은 5c로 이월.) (Phase 5c에서 10만 건을 측정했다. "Phase 5c 배치 결정".)
@@ -1073,7 +1084,7 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 - 주기는 한 스레드로 단계를 차례로 실행한다. 결제사별 병렬 실행은 하지 않는다.
 - 스케줄이 켜져 있고 그 영업일 행이 `OPEN`이면 회차를 포기해도 다음 시도에서 새 회차로 다시 마감한다(`DailyChainWorkerTest.preparedRunWithAllItemsCommittedDoesNotFinishTheDay`). 그 영업일의 마감을 막으려면 포기하기 전에 스케줄을 끈다. `CLOSED` 회차는 되돌릴 수 없다.
 - `start-date` 이전의 미마감 영업일은 사람이 처리한다. 다만 `start-date`의 ①은 그 영업일까지의 청구 없는 카드 원장 전부로 청구를 만든다(4a의 "도입 절차" 한계 그대로).
-- 4c의 이월(지급 보류의 해제, 음수 지급의 상계, 입금 반환, 다중 가맹점·통화·계좌, 부분 취소, 최종본이 빠뜨린 행, 조정을 대사에 반영)은 그대로다.
+- 4c의 이월(지급 보류의 해제, 음수 지급의 상계, 입금 반환, 다중 가맹점·통화·계좌, 부분 취소, 최종본이 빠뜨린 행, 조정을 대사에 반영)은 그대로다. (부분 취소는 Phase 6b에서 구현했다.)
 
 #### 이월
 
@@ -1513,3 +1524,89 @@ A|{adjustmentRef}|{provider}|{payoutGroupId}|{externalAcquisitionId}|{amount}|{r
 
 - 전체 테스트(2027-01-01 00:33~00:40, 커밋 `2264219`): 앱 1,889건, mock-gateway 152건, 실패 0, 오류 0, 건너뜀 0. `OpsPointApiTest`는 따로 5회 이어서 돌려 모두 통과했다.
 - Codex 리뷰: 1차 PASS, 지적 없음.
+
+### Phase 6b 부분 취소 결정 (2027-01-01)
+
+설계: [Phase 6b 설계](../superpowers/specs/2027-01-01-phase6b-partial-cancel-design.md). 계획: [Phase 6b 계획](../superpowers/plans/2027-01-01-phase6b-partial-cancel.md). 결과: [측정 결과](../performance/phase6b-partial-cancel.md), [ADR 0012](../adr/0012-one-cancel-at-a-time.md). 마이그레이션은 앱 `V15__partial_cancel.sql`, Mock `V5__partial_cancel.sql`이다. 새 실행 의존성은 없다.
+
+#### 사용자 결정
+
+- **취소를 처리하는 방식:** 한 결제에서 진행 중인 취소는 최대 1건이다. 여러 건 동시 진행과 품목 없이 금액만 받는 안은 고르지 않았다([ADR 0012](../adr/0012-one-cancel-at-a-time.md)).
+
+#### 설계하면서 정한 것
+
+| 정한 것 | 이유 |
+|---|---|
+| 금액 확정본(품목마다 상품 할인, 쿠폰, 포인트, 카드 부담액을 확정한 기록)은 결제 TX1에서 만든다. 결제 하나에 하나 | 결제 요청에 이미 카드와 포인트 금액이 있다. 환불액은 주문의 지금 가격이 아니라 확정본으로 정한다 |
+| 품목은 주문 Stub의 표 `order_item`에 둔다. 품목이 없으면 확정본을 만들지 않는다 | 결제 요청이 품목 가격을 정하게 하지 않는다. 기존 주문의 동작을 바꾸지 않는다 |
+| 쿠폰은 할인 후 금액에, 포인트는 쿠폰까지 뺀 낼 금액에 비례해 나눈다. 버림 뒤 남는 원은 나머지가 큰 품목부터, 같으면 `item_ref`의 UTF-8 바이트 순으로 1원씩 준다 | 합이 원래 금액과 정확히 같고 카드 몫이 음수가 되지 않는다 |
+| 낼 금액이 0인 품목은 혼자 취소할 수 없다. 낼 금액이 있는 품목과 함께 고를 수 있고, 남아 있으면 마지막 취소에 함께 넣는다 | 결제는 `CANCELED`인데 품목이 영구히 남는 것을 막는다 |
+| 부분 취소 뒤 결제 상태는 `PAID`를 유지하고 취소 누적액을 함께 보인다 | 새 상태를 만들면 복구, 결제사 참조 검사, 새 결제 판정이 모두 바뀐다 |
+| 카드 승인액의 일부만 취소됐으면 매입은 승인 원금으로, 취소분은 취소 건마다 환불로 청구한다. 매입 전에 카드 승인액이 **전액** 취소된 것만 상계한다 | 원장 한 건에 청구 한 건이라는 규칙을 지킨다 |
+| 포인트는 만료가 늦은 적립분부터 복원한다 | 쓸 때는 만료가 빠른 것부터 썼다. 고객이 잃는 포인트가 적다 |
+| 전액 취소도 취소 건(`payment_cancel`) 표에 남긴다 | 경로가 하나여야 재생, 복구, 검산 규칙도 하나다 |
+| 보상 취소는 취소 건을 만들지 않고 카드 전액을 취소한다 | 고객 취소가 아니다 |
+
+#### 같은 키 재생 규칙의 변화
+
+- 멱등 행이 취소 건을 가리키고, 재생의 응답은 결제 상태가 아니라 **그 취소 건의 상태**로 정한다. 진행 중이면 202, 완료면 200, **거절(`REJECTED`)이나 미처리(`NOT_PROCESSED`)로 닫혔으면 422 `CANCEL_REJECTED`**다.
+- 결제 상태로 정하면, 부분 취소에 성공한 결제는 `PAID`라서 성공한 취소에 422를 주고, 다음 취소가 진행 중이면 끝난 취소에 202를 준다.
+- **품목이 없는 결제에도 적용한다.** 지금까지와 달라지는 경우: 키 A의 취소가 거절되거나 미처리로 닫힌 뒤 키 B로 다시 취소하면, A의 재전송은 B의 상태에 따라 202나 200이었지만 이제는 422다. A의 취소는 실제로 이뤄지지 않았으므로 이쪽이 맞다.
+- 취소 건이 없는 옛 멱등 행은 지금처럼 결제 상태로 정한다.
+
+#### 취소 요청 본문은 결제 요청보다 엄격하다
+
+- 본문이 0바이트면 남은 것 전부의 취소다. 본문이 있으면 `Content-Type`이 JSON이어야 하고 `itemRefs`(1~100개, 중복 없음, 각 1~64자) 말고 다른 필드는 받지 않는다. 빈 목록, `{}`, `null`, 모르는 필드, 뒤에 붙은 값, 짝 없는 서로게이트는 400이다.
+- 까닭: 취소는 "본문 없음"이 가장 큰 동작(전부 취소)이라, 본문을 잘못 읽으면 고객이 고르지 않은 것까지 취소된다. 결제 요청은 필드가 빠지면 실패하므로 같은 위험이 없다.
+- **병합 전 검토에서 찾은 결함:** 품목 하나를 고른 `multipart/form-data` 요청이 빈 본문으로 읽혀 **전액이 취소됐다.** 프레임워크의 multipart 처리가 컨트롤러보다 먼저 본문을 읽었다. 검토에서 실제 HTTP 요청으로 재현했고, 설정(`spring.servlet.multipart.enabled: false`)과 코드(`CancelRequest`) 양쪽에서 막았다(`PartialCancelAcceptanceTest.multipartBodyWithLengthIsRejected`, `chunkedMultipartBodyIsRejected`).
+- 남은 한계: 앞단이 본문을 먼저 읽는 것은 multipart, 길이(`Content-Length`)가 0보다 큰 요청, 길이를 알 수 없는 폼 형식만 잡는다. 그 밖의 형식으로 길이 없이 온 본문을 앞단이 먼저 읽는 경로는 지금 없지만, 생기면 전체 취소로 읽는다.
+
+#### Mock 결제사 계약의 변화 (V5)
+
+| 항목 | 전 | 후 |
+|---|---|---|
+| 원거래 하나의 성공한 취소 | 1건 | 합이 승인 금액 이하인 만큼 여러 건 |
+| 승인 금액보다 작은 취소 | `REJECTED`(`AMOUNT_NOT_FULL`) | 성공. `AMOUNT_NOT_FULL`은 없앴다 |
+| 성공한 취소가 없는데 승인 금액보다 큰 취소 | `REJECTED`(`AMOUNT_NOT_FULL`) | `REJECTED`(`AMOUNT_EXCEEDED`) |
+| 성공한 취소가 있는 원거래의 새 취소 | 409 `ALREADY_CANCELED` | 요청 금액이 남은 금액보다 클 때만 409 `ALREADY_CANCELED`. 이 판정은 기한 검사보다 먼저다 |
+| 기한이 지난 미기록 요청의 조회 | 다른 취소가 있으면 `CONFLICT` | 남은 금액이 **0일 때만** `CONFLICT`, 아니면 `NOT_FOUND_FINAL` |
+| 매입 접수의 `ALREADY_CANCELED` 거절 | 취소가 있으면 | **전액** 취소된 원거래만. 부분 취소면 승인 원금으로 받는다 |
+
+- "남은 금액"은 승인 금액에서 성공한 취소의 합을 뺀 값이다. 2b와 4a의 설계 문서는 당시의 기록이라 고치지 않는다.
+
+#### 정산
+
+- "취소 원장이 있다"를 모두 "`CANCEL` 원장의 합이 `AUTHORIZE` 원장 금액과 같다(전액 취소)"로 바꿨다. 매입 청구 생성, 전송 직전의 상계, `ALREADY_CANCELED` 거절의 정상 판정이 해당한다.
+- 고치기 전에는 65,000원 가운데 26,000원을 취소하면 매입 청구가 통째로 상계됐다([측정 결과](../performance/phase6b-partial-cancel.md)).
+- 청구 기한을 넘겨 청구한 환불에는 기존의 늦은 매입 규칙이 그대로 적용돼 `ACQUISITION_LATE`가 열리고, 그 지급 그룹은 운영자가 종결할 때까지 마감에서 빠진다. 새 규칙을 만들지 않았다. 매입 전 부분 취소는 청구를 두 번 이상(매입 응답이 유실되면 세 번) 실행해야 환불이 나가므로 이 경우가 생길 수 있다([운영 안내](../operations.md) "일별 실행 순서").
+
+#### 구현하며 정한 것
+
+- 취소 건 없이 `CANCELING`인 결제에 새 키의 취소가 오면 409 `CANCEL_IN_PROGRESS`다. V15가 그런 결제를 막아 정상으로는 생기지 않는다.
+- 결제의 품목 금액 검증(422 `AMOUNT_MISMATCH`)은 라우팅(503) 뒤, 결제 행을 저장하기 전에 한다. 거부하면 아무 행도 남지 않는다.
+- `SqlFailureSummary`의 허용 목록에 옛 제약 이름 `uk_payment_entry_leg_action`을 남겼다. 적용된 V4의 정의까지 대조하는 테스트가 있다.
+
+#### 고친 기존 테스트
+
+- 설계 5.9의 범위(Mock의 부분 금액 거절, 포인트 복원의 참조 형식과 입력, 유일 인덱스의 이름과 키 길이)에서 기대값을 바꿨다.
+- 5.9에 없던 것 하나: `SettlementFileControllerTest`의 거절 입력을 400원 승인의 1원 취소에서 401원 취소로 바꿨다. "거절된 취소는 파일에 없다"는 뜻과 기대 문자열은 그대로다.
+
+#### 알려진 한계(6b에서 고치지 않음)
+
+- 앞 취소의 결과를 모르는 동안 같은 결제의 다음 취소는 409다.
+- 누적 취소액이 원장의 합과 같다는 것은 DB 제약이 아니라 같은 트랜잭션의 코드와 I-03 검사가 지킨다. 대조 SQL은 [운영 안내](../operations.md) "취소 금액 대조"에 있다.
+- 품목 가격은 주문 Stub의 값을 믿고 합계가 주문 금액과 맞는지만 본다.
+- 앱 밖에서 원거래가 일부만 취소되면 취소 조회로는 알 수 없다. 승인 대사에서 내부에 없는 거래로 드러난다.
+- 강제 종료 실험은 한 시점, 앱 한 대, "저장한 뒤 답을 늦춤" 장애 하나다. 커밋 뒤 결제사에 닿기 전에 죽은 취소는 3회 모두 없어서 `NOT_PROCESSED` 경로는 자동 테스트로만 확인했다.
+- 품목 저장의 비용, 부분 취소가 섞인 정산의 시간, 청구를 만들고 보내는 ① 단계의 시간은 재지 않았다.
+
+#### 전체 확인
+
+- 전체 테스트(2027-01-01 17:39~17:49, 커밋 `c5d9f02`의 내용): 앱 2,033건, mock-gateway 162건, 실패 0, 오류 0, 건너뜀 0. 그 실행 뒤 커밋 전에 주석의 줄바꿈만 바꿨고, `c5d9f02` 뒤로 `src`와 `mock-gateway`는 바뀌지 않았다.
+- 측정 도구의 단위 테스트: `bench/payment` 116건, `bench/settlement` 60건 통과.
+- 강제 종료 3회, 정산 결과 대조, 10만 건 시간은 [측정 결과](../performance/phase6b-partial-cancel.md)에 있다.
+
+#### 설계·계획·구현 리뷰
+
+- 구현은 Task마다 검토를 받았고, 측정 전에 브랜치 전체를 검토받았다.
+- Codex 코드 리뷰: 1회차 FAIL(중간 3, 낮음 2), 2회차 FAIL(중간 1), 3회차 PASS(낮음 1). 기각한 것 1건: 잔액이 `long` 상한에 가까운 계정의 복원 overflow는 이 단계 전부터 있었고 위 "Phase 3 포인트 결정"의 보류 항목에 기록돼 있다.

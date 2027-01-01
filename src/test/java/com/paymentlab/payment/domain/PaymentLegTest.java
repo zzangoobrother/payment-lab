@@ -115,18 +115,18 @@ class PaymentLegTest {
     void pointLegSkipsCancelingAndUnknown() {
         PaymentLeg point = pointLeg();
         assertThatThrownBy(point::markUnknown).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(point::cancelPoint).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> point.cancelPoint(Money.won(20000))).isInstanceOf(IllegalStateException.class);
         point.approvePoint();
         assertThat(point.status()).isEqualTo(LegStatus.APPROVED);
         assertThatThrownBy(() -> point.startCancel(200L)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(point::approvePoint).isInstanceOf(IllegalStateException.class);
-        point.cancelPoint();
+        point.cancelPoint(Money.won(20000));
         assertThat(point.status()).isEqualTo(LegStatus.CANCELED);
 
         PaymentLeg card = leg();
         assertThatThrownBy(card::approvePoint).isInstanceOf(IllegalStateException.class);
         card.approve();
-        assertThatThrownBy(card::cancelPoint).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> card.cancelPoint(Money.won(20000))).isInstanceOf(IllegalStateException.class);
         assertThat(card.status()).isEqualTo(LegStatus.APPROVED);
     }
 
@@ -207,6 +207,28 @@ class PaymentLegTest {
         rejectsSwitch(approved, notProcessed(10L, 100L), cancelAttempt(10L, 201L));
     }
 
+    @Test
+    void confirmedCancelFillsCanceledAmount() {
+        PaymentLeg card = approvedLeg();
+        card.startCancel(200L);
+        assertThat(card.canceledAmount()).isEqualTo(Money.ZERO);
+        card.markCanceled();
+        assertThat(card.canceledAmount()).isEqualTo(Money.won(80000));
+
+        PaymentLeg point = pointLeg();
+        point.approvePoint();
+        point.cancelPoint(Money.won(20000));
+        assertThat(point.canceledAmount()).isEqualTo(Money.won(20000));
+    }
+
+    @Test
+    void restoredCancelLeavesCanceledAmountZero() {
+        PaymentLeg card = approvedLeg();
+        card.startCancel(200L);
+        card.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
+        assertThat(card.canceledAmount()).isEqualTo(Money.ZERO);
+    }
+
     private static final String CARD_ONLY = "CARD Leg에서만 할 수 있습니다";
 
     @Test
@@ -233,5 +255,59 @@ class PaymentLegTest {
                 .hasMessageStartingWith(CARD_ONLY);
         assertThat(point.status()).isEqualTo(LegStatus.PROCESSING);
         assertThat(point.activeAttemptId()).isNull();
+    }
+
+    @Test
+    void completeCancelAccumulatesAndClosesAtFullAmount() {
+        PaymentLeg card = approvedLeg();
+        card.startCancel(200L);
+        card.completeCancel(Money.won(30_000));
+        assertThat(card.status()).isEqualTo(LegStatus.APPROVED);
+        assertThat(card.canceledAmount()).isEqualTo(Money.won(30_000));
+
+        card.startCancel(201L);
+        assertThatThrownBy(() -> card.completeCancel(Money.won(50_001))).isInstanceOf(IllegalStateException.class);
+        assertThat(card.status()).isEqualTo(LegStatus.CANCELING);
+        assertThat(card.canceledAmount()).isEqualTo(Money.won(30_000));
+
+        card.completeCancel(Money.won(50_000));
+        assertThat(card.status()).isEqualTo(LegStatus.CANCELED);
+        assertThat(card.canceledAmount()).isEqualTo(Money.won(80_000));
+    }
+
+    @Test
+    void completeCancelRequiresCancelingCardAndPositiveShare() {
+        PaymentLeg approved = approvedLeg();
+        assertThatThrownBy(() -> approved.completeCancel(Money.won(1))).isInstanceOf(IllegalStateException.class);
+        approved.startCancel(200L);
+        assertThatThrownBy(() -> approved.completeCancel(Money.ZERO)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(approved.canceledAmount()).isEqualTo(Money.ZERO);
+
+        PaymentLeg point = pointLeg();
+        point.approvePoint();
+        assertThatThrownBy(() -> point.completeCancel(Money.won(1))).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void cancelPointAccumulatesAndClosesAtFullAmount() {
+        PaymentLeg point = pointLeg();
+        assertThatThrownBy(() -> point.cancelPoint(Money.won(1))).isInstanceOf(IllegalStateException.class);
+        point.approvePoint();
+
+        point.cancelPoint(Money.won(5_000));
+        assertThat(point.status()).isEqualTo(LegStatus.APPROVED);
+        assertThat(point.canceledAmount()).isEqualTo(Money.won(5_000));
+
+        assertThatThrownBy(() -> point.cancelPoint(Money.won(15_001))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> point.cancelPoint(Money.ZERO)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(point.canceledAmount()).isEqualTo(Money.won(5_000));
+
+        point.cancelPoint(Money.won(15_000));
+        assertThat(point.status()).isEqualTo(LegStatus.CANCELED);
+        assertThat(point.canceledAmount()).isEqualTo(Money.won(20_000));
+        assertThatThrownBy(() -> point.cancelPoint(Money.won(1))).isInstanceOf(IllegalStateException.class);
+
+        PaymentLeg card = approvedLeg();
+        assertThatThrownBy(() -> card.cancelPoint(Money.won(1))).isInstanceOf(IllegalStateException.class);
     }
 }

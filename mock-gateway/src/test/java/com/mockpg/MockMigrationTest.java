@@ -45,6 +45,44 @@ class MockMigrationTest extends MockDatabaseTest {
         }
     }
 
+    @Test
+    void v5AllowsSeveralCanceledRowsPerOriginal() throws Exception {
+        try (Connection connection = adminConnection()) {
+            SingleConnectionDataSource dataSource = new SingleConnectionDataSource(connection, true);
+            JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+            jdbc.execute("DROP DATABASE IF EXISTS " + SCHEMA);
+            flyway(dataSource).target("4").load().migrate();
+            insertCanceled(jdbc, "c1");
+
+            flyway(dataSource).load().migrate();
+
+            insertCanceled(jdbc, "c2");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM " + SCHEMA
+                    + ".mock_cancellation WHERE original_ext_tx_id = 'ext' AND status = 'CANCELED'", Long.class))
+                    .isEqualTo(2);
+            assertThat(jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = ? AND table_name = 'mock_cancellation'
+                      AND column_name = 'canceled_original_ext_tx_id'
+                    """, Long.class, SCHEMA)).isZero();
+            assertThat(jdbc.queryForList("""
+                    SELECT DISTINCT index_name FROM information_schema.statistics
+                    WHERE table_schema = ? AND table_name = 'mock_cancellation'
+                    """, String.class, SCHEMA))
+                    .containsExactlyInAnyOrder("PRIMARY", "idx_mock_cancellation_original");
+            jdbc.execute("DROP DATABASE " + SCHEMA);
+        }
+    }
+
+    private static void insertCanceled(JdbcTemplate jdbc, String cancelRequestId) {
+        jdbc.update("INSERT INTO " + SCHEMA + """
+                .mock_cancellation
+                    (cancel_request_id, original_ext_tx_id, status, amount, cancel_ext_tx_id, requested_at,
+                     created_at, updated_at)
+                VALUES (?, 'ext', 'CANCELED', 100, ?, NOW(6), NOW(6), NOW(6))
+                """, cancelRequestId, "x-" + cancelRequestId);
+    }
+
     private static org.flywaydb.core.api.configuration.FluentConfiguration flyway(
             SingleConnectionDataSource dataSource) {
         return Flyway.configure().dataSource(dataSource).defaultSchema(SCHEMA)

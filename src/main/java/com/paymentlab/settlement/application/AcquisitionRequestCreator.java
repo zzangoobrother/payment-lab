@@ -90,11 +90,11 @@ public class AcquisitionRequestCreator {
     /**
      * 원장 한 묶음을 판정할 때 보는 사실.
      *
-     * @param cancelEntryIds        Leg ID → 취소 원장 ID. 승인 원장의 Leg만 읽는다
+     * @param fullCancels           전액 취소된 Leg ID → 마지막 취소 원장 ID. 승인 원장의 Leg만 읽는다
      * @param authorizationEntryIds Leg ID → 승인 원장 ID. 취소 원장의 Leg만 읽는다
      * @param purchases             승인 원장 ID → 앞선 실행에서 저장한 청구. 이번 실행에서 만든 것은 made에 있다
      */
-    private record LegFacts(Map<Long, Long> cancelEntryIds, Map<Long, Long> authorizationEntryIds,
+    private record LegFacts(Map<Long, Long> fullCancels, Map<Long, Long> authorizationEntryIds,
             Map<Long, AcquisitionRequestReader.Row> purchases) {
     }
 
@@ -105,7 +105,7 @@ public class AcquisitionRequestCreator {
             (kindOf(entry) == AcquisitionKind.PURCHASE ? purchaseLegs : refundLegs).add(entry.legId());
         }
         Map<Long, Long> authorizationEntryIds = ledger.findAuthorizationEntryIds(refundLegs);
-        return new LegFacts(ledger.findCancelEntryIds(purchaseLegs), authorizationEntryIds,
+        return new LegFacts(ledger.findFullCancels(purchaseLegs), authorizationEntryIds,
                 requests.byEntryIds(authorizationEntryIds.values().stream()
                         .filter(entryId -> !made.containsKey(entryId))
                         .toList()));
@@ -123,7 +123,7 @@ public class AcquisitionRequestCreator {
     private static Optional<AcquisitionRequestStatus> initialStatus(CardEntry entry, LegFacts facts,
             Map<Long, AcquisitionRequestStatus> made) {
         if (kindOf(entry) == AcquisitionKind.PURCHASE) {
-            return Optional.of(facts.cancelEntryIds().containsKey(entry.legId())
+            return Optional.of(facts.fullCancels().containsKey(entry.legId())
                     ? AcquisitionRequestStatus.NETTED : AcquisitionRequestStatus.CREATED);
         }
         Long authorizationEntryId = facts.authorizationEntryIds().get(entry.legId());

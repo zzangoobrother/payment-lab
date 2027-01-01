@@ -188,13 +188,109 @@ class CancellationControllerTest extends MockDatabaseTest {
     }
 
     @Test
-    void partialAmountIsRejected() throws Exception {
+    void cancelBeyondOriginalIsRejected() throws Exception {
         String ext = approve("o7", 1000);
 
-        MvcResult result = cancel("c7", ext, 400);
+        MvcResult result = cancel("c7", ext, 1001);
 
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
-        assertThat(json(result)).contains("REJECTED", "AMOUNT_NOT_FULL", "\"amount\":400");
+        assertThat(json(result)).contains("REJECTED", "AMOUNT_EXCEEDED", "\"amount\":1001");
+    }
+
+    private String cancelExtTxId(String cancelRequestId) {
+        return jdbcTemplate.queryForObject(
+                "SELECT cancel_ext_tx_id FROM mock_cancellation WHERE cancel_request_id = ?", String.class,
+                cancelRequestId);
+    }
+
+    @Test
+    void partialCancelsAccumulateUpToOriginal() throws Exception {
+        String ext = approve("p1", 1000);
+
+        MvcResult first = cancel("p1a", ext, 400);
+        MvcResult second = cancel("p1b", ext, 600);
+
+        assertThat(json(first)).contains("\"status\":\"CANCELED\"", "\"amount\":400");
+        assertThat(json(second)).contains("\"status\":\"CANCELED\"", "\"amount\":600");
+        assertThat(cancelExtTxId("p1a")).isNotBlank().isNotEqualTo(cancelExtTxId("p1b"));
+    }
+
+    @Test
+    void cancelBeyondRemainingIsConflict() throws Exception {
+        String ext = approve("p2", 1000);
+        assertThat(json(cancel("p2a", ext, 400))).contains("CANCELED");
+
+        MvcResult beyond = cancel("p2b", ext, 700);
+
+        assertThat(beyond.getResponse().getStatus()).isEqualTo(409);
+        assertThat(json(beyond)).contains("ALREADY_CANCELED");
+        mockMvc.perform(get("/v1/cancellations/p2b").param("requestedAt", REQUESTED_AT.toString())
+                .param("originalExtTxId", ext)).andExpect(jsonPath("$.status").value("CONFLICT"));
+        assertThat(json(cancel("p2c", ext, 600))).contains("\"status\":\"CANCELED\"");
+    }
+
+    @Test
+    void expiredCancelAfterPartialIsJudgedByRemaining() throws Exception {
+        String ext = approve("p5", 1000);
+        assertThat(json(cancel("p5a", ext, 400))).contains("CANCELED");
+        setClock(REQUESTED_AT.plus(WINDOW).plusNanos(1_000));
+
+        // 남은 600원 안이면 기한 초과(410), 남은 금액을 넘으면 이미 취소(409)다
+        MvcResult within = cancel("p5b", ext, 600);
+        MvcResult beyond = cancel("p5c", ext, 700);
+
+        assertThat(within.getResponse().getStatus()).isEqualTo(410);
+        assertThat(json(within)).contains("CANCELLATION_WINDOW_EXPIRED");
+        assertThat(rowStatus("p5b")).isEqualTo("NOT_PROCESSED");
+        assertThat(beyond.getResponse().getStatus()).isEqualTo(409);
+        assertThat(json(beyond)).contains("ALREADY_CANCELED");
+        assertThat(rowStatus("p5c")).isEqualTo("CONFLICTED");
+    }
+
+    @Test
+    void heldCancelDoesNotCountUntilReleased() throws Exception {
+        String ext = approve("p3", 1000);
+        fault(ext, "HOLD", 0);
+        assertThat(cancel("p3a", ext, 400).getResponse().getStatus()).isEqualTo(202);
+
+        // 멈춘 400원은 합에 넣지 않으므로 700원이 성공한다
+        assertThat(json(cancel("p3b", ext, 700))).contains("\"status\":\"CANCELED\"");
+
+        mockMvc.perform(post("/admin/cancellation-faults/release").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"cancelRequestId\":\"p3a\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICTED"));
+        assertThat(rowStatus("p3a")).isEqualTo("CONFLICTED");
+        assertThat(cancel("p3a", ext, 400).getResponse().getStatus()).isEqualTo(409);
+    }
+
+    @Test
+    void concurrentPartialCancelsNeverExceedOriginal() throws Exception {
+        String ext = approve("p4", 1000);
+        ExecutorService pool = Executors.newFixedThreadPool(10);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<MvcResult>> futures = java.util.stream.IntStream.range(0, 10)
+                    .mapToObj(i -> pool.submit(() -> {
+                        start.await();
+                        return cancel("p4-" + i, ext, 300);
+                    }))
+                    .toList();
+            start.countDown();
+            List<Integer> statuses = new java.util.ArrayList<>();
+            for (Future<MvcResult> future : futures) {
+                statuses.add(future.get(20, TimeUnit.SECONDS).getResponse().getStatus());
+            }
+
+            assertThat(statuses).filteredOn(s -> s == 200).hasSize(3);
+            assertThat(statuses).filteredOn(s -> s == 409).hasSize(7);
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM mock_cancellation WHERE status = 'CANCELED'", Long.class)).isEqualTo(3);
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT SUM(amount) FROM mock_cancellation WHERE status = 'CANCELED'", Long.class)).isEqualTo(900);
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -480,12 +576,12 @@ class CancellationControllerTest extends MockDatabaseTest {
     @Test
     void faultIsNotConsumedByReplayOfExistingRow() throws Exception {
         String ext = approve("o18", 1000);
-        // 부분 금액으로 c18을 REJECTED(AMOUNT_NOT_FULL)로 확정한다(원거래는 취소되지 않음)
-        assertThat(json(cancel("c18", ext, 400))).contains("AMOUNT_NOT_FULL");
+        // 승인 금액을 넘는 요청으로 c18을 REJECTED(AMOUNT_EXCEEDED)로 확정한다(원거래는 취소되지 않음)
+        assertThat(json(cancel("c18", ext, 1001))).contains("AMOUNT_EXCEEDED");
         fault(ext, "REJECT", 0);
 
         // 같은 id 재요청은 예약을 소비하지 않고 저장된 판정을 돌려준다
-        assertThat(json(cancel("c18", ext, 400))).contains("AMOUNT_NOT_FULL");
+        assertThat(json(cancel("c18", ext, 1001))).contains("AMOUNT_EXCEEDED");
         // 새 id가 예약을 소비한다
         assertThat(json(cancel("c18b", ext, 1000))).contains("TEST_REJECT");
         assertThat(json(cancel("c18c", ext, 1000))).contains("CANCELED");

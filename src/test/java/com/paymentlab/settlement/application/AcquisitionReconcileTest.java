@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 
@@ -30,7 +31,7 @@ import com.paymentlab.settlement.domain.SourceType;
 import com.paymentlab.settlement.infrastructure.ReconciliationIssueRepository;
 import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.LedgerSnapshot;
-import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.PartialCancelScenarios;
 import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -44,7 +45,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /** 매입 대사(설계 5.7, 6장 M·Q·I-2)를 실제 결제·청구 전송·Mock 파일로 검증한다. 결제는 결제사 A로 간다. */
-class AcquisitionReconcileTest extends RecoveryScenarios {
+class AcquisitionReconcileTest extends PartialCancelScenarios {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
@@ -464,6 +465,40 @@ class AcquisitionReconcileTest extends RecoveryScenarios {
         assertThat(issue(entryRef(entryId), IssueType.ACQUISITION_REJECTED).resolutionRef())
                 .isEqualTo(SourceRef.of("ENTRY", cancelEntryId));
         assertLedgerUnchanged(recovered);
+    }
+
+    @Test
+    void partiallyCanceledPurchaseRejectedAsAlreadyCanceledIsRejectedIssue() {
+        long paymentId = paidItems("O-1", 0, 0, item("A", 60_000, 0), item("B", 40_000, 0));
+        long entryId = entryId(paymentId);
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-B-" + paymentId, paymentId,
+                List.of("B")));
+        // 남은 금액이 있으므로 결제사의 이 거절은 정상이 아니다
+        doReturn(new AcquisitionSubmitResult.Rejected("ALREADY_CANCELED")).when(settlementGateway).submit(any());
+        submit(DAY);
+        reset(settlementGateway);
+        assertThat(requestStatus(entryId)).isEqualTo("REJECTED");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile(DAY);
+
+        assertIssues(entryId, open(IssueType.ACQUISITION_REJECTED));
+        assertThat(issue(entryRef(entryId), IssueType.ACQUISITION_REJECTED).detail()).isEqualTo("ALREADY_CANCELED");
+        assertLedgerUnchanged(before);
+
+        // 첫 전송 때 미뤄진 부분 취소의 환불은 다음 전송에서 보낼 것 없이 상계로 끝난다
+        submit(DAY);
+        assertThat(requestStatus(entryId(paymentId, "CANCEL"))).isEqualTo("NETTED");
+
+        // 남은 품목까지 취소해 취소액이 매입액을 덮으면 이슈가 해소된다
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-A-" + paymentId, paymentId,
+                List.of("A")));
+        LedgerSnapshot canceled = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile(DAY);
+
+        assertIssues(entryId, tuple(IssueType.ACQUISITION_REJECTED, IssueStatus.RESOLVED));
+        assertLedgerUnchanged(canceled);
     }
 
     @Test

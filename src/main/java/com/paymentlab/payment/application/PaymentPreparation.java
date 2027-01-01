@@ -6,7 +6,6 @@ import com.paymentlab.gateway.routing.Router;
 import com.paymentlab.order.OrderOwner;
 import com.paymentlab.order.OrderStub;
 import com.paymentlab.order.OrderStubRepository;
-import com.paymentlab.payment.domain.CardLedgerEvidence;
 import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.Payment;
@@ -61,12 +60,14 @@ public class PaymentPreparation {
     private final PaymentEntryRepository entries;
     private final PointLegSettlement pointLegs;
     private final PayHooks hooks;
+    private final QuoteRecorder quotes;
     private final Clock clock;
 
     public PaymentPreparation(OrderStubRepository orders, PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
             Router router, RecoveryScheduling recovery, PointReservationService points,
-            PaymentEntryRepository entries, PointLegSettlement pointLegs, PayHooks hooks, Clock clock) {
+            PaymentEntryRepository entries, PointLegSettlement pointLegs, PayHooks hooks,
+            QuoteRecorder quotes, Clock clock) {
         this.orders = orders;
         this.payments = payments;
         this.legs = legs;
@@ -78,15 +79,17 @@ public class PaymentPreparation {
         this.entries = entries;
         this.pointLegs = pointLegs;
         this.hooks = hooks;
+        this.quotes = quotes;
         this.clock = clock;
     }
 
     /**
-     * 채널 검사 → 소유권 검사 → 주문 행 잠금 → 멱등 조회 → 검증 → 활성 결제 검사 → 라우팅 → 저장 → 포인트 예약
-     * 순서로 진행한다.
+     * 채널 검사 → 소유권 검사 → 주문 행 잠금 → 멱등 조회 → 검증 → 활성 결제 검사 → 라우팅 → 저장(금액 확정본 포함)
+     * → 포인트 예약 순서로 진행한다.
      * 소유권은 잠금 없는 스칼라 조회로 판정해 남의 요청이 주인의 잠금을 기다리지 않게 하고, 잠금은 검사한 주문 ID로 건다.
      * 잠금 전에는 주문 엔티티를 읽지 않는다. 잠금 쿼리가 최초 로딩이어야 잠금 시점의 활성 결제를 읽는다.
      * 이 순서가 동시 요청 직렬화의 근거이며, 재생·검증 오류가 결제사 없음(503)보다 먼저 판정된다.
+     * 품목 금액의 검증만 예외로, 확정본을 저장할 때 하므로 카드 결제에서는 503이 먼저다.
      * 예약은 라우팅 뒤에 둔다. 결제사가 없으면 포인트 행을 잠그지 않고 끝낸다.
      * authToken 유무만은 요청 형식 검사라서 주문 조회보다 먼저 판정한다.
      * 호출자의 거래가 아니면 없는 주문과 같은 오류를 낸다.
@@ -135,6 +138,8 @@ public class PaymentPreparation {
 
         Instant now = clock.instant();
         Payment payment = startPayment(command, order, now);
+        // 품목 검증은 포인트 잠금을 잡기 전에 끝낸다
+        quotes.record(payment, order, point == null ? Money.ZERO : point.amount(), now);
         // 요청의 Leg 순서와 무관하게 CARD Leg를 먼저 저장한다(잠금 순서: CARD Leg → POINT Leg → 포인트 행)
         PaymentLeg leg = legs.save(PaymentLeg.start(payment.id(), card.method(), card.amount()));
         if (point != null) {
@@ -164,6 +169,7 @@ public class PaymentPreparation {
             String payloadHash) {
         Instant now = clock.instant();
         Payment payment = startPayment(command, order, now);
+        quotes.record(payment, order, point.amount(), now);
         PaymentLeg leg = legs.save(PaymentLeg.start(payment.id(), point.method(), point.amount()));
         reservePoints(leg, order);
         // 예약이 계정·Lot 잠금을 기다렸을 수 있다. 확정 시각이 예약 시각보다 앞서지 않게 다시 읽는다
@@ -174,7 +180,7 @@ public class PaymentPreparation {
             throw new IllegalStateException("방금 만든 포인트 예약을 확정할 수 없습니다: paymentId=" + payment.id()
                     + ", reason=" + blocked.reason());
         }
-        PaymentEntry entry = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        PaymentEntry entry = entries.findAuthorization(leg.id()).orElse(null);
         payment.markPaid(List.of(new LegLedger(leg, entry, null)), confirmedAt);
         linkOrderAndSaveIdempotencyRow(command, order, payment, payloadHash, now);
         return PreparedPayment.completedLocally(payment.id());

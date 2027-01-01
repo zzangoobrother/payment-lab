@@ -73,7 +73,7 @@ class CardLedgerEvidenceTest {
         rejects(leg(80000, 100L), wrongOperation, entry, op, "AUTHORIZE Attempt가 아닙니다");
 
         rejects(leg(80000, 100L), attempt,
-                PaymentEntry.canceled(cancelSucceeded(10L, 100L, 80000, "cx-1"), NOW), op,
+                PaymentEntry.canceled(cancelSucceeded(10L, 100L, 80000, "cx-1"), null, NOW), op,
                 "AUTHORIZE Entry가 아닙니다");
         rejects(leg(80000, 100L), attempt,
                 PaymentEntry.authorized(succeeded(11L, 100L, 80000, "tx-1"), NOW), op,
@@ -96,7 +96,7 @@ class CardLedgerEvidenceTest {
     void appliesSameChecksToCancel() {
         String op = CardLedgerEvidence.CANCEL;
         PaymentAttempt attempt = cancelSucceeded(10L, 200L, 80000, "cx-1");
-        PaymentEntry entry = PaymentEntry.canceled(attempt, NOW);
+        PaymentEntry entry = PaymentEntry.canceled(attempt, null, NOW);
         assertThatCode(() -> CardLedgerEvidence.require(leg(80000, 200L), attempt, entry, op))
                 .doesNotThrowAnyException();
 
@@ -105,12 +105,40 @@ class CardLedgerEvidenceTest {
         rejects(leg(80000, 200L), attempt,
                 PaymentEntry.authorized(succeeded(10L, 200L, 80000, "cx-1"), NOW), op, "CANCEL Entry가 아닙니다");
         rejects(leg(80000, 200L), attempt,
-                PaymentEntry.canceled(cancelSucceeded(10L, 201L, 80000, "cx-1"), NOW), op,
+                PaymentEntry.canceled(cancelSucceeded(10L, 201L, 80000, "cx-1"), null, NOW), op,
                 "Entry의 Attempt가 일치하지 않습니다");
         rejects(leg(80000, 200L), attempt,
-                PaymentEntry.canceled(cancelSucceeded(10L, 200L, 80000, "cx-other"), NOW), op,
+                PaymentEntry.canceled(cancelSucceeded(10L, 200L, 80000, "cx-other"), null, NOW), op,
                 "Entry의 sourceRef가 Attempt와 다릅니다");
         rejects(leg(80000, 200L), cancelSucceeded(10L, 200L, 70000, "cx-1"), entry, op,
                 "Leg·Attempt·Entry 금액이 모두 같지 않습니다");
+    }
+
+    private static void rejectsCancel(PaymentLeg leg, PaymentAttempt attempt, PaymentEntry entry, long cancelId,
+            long share, String message) {
+        assertThatThrownBy(() -> CardLedgerEvidence.requireCancel(leg, attempt, entry, cancelId, Money.won(share)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage(CANCEL + message);
+    }
+
+    /** 취소 건의 확정은 Leg 전액이 아니라 취소 건의 카드 몫과 비교하고, 원장의 취소 건도 본다. */
+    @Test
+    void requireCancelComparesTheShareAndCancelId() {
+        PaymentAttempt attempt = cancelSucceeded(10L, 200L, 30000, "cx-1");
+        PaymentEntry entry = PaymentEntry.canceled(attempt, 31L, NOW);
+        assertThatCode(() -> CardLedgerEvidence.requireCancel(leg(80000, 200L), attempt, entry, 31L, Money.won(30000)))
+                .doesNotThrowAnyException();
+
+        rejectsCancel(leg(80000, 555L), attempt, entry, 31L, 30000, "활성 Attempt가 일치하지 않습니다");
+        rejectsCancel(leg(80000, 200L), attempt, entry, 32L, 30000, "Entry의 취소 건이 일치하지 않습니다");
+        rejectsCancel(leg(80000, 200L), attempt, PaymentEntry.canceled(attempt, null, NOW), 31L, 30000,
+                "Entry의 취소 건이 일치하지 않습니다");
+        rejectsCancel(leg(80000, 200L), attempt, entry, 31L, 80000, "Attempt·Entry·몫 금액이 모두 같지 않습니다");
+        rejectsCancel(leg(80000, 200L), attempt,
+                PaymentEntry.canceled(cancelSucceeded(10L, 200L, 20000, "cx-1"), 31L, NOW), 31L, 30000,
+                "Attempt·Entry·몫 금액이 모두 같지 않습니다");
+        rejectsCancel(leg(80000, 200L), attempt,
+                PaymentEntry.canceled(cancelSucceeded(10L, 201L, 30000, "cx-1"), 31L, NOW), 31L, 30000,
+                "Entry의 Attempt가 일치하지 않습니다");
     }
 }

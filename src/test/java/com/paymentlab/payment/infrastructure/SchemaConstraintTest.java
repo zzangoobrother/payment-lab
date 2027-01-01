@@ -28,6 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -346,16 +347,245 @@ class SchemaConstraintTest extends IntegrationTest {
         assertThat(cancel.sourceRef()).isEqualTo("CANCEL:A:cx-1");
 
         entryRepository.saveAndFlush(PaymentEntry.authorized(authorize, Instant.now()));
-        entryRepository.saveAndFlush(PaymentEntry.canceled(cancel, Instant.now()));
+        entryRepository.saveAndFlush(PaymentEntry.canceled(cancel, null, Instant.now()));
         assertThat(entryRepository.count()).isEqualTo(2);
 
         // 같은 취소 sourceRef를 다른 Leg에서 다시 저장하면 uk_payment_entry_source_ref 위반
         PaymentLeg otherLeg = savedLeg("O-3");
         PaymentAttempt duplicate = succeededCancelAttempt(otherLeg, "M-C2", "cx-1");
         assertThat(duplicate.sourceRef()).isEqualTo(cancel.sourceRef());
-        assertThatThrownBy(() -> entryRepository.saveAndFlush(PaymentEntry.canceled(duplicate, Instant.now())))
+        assertThatThrownBy(() -> entryRepository.saveAndFlush(PaymentEntry.canceled(duplicate, null, Instant.now())))
                 .isInstanceOf(DataIntegrityViolationException.class)
                 .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, "uk_payment_entry_source_ref"));
         assertThat(entryRepository.count()).isEqualTo(2);
+    }
+
+    // 아래는 설계 5.1 "DB가 막는 것"(C-13). 코드를 거치지 않고 SQL로 만들어 DB가 거부하는지 본다
+
+    @Test
+    void canceledAmountCannotLeaveLegAmount() {
+        long legId = savedLeg("O-1").id();
+        String update = "UPDATE payment_leg SET canceled_amount = ? WHERE id = ?";
+
+        assertCheckViolation("chk_payment_leg_canceled_amount", () -> jdbcTemplate.update(update, 1_001, legId));
+        assertCheckViolation("chk_payment_leg_canceled_amount", () -> jdbcTemplate.update(update, -1, legId));
+        assertThat(jdbcTemplate.update(update, 1_000, legId)).isEqualTo(1);
+    }
+
+    @Test
+    void onlyOneCancelInProgressPerPayment() {
+        long paymentId = savedPaymentId("O-1");
+        long first = insertCancel(paymentId, "IN_PROGRESS");
+
+        assertDuplicate("uk_payment_cancel_open", () -> insertCancel(paymentId, "IN_PROGRESS"));
+        // 끝난 취소는 몇 건이든 들어가고, 끝나면 다음 취소를 시작할 수 있다
+        insertCancel(paymentId, "REJECTED");
+        insertCancel(paymentId, "NOT_PROCESSED");
+        jdbcTemplate.update("UPDATE payment_cancel SET status = 'COMPLETED', completed_at = NOW(6) WHERE id = ?",
+                first);
+        insertCancel(paymentId, "IN_PROGRESS");
+    }
+
+    @Test
+    void cancelStatusCompletedAtAndAmountsAreConsistent() {
+        long paymentId = savedPaymentId("O-1");
+        String insert = "INSERT INTO payment_cancel (payment_id, card_amount, point_amount, status, created_at,"
+                + " completed_at) VALUES (?, ?, ?, ?, NOW(6), ?)";
+        java.sql.Timestamp now = java.sql.Timestamp.from(Instant.now());
+
+        assertCheckViolation("chk_payment_cancel_amounts",
+                () -> jdbcTemplate.update(insert, paymentId, 0, 0, "COMPLETED", now));
+        assertCheckViolation("chk_payment_cancel_amounts",
+                () -> jdbcTemplate.update(insert, paymentId, -1, 2, "COMPLETED", now));
+        assertCheckViolation("chk_payment_cancel_status",
+                () -> jdbcTemplate.update(insert, paymentId, 1, 0, "completed", now));
+        assertCheckViolation("chk_payment_cancel_completed_at",
+                () -> jdbcTemplate.update(insert, paymentId, 1, 0, "COMPLETED", null));
+        assertCheckViolation("chk_payment_cancel_completed_at",
+                () -> jdbcTemplate.update(insert, paymentId, 1, 0, "IN_PROGRESS", now));
+    }
+
+    @Test
+    void oneAttemptBelongsToOneCancel() {
+        PaymentAttempt attempt = succeededAttempt("O-1", "A", "M-1", "TX-1");
+        long paymentId = savedPaymentId("O-2");
+        String update = "UPDATE payment_cancel SET attempt_id = ? WHERE id = ?";
+        jdbcTemplate.update(update, attempt.id(), insertCancel(paymentId, "REJECTED"));
+        long second = insertCancel(paymentId, "REJECTED");
+
+        assertDuplicate("uk_payment_cancel_attempt", () -> jdbcTemplate.update(update, attempt.id(), second));
+    }
+
+    @Test
+    void lineCanBeCompletedOnlyOnce() {
+        long paymentId = savedPaymentId("O-1");
+        long quoteId = insertQuote(paymentId);
+        long lineA = insertQuoteLine(quoteId, "A");
+        long lineB = insertQuoteLine(quoteId, "B");
+        long first = insertCancel(paymentId, "COMPLETED");
+        long second = insertCancel(paymentId, "COMPLETED");
+        String insert = "INSERT INTO payment_cancel_item (cancel_id, quote_line_id, completed_line_id)"
+                + " VALUES (?, ?, ?)";
+        jdbcTemplate.update(insert, first, lineA, lineA);
+
+        assertDuplicate("uk_payment_cancel_item_completed", () -> jdbcTemplate.update(insert, second, lineA, lineA));
+        assertDuplicate("uk_payment_cancel_item_line", () -> jdbcTemplate.update(insert, first, lineA, null));
+        assertCheckViolation("chk_payment_cancel_item_completed",
+                () -> jdbcTemplate.update(insert, second, lineA, lineB));
+        // 완료 표시가 없으면 같은 품목이 다른 취소 건에 다시 들어갈 수 있다
+        jdbcTemplate.update(insert, second, lineA, null);
+    }
+
+    @Test
+    void oneEntryPerCancel() {
+        PaymentLeg leg = savedLeg("O-1");
+        long cancelId = insertCancel(leg.paymentId(), "COMPLETED");
+        long otherCancelId = insertCancel(leg.paymentId(), "COMPLETED");
+        insertEntry(leg.id(), "CANCEL", cancelId, "S-1");
+
+        assertDuplicate("uk_payment_entry_leg_action_cancel",
+                () -> insertEntry(leg.id(), "CANCEL", cancelId, "S-2"));
+        // 취소 건이 다르면 같은 Leg에 취소 원장이 더 들어간다
+        insertEntry(leg.id(), "CANCEL", otherCancelId, "S-3");
+    }
+
+    @Test
+    void onlyOneCompensationEntryPerLeg() {
+        long legId = savedLeg("O-1").id();
+        insertEntry(legId, "CANCEL", null, "S-1");
+
+        assertDuplicate("uk_payment_entry_leg_action_cancel", () -> insertEntry(legId, "CANCEL", null, "S-2"));
+    }
+
+    @Test
+    void authorizationEntryCannotBelongToCancel() {
+        PaymentLeg leg = savedLeg("O-1");
+        long cancelId = insertCancel(leg.paymentId(), "COMPLETED");
+
+        assertCheckViolation("chk_payment_entry_authorize_cancel",
+                () -> insertEntry(leg.id(), "AUTHORIZE", cancelId, "S-1"));
+        insertEntry(leg.id(), "AUTHORIZE", null, "S-2");
+    }
+
+    @Test
+    void onePointRestorePerCancelAndLot() {
+        PaymentLeg leg = savedLeg("O-1");
+        long cancelId = insertCancel(leg.paymentId(), "COMPLETED");
+        long reservationLotId = insertReservationLot(leg.id());
+        String insert = "INSERT INTO point_restore_lot (cancel_id, reservation_lot_id, amount) VALUES (?, ?, ?)";
+
+        assertCheckViolation("chk_point_restore_lot_amount",
+                () -> jdbcTemplate.update(insert, cancelId, reservationLotId, 0));
+        jdbcTemplate.update(insert, cancelId, reservationLotId, 10);
+        assertDuplicate("uk_point_restore_lot", () -> jdbcTemplate.update(insert, cancelId, reservationLotId, 10));
+
+        String ledger = "INSERT INTO point_ledger (member_id, action, delta, ref_type, ref_id, created_at)"
+                + " VALUES (1, 'RESTORE', 10, 'CANCEL', ?, NOW(6))";
+        jdbcTemplate.update(ledger, String.valueOf(cancelId));
+        assertDuplicate("uk_point_ledger_ref_action", () -> jdbcTemplate.update(ledger, String.valueOf(cancelId)));
+    }
+
+    @Test
+    void restoredAmountCannotLeaveReservedAmount() {
+        long reservationLotId = insertReservationLot(savedLeg("O-1").id());
+        String update = "UPDATE point_reservation_lot SET restored_amount = ? WHERE id = ?";
+
+        assertCheckViolation("chk_point_reservation_lot_restored",
+                () -> jdbcTemplate.update(update, 101, reservationLotId));
+        assertCheckViolation("chk_point_reservation_lot_restored",
+                () -> jdbcTemplate.update(update, -1, reservationLotId));
+        assertThat(jdbcTemplate.update(update, 100, reservationLotId)).isEqualTo(1);
+    }
+
+    @Test
+    void orderItemAndQuoteRowsAreGuarded() {
+        long orderId = testOrders.create("O-1", Channel.ONLINE, 1_000).id();
+        String item = "INSERT INTO order_item (order_id, item_ref, list_amount, product_discount) VALUES (?, ?, ?, ?)";
+        jdbcTemplate.update(item, orderId, "A", 100, 100);
+        jdbcTemplate.update(item, orderId, "a", 100, 0);
+        assertDuplicate("uk_order_item_ref", () -> jdbcTemplate.update(item, orderId, "A", 100, 0));
+        assertCheckViolation("chk_order_item_list_amount", () -> jdbcTemplate.update(item, orderId, "B", 0, 0));
+        assertCheckViolation("chk_order_item_product_discount", () -> jdbcTemplate.update(item, orderId, "B", 100, 101));
+        assertCheckViolation("chk_order_item_product_discount", () -> jdbcTemplate.update(item, orderId, "B", 100, -1));
+        assertCheckViolation("chk_orders_coupon_discount",
+                () -> jdbcTemplate.update("UPDATE orders SET coupon_discount = -1 WHERE id = ?", orderId));
+
+        long paymentId = savedPaymentId("O-2");
+        long quoteId = insertQuote(paymentId);
+        assertDuplicate("uk_payment_quote_payment", () -> insertQuote(paymentId));
+
+        insertQuoteLine(quoteId, "A");
+        insertQuoteLine(quoteId, "a");
+        assertDuplicate("uk_payment_quote_line_ref", () -> insertQuoteLine(quoteId, "A"));
+        String line = "INSERT INTO payment_quote_line (quote_id, item_ref, list_amount, product_discount,"
+                + " coupon_discount, point_amount, card_amount) VALUES (?, 'B', ?, ?, ?, ?, ?)";
+        // 합이 맞지 않는 줄과, 합은 맞지만 음수가 있는 줄
+        assertCheckViolation("chk_payment_quote_line_amounts",
+                () -> jdbcTemplate.update(line, quoteId, 100, 10, 10, 10, 69));
+        assertCheckViolation("chk_payment_quote_line_amounts",
+                () -> jdbcTemplate.update(line, quoteId, 100, 0, 0, -1, 101));
+    }
+
+    @Test
+    void authorizationIsFoundAmongSeveralCancelEntries() {
+        PaymentLeg leg = savedLeg("O-1");
+        insertEntry(leg.id(), "AUTHORIZE", null, "S-1");
+        insertEntry(leg.id(), "CANCEL", insertCancel(leg.paymentId(), "COMPLETED"), "S-2");
+        insertEntry(leg.id(), "CANCEL", insertCancel(leg.paymentId(), "COMPLETED"), "S-3");
+
+        assertThat(entryRepository.findAuthorization(leg.id())).get().satisfies(entry -> {
+            assertThat(entry.sourceRef()).isEqualTo("S-1");
+            assertThat(entry.cancelId()).isNull();
+        });
+    }
+
+    private void assertCheckViolation(String constraint, ThrowingCallable insert) {
+        assertThatThrownBy(insert)
+                .satisfies(e -> assertViolation(e, MYSQL_ER_CHECK_CONSTRAINT_VIOLATED, constraint));
+    }
+
+    private void assertDuplicate(String constraint, ThrowingCallable insert) {
+        assertThatThrownBy(insert)
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, constraint));
+    }
+
+    private long insertCancel(long paymentId, String status) {
+        jdbcTemplate.update("INSERT INTO payment_cancel (payment_id, card_amount, point_amount, status, created_at,"
+                + " completed_at) VALUES (?, 100, 0, ?, NOW(6), IF(? = 'IN_PROGRESS', NULL, NOW(6)))",
+                paymentId, status, status);
+        return maxId("payment_cancel");
+    }
+
+    private long insertQuote(long paymentId) {
+        jdbcTemplate.update("INSERT INTO payment_quote (payment_id, coupon_discount, created_at)"
+                + " VALUES (?, 0, NOW(6))", paymentId);
+        return maxId("payment_quote");
+    }
+
+    private long insertQuoteLine(long quoteId, String itemRef) {
+        jdbcTemplate.update("INSERT INTO payment_quote_line (quote_id, item_ref, list_amount, product_discount,"
+                + " coupon_discount, point_amount, card_amount) VALUES (?, ?, 100, 10, 10, 10, 70)", quoteId, itemRef);
+        return maxId("payment_quote_line");
+    }
+
+    private void insertEntry(long legId, String action, Long cancelId, String sourceRef) {
+        jdbcTemplate.update("INSERT INTO payment_entry (leg_id, action, amount, source_ref, cancel_id, created_at)"
+                + " VALUES (?, ?, 100, ?, ?, NOW(6))", legId, action, sourceRef, cancelId);
+    }
+
+    /** 예약 금액 100의 예약 적립분 하나. */
+    private long insertReservationLot(long legId) {
+        jdbcTemplate.update("INSERT INTO point_lot (member_id, earn_ref, earned_amount, remaining, reserved,"
+                + " expires_at, created_at) VALUES (1, 'earn-1', 100, 100, 0, NOW(6), NOW(6))");
+        jdbcTemplate.update("INSERT INTO point_reservation (leg_id, member_id, amount, status, expires_at, version,"
+                + " created_at, updated_at) VALUES (?, 1, 100, 'CONFIRMED', NOW(6), 0, NOW(6), NOW(6))", legId);
+        jdbcTemplate.update("INSERT INTO point_reservation_lot (reservation_id, lot_id, amount) VALUES (?, ?, 100)",
+                maxId("point_reservation"), maxId("point_lot"));
+        return maxId("point_reservation_lot");
+    }
+
+    private long maxId(String table) {
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM " + table, Long.class);
     }
 }

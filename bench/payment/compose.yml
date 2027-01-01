@@ -22,6 +22,8 @@ services:
     ports: ["127.0.0.1:18091:8090"]
     environment:
       MOCKPG_PROVIDER_ID: A
+      # 취소 장애 주입은 cancel-kill 명령에서만 켠다
+      MOCKPG_ADMIN_FAULT_INJECTION_ENABLED: "${BENCH_MOCK_FAULTS:-false}"
       MOCKPG_DB_URL: "jdbc:mysql://mysql:3306/mockpg?createDatabaseIfNotExist=true"
       MOCKPG_DB_USERNAME: root
       MOCKPG_DB_PASSWORD: root
@@ -31,6 +33,7 @@ services:
     ports: ["127.0.0.1:18092:8090"]
     environment:
       MOCKPG_PROVIDER_ID: B
+      MOCKPG_ADMIN_FAULT_INJECTION_ENABLED: "${BENCH_MOCK_FAULTS:-false}"
       MOCKPG_DB_URL: "jdbc:mysql://mysql:3306/mockpg_b?createDatabaseIfNotExist=true"
       MOCKPG_DB_USERNAME: root
       MOCKPG_DB_PASSWORD: root

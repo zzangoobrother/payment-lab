@@ -177,35 +177,117 @@ curl -i -X POST http://localhost:8080/v1/payments \
 
 ## 취소 API
 
-전액 취소만 지원한다(카드 단독, 카드+포인트, 포인트 단독). 복합결제는 카드 취소가 확정되는 트랜잭션에서 포인트를 원래 Lot으로 복원하고, 복원한 Lot이 이미 만료됐으면 같은 트랜잭션에서 만료 처리한다. 포인트 단독 결제는 결제사 호출 없이 바로 200 `CANCELED`다. 본문은 없고 `Idempotency-Key` 헤더가 필수다. 같은 키로 다시 요청하면 새 취소를 만들지 않고 현재 상태로 응답한다.
+`POST /v1/payments/{id}/cancel`. `Idempotency-Key` 헤더가 필수이고 본문은 선택이다.
+
+| 요청 | 뜻 |
+|---|---|
+| 본문 없음(0바이트) | 남은 것 전부를 취소한다 |
+| `{"itemRefs":["B"]}` | 그 품목만 취소한다(부분 취소) |
+
+품목을 고른 취소는 결제할 때 **금액 확정본**(품목마다 카드와 포인트 부담액을 확정해 저장한 것)이 만들어진 결제에서만 된다. 확정본은 주문에 품목(`order_item`)이 있을 때 생긴다. 카드 몫이 있으면 결제사에 그 금액만 취소하고, 포인트 몫은 만료가 늦은 적립분부터 복원한다. 복원한 적립분이 이미 만료됐으면 같은 트랜잭션에서 만료 처리한다. 카드 몫이 0인 취소(포인트 단독 결제 포함)는 결제사를 부르지 않고 바로 끝난다.
+
+한 결제에서 **진행 중인 취소는 하나**다([ADR 0012](adr/0012-one-cancel-at-a-time.md)). 부분 취소가 끝나도 결제 상태는 `PAID`이고, 남은 것이 없으면 `CANCELED`다.
+
+### 품목 주문 넣기와 호출 예
+
+품목별 (`list_amount` − `product_discount`)의 합에서 `coupon_discount`를 뺀 값이 `orders.amount`와 같아야 한다. 다르면 결제가 422 `AMOUNT_MISMATCH`다.
+
+```bash
+docker exec -i payment-lab-mysql mysql -upaymentlab -ppaymentlab payment_lab <<'SQL'
+INSERT INTO orders (order_ref, channel, member_id, amount, coupon_discount, created_at)
+VALUES ('O-3001', 'ONLINE', 1, 85000, 5000, NOW(6));
+SET @order_id = LAST_INSERT_ID();
+INSERT INTO order_item (order_id, item_ref, list_amount, product_discount)
+VALUES (@order_id, 'A', 60000, 6000), (@order_id, 'B', 40000, 4000);
+SQL
+```
+
+위 주문을 카드 65,000원, 포인트 20,000P로 결제하면(위 "복합결제와 포인트 단독 결제"의 형식) A는 카드 39,000원과 12,000P, B는 카드 26,000원과 8,000P로 확정된다.
 
 ```bash
 PAYMENT_ID=<결제 생성 응답의 paymentId>
 
+# 품목 B만 취소
 curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
   -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1' \
-  -H 'Idempotency-Key: cancel-0001'
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: cancel-0001' \
+  -d '{"itemRefs":["B"]}'
+
+# 남은 것 전부 취소(본문 없음)
+curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
+  -H "X-Client-Token: $PAYMENT_ONLINE_TOKEN" -H 'X-Member-Id: 1' \
+  -H 'Idempotency-Key: cancel-0002'
 ```
 
-응답 본문 예시(카드 단독 결제). 복합결제면 `legs`에 `POINT` Leg가 함께 나온다.
+### 본문 규칙
+
+본문 검사는 결제 요청보다 엄격하다. 본문이 없으면 "전부 취소"라서, 본문을 잘못 읽으면 고객이 고르지 않은 것까지 취소되기 때문이다. 아래는 모두 400 `INVALID_REQUEST`이고 아무것도 바뀌지 않는다.
+
+- `Content-Type`이 `application/json`과 맞지 않는 본문, `multipart/*` 요청
+- `{}`, `null`, 빈 목록, `itemRefs` 말고 다른 필드, JSON 뒤에 붙은 값
+- `itemRefs`가 100개를 넘거나 중복이 있거나, 빈 문자열·공백뿐인 값·64자를 넘는 값·짝 없는 서로게이트가 든 값
+- 128KiB를 넘는 본문
+- 0바이트로 읽혔지만 `Content-Length`가 0보다 크거나, 길이를 알 수 없는 폼 형식인 요청
+
+병합 전 검토에서 `multipart/form-data`로 품목 하나를 보낸 요청이 빈 본문으로 읽혀 전액이 취소되는 것을 실제 HTTP 요청으로 찾았다. 설정(`spring.servlet.multipart.enabled: false`)과 코드에서 막았다. 이 설정은 켜지 않는다.
+
+### 판정 순서
+
+결제를 잠근 뒤 위에서부터 정한다. "대상"은 `itemRefs`의 품목이고, 본문이 없으면 아직 취소가 끝나지 않은 품목 전부다. 같은 키의 재생은 이 판정보다 먼저다.
+
+| 순서 | 조건 | 응답 |
+|---|---|---|
+| 1 | 결제가 `PAID`·`CANCELING`·`CANCELED`가 아니다 | 409 `PAYMENT_NOT_CANCELABLE` |
+| 2 | 본문이 없고 결제가 `CANCELED` | 200 |
+| 3 | 확정본이 없는 결제에 `itemRefs`를 보냈다 | 409 `PARTIAL_CANCEL_NOT_SUPPORTED` |
+| 4 | 확정본에 없는 품목이 있다(대소문자를 구분한다) | 422 `UNKNOWN_ITEM` |
+| 5 | 대상의 낼 금액이 모두 0이다 | 422 `NOTHING_TO_CANCEL` |
+| 6 | 대상과 품목 집합이 똑같은 취소가 진행 중이거나 완료됐다(낼 금액이 0인 품목은 빼고 비교) | 그 취소의 결과(202 또는 200). 새 취소를 만들지 않는다 |
+| 7 | 다른 취소가 진행 중이다 | 409 `CANCEL_IN_PROGRESS` |
+| 8 | 대상에 이미 취소한 품목이 있다 | 409 `ITEM_ALREADY_CANCELED` |
+| 9 | 그 밖 | 취소를 시작한다 |
+
+확정본이 없는 결제의 본문 없는 취소는 품목 대신 결제 전체가 대상이다. 진행 중이면 202다.
+
+**낼 금액이 0인 품목**(할인으로 카드와 포인트 몫이 모두 0)은 혼자 취소할 수 없다. 낼 금액이 있는 품목과 함께 고르면 같이 취소된다. 고르지 않고 남겨 두면, 낼 금액이 있는 품목이 모두 취소되는 마지막 취소에 저절로 들어간다. 그 전에 A만 취소해 놓고 `["A","GIFT"]`(GIFT가 0원 품목)를 요청하면 6번에 해당해 **A의 취소 결과로 200**이 온다. GIFT는 취소되지 않은 채이고 마지막 취소에서 함께 취소된다. 품목이 취소됐는지는 상태 코드가 아니라 `items[].canceled`로 확인한다.
+
+### 응답과 다음에 할 일
+
+| 응답 | 의미 | 호출자가 할 일 |
+|---|---|---|
+| 200 | 이 취소가 완료됐다(본문 없는 요청이 이미 `CANCELED`인 결제를 만난 경우 포함). 결제는 보통 남은 것이 있으면 `PAID`, 없으면 `CANCELED`다. 다만 그사이 다음 취소가 시작됐으면 본문의 `status`는 `CANCELING`일 수 있다 | 없음. 이 취소의 성공은 상태 코드로 판단한다 |
+| 202 | 이 취소가 처리 중이다(보통 `status: CANCELING`). 결제사 응답이 유실됐거나 아직 확정되지 않았다. 복구 작업자가 조회로 확정한다 | **같은 키**로 다시 보내거나 `GET /v1/payments/{id}`로 확인한다. 결제가 `PAID`로 돌아왔는데 그 품목이 `canceled: false`면 같은 키로 다시 보내 422를 확인한다 |
+| 422 `CANCEL_REJECTED` | 이 취소 건이 결제사의 거절이나 미처리 확정으로 닫혔다(항상 명시적 거절은 아니다). 누적 취소액과 품목은 그대로다 | 다시 취소하려면 **새 키**. 취소 건에 연결된 같은 키는 계속 422다(V15 이전의 키는 아래 참고) |
+| 409 `CANCEL_IN_PROGRESS` | 다른 품목의 취소가 진행 중이다 | 앞 취소가 끝난 뒤 다시 보낸다. **같은 키**를 써도 된다 |
+| 409 `ITEM_ALREADY_CANCELED` | 대상에 이미 취소한 품목이 있다 | 조회해 남은 품목만 보낸다 |
+| 409 `PARTIAL_CANCEL_NOT_SUPPORTED` | 확정본이 없는 결제다 | 본문 없이 전액 취소한다 |
+| 422 `UNKNOWN_ITEM`, `NOTHING_TO_CANCEL` | 없는 품목, 낼 금액이 0인 대상 | 요청을 고친다 |
+| 503 `PROVIDER_UNAVAILABLE` | 원거래 결제사의 회로가 열렸거나 설정에 없다. 카드 몫이 있는 취소만 해당한다 | 회복된 뒤 **같은 키**로 다시 보낸다 |
+| 409 `PAYMENT_NOT_CANCELABLE` | `PROCESSING`·`UNKNOWN`·`RECOVERING`·`FAILED` 결제 | 취소할 수 없다. 미확정이면 확정된 뒤에 다시 확인한다 |
+| 409 `IDEMPOTENCY_KEY_REUSED` | 같은 회원(POS는 채널 전체)의 취소 키를 다른 결제나 다른 품목 목록에 썼다(목록의 순서는 상관없다) | 새 키를 쓴다 |
+| 400 `IDEMPOTENCY_KEY_REQUIRED` | `Idempotency-Key` 누락 또는 공백 | 키를 넣는다 |
+| 400 `INVALID_REQUEST` | 본문 규칙 위반, 숫자가 아닌 paymentId, 100자를 넘는 키, 키 헤더 두 번 | 요청을 고친다 |
+| 401 `UNAUTHENTICATED` | 신원 헤더가 없거나 틀림(위 "결제 API의 호출자") | 헤더를 고친다 |
+| 404 `PAYMENT_NOT_FOUND` | 대상 결제가 없거나 호출자의 결제가 아니다 | paymentId를 확인한다 |
+
+답을 받지 못했으면 **같은 키**로 다시 보낸다. 새 취소를 만들지 않고 그 키가 가리키는 취소 건의 상태로 답한다. 취소를 시작하기 전에 거절한 요청(409 `PAYMENT_NOT_CANCELABLE`·`PARTIAL_CANCEL_NOT_SUPPORTED`·`CANCEL_IN_PROGRESS`·`ITEM_ALREADY_CANCELED`, 422 `UNKNOWN_ITEM`·`NOTHING_TO_CANCEL`, 503)은 멱등 기록을 남기지 않는다.
+
+**V15 이전에 만든 취소 키는 다르다.** 취소 건에 연결돼 있지 않아 **지금의 결제 상태**로 답한다. `CANCELED`면 200, `CANCELING`이면 202, `PAID`면 422다. 그래서 거절돼 422였던 키도 뒤에 다른 키의 취소가 진행 중이면 202, 전액 취소가 완료됐으면 200이 나온다. 이 200과 202는 옛 키의 취소가 성공했다는 뜻이 아니다.
+
+### 응답 본문
+
+결제와 각 Leg에 `canceledAmount`(누적 취소액)가 있고, 확정본이 있는 결제에는 `items`가 있다. 확정본이 없으면 `items` 필드 자체가 없다. `items[].canceled`는 그 품목의 취소가 **완료됐는지**이고 진행 중이면 `false`다. 위 예에서 B만 취소한 결과다.
 
 ```json
-{"paymentId":1,"status":"CANCELED","amount":80000,"legs":[{"method":"CARD","amount":80000,"status":"CANCELED"}],"updatedAt":"2026-12-19T00:00:00.123456Z"}
+{"paymentId":1,"status":"PAID","amount":85000,"canceledAmount":34000,
+ "legs":[{"method":"CARD","amount":65000,"status":"APPROVED","canceledAmount":26000},
+         {"method":"POINT","amount":20000,"status":"APPROVED","canceledAmount":8000}],
+ "items":[{"itemRef":"A","cardAmount":39000,"pointAmount":12000,"canceled":false},
+          {"itemRef":"B","cardAmount":26000,"pointAmount":8000,"canceled":true}],
+ "updatedAt":"2027-01-01T00:00:00.123456Z"}
 ```
 
-| 응답 | 의미 |
-|---|---|
-| 200 | 취소 완료(`status: CANCELED`). 이미 취소된 결제도 200 |
-| 202 | 처리 중(`status: CANCELING`). 결제사 응답이 유실됐거나 아직 확정되지 않았다. 복구 작업자가 조회로 확정하므로 취소를 다시 보내지 말고 `GET /v1/payments/{id}`로 확인한다 |
-| 422 `CANCEL_REJECTED` | 결제사가 거절했다. 또는 거절·미처리 확정으로 PAID에 돌아온 결제를 같은 취소 키로 다시 요청한 경우다(항상 결제사의 명시적 거절은 아니다). 새 취소에는 새 키를 쓴다 |
-| 400 `IDEMPOTENCY_KEY_REQUIRED` | `Idempotency-Key` 누락 또는 공백 |
-| 400 `INVALID_REQUEST` | 숫자로 변환할 수 없는 paymentId, 100자 초과 `Idempotency-Key`, 또는 `Idempotency-Key` 헤더를 두 번 이상 보낸 경우 |
-| 401 `UNAUTHENTICATED` | 신원 헤더가 없거나 틀림(위 "결제 API의 호출자") |
-| 404 `PAYMENT_NOT_FOUND` | 대상 결제 없음. 또는 호출자의 결제가 아님 |
-| 409 `IDEMPOTENCY_KEY_REUSED` | 같은 회원(POS는 채널 전체)의 취소 키를 다른 paymentId에 사용 |
-| 409 `PAYMENT_NOT_CANCELABLE` | PROCESSING·UNKNOWN·RECOVERING·FAILED 결제 |
-
-오류 본문은 `{"code": "CANCEL_REJECTED", ...}`처럼 오류 코드만 담고 결제사 거절 코드는 넣지 않는다.
+오류 본문은 `{"code": "CANCEL_REJECTED", ...}`처럼 오류 코드와 고정 문구만 담고 금액과 결제사 거절 코드는 넣지 않는다.
 
 ## 복구 설정
 
@@ -279,6 +361,31 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 **Phase 5b 마이그레이션(V14).** V14는 `reconciliation_issue`에 이슈가 `OPEN`이 된 시각(`opened_at`)과 인덱스 둘(`reconciliation_issue (opened_at, resolved_at)`, `point_reservation (status, created_at)`)을 더한다. **적용하기 전에 옛 버전 앱을 모두 내린다.** 옛 앱은 이 컬럼을 몰라, 새 앱이 끝낸 이슈를 옛 앱이 다시 열면 앞선 `opened_at`이 남아 끝나 있던 기간까지 처리시간에 들어간다. 기존 행의 `opened_at`은 비워 두며, 비어 있는 이슈는 평균 처리시간에서 빠진다.
 
 Phase 5b부터 `/actuator/**`는 결제 API 포트(8080)에서 열리지 않고 관리 포트(8081)에서만 열린다. 8080의 `/actuator/health`를 보던 점검이 있으면 8081로 바꾼다. 다만 8081은 `127.0.0.1`에만 열려 **같은 호스트에서만 닿는다.** 다른 호스트의 로드 밸런서나 감시 도구가 점검한다면 주소를 바꿔야 하며, 그 전에 "지표와 알림 (Phase 5b)"의 "관리 포트와 주소" 절을 본다. 한 호스트에 앱을 둘 띄우면 `SERVER_PORT`뿐 아니라 `MANAGEMENT_SERVER_PORT`도 서로 다르게 줘야 한다.
+
+**Phase 6b 배포(앱 `V15`, Mock `V5`).** 부분 취소를 담는 스키마다. V15는 **진행 중인 고객 취소(`CANCELING`)가 남아 있으면 실패한다.** 그런 결제에는 취소 건이 없어 새 코드가 이어받을 수 없다. 앱이 기동할 때 Flyway가 적용하므로 옛 앱을 모두 내린 뒤 새 앱을 띄운다.
+
+1. Mock 결제사를 먼저 새 버전으로 올린다. 옛 Mock은 부분 취소를 `AMOUNT_NOT_FULL`로 거절한다.
+2. 새 취소 요청을 앞단에서 막는다. 옛 앱은 복구 작업을 계속 돌리게 둔다.
+3. 아래 읽기 전용 SQL의 결과가 0행이 될 때까지 기다린다.
+
+   ```sql
+   SELECT p.id AS payment_id, p.updated_at, t.id AS task_id, t.state, t.last_outcome, t.last_failure
+   FROM payment p
+   LEFT JOIN payment_leg l ON l.payment_id = p.id AND l.method = 'CARD'
+   LEFT JOIN recovery_task t ON t.attempt_id = l.active_attempt_id AND t.task_type = 'INQUIRE_CANCELLATION'
+   WHERE p.status = 'CANCELING';
+   ```
+
+4. 행이 남으면 까닭을 본다. `last_outcome = CANCEL_CONFLICT`는 기다려도 풀리지 않는다(아래 "CONFLICT 건의 운영자 대조"). `state = PARKED`는 원인을 없애고 재시도한다(아래 "격리(PARKED) 작업 점검 절차"). 앱에는 충돌을 확정하는 기능이 없으므로, **남은 건을 운영자가 결제사 기록과 대조해 정리하기 전에는 올릴 수 없다.** 보상 취소 중인 `RECOVERING` 결제는 막지 않는다.
+5. 옛 앱을 모두 내리고 3의 SQL을 다시 실행한 뒤 DB를 백업하고 새 앱을 띄운다.
+
+**V15가 실패했을 때.** 첫 문장이 `CANCELING`을 검사하므로 이 까닭(`chk_payment_v15_no_canceling`)의 실패라면 스키마는 바뀌지 않는다. 다만 MySQL은 DDL을 되돌리지 못해 Flyway 이력에 실패한 행이 남고, 그대로는 다시 적용되지 않는다. 원인을 없앤 뒤 이력을 정리한다. 저장소에는 Flyway 명령 도구가 없으므로 Flyway CLI의 `repair`를 쓰거나 아래처럼 실패한 행을 지운다.
+
+```sql
+DELETE FROM flyway_schema_history WHERE version = '15' AND success = 0;
+```
+
+첫 문장 **뒤에서** 실패했다면 앞 문장의 표와 열이 남아 있으므로 이력만 고쳐서는 안 된다. 백업에서 되돌린다.
 
 ## 결제사 승인 기록 보존 전제
 
@@ -509,7 +616,7 @@ curl -s -X POST http://localhost:8080/v1/ops/recovery-tasks/17/retry \
 
 ### CONFLICT 건의 운영자 대조
 
-결제사에서 원거래가 이미 **다른 취소 요청 ID로 취소**됐다면 취소 조회가 `CONFLICT`를 돌려준다. 앱은 확정하지 않고 결제를 CANCELING으로 유지하며(`last_outcome = CANCEL_CONFLICT`, 격리하지 않고 계속 조회) 상태에 들어올 때 `취소 조회 충돌` WARN을 한 번 남긴다. 앱과 결제사 기록이 어긋난 것이라 자동으로 풀 수 없고 재시도로도 풀리지 않는다.
+결제사의 **남은 금액**(승인 금액 − 성공한 취소의 합)이 앱이 아는 것과 다르면 취소 조회가 `CONFLICT`를 돌려준다. 두 가지다. 남은 금액보다 큰 취소를 보내 결제사가 409 `ALREADY_CANCELED`로 기록한 요청, 또는 결제사에 기록이 없고 유효 기한(5분)이 지났는데 남은 금액이 0인 요청이다. 앞선 부분 취소가 있어도 남은 금액이 있으면 충돌이 아니라 `NOT_FOUND_FINAL`(미처리 확정)이다. 앱은 확정하지 않고 결제를 CANCELING으로 유지하며(`last_outcome = CANCEL_CONFLICT`, 격리하지 않고 계속 조회) 상태에 들어올 때 `취소 조회 충돌` WARN을 한 번 남긴다. 앱과 결제사 기록이 어긋난 것이라 자동으로 풀 수 없고 재시도로도 풀리지 않는다.
 
 1. WARN 로그의 paymentId로 결제와 취소 Attempt를 확인한다(`last_outcome = CANCEL_CONFLICT`, 결제 CANCELING).
 2. 결제사 측 원장(실제 결제사라면 거래·정산 조회)에서 원거래의 취소 기록과 그 취소 요청의 출처를 확인한다.
@@ -534,6 +641,40 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 같은 조건은 정산 대사(`RECONCILE`)에서도 `ORPHAN_POINT_RESERVATION` 이슈(`sourceRef`는 `RESERVATION:{예약 ID}`)로 잡힌다. 예약이 HELD가 아니게 되면 다음 대사에서 `RESOLVED`가 된다(아래 "정산 대사").
 
 위 SQL은 HELD로 남은 예약만 찾는다. 예약이 없거나 이미 다른 상태라 보상 취소로 간 건은 1의 WARN으로 확인한다.
+
+## 취소 금액 대조
+
+앱 DB 안에서 누적 취소액, 취소 원장, 취소 건, 포인트 복원이 서로 맞는지 보는 읽기 전용 SQL이다. **두 조회 모두 결과가 0행이어야 한다.** 앱과 결제사의 대조는 여기에 없다(아래 "정산 대사"의 승인 대사).
+
+Leg의 누적 취소액과 상태가 취소 원장의 합과 맞는지 본다.
+
+```sql
+SELECT g.payment_id, g.id AS leg_id, g.method, g.status, g.amount, g.canceled_amount,
+       COALESCE(SUM(e.amount), 0) AS ledger_canceled
+FROM payment_leg g
+LEFT JOIN payment_entry e ON e.leg_id = g.id AND e.action = 'CANCEL'
+GROUP BY g.id
+HAVING g.canceled_amount <> ledger_canceled
+    OR (g.status = 'CANCELED') <> (g.canceled_amount = g.amount);
+```
+
+취소 건마다 원장의 합, 적립분별 복원, 포인트 원장이 몫과 맞는지 본다. 완료(`COMPLETED`)가 아닌 취소 건에는 원장도 복원도 없어야 한다. 보상 취소와 V15 이전의 취소는 취소 건이 없어 첫 번째 조회만 본다.
+
+```sql
+SELECT * FROM (
+    SELECT c.id AS cancel_id, c.payment_id, c.status, c.card_amount, c.point_amount,
+           (SELECT COALESCE(SUM(e.amount), 0) FROM payment_entry e WHERE e.cancel_id = c.id) AS ledger_amount,
+           (SELECT COALESCE(SUM(r.amount), 0) FROM point_restore_lot r WHERE r.cancel_id = c.id) AS restore_lot_amount,
+           (SELECT COALESCE(SUM(g.delta), 0) FROM point_ledger g
+             WHERE g.ref_type = 'PAYMENT_CANCEL' AND g.ref_id = CAST(c.id AS CHAR) AND g.action = 'RESTORE') AS restore_ledger_amount
+    FROM payment_cancel c
+) t
+WHERE t.ledger_amount <> IF(t.status = 'COMPLETED', t.card_amount + t.point_amount, 0)
+   OR t.restore_lot_amount <> IF(t.status = 'COMPLETED', t.point_amount, 0)
+   OR t.restore_ledger_amount <> IF(t.status = 'COMPLETED', t.point_amount, 0);
+```
+
+어긋난 행이 있으면 자동으로 고치는 기능은 없다. 같은 트랜잭션에서 함께 쓰는 값이라 정상 동작에서는 어긋나지 않으므로, 코드 결함이나 DB 직접 수정을 의심하고 조사한다.
 
 ## 보상 취소
 
@@ -700,6 +841,7 @@ WHERE r.status = 'HELD' AND l.status = 'FAILED';
 | ⑥ | `CLOSE_SETTLEMENT` | 보내면 400 | 검증된 지급 그룹을 D의 다음 회차로 확정한다. 대기 중인 조정도 들어간다. 오늘 영업일은 400이다 |
 
 - ⑤는 이슈를 `settlement.reconcile.chunk-size`(기본 500) 단위의 묶음마다 커밋한다(입금·파일 도착·내부 점검은 단위마다). 중간에 실패하면 그 묶음만 롤백되고 앞서 커밋한 이슈는 남는다. 파일과 정책은 반영됐다고 표시하지 않으므로 같은 영업일로 ⑤를 다시 실행한다.
+- **매입 전에 부분 취소(카드 승인액의 일부만 취소)한 날은 ①을 두 번 이상 실행한다.** 카드가 전액 취소됐으면 결제가 `PAID`여도 매입과 환불이 상계되고, 포인트만 취소했으면 환불 청구가 없다. 취소분의 환불 청구는 매입이 접수된 뒤에야 만들어진다. 응답이 정상이면 첫 실행은 환불을 미루고(`counts.deferred`) 두 번째 실행이 만들어 보낸다. 첫 실행에서 매입의 응답이 유실되면 두 번째 실행이 매입을 확정하고, 환불은 세 번째 실행에서야 나간다. 그러므로 횟수를 세지 말고, 같은 영업일로 **마지막 실행의 `counts.deferred`와 `counts.unknown`이 모두 0이 될 때까지** 실행한 뒤 ③으로 간다. 환불이 남은 채 넘어가면 그 환불은 이후 영업일의 ①에서 청구돼 늦게 매입되고, `ACQUISITION_LATE`가 열려 **그 지급 그룹은 운영자가 이슈를 수동 종결할 때까지 마감되지 않는다.** 스케줄을 켰으면 청구 기한(`settlement.schedule.submit-wait`) 안에서는 ①을 스스로 다시 실행한다. 기한을 넘기면 같은 일이 생긴다.
 - ⑥은 ⑤ 뒤에 실행한다. 확정할 것이 없으면 회차를 만들지 않고 성공한다. 몇 번이든 실행할 수 있다.
 그 뒤 입금일마다 은행 입금 파일을 업로드하고, 이후 영업일의 `RECONCILE`이 새 원천과 열린 이슈를 다시 평가한다.
 
@@ -1129,7 +1271,7 @@ docker exec -i payment-lab-mysql mysql -upaymentlab -ppaymentlab --default-chara
 | `DUPLICATE_EXTERNAL` | 승인 | `MANUAL` | 요청 ID 하나에 외부 거래 ID가 다른 기록이 둘 이상이다 | 결제사에 이중 승인·취소 여부를 확인한다 |
 | `AMOUNT_MISMATCH` | 승인 | `MANUAL` | 승인·취소 금액이 다르다 | `expectedAmount`(내부)와 `actualAmount`(결제사)를 결제사 원장과 대조한다 |
 | `EXTERNAL_ID_MISMATCH` | 승인 | `MANUAL` | 외부 거래 ID(취소는 원승인 ID 포함)가 다르다 | 결제사 원장에서 어느 거래인지 확인한다 |
-| `ACQUISITION_REJECTED` | 매입 | `MANUAL` | 청구가 거절됐거나 매입 결과가 거절이다 | `detail`의 거절 코드(또는 `RESULT_REJECTED`)를 보고 결제사에 확인한다. `ALREADY_CANCELED`는 내부 취소가 확정되면 다음 대사에서 풀린다(단 그 청구에 매입 결과가 있으면 풀리지 않는다). `REQUEST_ID_CONFLICT`는 요청 ID 충돌이다. 같은 요청 ID로 다른 내용이 접수돼 있으므로 결제사에 그 요청 ID의 접수 내역을 확인한다 |
+| `ACQUISITION_REJECTED` | 매입 | `MANUAL` | 청구가 거절됐거나 매입 결과가 거절이다 | `detail`의 거절 코드(또는 `RESULT_REJECTED`)를 보고 결제사에 확인한다. `ALREADY_CANCELED`는 내부에서 **전액** 취소가 확정되면 다음 대사에서 풀린다(부분 취소만 있으면 남은 금액이 청구되지 않은 것이라 풀리지 않는다. 그 청구에 매입 결과가 있어도 풀리지 않는다). `REQUEST_ID_CONFLICT`는 요청 ID 충돌이다. 같은 요청 ID로 다른 내용이 접수돼 있으므로 결제사에 그 요청 ID의 접수 내역을 확인한다 |
 | `UNEXPECTED_ACQUISITION` | 매입 | `MANUAL` | 청구하지 않은(또는 보내기 전이거나 거절·상쇄된) 건의 매입 결과가 왔다 | 매입 결과 파일과 결제사 원장을 대조한다 |
 | `ACQUISITION_KIND_MISMATCH` | 매입 | `MANUAL` | 매입·환불 종류가 청구와 다르다 | 결제사에 확인한다 |
 | `ACQUISITION_ORIGINAL_MISMATCH` | 매입 | `MANUAL` | 결과의 원승인이 청구와 다르다. 다른 쪽이 같은 요청 ID로 접수한 매입일 수 있다. 금액·지연은 비교하지 않는다 | 결제사에 그 요청 ID의 접수 내역을 확인한다. 청구가 `REJECTED`로 확정된 뒤에도 이 이슈는 `OPEN`으로 남는다(확정된 청구의 결과는 존재 여부 유형만 평가한다) |

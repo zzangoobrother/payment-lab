@@ -15,6 +15,7 @@ import urllib.request
 import uuid
 
 import audit
+import cancel_kill
 import channel
 import environment
 import faults
@@ -81,6 +82,7 @@ def parser():
     mixed.add_argument('--delay', type=int, choices=(100, 300), default=100, help='결제사 응답 지연(ms)')
     mixed.add_argument('--warm', type=int, default=15)
     mixed.add_argument('--seconds', type=positive, default=120)
+    measured('cancel-kill', '부분 취소 도중 앱을 SIGKILL하고 다시 띄운다')
     return root
 
 
@@ -429,6 +431,9 @@ def main(argv=None):
             result = audit.run()
             audit.report(result)
             return 0 if result['passed'] else 1
+        if args.command == 'cancel-kill':
+            # 주문, 장애 주입, 검산이 다른 측정과 달라 measurement()를 쓰지 않는다
+            return cancel_kill.run(args)
         return measurement(args)
     finally:
         held.close()

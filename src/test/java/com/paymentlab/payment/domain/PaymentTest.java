@@ -116,7 +116,7 @@ class PaymentTest {
 
         // Entry가 승인 원장이 아님
         Evidence cancelEntry = new Evidence();
-        cancelEntry.entry = PaymentEntry.canceled(canceledAttempt(10L, 100L, 80000, "cx-1"), NOW);
+        cancelEntry.entry = PaymentEntry.canceled(canceledAttempt(10L, 100L, 80000, "cx-1"), null, NOW);
         assertNotPaid(cancelEntry);
 
         // 금액 불일치: Leg, Entry 각각
@@ -175,8 +175,9 @@ class PaymentTest {
         PaymentEntry authorization;
         PaymentEntry entry;
 
-        List<LegLedger> ledgers() {
-            return List.of(new LegLedger(leg, authorization, entry));
+        List<CancelLedger> ledgers() {
+            return List.of(new CancelLedger(leg, authorization, Money.won(80000), entry, LegStatus.CANCELING,
+                    Money.ZERO, entry.amount()));
         }
 
         CancelEvidence_() {
@@ -189,8 +190,8 @@ class PaymentTest {
             leg.assignActiveAttempt(100L);
             leg.approve();
             leg.startCancel(200L);
-            leg.markCanceled();
-            entry = PaymentEntry.canceled(attempt, NOW);
+            leg.completeCancel(Money.won(80000));
+            entry = PaymentEntry.canceled(attempt, CANCEL_ID, NOW);
         }
     }
 
@@ -237,21 +238,21 @@ class PaymentTest {
         assertThat(canceling.status()).isEqualTo(PaymentStatus.CANCELING);
 
         CancelEvidence_ done = new CancelEvidence_();
-        done.payment.markCanceled(done.ledgers(), NOW);
+        done.payment.completeCancel(CANCEL_ID, done.ledgers(), NOW);
         assertThatThrownBy(() -> done.payment.startCancel(NOW)).isInstanceOf(IllegalStateException.class);
         assertThat(done.payment.status()).isEqualTo(PaymentStatus.CANCELED);
     }
 
     @Test
-    void markCanceledSucceedsWithFullEvidence() {
+    void completeCancelSucceedsWithFullEvidence() {
         CancelEvidence_ ev = new CancelEvidence_();
-        ev.payment.markCanceled(ev.ledgers(), NOW.plusSeconds(9));
+        ev.payment.completeCancel(CANCEL_ID, ev.ledgers(), NOW.plusSeconds(9));
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.CANCELED);
         assertThat(ev.payment.updatedAt()).isEqualTo(NOW.plusSeconds(9));
     }
 
     private static void assertNotCanceled(CancelEvidence_ ev) {
-        assertThatThrownBy(() -> ev.payment.markCanceled(ev.ledgers(), NOW.plusSeconds(9)))
+        assertThatThrownBy(() -> ev.payment.completeCancel(CANCEL_ID, ev.ledgers(), NOW.plusSeconds(9)))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(ev.payment.status()).isEqualTo(PaymentStatus.CANCELING);
         assertThat(ev.payment.updatedAt()).isEqualTo(NOW);
@@ -263,16 +264,17 @@ class PaymentTest {
         leg.approve();
         if (canceled) {
             leg.startCancel(activeAttemptId);
-            leg.markCanceled();
+            leg.completeCancel(Money.won(amount));
         }
         return leg;
     }
 
     @Test
-    void markCanceledRequiresEvidence() {
+    void completeCancelRequiresEvidence() {
         // Payment가 CANCELING이 아님
         Evidence notCanceling = new Evidence();
-        assertThatThrownBy(() -> notCanceling.payment.markCanceled(notCanceling.ledgers(), NOW))
+        assertThatThrownBy(() -> notCanceling.payment.completeCancel(CANCEL_ID, List.of(new CancelLedger(
+                notCanceling.leg, notCanceling.entry, won(80000), null, LegStatus.CANCELING, won(0), won(0))), NOW))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(notCanceling.payment.status()).isEqualTo(PaymentStatus.PROCESSING);
 
@@ -292,7 +294,7 @@ class PaymentTest {
         legAmount.leg = legWith(70000, true, 200L);
         assertNotCanceled(legAmount);
         CancelEvidence_ entryAmount = new CancelEvidence_();
-        entryAmount.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 70000, "cx-1"), NOW);
+        entryAmount.entry = PaymentEntry.canceled(canceledAttempt(10L, 200L, 70000, "cx-1"), CANCEL_ID, NOW);
         assertNotCanceled(entryAmount);
 
         // Leg가 다른 Payment 소속
@@ -301,12 +303,12 @@ class PaymentTest {
         foreignLeg.leg.assignActiveAttempt(100L);
         foreignLeg.leg.approve();
         foreignLeg.leg.startCancel(200L);
-        foreignLeg.leg.markCanceled();
+        foreignLeg.leg.completeCancel(Money.won(80000));
         assertNotCanceled(foreignLeg);
 
         // Entry가 다른 Leg 소속
         CancelEvidence_ entryOtherLeg = new CancelEvidence_();
-        entryOtherLeg.entry = PaymentEntry.canceled(canceledAttempt(11L, 200L, 80000, "cx-1"), NOW);
+        entryOtherLeg.entry = PaymentEntry.canceled(canceledAttempt(11L, 200L, 80000, "cx-1"), CANCEL_ID, NOW);
         assertNotCanceled(entryOtherLeg);
     }
 
@@ -332,20 +334,22 @@ class PaymentTest {
         }
 
         /** 둘 다 승인·결제 확정 뒤 취소를 마친 상태의 원장. */
-        List<LegLedger> cancelLedgers(long cardCancelAmount) {
+        List<CancelLedger> cancelLedgers(long cardCancelAmount) {
             point.approvePoint();
             LegLedger cardLedger = cardPaid(80000);
             LegLedger pointLedger = pointPaid(20000);
             payment.markPaid(List.of(cardLedger, pointLedger), NOW);
             payment.startCancel(NOW);
             card.startCancel(200L);
-            card.markCanceled();
-            point.cancelPoint();
+            card.completeCancel(Money.won(80000));
+            point.cancelPoint(Money.won(20000));
             return List.of(
-                    new LegLedger(card, cardLedger.authorization(), PaymentEntry.canceled(
-                            canceledAttempt(10L, 200L, cardCancelAmount, "cx-1"), NOW)),
-                    new LegLedger(point, pointLedger.authorization(),
-                            PaymentEntry.pointRestored(11L, Money.won(20000), NOW)));
+                    new CancelLedger(card, cardLedger.authorization(), Money.won(80000), PaymentEntry.canceled(
+                            canceledAttempt(10L, 200L, cardCancelAmount, "cx-1"), CANCEL_ID, NOW),
+                            LegStatus.CANCELING, Money.ZERO, Money.won(cardCancelAmount)),
+                    new CancelLedger(point, pointLedger.authorization(), Money.won(20000),
+                            PaymentEntry.pointRestored(11L, CANCEL_ID, Money.won(20000), NOW),
+                            LegStatus.APPROVED, Money.ZERO, Money.won(20000)));
         }
     }
 
@@ -399,20 +403,25 @@ class PaymentTest {
         c.point.approvePoint();
         assertCompositeNotPaid(c, List.of(c.cardPaid(80000), new LegLedger(c.point, null, null)));
         assertCompositeNotPaid(c, List.of(c.cardPaid(80000), new LegLedger(c.point,
-                c.pointPaid(20000).authorization(), PaymentEntry.pointRestored(11L, Money.won(20000), NOW))));
+                c.pointPaid(20000).authorization(), PaymentEntry.pointRestored(11L, CANCEL_ID, Money.won(20000), NOW))));
     }
 
-    private static void assertCompositeNotCanceled(Composite c, List<LegLedger> ledgers) {
-        assertThatThrownBy(() -> c.payment.markCanceled(ledgers, NOW.plusSeconds(1)))
+    private static CancelLedger with(CancelLedger ledger, PaymentEntry authorization, PaymentEntry cancellation) {
+        return new CancelLedger(ledger.leg(), authorization, ledger.share(), cancellation, ledger.statusBefore(),
+                ledger.canceledBefore(), ledger.canceledTotal());
+    }
+
+    private static void assertCompositeNotCanceled(Composite c, List<CancelLedger> ledgers) {
+        assertThatThrownBy(() -> c.payment.completeCancel(CANCEL_ID, ledgers, NOW.plusSeconds(1)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageStartingWith("취소 근거 불일치(I-03): ");
         assertThat(c.payment.status()).isEqualTo(PaymentStatus.CANCELING);
     }
 
     @Test
-    void markCanceledRequiresCancelEqualToAuthorizationPerLeg() {
+    void completeCancelRequiresCancelEqualToShareAndLedgerSumPerLeg() {
         Composite ok = new Composite();
-        ok.payment.markCanceled(ok.cancelLedgers(80000), NOW.plusSeconds(1));
+        ok.payment.completeCancel(CANCEL_ID, ok.cancelLedgers(80000), NOW.plusSeconds(1));
         assertThat(ok.payment.status()).isEqualTo(PaymentStatus.CANCELED);
 
         Composite c = new Composite();
@@ -420,14 +429,12 @@ class PaymentTest {
     }
 
     @Test
-    void markCanceledRejectsMissingCancellation() {
+    void completeCancelRejectsMissingCancellation() {
         Composite c = new Composite();
-        List<LegLedger> ledgers = c.cancelLedgers(80000);
-        LegLedger point = ledgers.get(1);
-        assertCompositeNotCanceled(c,
-                List.of(ledgers.get(0), new LegLedger(point.leg(), point.authorization(), null)));
-        assertCompositeNotCanceled(c,
-                List.of(ledgers.get(0), new LegLedger(point.leg(), null, point.cancellation())));
+        List<CancelLedger> ledgers = c.cancelLedgers(80000);
+        CancelLedger point = ledgers.get(1);
+        assertCompositeNotCanceled(c, List.of(ledgers.get(0), with(point, point.authorization(), null)));
+        assertCompositeNotCanceled(c, List.of(ledgers.get(0), with(point, null, point.cancellation())));
     }
 
     @Test
@@ -547,14 +554,14 @@ class PaymentTest {
     }
 
     @Test
-    void markCanceledRejectsPointEntriesWithAttemptOrWrongSourceRef() {
+    void completeCancelRejectsPointEntriesWithAttemptOrWrongSourceRef() {
         List<Map.Entry<String, Object>> authorizationCorruptions = List.of(
                 Map.entry("attemptId", 100L),
                 Map.entry("sourceRef", "POINT:USE:12"),
                 Map.entry("sourceRef", "POINT:RESTORE:11"));
         for (Map.Entry<String, Object> corruption : authorizationCorruptions) {
             Composite c = new Composite();
-            List<LegLedger> ledgers = c.cancelLedgers(80000);
+            List<CancelLedger> ledgers = c.cancelLedgers(80000);
             corrupt(ledgers.get(1).authorization(), corruption.getKey(), corruption.getValue());
             assertCompositeNotCanceled(c, ledgers);
             assertThat(c.payment.updatedAt()).isEqualTo(NOW);
@@ -562,14 +569,190 @@ class PaymentTest {
 
         List<Map.Entry<String, Object>> cancellationCorruptions = List.of(
                 Map.entry("attemptId", 200L),
-                Map.entry("sourceRef", "POINT:RESTORE:12"),
+                Map.entry("sourceRef", "POINT:RESTORE:12:31"),
+                Map.entry("sourceRef", "POINT:RESTORE:11:30"),
+                Map.entry("sourceRef", "POINT:RESTORE:11"),
                 Map.entry("sourceRef", "POINT:USE:11"));
         for (Map.Entry<String, Object> corruption : cancellationCorruptions) {
             Composite c = new Composite();
-            List<LegLedger> ledgers = c.cancelLedgers(80000);
+            List<CancelLedger> ledgers = c.cancelLedgers(80000);
             corrupt(ledgers.get(1).cancellation(), corruption.getKey(), corruption.getValue());
             assertCompositeNotCanceled(c, ledgers);
             assertThat(c.payment.updatedAt()).isEqualTo(NOW);
         }
+    }
+
+    // ---------- 취소 건 하나의 확정(I-03) ----------
+
+    private static final long CANCEL_ID = 31L;
+
+    private static Money won(long amount) {
+        return Money.won(amount);
+    }
+
+    private static Money canceled(long amount) {
+        return Money.won(amount);
+    }
+
+    private static Payment cancelingPayment(long amount) {
+        Payment payment = withId(startPayment(amount, amount), 1L);
+        ReflectionTestUtils.setField(payment, "status", PaymentStatus.CANCELING);
+        return payment;
+    }
+
+    private static PaymentLeg legIn(PaymentMethod method, long id, long amount, LegStatus status, Money canceledAmount) {
+        PaymentLeg leg = withId(PaymentLeg.start(1L, method, Money.won(amount)), id);
+        ReflectionTestUtils.setField(leg, "status", status);
+        ReflectionTestUtils.setField(leg, "canceledAmount", canceledAmount);
+        return leg;
+    }
+
+    private static PaymentLeg cardLeg(long amount, LegStatus status, Money canceledAmount) {
+        return legIn(PaymentMethod.CARD, 10L, amount, status, canceledAmount);
+    }
+
+    private static PaymentLeg pointLeg(long amount, LegStatus status, Money canceledAmount) {
+        return legIn(PaymentMethod.POINT, 11L, amount, status, canceledAmount);
+    }
+
+    private static PaymentEntry authorized(PaymentLeg card) {
+        return PaymentEntry.authorized(succeededAttempt(card.id(), 100L, card.amount().value(), "tx-1"), NOW);
+    }
+
+    private static PaymentEntry used(PaymentLeg point) {
+        return PaymentEntry.pointUsed(point.id(), point.amount(), NOW);
+    }
+
+    private static PaymentEntry canceledEntry(PaymentLeg card, long share) {
+        return PaymentEntry.canceled(canceledAttempt(card.id(), 200L, share, "cx-1"), CANCEL_ID, NOW);
+    }
+
+    private static PaymentEntry restoredEntry(PaymentLeg point, long share) {
+        return PaymentEntry.pointRestored(point.id(), CANCEL_ID, Money.won(share), NOW);
+    }
+
+    /** 포인트가 먼저 다 취소된 결제에서 카드의 마지막 몫을 취소한다(C-12a의 도메인 부분). */
+    @Test
+    void completesWhenPointLegWasFullyCanceledEarlier() {
+        Payment payment = cancelingPayment(2);
+        PaymentLeg card = cardLeg(1, LegStatus.CANCELED, canceled(1));
+        PaymentLeg point = pointLeg(1, LegStatus.CANCELED, canceled(1));
+
+        payment.completeCancel(CANCEL_ID, List.of(
+                new CancelLedger(card, authorized(card), won(1), canceledEntry(card, 1), LegStatus.CANCELING, won(0),
+                        won(1)),
+                new CancelLedger(point, used(point), won(0), null, LegStatus.CANCELED, won(1), won(1))), NOW);
+
+        assertThat(payment.status()).isEqualTo(PaymentStatus.CANCELED);
+    }
+
+    /** 카드 80 중 30, 포인트 20 중 10을 처음 취소한 정상 근거. 각 테스트가 하나만 어긋나게 만든다. */
+    private static final class Partial {
+        final Payment payment = cancelingPayment(100);
+        final PaymentLeg card = cardLeg(80, LegStatus.APPROVED, canceled(30));
+        final PaymentLeg point = pointLeg(20, LegStatus.APPROVED, canceled(10));
+
+        CancelLedger cardLedger(long share, PaymentEntry cancellation, LegStatus before, long canceledBefore,
+                long total) {
+            return new CancelLedger(card, authorized(card), won(share), cancellation, before, won(canceledBefore),
+                    won(total));
+        }
+
+        CancelLedger pointLedger(long share, PaymentEntry cancellation, LegStatus before, long canceledBefore,
+                long total) {
+            return new CancelLedger(point, used(point), won(share), cancellation, before, won(canceledBefore),
+                    won(total));
+        }
+
+        CancelLedger cardOk() {
+            return cardLedger(30, canceledEntry(card, 30), LegStatus.CANCELING, 0, 30);
+        }
+
+        CancelLedger pointOk() {
+            return pointLedger(10, restoredEntry(point, 10), LegStatus.APPROVED, 0, 10);
+        }
+    }
+
+    private static void assertCancelRejected(Partial c, CancelLedger... ledgers) {
+        assertThatThrownBy(() -> c.payment.completeCancel(CANCEL_ID, List.of(ledgers), NOW.plusSeconds(1)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("취소 근거 불일치(I-03): ");
+        assertThat(c.payment.status()).isEqualTo(PaymentStatus.CANCELING);
+        assertThat(c.payment.updatedAt()).isEqualTo(NOW);
+    }
+
+    @Test
+    void partialCancelOfEveryLegStaysPaid() {
+        Partial c = new Partial();
+
+        c.payment.completeCancel(CANCEL_ID, List.of(c.cardOk(), c.pointOk()), NOW.plusSeconds(1));
+
+        assertThat(c.payment.status()).isEqualTo(PaymentStatus.PAID);
+        assertThat(c.payment.updatedAt()).isEqualTo(NOW.plusSeconds(1));
+    }
+
+    @Test
+    void fullCancelOfOnlyOneLegStaysPaid() {
+        Partial c = new Partial();
+        ReflectionTestUtils.setField(c.point, "status", LegStatus.CANCELED);
+        ReflectionTestUtils.setField(c.point, "canceledAmount", won(20));
+
+        c.payment.completeCancel(CANCEL_ID, List.of(c.cardOk(),
+                c.pointLedger(20, restoredEntry(c.point, 20), LegStatus.APPROVED, 0, 20)), NOW);
+
+        assertThat(c.payment.status()).isEqualTo(PaymentStatus.PAID);
+    }
+
+    @Test
+    void completeCancelRejectsMismatchedEvidence() {
+        Partial missingEntry = new Partial();
+        assertCancelRejected(missingEntry, missingEntry.cardOk(),
+                missingEntry.pointLedger(10, null, LegStatus.APPROVED, 0, 10));
+
+        Partial zeroShareWithEntry = new Partial();
+        assertCancelRejected(zeroShareWithEntry, zeroShareWithEntry.cardOk(), zeroShareWithEntry.pointLedger(0,
+                restoredEntry(zeroShareWithEntry.point, 10), LegStatus.APPROVED, 10, 10));
+
+        Partial zeroShareAmountMoved = new Partial();
+        assertCancelRejected(zeroShareAmountMoved, zeroShareAmountMoved.cardOk(),
+                zeroShareAmountMoved.pointLedger(0, null, LegStatus.APPROVED, 0, 10));
+
+        Partial zeroShareStatusMoved = new Partial();
+        assertCancelRejected(zeroShareStatusMoved, zeroShareStatusMoved.cardOk(),
+                zeroShareStatusMoved.pointLedger(0, null, LegStatus.CANCELED, 10, 10));
+
+        Partial entryAmount = new Partial();
+        assertCancelRejected(entryAmount, entryAmount.cardLedger(30, canceledEntry(entryAmount.card, 29),
+                LegStatus.CANCELING, 0, 30), entryAmount.pointOk());
+
+        // 금액이 같아도 앞선 다른 취소 건의 원장이면 막는다
+        Partial otherCancel = new Partial();
+        assertCancelRejected(otherCancel, otherCancel.cardLedger(30, PaymentEntry.canceled(
+                canceledAttempt(10L, 200L, 30, "cx-1"), CANCEL_ID - 1, NOW), LegStatus.CANCELING, 0, 30),
+                otherCancel.pointOk());
+        Partial otherPointCancel = new Partial();
+        assertCancelRejected(otherPointCancel, otherPointCancel.cardOk(), otherPointCancel.pointLedger(10,
+                PaymentEntry.pointRestored(11L, CANCEL_ID - 1, won(10), NOW), LegStatus.APPROVED, 0, 10));
+
+        Partial sum = new Partial();
+        assertCancelRejected(sum, sum.cardLedger(30, canceledEntry(sum.card, 30), LegStatus.CANCELING, 0, 31),
+                sum.pointOk());
+
+        Partial missingLeg = new Partial();
+        assertCancelRejected(missingLeg, missingLeg.cardOk());
+        Partial duplicatedLeg = new Partial();
+        assertCancelRejected(duplicatedLeg, duplicatedLeg.cardOk(), duplicatedLeg.cardOk());
+    }
+
+    @Test
+    void completeCancelRequiresLegStatusMatchingCanceledAmount() {
+        Partial fullButApproved = new Partial();
+        ReflectionTestUtils.setField(fullButApproved.point, "canceledAmount", won(20));
+        assertCancelRejected(fullButApproved, fullButApproved.cardOk(), fullButApproved.pointLedger(20,
+                restoredEntry(fullButApproved.point, 20), LegStatus.APPROVED, 0, 20));
+
+        Partial partialButCanceled = new Partial();
+        ReflectionTestUtils.setField(partialButCanceled.point, "status", LegStatus.CANCELED);
+        assertCancelRejected(partialButCanceled, partialButCanceled.cardOk(), partialButCanceled.pointOk());
     }
 }

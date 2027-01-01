@@ -114,7 +114,7 @@ class FactsReaderBatchTest extends IntegrationTest {
     void emptyInputSendsNothing() {
         List<String> sent = statements.capture(() -> {
             assertThat(ledger.findEntries(List.of())).isEmpty();
-            assertThat(ledger.findCancelEntryIds(List.of())).isEmpty();
+            assertThat(ledger.findFullCancels(List.of())).isEmpty();
             assertThat(ledger.findAuthorizationEntryIds(List.of())).isEmpty();
             assertThat(requestReader.byEntryIds(List.of())).isEmpty();
             assertThat(requestReader.byRequestIds(List.of())).isEmpty();
@@ -176,7 +176,7 @@ class FactsReaderBatchTest extends IntegrationTest {
         for (long entryId : entryIds) {
             assertThat(all.get(entryId)).isEqualTo(acquisitionFacts.readAll(List.of(entryId), DAY).get(entryId));
         }
-        assertThat(all.get(canceled.entryId()).cancelEntryIdOnLeg()).isEqualTo(cancelEntry);
+        assertThat(all.get(canceled.entryId()).fullCancelEntryId()).isEqualTo(cancelEntry);
         assertThat(all.get(cancelEntry).originalExtTxId()).isEqualTo(canceled.extTxId());
         assertThat(all.get(cancelEntry).results()).singleElement();
         assertThat(all.get(noRequest.entryId()).request()).isNull();

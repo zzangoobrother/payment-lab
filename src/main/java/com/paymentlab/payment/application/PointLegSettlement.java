@@ -11,6 +11,7 @@ import com.paymentlab.point.application.ConfirmResult;
 import com.paymentlab.point.application.PointReservationService;
 import com.paymentlab.point.application.ReleaseBlock;
 import com.paymentlab.point.application.ReleaseResult;
+import com.paymentlab.shared.money.Money;
 import java.time.Instant;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -65,16 +66,15 @@ public class PointLegSettlement {
     }
 
     /**
-     * 확정한 포인트를 복원하고 취소 원장과 Leg 취소를 남긴다. 복원할 수 없으면 예외로 호출자 트랜잭션 전체를 롤백한다.
-     * 승인 쪽 해제와 달리, 카드 취소만 기록되고 포인트가 남는 상태를 만들지 않는다(결제는 CANCELING에 남아 복구가 다시 시도한다).
-     * 이미 복원된 예약은 point 쪽이 RESTORE 원장을 확인한 경우에만 돌아오므로, 그때도 취소 원장을 남겨 상태를 맞춘다.
+     * 취소 건의 포인트 몫을 복원하고 취소 원장을 남긴다. Leg 전이는 호출자({@link CancelFinalizer})가 한다.
+     * 복원할 수 없으면 예외로 호출자 트랜잭션 전체를 롤백한다. 승인 쪽 해제와 달리, 카드 취소만 기록되고 포인트가
+     * 남는 상태를 만들지 않는다(결제는 CANCELING에 남아 복구가 다시 시도한다).
+     * 이미 복원된 취소 건은 point 쪽이 RESTORE 원장을 확인한 경우에만 돌아오므로, 그때도 취소 원장을 남겨 상태를 맞춘다.
      */
-    public PaymentEntry restore(Payment payment, PaymentLeg pointLeg, Instant now) {
-        points.restore(pointLeg.id(), payment.memberId(), pointLeg.amount());
-        // 유일 제약(source_ref, leg_id+action) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
-        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.pointRestored(pointLeg.id(), pointLeg.amount(), now));
-        pointLeg.cancelPoint();
-        return entry;
+    public void restore(Payment payment, PaymentLeg pointLeg, long cancelId, Money share, Instant now) {
+        points.restore(pointLeg.id(), payment.memberId(), pointLeg.amount(), cancelId, share);
+        // 유일 제약(source_ref, leg_id+action+cancel_key) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
+        entries.saveAndFlush(PaymentEntry.pointRestored(pointLeg.id(), cancelId, share, now));
     }
 
     /**

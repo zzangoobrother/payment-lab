@@ -44,6 +44,7 @@ python3 bench/payment/bench.py down
 | `slow` | A 요청의 20%만 응답을 3초 늦추고 100 TPS를 60초 | P-1 | 162초 |
 | `channel --online 50\|100\|150\|200\|300\|400\|500 --pos 0\|5 --reserved 0\|4 [--delay 100\|300] [--warm 15] [--seconds 120]` | 온라인과 매장을 섞은 부하(아래 "채널 격리 측정") | [Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.1 | 20초 부하가 82~92초(다른 행과 달리 Phase 6a jar를 배터리 전원에서 잰 값) |
 | `audit` | 지금 DB에 검산만 한다. 아무것도 초기화하지 않고 앱이 없어도 된다 | 6.1 | 몇 초 |
+| `cancel-kill` | 부분 취소 도중에 앱을 `SIGKILL`하고 다시 띄운 뒤 SQL로 검산한다(아래 "취소 도중 강제 종료") | [Phase 6b](../../docs/superpowers/specs/2027-01-01-phase6b-partial-cancel-design.md) 6.2 | 주문 30건으로 줄인 실행이 약 40초. 300건은 재지 않았다. 결제사에 닿지 못한 취소가 있으면 5분 이상 늘어난다 |
 
 걸리는 시간은 개선 전 jar를 Apple M2 Pro에서 한 번씩 돌린 값이다(`single`은 30초 대기를 넣기 전의 37초에 더한 추정). 수집 확인과 알림을 읽기 전의 30초 대기가 들어 있다. 장애가 길거나 확정이 늦으면 판정 대기(최대 10분)와 검산 전의 남은 복구 대기(최대 10분)만큼 늘어난다.
 
@@ -81,10 +82,106 @@ python3 bench/payment/bench.py channel --jar bench/payment/work/6a.jar --label o
 
 이 명령의 `passed`는 **유효**(`verdict.valid`)와 같다. 유효는 측정이 깨지지 않았다는 뜻이고 목표를 채웠다는 뜻이 아니다. 버려진 요청, 끝나지 않은 요청, 한 채널이 받은 응답 0건(전송에 실패한 코드 0은 응답으로 세지 않는다. 일부만 실패한 것은 무효가 아니다), k6의 비정상 종료, DB의 `FAILED` 결제 수와 k6의 `FAILED` 응답 수의 불일치, 시계 차이 1초 초과, 검산 실패, 남은 복구 미완료, Prometheus 수집 90% 미만이면 무효이고 까닭은 `verdict.invalid_reason`에 남는다. `PAID`가 아닌 응답과 켜진 알림은 과부하의 결과라 `passed`를 바꾸지 않고 기록만 한다. 목표 판정은 여러 회차를 견줘야 하므로 도구가 하지 않는다.
 
+## 취소 도중 강제 종료
+
+```bash
+python3 bench/payment/bench.py up
+python3 bench/payment/bench.py cancel-kill --jar bench/payment/work/6b.jar --label cancel-kill-1
+```
+
+한 번 실행이 한 회차다. jar는 위 "잴 jar 만들기"의 방법으로 재려는 커밋에서 만든 것(부분 취소 API가 있어야 한다)이고, `up`을 먼저 실행해 Mock 이미지를 지금 코드로 만들어 둔다(`./gradlew --offline :mock-gateway:bootJar` 뒤). k6, 프록시, Prometheus는 쓰지 않고 주문 20만 건도 넣지 않는다.
+
+1. 두 Mock 컨테이너를 `BENCH_MOCK_FAULTS=true`로 새로 만들어 취소 장애 주입을 켠다(남은 예약은 비워진다). 이 명령만 켜며, 성공하든 실패하든 `Ctrl-C`·`SIGTERM`으로 끊든 끝날 때 꺼진 상태로 다시 만든다. 다른 측정 명령은 시작할 때 두 Mock의 장애 주입이 꺼져 있는지 확인하고, 켜져 있으면(예: `SIGKILL`로 도구를 죽였다) 멈춘다. `bench.py up`으로 되돌린다. 끝날 때 되돌리기에 실패해도 결과는 남고(`fault_restore_error`, `passed` false) 0이 아닌 코드로 끝난다.
+2. `payment_lab`과 Mock의 기록을 비우고, 회원 30명에게 만료가 다른 적립분 2개씩을 운영 API로 적립한 뒤, 품목 3개·쿠폰·포인트를 쓰는 주문 300건을 결제한다.
+3. 결제 100건(주문 번호가 3의 배수)의 첫 취소에 결제사가 저장 뒤 3초 늦게 답하도록 예약한다(앱의 응답 제한은 2초).
+4. 품목 900개를 동시 10개로 하나씩 취소한다(순서는 고정 seed로 섞는다). 클라이언트가 완료 응답을 받은 품목이 3분의 1을 넘으면 앱을 `kill -9`하고, 진행 중인 취소 건을 DB에서 센 뒤 5초 뒤 다시 띄운다.
+5. 답을 못 받았거나 202, 409 `CANCEL_IN_PROGRESS`, 503이면 **같은 키**로, 422 `CANCEL_REJECTED`면 **새 키**로 0.5초 뒤 다시 보낸다. 그 밖의 응답은 실패로 남긴다. 기한은 재시작 뒤 12분이다.
+6. 미확정 시도와 대기 중인 작업이 0이 된 뒤 앱을 거치지 않고 SQL로 검산한다.
+
+**통과 기준.** `verdict.failed`에 어긋난 조건의 이름이 남고, 하나라도 있으면 `passed`가 `false`이며 1로 끝난다. 한 회차의 통과이며, 설계의 기준은 3회 모두다.
+
+| `verdict.counts`의 키 | 0이어야 하는 것 |
+|---|---|
+| `items_without_one_completed`, `payments_not_canceled` | 품목마다 `COMPLETED` 취소가 정확히 1건, 모든 결제가 `CANCELED` |
+| `other_status_cancels`, `rejected_cancels`, `not_processed_with_effects` | 나머지 취소 건은 `NOT_PROCESSED`뿐이고 원장·포인트 복원·결제사 취소가 없다. `REJECTED`는 0건(거절은 주입하지 않는다) |
+| `over_canceled`, `cancel_sum_mismatch` | 초과 취소가 없고, 결제사의 취소 합 = 앱의 취소 원장 합 = 승인 금액 |
+| `leg_canceled_amount_mismatch`, `cancel_record_mismatch`, `provider_record_mismatch` | `payment_leg.canceled_amount`, 취소 건과 취소 품목의 몫, 결제사의 취소 기록이 원장과 맞는다 |
+| `completed_without_one_restore`, `member_balance_changed` | `COMPLETED` 취소마다 `RESTORE` 1건, 회원의 잔액이 결제 전과 같다 |
+| `parked_tasks`, `unsettled` | 격리된 작업, 미확정 시도와 대기 작업 |
+| `completed_without_one_item` | `COMPLETED` 취소 건마다 취소 품목이 정확히 1개(부분 취소가 전체 취소로 처리되지 않았다) |
+| `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment` | 취소 품목, 취소 원장, 취소 시도, 복원 원장의 회원, 복원한 적립분이 모두 그 취소 건의 결제에 속한다 |
+| `cancel_entry_wrong_attempt` | 취소 원장은 모두 취소 건이 있고, 카드 원장의 `attempt_id`는 그 취소 건의 시도이며 포인트 원장은 비어 있다 |
+| `unfinished_items`, `unexpected_responses` | 기한 안에 못 끝낸 품목, 다시 보낼 수 없는 응답(도구의 오류 포함) |
+| `missing_delays` | 예약한 지연 수와 기대 수(결제 3건 중 1건)의 차이 |
+
+`compared_cancels`(완료한 취소)와 `compared_provider_cancels`(결제사의 성공한 취소)는 주문 수 × 3과 정확히 같아야 한다(입력의 모든 품목에 카드 몫이 있다). `unknown_delayed_cancels`는 지연을 예약한 결제의 첫 취소 시도 가운데 `UNKNOWN`을 거쳐 확정된 수(`payment_attempt.version`이 2 이상)이며, 0이면 실패다. 0은 응답 지연으로 결과를 모르는 경로를 시험하지 않은 것이다. 죽은 직후 `SENDING`이던 시도(결과의 `sending_at_kill`)는 이 수에서 뺀다. 지연 중에 끊겨 바로 확정되거나, 재시작 뒤 첫 조회가 실패해 `UNKNOWN`을 거치더라도 강제 종료 때문이지 지연의 증거가 아니다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
+
+`audit` 명령은 카드 단독 결제만 전제하므로 이 실험 뒤의 DB에는 쓰지 않는다.
+
+**무효 회차.** 죽인 순간 진행 중이던 취소 건(`in_progress_at_kill`)이 0이면, 강제 종료까지 가지 못했거나 앱이 스스로 죽었으면(`app_returncode`가 -9가 아니다) `verdict.valid`가 `false`다. 아무것도 시험하지 않은 것이므로 그 회차는 다시 돌린다.
+
+결과에는 `in_progress_at_kill`, `completed_at_kill`, `not_processed`(커밋 뒤 결제사에 닿기 전에 죽어 5분 뒤 미처리로 닫힌 취소), `new_key_resubmissions`(새 키로 다시 보낸 수), `seconds_to_recover_interrupted`(죽는 순간 `IN_PROGRESS`이던 취소 건만의, 재시작해 상태 점검이 성공한 때부터 마지막 확정까지. 하나라도 확정되지 않았으면 `null`)와 그 건들의 최종 상태별 건수 `interrupted_statuses`, `seconds_to_all_done`(같은 시각부터 전체 취소가 끝날 때까지. 완료된 취소가 주문 수 × 3이 아니거나 `IN_PROGRESS`가 남으면 `null`. 재시작 뒤 새로 시작한 취소가 섞여 복구 시간이 아니다). 응답별 건수가 남는다. 두 시간에는 기준이 없다.
+
+### 검산이 어긋남을 잡는지 다시 확인하기
+
+`cancel-kill`이 끝난 뒤 DB가 남아 있을 때(MySQL이 떠 있어야 한다), 트랜잭션 안에서 일부러 어긋나게 하고 검산 조회를 돌린 뒤 되돌린다. **전체 실행(주문 300건, 회원 30명)이 통과한 DB에서만** 바꾸지 않은 상태의 `CRITERIA` 키가 모두 0이다. 상수를 줄여 돌린 DB나 중간에 실패한 DB에서는 그대로 어긋남이 나온다. 여기서 세는 `unknown_delayed_cancels`는 `sending_at_kill`을 빼지 않아 결과 파일의 값보다 클 수 있다.
+
+```bash
+python3 - <<'EOF'
+import sys
+sys.path.insert(0, 'bench/payment')
+import cancel_kill, environment
+held = environment.lock()
+checks = cancel_kill.checks(cancel_kill.ORDERS, cancel_kill.MEMBERS)
+body = ';'.join(f"SELECT '{key}', ({query})" for key, query in checks.items())
+# 서로 다른 결제의 완료된 취소 두 건(@c1, @c2)과 첫 건의 결제(@p1), 두 건의 시도(@a1, @a2)를 고른다
+pick = ("SELECT id, payment_id, attempt_id INTO @c1, @p1, @a1 FROM payment_cancel WHERE card_amount > 0 "
+        "AND status = 'COMPLETED' ORDER BY id LIMIT 1; SELECT id, attempt_id INTO @c2, @a2 FROM payment_cancel "
+        "WHERE card_amount > 0 AND status = 'COMPLETED' AND payment_id <> @p1 ORDER BY id LIMIT 1; ")
+for mutation in (
+        "DO 0",
+        "UPDATE point_account SET balance = balance + 1 LIMIT 1",
+        "DELETE FROM mockpg.mock_cancellation WHERE status = 'CANCELED' LIMIT 1",
+        "UPDATE payment_attempt SET version = 1 WHERE operation = 'CANCEL'",
+        # cancel_item_wrong_payment
+        pick + "SELECT l.id INTO @l FROM payment_quote_line l JOIN payment_quote q ON q.id = l.quote_id "
+        "WHERE q.payment_id <> @p1 LIMIT 1; "
+        "UPDATE payment_cancel_item SET completed_line_id = NULL, quote_line_id = @l WHERE cancel_id = @c1",
+        # cancel_entry_wrong_payment
+        pick + "SELECT id INTO @e1 FROM payment_entry WHERE cancel_id = @c1 AND attempt_id IS NOT NULL; "
+        "SELECT id INTO @e2 FROM payment_entry WHERE cancel_id = @c2 AND attempt_id IS NOT NULL; "
+        "UPDATE payment_entry SET cancel_id = IF(id = @e1, @c2, @c1) WHERE id IN (@e1, @e2)",
+        # cancel_attempt_wrong_payment
+        pick + "UPDATE payment_cancel SET attempt_id = NULL WHERE id IN (@c1, @c2); "
+        "UPDATE payment_cancel SET attempt_id = @a2 WHERE id = @c1; "
+        "UPDATE payment_cancel SET attempt_id = @a1 WHERE id = @c2",
+        # restore_wrong_member
+        "UPDATE point_ledger SET member_id = member_id % 3 + 1 WHERE action = 'RESTORE' ORDER BY id LIMIT 1",
+        # restore_lot_wrong_payment
+        pick + "SELECT rl.id INTO @rl FROM point_reservation_lot rl "
+        "JOIN point_reservation v ON v.id = rl.reservation_id JOIN payment_leg g ON g.id = v.leg_id "
+        "WHERE g.payment_id <> @p1 LIMIT 1; "
+        "UPDATE point_restore_lot SET reservation_lot_id = @rl WHERE cancel_id = @c1 LIMIT 1",
+        # completed_without_one_item
+        pick + "SELECT l.id INTO @l FROM payment_quote_line l JOIN payment_quote q ON q.id = l.quote_id "
+        "WHERE q.payment_id = @p1 AND l.id NOT IN "
+        "(SELECT quote_line_id FROM payment_cancel_item WHERE cancel_id = @c1) LIMIT 1; "
+        "INSERT INTO payment_cancel_item (cancel_id, quote_line_id) VALUES (@c1, @l)",
+        # cancel_entry_wrong_attempt: 카드 취소 원장의 시도를 NULL로
+        pick + "UPDATE payment_entry SET attempt_id = NULL WHERE cancel_id = @c1 AND attempt_id IS NOT NULL",
+        # cancel_entry_wrong_attempt: 카드 취소 원장이 다른 취소의 시도를 가리키게
+        pick + "UPDATE payment_entry SET attempt_id = @a2 WHERE cancel_id = @c1 AND attempt_id IS NOT NULL"):
+    found = dict(environment.sql(f'BEGIN; {mutation}; {body}; ROLLBACK;'))
+    print({key: value for key, value in found.items() if key not in cancel_kill.CRITERIA or value != '0'})
+EOF
+```
+
+출력은 한 줄씩 위 순서이며, 대조 수(`compared_*`, `unknown_delayed_cancels`)와 어긋난 키만 보인다. 첫 줄은 어긋난 키가 없고, 차례로 `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels` 0, `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment`, `completed_without_one_item`, `cancel_entry_wrong_attempt`(NULL), `cancel_entry_wrong_attempt`(다른 시도)가 나와야 한다(함께 어긋나는 다른 키도 있다).
+
 ## 만들고 지우는 것
 
 - compose 프로젝트 `paylab-payment`: MySQL(13306), Mock A·B(18091·18092), Prometheus(19090), 볼륨 `paylab-payment_payment-data`, Mock 이미지. 개발용 compose와 5c의 `paylab-bench`는 건드리지 않는다. `down`은 컨테이너와 볼륨을 지우고 이미지는 남긴다.
-- **측정 명령은 시작할 때 `payment_lab` DB를 새로 만들고 두 Mock의 승인·취소 기록을 비운 뒤 주문 20만 건을 넣는다.** 앞 측정의 DB를 더 보려면 다음 측정 전에 본다.
+- **측정 명령은 시작할 때 `payment_lab` DB를 새로 만들고 두 Mock의 승인·취소 기록을 비운 뒤 주문 20만 건을 넣는다(`cancel-kill`은 주문 300건만 넣는다).** 앞 측정의 DB를 더 보려면 다음 측정 전에 본다.
 - Prometheus는 측정마다 컨테이너를 새로 만든다. 저장소는 tmpfs다.
 - 앱(18080, 관리 18081, 힙 2GB)과 프록시(18093)는 `127.0.0.1`에만 열어 명령마다 띄우고 끝낼 때 내린다. 측정하는 동안 `caffeinate`로 잠들지 않게 한다.
 - `bench/payment/work/`(커밋하지 않는다): jar, 결과, label마다의 앱·k6·프록시 로그.

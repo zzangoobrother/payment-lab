@@ -13,6 +13,7 @@ import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.payment.infrastructure.PaymentCancelRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import java.time.Instant;
 import java.util.Optional;
@@ -26,7 +27,8 @@ class AttemptResultApplierTest {
     private final PointLegSettlement pointLegs = mock(PointLegSettlement.class);
     private final AttemptResultApplier applier =
             new AttemptResultApplier(mock(PaymentEntryRepository.class), pointLegs,
-                    mock(PaymentAttemptRepository.class), mock(RecoveryScheduling.class), new CompensationPolicy(3));
+                    mock(PaymentAttemptRepository.class), mock(RecoveryScheduling.class), new CompensationPolicy(3),
+                    mock(PaymentCancelRepository.class), mock(CancelFinalizer.class));
     private final PaymentLeg pointLeg = mock(PaymentLeg.class);
     private final Payment payment = mock(Payment.class);
     private final PaymentLeg leg = mock(PaymentLeg.class);

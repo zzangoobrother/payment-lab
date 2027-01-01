@@ -24,7 +24,7 @@ public final class PointInvariants {
     /** 회원의 포인트 행 전체와 등식 결과. isEqualTo로 "아무것도 바뀌지 않았음"을 확인한다. */
     public record Snapshot(List<Map<String, Object>> accounts, List<Map<String, Object>> lots,
             List<Map<String, Object>> ledger, List<Map<String, Object>> reservations,
-            List<Map<String, Object>> reservationLots, Totals totals) {
+            List<Map<String, Object>> reservationLots, List<Map<String, Object>> restoreLots, Totals totals) {
     }
 
     public static void check(JdbcTemplate jdbcTemplate, long memberId) {
@@ -45,6 +45,10 @@ public final class PointInvariants {
                 rows(jdbcTemplate, "SELECT rl.* FROM point_reservation_lot rl"
                         + " JOIN point_reservation r ON r.id = rl.reservation_id"
                         + " WHERE r.member_id = ? ORDER BY rl.id", memberId),
+                rows(jdbcTemplate, "SELECT x.* FROM point_restore_lot x"
+                        + " JOIN point_reservation_lot rl ON rl.id = x.reservation_lot_id"
+                        + " JOIN point_reservation r ON r.id = rl.reservation_id"
+                        + " WHERE r.member_id = ? ORDER BY x.id", memberId),
                 totals(jdbcTemplate, memberId));
     }
 

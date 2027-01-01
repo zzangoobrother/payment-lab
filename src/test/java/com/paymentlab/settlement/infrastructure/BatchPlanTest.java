@@ -237,14 +237,21 @@ class BatchPlanTest extends IntegrationTest {
         assertThat(plan(() -> assertThat(ledgerReader.findEntries(ids())).hasSize(500), "FROM payment_entry e",
                 ids().toArray()))
                 .containsExactly("e range PRIMARY 8", "a eq_ref PRIMARY 8", "l eq_ref PRIMARY 8",
-                        "auth eq_ref uk_payment_entry_leg_action 74", "auth_attempt eq_ref PRIMARY 8");
+                        "auth eq_ref uk_payment_entry_leg_action_cancel 83", "auth_attempt eq_ref PRIMARY 8");
     }
 
     @Test
     void ledgerEntryIdsByLegUseLegAndAction() {
         assertThat(plan(() -> assertThat(ledgerReader.findAuthorizationEntryIds(ids())).hasSize(500),
                 "SELECT leg_id", Stream.concat(ids().stream(), Stream.of("AUTHORIZE")).toArray()))
-                .containsExactly("payment_entry range uk_payment_entry_leg_action 74");
+                .containsExactly("payment_entry range uk_payment_entry_leg_action_cancel 74");
+    }
+
+    @Test
+    void fullCancelsByLegReadOnlyThoseLegs() {
+        assertThat(plan(() -> assertThat(ledgerReader.findFullCancels(ids())).isEmpty(), "SELECT leg_id",
+                ids().toArray()))
+                .containsExactly("payment_entry range uk_payment_entry_leg_action_cancel 8");
     }
 
     @Test
@@ -255,7 +262,7 @@ class BatchPlanTest extends IntegrationTest {
         assertThat(plan(() -> authorizationReader.readAll(keys, scope, authorizationReader.loadedTransactionDates()),
                 "FROM payment_attempt a", args(keys("PAY-"), "A", "A", "AUTHORIZE")))
                 .containsExactly("a range uk_payment_attempt_provider_request 324", "l eq_ref PRIMARY 8",
-                        "e ref fk_payment_entry_attempt 9", "auth eq_ref uk_payment_entry_leg_action 74",
+                        "e ref fk_payment_entry_attempt 9", "auth eq_ref uk_payment_entry_leg_action_cancel 83",
                         "auth_attempt eq_ref PRIMARY 8");
     }
 

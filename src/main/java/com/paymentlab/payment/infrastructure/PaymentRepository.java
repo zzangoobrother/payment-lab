@@ -27,7 +27,8 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
     /** Payment와 Leg를 단일 JOIN으로 읽는다. Leg는 id 순서로 정렬한다. */
     @Query("""
             select new com.paymentlab.payment.infrastructure.PaymentLegRow(
-                p.id, p.status, p.amount, p.updatedAt, l.method, l.amount, l.status, p.channel, p.memberId)
+                p.id, p.status, p.amount, p.updatedAt, l.method, l.amount, l.status, l.canceledAmount, p.channel,
+                p.memberId)
             from Payment p join PaymentLeg l on l.paymentId = p.id
             where p.id = :id
             order by l.id""")

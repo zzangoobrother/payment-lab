@@ -4,16 +4,21 @@ import http.client
 import http.server
 import io
 import json
+import os
 import pathlib
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 import audit
 import bench
+import cancel_kill
 import channel
 import environment
 import faults
@@ -637,6 +642,404 @@ class MeasurementTest(unittest.TestCase):
         for extra_argv, delay in (((), 100), (('--delay', '300'), 300)):
             _, result, _ = self.measure('channel', {'valid': True, 'passed': True}, extra_argv=extra_argv)
             self.assertEqual(delay, result['delay_ms'], extra_argv)
+
+
+class CancelKillTest(unittest.TestCase):
+    """강제 종료 실험의 판정 함수."""
+
+    CLEAN = {**{key: 0 for key in cancel_kill.CRITERIA}, 'in_progress_at_kill': 3,
+             'expected_cancels': 900, 'compared_cancels': 900, 'compared_provider_cancels': 900,
+             'unknown_delayed_cancels': 90,
+             'app_returncode': -9}
+
+    def test_next_action(self):
+        cases = {(200, None): 'done', (202, None): 'same-key', (409, 'CANCEL_IN_PROGRESS'): 'same-key',
+                 (503, 'PROVIDER_UNAVAILABLE'): 'same-key', (None, None): 'same-key',
+                 (422, 'CANCEL_REJECTED'): 'new-key', (409, 'ITEM_ALREADY_CANCELED'): 'fail', (500, None): 'fail'}
+        for (status, code), expected in cases.items():
+            self.assertEqual(expected, cancel_kill.next_action(status, code), (status, code))
+
+    def test_clean_counts_pass(self):
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, cancel_kill.verdict(self.CLEAN))
+
+    def test_every_criterion_alone_fails_and_is_named(self):
+        # 설계 6.2 기준 표의 항목과 클라이언트가 본 것
+        expected = {'items_without_one_completed', 'payments_not_canceled', 'other_status_cancels',
+                    'rejected_cancels', 'not_processed_with_effects', 'over_canceled', 'cancel_sum_mismatch',
+                    'leg_canceled_amount_mismatch', 'cancel_record_mismatch', 'provider_record_mismatch',
+                    'completed_without_one_restore', 'member_balance_changed', 'parked_tasks', 'unsettled',
+                    'unfinished_items', 'unexpected_responses', 'missing_delays', 'completed_without_one_item',
+                    'cancel_item_wrong_payment', 'cancel_entry_wrong_payment', 'cancel_attempt_wrong_payment',
+                    'restore_wrong_member', 'restore_lot_wrong_payment', 'cancel_entry_wrong_attempt'}
+        self.assertEqual(expected, set(cancel_kill.CRITERIA))
+        for key, label in cancel_kill.CRITERIA.items():
+            result = cancel_kill.verdict({**self.CLEAN, key: 1})
+            self.assertEqual((True, False, [f'{label}: 1']), (result['valid'], result['passed'], result['failed']), key)
+
+    def test_a_kill_without_cancels_in_progress_is_invalid(self):
+        for value in (0, None):
+            result = cancel_kill.verdict({**self.CLEAN, 'in_progress_at_kill': value})
+            self.assertEqual((False, False), (result['valid'], result['passed']), value)
+            self.assertIn('무효', result['failed'][0])
+
+    def test_the_compared_counts_must_be_exactly_three_per_order(self):
+        for key in cancel_kill.COMPARED:
+            for value in (0, 300, 899, 901, None):
+                result = cancel_kill.verdict({**self.CLEAN, key: value})
+                self.assertFalse(result['passed'], (key, value))
+                self.assertEqual([f'{cancel_kill.COMPARED[key]}: {value}건(기대 900)'], result['failed'])
+        # 첫 요청이 세 품목을 모두 취소하고 나머지에도 200을 주면 완료 취소는 주문 수만큼이다
+        whole = {**self.CLEAN, 'compared_cancels': 300, 'compared_provider_cancels': 300}
+        self.assertFalse(cancel_kill.verdict(whole)['passed'])
+        unknown = dict(self.CLEAN)
+        del unknown['expected_cancels']
+        self.assertFalse(cancel_kill.verdict(unknown)['passed'])
+
+    def test_no_delayed_cancel_left_unknown_is_a_failure(self):
+        result = cancel_kill.verdict({**self.CLEAN, 'unknown_delayed_cancels': 0})
+        self.assertEqual([f"{cancel_kill.REQUIRED['unknown_delayed_cancels']}: 0건"], result['failed'])
+
+    def test_every_item_has_a_card_share(self):
+        # 배분 몫은 쿠폰·포인트 전체보다 클 수 없으므로 품목 금액이 둘의 합보다 크면 카드 몫이 남는다
+        for n in range(cancel_kill.ORDERS):
+            items, coupon, _, point = cancel_kill.order(n)
+            self.assertGreater(min(price - discount for _, price, discount in items), coupon + point, n)
+
+    def test_an_app_the_tool_did_not_kill_makes_the_round_invalid(self):
+        for returncode in (None, 1, -15):
+            result = cancel_kill.verdict({**self.CLEAN, 'app_returncode': returncode})
+            self.assertEqual((False, False, 1), (result['valid'], result['passed'], len(result['failed'])), returncode)
+            self.assertIn('무효', result['failed'][0])
+
+    def test_an_unchecked_criterion_is_a_failure(self):
+        counts = dict(self.CLEAN)
+        del counts['over_canceled']
+        result = cancel_kill.verdict(counts)
+        self.assertFalse(result['passed'])
+        self.assertIn('확인하지 못함', result['failed'][0])
+
+    def test_every_sql_check_has_a_criterion(self):
+        checks = cancel_kill.checks(300, 30)
+        measured_by_client = {'unfinished_items', 'unexpected_responses', 'missing_delays'}
+        self.assertEqual(set(cancel_kill.CRITERIA) - measured_by_client | set(cancel_kill.COMPARED)
+                         | set(cancel_kill.REQUIRED), set(checks))
+
+
+class DelayEvidenceQueryTest(unittest.TestCase):
+    """만든 조회를 작은 DB에 실제로 돌린다."""
+
+    def test_an_unknown_that_came_from_the_kill_is_not_evidence(self):
+        database = sqlite3.connect(':memory:')
+        database.executescript(
+            'CREATE TABLE orders (id INTEGER, channel TEXT, order_ref TEXT);'
+            'CREATE TABLE payment (id INTEGER, channel TEXT, order_ref TEXT);'
+            'CREATE TABLE payment_leg (id INTEGER, payment_id INTEGER);'
+            'CREATE TABLE payment_attempt (id INTEGER, leg_id INTEGER, operation TEXT, status TEXT, version INTEGER);')
+        # 주문 1, 4, 7은 지연을 예약한 것이고 2는 아니다
+        for order in (1, 2, 4, 7):
+            database.execute('INSERT INTO orders VALUES (?, ?, ?)', (order, 'ONLINE', str(order)))
+            database.execute('INSERT INTO payment VALUES (?, ?, ?)', (order, 'ONLINE', str(order)))
+            database.execute('INSERT INTO payment_leg VALUES (?, ?)', (order, order))
+        # (시도, Leg, version). 10은 응답 제한으로, 40은 죽을 때 SENDING이었다가 복구 조회가 실패해 version 2다
+        for attempt, leg, version in ((10, 1, 2), (11, 1, 2), (20, 2, 2), (40, 4, 2), (70, 7, 1)):
+            database.execute("INSERT INTO payment_attempt VALUES (?, ?, 'CANCEL', 'SUCCEEDED', ?)",
+                             (attempt, leg, version))
+        for sending, expected in (((), 2), ((40, 99), 1)):
+            query = cancel_kill.checks(9, 3, sending)['unknown_delayed_cancels']
+            self.assertEqual(expected, database.execute(query).fetchone()[0], sending)
+
+
+class CancelEntryAttemptQueryTest(unittest.TestCase):
+    """카드 취소 원장은 그 취소 건의 시도를 가리켜야 한다. 만든 조회를 작은 DB에 실제로 돌린다."""
+
+    def count(self, method, cancel_id, attempt_id):
+        database = sqlite3.connect(':memory:')
+        database.executescript(
+            'CREATE TABLE payment_leg (id INTEGER, method TEXT);'
+            'CREATE TABLE payment_cancel (id INTEGER, attempt_id INTEGER);'
+            'CREATE TABLE payment_entry (leg_id INTEGER, cancel_id INTEGER, attempt_id INTEGER, action TEXT);'
+            "INSERT INTO payment_cancel VALUES (1, 10), (2, 20);")
+        database.execute('INSERT INTO payment_leg VALUES (1, ?)', (method,))
+        # 승인 원장은 취소 건이 없어도 세지 않는다
+        database.execute("INSERT INTO payment_entry VALUES (1, NULL, 99, 'AUTHORIZE')")
+        database.execute("INSERT INTO payment_entry VALUES (1, ?, ?, 'CANCEL')", (cancel_id, attempt_id))
+        return database.execute(cancel_kill.checks(9, 3)['cancel_entry_wrong_attempt']).fetchone()[0]
+
+    def test_which_cancel_entries_are_counted(self):
+        cases = {('CARD', 1, 10): 0, ('CARD', 1, None): 1, ('CARD', 1, 20): 1, ('CARD', None, 10): 1,
+                 ('POINT', 1, None): 0, ('POINT', 1, 10): 1, ('POINT', None, None): 1}
+        for case, expected in cases.items():
+            self.assertEqual(expected, self.count(*case), case)
+
+
+class CancelClientTest(unittest.TestCase):
+
+    def run_client(self, answers):
+        sent = []
+
+        def send(task):
+            sent.append((task['item'], task['key']))
+            return answers[task['item']].pop(0)
+
+        tasks = [{'item': item, 'key': f'k-{item}'} for item in answers]
+        client = cancel_kill.Client(tasks, send, threads=2, retry_seconds=0.01)
+        client.start()
+        self.assertTrue(client.wait(lambda: False, 5))
+        client.stop()
+        return client, sent
+
+    def test_same_key_until_answered_and_a_new_key_after_rejection(self):
+        client, sent = self.run_client({
+            'A': [(None, None), (202, None), (409, 'CANCEL_IN_PROGRESS'), (200, None)],
+            'B': [(422, 'CANCEL_REJECTED'), (200, None)]})
+        self.assertEqual({'k-A'}, {key for item, key in sent if item == 'A'})
+        self.assertEqual(2, len({key for item, key in sent if item == 'B'}))
+        self.assertEqual((2, 1, 0, []), (client.done, client.new_keys, client.remaining, client.unexpected))
+
+    def test_an_unexpected_answer_is_recorded_and_not_counted_as_done(self):
+        client, _ = self.run_client({'A': [(500, None)]})
+        self.assertEqual((0, 1), (client.done, len(client.unexpected)))
+
+
+class FakeApp:
+    """강제 종료와 재시작만 흉내 낸다."""
+
+    def __init__(self, died=None, ready=600.0):
+        self.process = mock.Mock(returncode=died)
+        self.process.poll.side_effect = lambda: self.process.returncode
+        self.ready = ready
+        self.calls = []
+
+    def kill(self):
+        self.calls.append('kill')
+        self.process.returncode = -9
+
+    def start(self):
+        self.calls.append('start')
+        return self.ready
+
+
+class FakeClient:
+    """첫 대기에서 done_at_first만큼, 그 뒤의 대기에서 전부 끝낸다."""
+
+    def __init__(self, tasks, done_at_first):
+        self.total = len(tasks)
+        self.done_at_first = done_at_first
+        self.done, self.remaining, self.new_keys = 0, self.total, 0
+        self.unexpected, self.responses = [], {}
+        self.changed = threading.Condition()
+        self.timeouts = []
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def wait(self, reached, timeout):
+        self.timeouts.append(timeout)
+        self.done = self.done_at_first if len(self.timeouts) == 1 else self.total
+        self.remaining = self.total - self.done
+        return True
+
+
+class ExperimentTest(unittest.TestCase):
+    """experiment()의 흐름. 앱, 클라이언트, SQL을 바꿔 끼운다. 주문 3건(품목 9개, 지연 예약 1건)이다."""
+
+    SQL = {**{key: 0 for key in cancel_kill.CRITERIA
+              if key not in ('unfinished_items', 'unexpected_responses', 'missing_delays')},
+           'compared_cancels': 9, 'compared_provider_cancels': 9, 'unknown_delayed_cancels': 1}
+    # 죽인 직후 진행 중이던 취소 2건과 그 최종 상태. (상태, 건수, 마지막 확정 시각)
+    INTERRUPTED = [['COMPLETED', '1', '607.5'], ['NOT_PROCESSED', '1', '912.25']]
+
+    def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None, interrupted=None,
+                       statuses=(('COMPLETED', '9'),)):
+        app = app or FakeApp()
+        made, drained = [], []
+        self.audited = []
+
+        def client(tasks, sender):
+            made.append(FakeClient(tasks, done_at_first))
+            return made[0]
+
+        interrupted = self.INTERRUPTED if interrupted is None else interrupted
+        queried = []
+
+        def sql(query, db='payment_lab'):
+            queried.append(query)
+            if query.startswith('SELECT id FROM payment_cancel'):
+                return [['7'], ['8']]
+            if 'WHERE id IN (7,8)' in query:
+                return interrupted
+            if query.startswith('SELECT id FROM payment_attempt'):
+                return [['5'], ['6']]
+            return [list(row) for row in statuses]
+
+        patches = [
+            mock.patch.object(cancel_kill, 'ORDERS', 3),
+            mock.patch.object(cancel_kill, 'earn_points'),
+            mock.patch.object(cancel_kill, 'seed_orders'),
+            mock.patch.object(cancel_kill, 'pay', side_effect=lambda n: n + 1),
+            mock.patch.object(cancel_kill, 'arm_delays', return_value=armed),
+            mock.patch.object(cancel_kill, 'audit',
+                              side_effect=lambda *args: self.audited.append(args) or dict(self.SQL)),
+            mock.patch.object(environment, 'scalar', side_effect=lambda query, db='payment_lab':
+                              '950.0' if 'UNIX_TIMESTAMP' in query else '0'),
+            mock.patch.object(environment, 'sql', side_effect=sql),
+            mock.patch.object(faults, 'drain', side_effect=lambda timeout: drained.append(timeout) or True),
+            mock.patch.object(cancel_kill.time, 'time', return_value=500.0),
+            mock.patch.object(cancel_kill.time, 'sleep'),
+            mock.patch.object(cancel_kill, 'Client', client_class or client),
+        ]
+        if send:
+            patches.append(mock.patch.object(cancel_kill, 'send_cancel', send))
+        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+            for patch in patches:
+                stack.enter_context(patch)
+            result = cancel_kill.experiment(app)
+        return result, app, made, drained
+
+    def test_kill_restart_and_deadline_from_the_restart(self):
+        result, app, made, drained = self.run_experiment()
+        self.assertEqual(['kill', 'start'], app.calls)
+        self.assertEqual((True, []), (result['verdict']['passed'], result['verdict']['failed']))
+        self.assertEqual((4, -9, 1, 1), (result['completed_at_kill'], result['app_returncode'],
+                                         result['expected_delays'], result['unknown_delayed_cancels']))
+        # 재시작해 상태 점검이 성공한 600초부터 720초다. 지금은 500초다
+        self.assertEqual(820.0, made[0].timeouts[1])
+        self.assertEqual([820.0], drained)
+
+    def test_recovery_time_is_measured_only_for_the_cancels_cut_by_the_kill(self):
+        result, _, _, _ = self.run_experiment()
+        self.assertEqual(2, result['in_progress_at_kill'])
+        self.assertEqual({'COMPLETED': 1, 'NOT_PROCESSED': 1}, result['interrupted_statuses'])
+        # 재시작 600초부터. 전체 완료(950초)와 따로 남긴다
+        self.assertEqual((312.25, 350.0), (result['seconds_to_recover_interrupted'], result['seconds_to_all_done']))
+
+    def test_attempts_cut_while_sending_are_kept_out_of_the_delay_evidence(self):
+        result, _, _, _ = self.run_experiment()
+        self.assertEqual([5, 6], result['sending_at_kill'])
+        self.assertEqual((True, 3, 30, [5, 6]), (self.audited[0][0], self.audited[0][1], self.audited[0][2],
+                                                  self.audited[0][3]))
+
+    def test_all_done_time_needs_every_item_completed_and_nothing_in_progress(self):
+        for statuses in ((('COMPLETED', '8'),), (('COMPLETED', '9'), ('IN_PROGRESS', '1')), ()):
+            result, _, _, _ = self.run_experiment(statuses=statuses)
+            self.assertIsNone(result['seconds_to_all_done'], statuses)
+        result, _, _, _ = self.run_experiment(statuses=(('COMPLETED', '9'), ('NOT_PROCESSED', '1')))
+        self.assertEqual(350.0, result['seconds_to_all_done'])
+
+    def test_recovery_time_is_unknown_while_one_of_them_is_still_in_progress(self):
+        result, _, _, _ = self.run_experiment(interrupted=[['COMPLETED', '1', '607.5'], ['IN_PROGRESS', '1', 'NULL']])
+        self.assertIsNone(result['seconds_to_recover_interrupted'])
+        self.assertEqual({'COMPLETED': 1, 'IN_PROGRESS': 1}, result['interrupted_statuses'])
+
+    def test_everything_done_before_the_kill_is_invalid(self):
+        result, app, _, _ = self.run_experiment(done_at_first=9)
+        self.assertEqual([], app.calls)
+        self.assertEqual((False, False), (result['verdict']['valid'], result['verdict']['passed']))
+        self.assertIsNone(result['app_returncode'])
+
+    def test_an_app_that_died_by_itself_is_not_killed_and_is_invalid(self):
+        result, app, _, drained = self.run_experiment(app=FakeApp(died=1))
+        self.assertEqual([], app.calls)
+        self.assertEqual((False, 1), (result['verdict']['valid'], result['app_returncode']))
+        # 앱이 없으므로 복구를 오래 기다리지 않는다
+        self.assertEqual([10], drained)
+
+    def test_no_armed_delay_fails(self):
+        result, _, _, _ = self.run_experiment(armed=0)
+        self.assertEqual([f"{cancel_kill.CRITERIA['missing_delays']}: 1"], result['verdict']['failed'])
+
+    def test_a_thread_that_died_of_a_tool_error_cannot_pass(self):
+        def send(task):
+            raise KeyError('paymentId')
+
+        result, app, _, _ = self.run_experiment(client_class=cancel_kill.Client, send=send)
+        self.assertEqual([], app.calls)
+        self.assertFalse(result['verdict']['passed'])
+        self.assertIn('도구 오류', result['unexpected'][0])
+
+
+class RunTest(unittest.TestCase):
+    """결과 기록과 장애 주입 되돌리기의 순서."""
+
+    def test_a_failed_restore_keeps_the_result_and_still_fails(self):
+        def recreate(enabled):
+            if not enabled:
+                raise SystemExit('docker compose 실패')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            app = mock.MagicMock()
+            app.__enter__.return_value = app
+            patches = [mock.patch.object(environment, name, return_value=value) for name, value in (
+                ('require_free_ports', None), ('require_free_disk', None), ('require_mocks', None),
+                ('clock_skew', 0.0), ('reset_databases', None), ('describe', {}), ('App', app))]
+            patches += [mock.patch.object(environment, 'WORK', tmp),
+                        mock.patch.object(cancel_kill, '_recreate_mocks', recreate),
+                        mock.patch.object(cancel_kill.shutil, 'which', return_value=None),
+                        mock.patch.object(cancel_kill, 'summarize'),
+                        mock.patch.object(cancel_kill, 'experiment',
+                                          return_value={'verdict': {'valid': True, 'passed': True, 'failed': []}})]
+            args = bench.parser().parse_args(['cancel-kill', '--jar', __file__, '--label', 'unit'])
+            with contextlib.ExitStack() as stack, self.assertRaises(SystemExit):
+                for patch in patches:
+                    stack.enter_context(patch)
+                cancel_kill.run(args)
+            result = json.loads((tmp / 'results' / 'unit.json').read_text())
+        self.assertEqual((False, True), (result['passed'], result['verdict']['passed']))
+        self.assertIn('docker compose 실패', result['fault_restore_error'])
+
+
+class FaultsLeftOnTest(unittest.TestCase):
+    """장애 주입이 켜진 채 남은 Mock으로는 다른 측정을 시작하지 않는다."""
+
+    def require_mocks(self, status, **kwargs):
+        error = urllib.error.HTTPError('http://x', status, 'x', {}, io.BytesIO(b''))
+        with mock.patch.object(environment, 'wait_http'), \
+                mock.patch.object(urllib.request, 'urlopen', side_effect=error):
+            environment.require_mocks(**kwargs)
+
+    def test_measurements_stop_and_point_to_up(self):
+        self.require_mocks(404)
+        with self.assertRaises(SystemExit) as raised:
+            self.require_mocks(400)
+        self.assertIn('bench.py up', str(raised.exception))
+        # cancel-kill은 스스로 켜고 끄므로 보지 않는다
+        self.require_mocks(400, faults_off=False)
+
+
+class CancelPostTest(unittest.TestCase):
+
+    def test_an_error_without_json_is_an_answer_and_a_cut_connection_is_not(self):
+        error = urllib.error.HTTPError('http://x', 500, 'x', {}, io.BytesIO(b'<html>'))
+        for raised, expected in ((error, (500, {})), (ConnectionRefusedError(), (None, None))):
+            with mock.patch.object(urllib.request, 'urlopen', side_effect=raised):
+                self.assertEqual(expected, cancel_kill.post('/x', {}, {}), raised)
+
+
+class MockFaultTest(unittest.TestCase):
+    """장애 주입은 이 명령에서만 켜지고, 중간에 끊겨도 기본값으로 돌아간다."""
+
+    def test_compose_defaults_to_off_on_both_mocks(self):
+        text = (REPO / 'bench/payment/compose.yml').read_text()
+        self.assertEqual(2, text.count('MOCKPG_ADMIN_FAULT_INJECTION_ENABLED: "${BENCH_MOCK_FAULTS:-false}"'))
+
+    def test_faults_are_restored_when_the_run_is_interrupted(self):
+        for error in (KeyboardInterrupt, SystemExit, RuntimeError):
+            seen = []
+            with mock.patch.object(environment, 'compose',
+                                   side_effect=lambda *args: seen.append((os.environ.get('BENCH_MOCK_FAULTS'), args))), \
+                    mock.patch.object(environment, 'wait_mocks'), \
+                    mock.patch.object(environment, 'require_faults'), \
+                    self.assertRaises(error):
+                with cancel_kill.mock_faults():
+                    raise error()
+            self.assertEqual(['true', 'false'], [value for value, _ in seen], error)
+            for _, args in seen:
+                self.assertEqual(('up', '-d', '--force-recreate', '--no-deps', 'mock-a', 'mock-b'), args)
+            self.assertNotIn('BENCH_MOCK_FAULTS', os.environ)
 
 
 class ChannelTest(unittest.TestCase):

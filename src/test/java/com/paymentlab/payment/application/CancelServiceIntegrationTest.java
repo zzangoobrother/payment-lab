@@ -2,6 +2,7 @@ package com.paymentlab.payment.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -12,12 +13,26 @@ import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.CancellationRequest;
+import com.paymentlab.payment.domain.AttemptStatus;
+import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.LegStatus;
+import com.paymentlab.payment.domain.Payment;
+import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.payment.domain.PaymentLeg;
+import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.payment.domain.QuoteItem;
+import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.payment.infrastructure.PaymentCancelRepository;
+import com.paymentlab.payment.infrastructure.PaymentLegRepository;
+import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestCallers;
 import java.time.Duration;
@@ -39,6 +54,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @ExtendWith(OutputCaptureExtension.class)
@@ -65,6 +81,16 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     PlatformTransactionManager transactionManager;
     @Autowired
     RecoveryWorker recoveryWorker;
+    @Autowired
+    CancelFinalizer finalizer;
+    @Autowired
+    PaymentRepository payments;
+    @Autowired
+    PaymentLegRepository legs;
+    @Autowired
+    PaymentAttemptRepository attempts;
+    @Autowired
+    PaymentCancelRepository cancels;
 
     private CancelOutcome cancel(String key, long paymentId) {
         return cancelService.cancel(new CancelCommand(TestCallers.MEMBER, key, paymentId));
@@ -106,6 +132,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         assertThat(outcome.view().status().name()).isEqualTo("CANCELED");
         assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
         assertThat(legStatus(paymentId)).isEqualTo("CANCELED");
+        assertThat(count("SELECT canceled_amount FROM payment_leg WHERE payment_id = ?", paymentId))
+                .isEqualTo(AMOUNT);
         long attemptId = cancelAttemptId(paymentId);
         assertThat(attemptStatus(attemptId)).isEqualTo("SUCCEEDED");
         Map<String, Object> entry = jdbcTemplate.queryForMap(
@@ -416,6 +444,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         assertThat(second.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
         assertThat(cancelAttempts(paymentId)).hasSize(1);
         assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+        // 새 키의 멱등 행은 관찰한 취소 건을 가리킨다
+        assertThat(linkedCancelId("c-2")).isEqualTo(cancelId(paymentId));
     }
 
     @Test
@@ -911,6 +941,309 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
 
         assertThat(b.kind()).isEqualTo(CancelResultKind.CANCELED);
         assertThat(cancelAttempts(paymentId)).hasSize(2);
+    }
+
+    // ---------- 취소 건 ----------
+
+    private static final long ORDER_MEMBER = 1L;
+    private static final long TOTAL = 100_000;
+    private static final long POINT = 20_000;
+
+    /** 카드 80,000 + 포인트 20,000 결제. 품목이 있으면 확정본이 생긴다. */
+    private long paidComposite(String orderRef, boolean withItems) {
+        testPoints.earn(ORDER_MEMBER, POINT, testTime.now().plus(Duration.ofDays(30)));
+        if (withItems) {
+            testOrders.createWithItems(orderRef, Channel.ONLINE, 0,
+                    new QuoteItem("A", Money.won(60_000), Money.ZERO),
+                    new QuoteItem("B", Money.won(40_000), Money.ZERO));
+        } else {
+            testOrders.create(orderRef, Channel.ONLINE, TOTAL);
+        }
+        return paymentService.pay(new PayCommand(TestCallers.MEMBER, "PAY-" + orderRef, orderRef, Channel.ONLINE,
+                List.of(new LegSpec(PaymentMethod.CARD, Money.won(AMOUNT)),
+                        new LegSpec(PaymentMethod.POINT, Money.won(POINT))), "mock-approve")).view().paymentId();
+    }
+
+    private List<Map<String, Object>> cancelRecords(long paymentId) {
+        return jdbcTemplate.queryForList("SELECT * FROM payment_cancel WHERE payment_id = ? ORDER BY id",
+                paymentId);
+    }
+
+    private Long linkedCancelId(String key) {
+        return jdbcTemplate.queryForObject("SELECT payment_cancel_id FROM idempotency_request"
+                + " WHERE operation = 'CANCEL_PAYMENT' AND idem_key = ?", Long.class, key);
+    }
+
+    @Test
+    void fullCancelCreatesOneCancelRecord() {
+        for (boolean withItems : new boolean[] {false, true}) {
+            String suffix = withItems ? "items" : "plain";
+            long paymentId = paidComposite("O-7000-" + suffix, withItems);
+
+            assertThat(cancel("c-" + suffix, paymentId).kind()).isEqualTo(CancelResultKind.CANCELED);
+            assertThat(cancel("again-" + suffix, paymentId).kind()).isEqualTo(CancelResultKind.CANCELED);
+
+            assertThat(cancelRecords(paymentId)).singleElement().satisfies(row -> assertThat(row)
+                    .containsEntry("status", "COMPLETED")
+                    .containsEntry("card_amount", AMOUNT)
+                    .containsEntry("point_amount", POINT)
+                    .containsEntry("attempt_id", cancelAttemptId(paymentId)));
+            long cancelId = ((Number) cancelRecords(paymentId).getFirst().get("id")).longValue();
+            assertThat(count("SELECT COUNT(*) FROM payment_entry WHERE action = 'CANCEL' AND cancel_id = ?",
+                    cancelId)).isEqualTo(2);
+            // 완료 뒤에 새 키로 관찰한 요청도 같은 취소 건에 연결된다
+            assertThat(linkedCancelId("c-" + suffix)).isEqualTo(cancelId);
+            assertThat(linkedCancelId("again-" + suffix)).isEqualTo(cancelId);
+            assertThat(count("SELECT COUNT(*) FROM payment_cancel_item WHERE cancel_id = ?", cancelId))
+                    .isEqualTo(withItems ? 2 : 0);
+            assertThat(count("SELECT COUNT(*) FROM payment_cancel_item WHERE cancel_id = ?"
+                    + " AND completed_line_id = quote_line_id", cancelId)).isEqualTo(withItems ? 2 : 0);
+            assertThat(jdbcTemplate.queryForList("SELECT canceled_amount = amount FROM payment_leg"
+                    + " WHERE payment_id = ?", Long.class, paymentId)).containsExactly(1L, 1L);
+        }
+    }
+
+    /** C-17: 닫힌 키의 재생은 뒤에 다른 키의 취소가 어떻게 되든 거절이다. */
+    private void assertClosedKeyStaysRejected(long paymentId, String closedKey, String nextKey) {
+        String extTxId = authorizationExtTxId(paymentId);
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        mockGateway.armCancellationFault(extTxId, "DELAY_AFTER_SAVE", OVER_READ_TIMEOUT_MILLIS);
+        assertThat(cancel(nextKey, paymentId).kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+
+        assertThat(cancel(closedKey, paymentId).kind()).isEqualTo(CancelResultKind.REJECTED);
+
+        testTime.advance(Duration.ofSeconds(10));
+        recoveryWorker.runOnce("worker-closed-key");
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+        assertThat(cancel(closedKey, paymentId).kind()).isEqualTo(CancelResultKind.REJECTED);
+        assertThat(cancel(nextKey, paymentId).kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(cancelAttempts(paymentId)).hasSize(2);
+    }
+
+    @Test
+    void closedKeyStaysRejected() {
+        long rejected = paidPayment("O-7001");
+        mockGateway.armCancellationFault(authorizationExtTxId(rejected), "REJECT", 0);
+        assertThat(cancel("closed-1", rejected).kind()).isEqualTo(CancelResultKind.REJECTED);
+        assertThat(cancelRecords(rejected)).extracting(row -> row.get("status")).containsExactly("REJECTED");
+        assertClosedKeyStaysRejected(rejected, "closed-1", "next-1");
+
+        long dropped = paidPayment("O-7002");
+        mockGateway.armCancellationFault(authorizationExtTxId(dropped), "DROP_BEFORE_SAVE", 0);
+        assertThat(cancel("closed-2", dropped).kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
+        testTime.advance(Duration.ofMinutes(6));
+        recoveryWorker.runOnce("worker-closed-key");
+        assertThat(cancelRecords(dropped)).extracting(row -> row.get("status")).containsExactly("NOT_PROCESSED");
+        assertClosedKeyStaysRejected(dropped, "closed-2", "next-2");
+    }
+
+    /** C-9a의 앞부분. */
+    @Test
+    void firstRequestReportsOwnCancelWhenRecoveryWins() {
+        long paymentId = paidPayment("O-7003");
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            testTime.advance(Duration.ofSeconds(11));
+            assertThat(recoveryWorker.runOnce("worker-wins")).isEqualTo(1);
+            return result;
+        }).when(gateway).cancel(any(CancellationRequest.class));
+
+        CancelOutcome outcome = cancel("c-1", paymentId);
+
+        assertThat(outcome.kind()).isEqualTo(CancelResultKind.CANCELED);
+        assertThat(outcome.view().status().name()).isEqualTo("CANCELED");
+        // 자기 결과를 반영하지 못했으므로 취소 건의 상태로 답한다
+        verify(query).cancelOutcome(eq(paymentId), eq(linkedCancelId("c-1")));
+        assertThat(cancelRecords(paymentId)).extracting(row -> row.get("status")).containsExactly("COMPLETED");
+        assertThat(cancelEntries(paymentId)).isEqualTo(1);
+    }
+
+    @Test
+    void legacyIdempotencyRowFollowsPaymentStatus() {
+        long paymentId = paidPayment("O-7004");
+        mockGateway.armCancellationFault(authorizationExtTxId(paymentId), "REJECT", 0);
+        cancel("legacy", paymentId);
+        // 취소 건이 없던 때의 행
+        assertThat(jdbcTemplate.update("UPDATE idempotency_request SET payment_cancel_id = NULL"
+                + " WHERE idem_key = 'legacy'")).isEqualTo(1);
+        assertThat(cancel("legacy", paymentId).kind()).isEqualTo(CancelResultKind.REJECTED);
+
+        cancel("c-2", paymentId);
+
+        assertThat(cancel("legacy", paymentId).kind()).isEqualTo(CancelResultKind.CANCELED);
+    }
+
+    @Test
+    void brokenZeroShareLegRollsBackEverything() {
+        long paymentId = paidComposite("O-7005", false);
+        PreparedCancel prepared = cancelPreparation.prepare(
+                new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
+        long cancelId = ((Number) cancelRecords(paymentId).getFirst().get("id")).longValue();
+        // 카드만 취소하는 취소 건으로 바꾸고, 확정 직전에 POINT Leg에 이번 취소 건의 원장을 끼워 넣는다
+        jdbcTemplate.update("UPDATE payment_cancel SET point_amount = 0 WHERE id = ?", cancelId);
+        assertThat(jdbcTemplate.update("INSERT INTO payment_entry (leg_id, action, amount, source_ref, cancel_id,"
+                + " created_at) SELECT id, 'CANCEL', amount, CONCAT('POINT:RESTORE:', id, ':', ?), ?, NOW(6)"
+                + " FROM payment_leg WHERE payment_id = ? AND method = 'POINT'", cancelId, cancelId, paymentId))
+                .isEqualTo(1);
+        List<List<Map<String, Object>>> before = snapshot();
+        List<Map<String, Object>> cancelsBefore = cancelRecords(paymentId);
+
+        assertThatThrownBy(() -> cancelCompletion.applyResult(prepared.cancelAttemptId(),
+                new CancelResult.Canceled("cx-broken", Money.won(AMOUNT))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("취소 근거 불일치(I-03): 몫이 0인 Leg에 이번 취소 원장이 있습니다");
+
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(cancelRecords(paymentId)).isEqualTo(cancelsBefore);
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
+        assertThat(attemptStatus(prepared.cancelAttemptId())).isEqualTo("SENDING");
+        assertThat(count("SELECT SUM(canceled_amount) FROM payment_leg WHERE payment_id = ?", paymentId)).isZero();
+    }
+
+    private long cancelId(long paymentId) {
+        return ((Number) cancelRecords(paymentId).getFirst().get("id")).longValue();
+    }
+
+    private interface CancelApply {
+        void apply(Payment payment, PaymentLeg cardLeg, PaymentAttempt attempt);
+    }
+
+    /**
+     * 복구·TX2와 같은 순서로 잠근 뒤 부른다. 거부는 아무것도 바꾸기 전이어야 하므로 롤백 전의 객체 상태도 본다.
+     */
+    private void assertRejectedBeforeAnyChange(long attemptId, CancelApply action, String message) {
+        List<List<Map<String, Object>>> before = snapshot();
+        List<Map<String, Object>> cancelsBefore = jdbcTemplate.queryForList("SELECT * FROM payment_cancel ORDER BY id");
+
+        assertThatThrownBy(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            long legId = attempts.findLegIdById(attemptId).orElseThrow();
+            Payment payment = payments.findForUpdateById(legs.findPaymentIdById(legId).orElseThrow()).orElseThrow();
+            PaymentLeg leg = legs.findForUpdateById(legId).orElseThrow();
+            PaymentAttempt attempt = attempts.findForUpdateById(attemptId).orElseThrow();
+            assertThatThrownBy(() -> action.apply(payment, leg, attempt))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageStartingWith(message);
+            assertThat(payment.status()).isEqualTo(PaymentStatus.CANCELING);
+            assertThat(leg.status()).isEqualTo(LegStatus.CANCELING);
+            assertThat(attempt.status()).isEqualTo(AttemptStatus.SENDING);
+        })).isInstanceOf(UnexpectedRollbackException.class);
+
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(jdbcTemplate.queryForList("SELECT * FROM payment_cancel ORDER BY id")).isEqualTo(cancelsBefore);
+    }
+
+    private void assertEveryCancelResultRejected(long attemptId, String message) {
+        assertRejectedBeforeAnyChange(attemptId,
+                (payment, leg, attempt) -> applier.cancel(payment, leg, attempt, "cx-1", testTime.now()), message);
+        assertRejectedBeforeAnyChange(attemptId,
+                (payment, leg, attempt) -> applier.cancelRejected(payment, leg, attempt, testTime.now()), message);
+        assertRejectedBeforeAnyChange(attemptId,
+                (payment, leg, attempt) -> applier.cancelNotProcessed(payment, leg, attempt, testTime.now()), message);
+    }
+
+    @Test
+    void attemptWithoutCancelRecordIsRejected() {
+        long paymentId = paidPayment("O-7010");
+        long attemptId = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", paymentId))
+                .cancelAttemptId();
+        jdbcTemplate.update("UPDATE payment_cancel SET attempt_id = NULL WHERE attempt_id = ?", attemptId);
+
+        assertEveryCancelResultRejected(attemptId, "취소 건이 없습니다");
+    }
+
+    @Test
+    void cancelRecordOfAnotherPaymentIsRejected() {
+        long first = paidPayment("O-7011");
+        long second = paidPayment("O-7012");
+        long attemptId = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", first))
+                .cancelAttemptId();
+        cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-2", second));
+        // 첫 결제의 시도를 둘째 결제의 취소 건이 가리키게 한다
+        jdbcTemplate.update("UPDATE payment_cancel SET attempt_id = NULL WHERE attempt_id = ?", attemptId);
+        jdbcTemplate.update("UPDATE payment_cancel SET attempt_id = ? WHERE payment_id = ?", attemptId, second);
+
+        assertEveryCancelResultRejected(attemptId, "취소 건이 결제에 속하지 않습니다");
+
+        // 확정 공통부도 스스로 거부한다
+        assertRejectedBeforeAnyChange(attemptId, (payment, leg, attempt) -> finalizer.complete(payment,
+                cancels.findByAttemptId(attemptId).orElseThrow(), leg, null, testTime.now()),
+                "취소 건이 결제에 속하지 않습니다");
+    }
+
+    @Test
+    void ledgerMismatchAfterPointRestoreRollsBackPoints() {
+        long paymentId = paidComposite("O-7013", false);
+        PreparedCancel prepared = cancelPreparation.prepare(
+                new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
+        // 확정 전에 CARD Leg에 다른 취소 원장을 끼워 넣어 누적액과 원장 합이 어긋나게 한다.
+        // 검사는 포인트를 복원한 뒤에 돈다
+        assertThat(jdbcTemplate.update("INSERT INTO payment_entry (leg_id, action, amount, source_ref, created_at)"
+                + " SELECT id, 'CANCEL', 1, CONCAT('CANCEL:X:', id), NOW(6) FROM payment_leg"
+                + " WHERE payment_id = ? AND method = 'CARD'", paymentId)).isEqualTo(1);
+        List<List<Map<String, Object>>> before = snapshot();
+        List<Map<String, Object>> cancelsBefore = cancelRecords(paymentId);
+        PointInvariants.Snapshot pointsBefore = PointInvariants.snapshot(jdbcTemplate, ORDER_MEMBER);
+
+        assertThatThrownBy(() -> cancelCompletion.applyResult(prepared.cancelAttemptId(),
+                new CancelResult.Canceled("cx-broken", Money.won(AMOUNT))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("취소 근거 불일치(I-03)");
+
+        assertThat(PointInvariants.snapshot(jdbcTemplate, ORDER_MEMBER)).isEqualTo(pointsBefore);
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(cancelRecords(paymentId)).isEqualTo(cancelsBefore);
+    }
+
+    /**
+     * 확정본이 없는 결제는 품목을 골라 취소할 수 없으므로, TX1이 만든 취소 건의 몫을 SQL로 줄여 품목 없이 확정
+     * 경로를 확인한다. 남은 취소는 TX1이 남은 금액으로 계산한다. 카드 몫이 남지 않으면 결제사를 부르지 않고 TX1에서 끝난다.
+     */
+    @Test
+    void partialSharesAreConfirmedAndTheRestIsCanceledLater() {
+        for (long firstCard : new long[] {30_000, AMOUNT}) {
+            String suffix = Long.toString(firstCard);
+            long paymentId = paidComposite("O-7007-" + suffix, false);
+            PreparedCancel first = cancelPreparation.prepare(
+                    new CancelCommand(TestCallers.MEMBER, "first-" + suffix, paymentId));
+            jdbcTemplate.update("UPDATE payment_cancel SET card_amount = ?, point_amount = 5000"
+                    + " WHERE attempt_id = ?", firstCard, first.cancelAttemptId());
+            jdbcTemplate.update("UPDATE payment_attempt SET amount = ? WHERE id = ?", firstCard,
+                    first.cancelAttemptId());
+
+            assertThat(cancelCompletion.applyResult(first.cancelAttemptId(),
+                    new CancelResult.Canceled("cx-part-" + suffix, Money.won(firstCard))))
+                    .contains(CancelResultKind.CANCELED);
+
+            assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+            assertThat(legAmounts(paymentId)).containsExactly(
+                    firstCard == AMOUNT ? "CARD:CANCELED:80000" : "CARD:APPROVED:30000", "POINT:APPROVED:5000");
+
+            assertThat(cancel("rest-" + suffix, paymentId).kind()).isEqualTo(CancelResultKind.CANCELED);
+
+            assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+            assertThat(legAmounts(paymentId)).containsExactly("CARD:CANCELED:80000", "POINT:CANCELED:20000");
+            assertThat(cancelRecords(paymentId)).extracting(row -> row.get("card_amount"), row -> row.get("status"))
+                    .containsExactly(tuple(firstCard, "COMPLETED"), tuple(AMOUNT - firstCard, "COMPLETED"));
+            assertThat(cancelAttempts(paymentId)).hasSize(firstCard == AMOUNT ? 1 : 2);
+        }
+    }
+
+    private List<String> legAmounts(long paymentId) {
+        return jdbcTemplate.queryForList("SELECT CONCAT(method, ':', status, ':', canceled_amount) FROM payment_leg"
+                + " WHERE payment_id = ? ORDER BY method", String.class, paymentId);
+    }
+
+    @Test
+    void compensationHasNoCancelRecord() {
+        testPoints.earn(ORDER_MEMBER, 30_000, testTime.now().plus(Duration.ofDays(30)));
+
+        long paymentId = compensatedPayment("O-7006");
+
+        assertThat(count("SELECT COUNT(*) FROM payment_cancel")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM payment_entry WHERE action = 'CANCEL' AND cancel_id IS NULL"))
+                .isEqualTo(1);
+        assertThat(count("SELECT canceled_amount FROM payment_leg WHERE payment_id = ? AND method = 'CARD'",
+                paymentId)).isEqualTo(AMOUNT);
     }
 
     // ---------- 주문·결제 요청과의 상호작용 ----------

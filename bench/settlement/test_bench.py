@@ -4,6 +4,7 @@ import io
 import json
 import pathlib
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -611,6 +612,51 @@ class LineLinkAuditTest(unittest.TestCase):
         # 행이 하나도 없으면 연결 검사는 0 == 0으로 지나간다
         self.assertIn('A의 확정 행 수: 기대 184, 실제 0', self.audit('mismatch', 0, 0, 0)[0])
         self.assertIn('B의 확정 행 수: 기대 0, 실제 1', self.audit('mismatch', 184, 0, 184, b_lines=1)[0])
+
+
+class CancelSeedTest(unittest.TestCase):
+    """취소 시드는 V15가 적용된 DB에서만 누적 취소액을 함께 채운다."""
+
+    def seeded(self, column_exists):
+        executed = []
+
+        def sql(query, db='payment_lab'):
+            executed.append(query)
+            if 'information_schema' in query:
+                return [['1' if column_exists else '0']]
+            return []
+
+        with mock.patch.object(environment, 'sql', sql):
+            seed.cancel([1, 2], 100, '2027-01-01')
+        return next(query for query in executed if 'UPDATE payment_leg' in query)
+
+    def test_canceled_amount_is_filled_only_when_the_column_exists(self):
+        self.assertIn('l.canceled_amount = l.amount', self.seeded(True))
+        self.assertNotIn('canceled_amount', self.seeded(False))
+
+
+class PurchaseLedgerQueryTest(unittest.TestCase):
+    """③의 기대 매입 합계는 전액 취소된 Leg만 뺀다. 만든 조회를 작은 원장에 실제로 돌린다."""
+
+    def test_only_fully_canceled_legs_are_left_out(self):
+        queries = []
+        with mock.patch.object(environment, 'sql', side_effect=lambda query, db='payment_lab': queries.append(query) or []), \
+                mock.patch.object(environment, 'scalar', return_value='0'):
+            compare.audit('normal', 400)
+        query = next(q for q in queries if q.startswith('SELECT a.provider, SUM(e.amount)'))
+        database = sqlite3.connect(':memory:')
+        database.executescript(
+            'CREATE TABLE payment_attempt (id INTEGER, provider TEXT);'
+            'CREATE TABLE payment_entry (leg_id INTEGER, attempt_id INTEGER, action TEXT, amount INTEGER);')
+        # Leg 1: 취소 없음, 2: 일부 취소, 3: 한 번에 전액, 4: 나눠서 전액
+        entries = [(1, 'AUTHORIZE', 1), (2, 'AUTHORIZE', 10), (2, 'CANCEL', 4), (3, 'AUTHORIZE', 100),
+                   (3, 'CANCEL', 100), (4, 'AUTHORIZE', 1000), (4, 'CANCEL', 600), (4, 'CANCEL', 400)]
+        database.executemany('INSERT INTO payment_attempt VALUES (?, ?)', [(leg, 'A') for leg in range(1, 5)])
+        for leg, action, amount in entries:
+            database.execute('INSERT INTO payment_entry VALUES (?, ?, ?, ?)', (leg, leg, action, amount))
+        self.assertEqual([('A', 11)], database.execute(query).fetchall())
+        # V15 전의 jar가 만든 DB에도 돌아야 한다
+        self.assertNotIn('canceled_amount', query)
 
 
 class KillMidwayTest(unittest.TestCase):

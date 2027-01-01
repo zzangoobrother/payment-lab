@@ -19,8 +19,11 @@ import org.hibernate.type.SqlTypes;
 @Table(name = "point_ledger")
 public class PointLedgerEntry {
 
-    /** 결제 Leg에서 생긴 USE·RESTORE 항목의 ref_type. */
+    /** 결제 Leg에서 생긴 USE 항목의 ref_type. 취소 건이 없던 때의 RESTORE 행도 이 값이다. */
     public static final String PAYMENT_LEG_REF_TYPE = "PAYMENT_LEG";
+
+    /** 취소 건에서 생긴 RESTORE 항목의 ref_type. ref_id는 취소 건 ID다. */
+    public static final String PAYMENT_CANCEL_REF_TYPE = "PAYMENT_CANCEL";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -72,15 +75,17 @@ public class PointLedgerEntry {
                 Long.toString(legId), now);
     }
 
-    public static PointLedgerEntry restore(long memberId, Money amount, long legId, Instant now) {
-        return new PointLedgerEntry(memberId, PointLedgerAction.RESTORE, amount, PAYMENT_LEG_REF_TYPE,
-                Long.toString(legId), now);
+    /** 취소 건 하나의 복원. */
+    public static PointLedgerEntry cancelRestored(long memberId, Money amount, long cancelId, Instant now) {
+        return new PointLedgerEntry(memberId, PointLedgerAction.RESTORE, amount, PAYMENT_CANCEL_REF_TYPE,
+                Long.toString(cancelId), now);
     }
 
-    /** 복원한 Lot이 이미 만료된 경우의 즉시 만료. */
-    public static PointLedgerEntry expireRestored(long memberId, Money amount, long reservationLotId, Instant now) {
-        return new PointLedgerEntry(memberId, PointLedgerAction.EXPIRE, amount, "RESTORE_LOT",
-                Long.toString(reservationLotId), now);
+    /** 취소 건이 복원한 Lot이 이미 만료된 경우의 즉시 만료. ref_id는 point_restore_lot ID다. */
+    public static PointLedgerEntry expireCancelRestored(long memberId, Money amount, long restoreLotId,
+            Instant now) {
+        return new PointLedgerEntry(memberId, PointLedgerAction.EXPIRE, amount, "CANCEL_RESTORE",
+                Long.toString(restoreLotId), now);
     }
 
     public Long id() {

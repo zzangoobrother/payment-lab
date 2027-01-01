@@ -33,6 +33,10 @@ public class PaymentEntry {
     @Column(name = "source_ref", nullable = false, length = 128)
     private String sourceRef;
 
+    /** 이 원장이 속한 취소 건. 승인, 보상 취소, 취소 건이 없던 때의 취소는 null이다. */
+    @Column(name = "cancel_id")
+    private Long cancelId;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -58,14 +62,16 @@ public class PaymentEntry {
                 attempt.sourceRef(), now);
     }
 
-    /** 저장된 SUCCEEDED 취소 시도로만 만든다. 승인 시도는 거부한다. */
-    public static PaymentEntry canceled(PaymentAttempt cancelAttempt, Instant now) {
-        if (cancelAttempt.id() == null || cancelAttempt.status() != AttemptStatus.SUCCEEDED
-                || !PaymentAttempt.CANCEL.equals(cancelAttempt.operation())) {
+    /** 저장된 SUCCEEDED 취소 시도로만 만든다. 승인 시도는 거부한다. 보상 취소는 cancelId가 null이다. */
+    public static PaymentEntry canceled(PaymentAttempt attempt, Long cancelId, Instant now) {
+        if (attempt.id() == null || attempt.status() != AttemptStatus.SUCCEEDED
+                || !PaymentAttempt.CANCEL.equals(attempt.operation())) {
             throw new IllegalStateException("저장된 SUCCEEDED 취소 Attempt만 취소 원장에 기록할 수 있습니다");
         }
-        return new PaymentEntry(cancelAttempt.legId(), cancelAttempt.id(), PaymentAttempt.CANCEL,
-                cancelAttempt.amount(), cancelAttempt.sourceRef(), now);
+        PaymentEntry entry = new PaymentEntry(attempt.legId(), attempt.id(), PaymentAttempt.CANCEL, attempt.amount(),
+                attempt.sourceRef(), now);
+        entry.cancelId = cancelId;
+        return entry;
     }
 
     /** 포인트 사용(승인) 원장. 결제사 Attempt가 없어 attemptId는 null이고 sourceRef는 Leg ID에서 파생한다. */
@@ -73,19 +79,21 @@ public class PaymentEntry {
         return point(legId, PaymentAttempt.AUTHORIZE, amount, pointUseRef(legId), now);
     }
 
-    /** 포인트 복원(취소) 원장. */
-    public static PaymentEntry pointRestored(long legId, Money amount, Instant now) {
-        return point(legId, PaymentAttempt.CANCEL, amount, pointRestoreRef(legId), now);
+    /** 취소 건 하나의 포인트 복원(취소) 원장. */
+    public static PaymentEntry pointRestored(long legId, long cancelId, Money amount, Instant now) {
+        PaymentEntry entry = point(legId, PaymentAttempt.CANCEL, amount, pointRestoreRef(legId, cancelId), now);
+        entry.cancelId = cancelId;
+        return entry;
+    }
+
+    /** 취소 건의 포인트 복원 원장 sourceRef. 같은 Leg의 취소가 여러 건이어도 겹치지 않는다. */
+    public static String pointRestoreRef(long legId, long cancelId) {
+        return "POINT:RESTORE:" + legId + ":" + cancelId;
     }
 
     /** 포인트 사용 원장의 sourceRef. 생성과 검증이 함께 쓴다. */
     public static String pointUseRef(long legId) {
         return "POINT:USE:" + legId;
-    }
-
-    /** 포인트 복원 원장의 sourceRef. */
-    public static String pointRestoreRef(long legId) {
-        return "POINT:RESTORE:" + legId;
     }
 
     private static PaymentEntry point(long legId, String action, Money amount, String sourceRef, Instant now) {
@@ -105,6 +113,10 @@ public class PaymentEntry {
 
     public Long attemptId() {
         return attemptId;
+    }
+
+    public Long cancelId() {
+        return cancelId;
     }
 
     public String action() {

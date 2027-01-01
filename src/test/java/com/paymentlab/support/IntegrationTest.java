@@ -58,9 +58,10 @@ public abstract class IntegrationTest {
             "reconciliation_issue", "acquisition_record", "provider_transaction_record",
             "deposit_record", "payout_record", "import_file",
             "acquisition_request", "settlement_job_run", "settlement_schedule_day",
-            "point_reservation_lot", "point_reservation", "point_ledger", "point_lot", "point_account",
-            "ops_audit_log", "recovery_task", "payment_entry", "payment_attempt", "payment_leg",
-            "idempotency_request", "orders", "payment");
+            "point_restore_lot", "point_reservation_lot", "point_reservation", "point_ledger", "point_lot", "point_account",
+            "ops_audit_log", "recovery_task", "payment_entry", "idempotency_request",
+            "payment_cancel_item", "payment_cancel", "payment_attempt", "payment_leg",
+            "payment_quote_line", "payment_quote", "order_item", "orders", "payment");
 
     private static final Network NETWORK = Network.newNetwork();
 

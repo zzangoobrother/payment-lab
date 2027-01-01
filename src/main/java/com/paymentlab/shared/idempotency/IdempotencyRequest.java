@@ -37,6 +37,10 @@ public class IdempotencyRequest {
     @Column(name = "payment_id", nullable = false)
     private long paymentId;
 
+    /** 이 키로 시작한 취소 건. 결제 요청과 취소 건이 없던 때의 취소는 null이다. */
+    @Column(name = "payment_cancel_id")
+    private Long paymentCancelId;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -58,11 +62,23 @@ public class IdempotencyRequest {
         return new IdempotencyRequest(clientScope, operation, idemKey, payloadHash, paymentId, now);
     }
 
+    /** 취소 요청의 키. 만들거나 관찰한 취소 건을 가리키며, 가리킬 건이 없으면 null이다. */
+    public static IdempotencyRequest of(String clientScope, String operation, String idemKey,
+            String payloadHash, long paymentId, Long paymentCancelId, Instant now) {
+        IdempotencyRequest request = of(clientScope, operation, idemKey, payloadHash, paymentId, now);
+        request.paymentCancelId = paymentCancelId;
+        return request;
+    }
+
     public String payloadHash() {
         return payloadHash;
     }
 
     public long paymentId() {
         return paymentId;
+    }
+
+    public Long paymentCancelId() {
+        return paymentCancelId;
     }
 }

@@ -12,12 +12,12 @@ import java.util.List;
  * @param entryDate          원장 영업일
  * @param originalExtTxId    청구의 원승인 ID. 원장이 속한 Leg의 승인 시도의 외부 거래 ID다
  * @param request            원장의 매입 청구. 없으면 null
- * @param cancelEntryIdOnLeg 같은 Leg의 취소 원장 ID. 없으면 null
+ * @param fullCancelEntryId  같은 Leg가 전액 취소됐으면 마지막 취소 원장 ID. 아니면(부분 취소 포함) null
  * @param results            청구와 결제사·requestId가 같은 적재된 매입 결과. 적재 순서다
  * @param today              지금이 속한 영업일
  */
 public record AcquisitionFacts(long entryId, long paymentId, String provider, String entryAction,
-        LocalDate entryDate, String originalExtTxId, RequestView request, Long cancelEntryIdOnLeg,
+        LocalDate entryDate, String originalExtTxId, RequestView request, Long fullCancelEntryId,
         List<ResultView> results, LocalDate today, int acquisitionDueDays) {
 
     /**

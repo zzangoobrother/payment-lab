@@ -200,6 +200,31 @@ class AcquisitionControllerTest extends MockDatabaseTest {
     }
 
     @Test
+    void purchaseAfterPartialCancelIsAccepted() throws Exception {
+        String partial = approve("p7", 1000);
+        cancel("p7a", partial, 400);
+        String full = approve("p8", 1000);
+        cancel("p8a", full, 400);
+        cancel("p8b", full, 600);
+
+        assertAccepted(purchase("ACQ-P7", partial, 1000));
+        assertRejected(purchase("ACQ-P8", full, 1000), "ALREADY_CANCELED");
+    }
+
+    @Test
+    void eachPartialCancelIsRefundedOnce() throws Exception {
+        String ext = approve("p9", 1000);
+        assertAccepted(purchase("ACQ-P9", ext, 1000));
+        String first = cancel("p9a", ext, 400);
+        String second = cancel("p9b", ext, 600);
+
+        assertAccepted(refund("R-P1", ext, first, 400));
+        assertAccepted(refund("R-P2", ext, second, 600));
+        assertRejected(refund("R-P3", ext, first, 400), "ALREADY_REFUNDED");
+        assertRejected(refund("R-P4", ext, second, 600), "ALREADY_REFUNDED");
+    }
+
+    @Test
     void sameRequestIdReplaysAndDifferentContentIs409() throws Exception {
         String ext = approve("o10", 1000);
         MvcResult first = purchase("ACQ-10", ext, 1000);

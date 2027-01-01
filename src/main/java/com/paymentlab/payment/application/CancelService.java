@@ -3,7 +3,6 @@ package com.paymentlab.payment.application;
 import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.PaymentGateway;
 import com.paymentlab.payment.application.AttemptMeters.Operation;
-import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.shared.logging.SqlFailureSummary;
 import java.time.Duration;
 import java.util.Optional;
@@ -14,9 +13,9 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 전액 취소 진입점. 이 클래스에는 트랜잭션이 없다.
+ * 취소 진입점. 이 클래스에는 트랜잭션이 없다.
  * TX1(준비) → 트랜잭션 밖 결제사 호출 → TX2(결과 반영) 순서로 각각 별도 빈에 위임한다.
- * 포인트 단독 결제는 TX1에서 취소가 끝난다.
+ * 카드 몫이 없는 취소(포인트 단독 결제 등)는 TX1에서 끝난다.
  * 상위 트랜잭션 안에서 호출되면 TX1·TX2가 거기에 합류하므로 NEVER로 막는다.
  */
 @Service
@@ -69,22 +68,14 @@ public class CancelService {
                         SqlFailureSummary.of(e));
             }
         }
+        if (applied.isPresent()) {
+            return new CancelOutcome(query.view(prepared.paymentId()), applied.get());
+        }
         if (!prepared.ownedByCaller() && prepared.lockTimeKind() != null) {
             // 새 키가 진행·완료된 취소를 만났다: 잠금 시점의 본문과 종류를 그대로 돌려준다
             return new CancelOutcome(prepared.lockTimeView(), prepared.lockTimeKind());
         }
-        PaymentView view = query.view(prepared.paymentId());
-        // TX2가 반영하지 못했거나(예외·무시) 재생·진행 중 요청이면 지금의 결제 상태를 따른다
-        return new CancelOutcome(view, applied.orElseGet(() -> kindOf(view.status())));
-    }
-
-    /** PAID는 취소가 이뤄지지 않았다는 뜻이다(이 키의 시도가 거절·미처리로 닫혔다). */
-    private static CancelResultKind kindOf(PaymentStatus status) {
-        return switch (status) {
-            case CANCELED -> CancelResultKind.CANCELED;
-            case CANCELING -> CancelResultKind.IN_PROGRESS;
-            case PAID -> CancelResultKind.REJECTED;
-            default -> throw new IllegalStateException("취소 요청 뒤에 있을 수 없는 결제 상태: " + status);
-        };
+        // 같은 키 재생이거나 이 요청이 시작한 취소의 결과를 반영하지 못했다: 그 취소 건의 상태로 답한다
+        return query.cancelOutcome(prepared.paymentId(), prepared.cancelId());
     }
 }

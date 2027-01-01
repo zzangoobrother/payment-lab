@@ -44,8 +44,9 @@ record PaymentEvent(String eventId, Type type, long sequence, Instant occurredAt
         Body body;
         try {
             body = jsonMapper.readerFor(Body.class)
-                    .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
-                            DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    // 결제가 필드를 먼저 더해 배포할 수 있다. 거절하면 모든 이벤트가 격리된다
+                    .without(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                     .readValue(json);
         } catch (JacksonException e) {
             // 원문 메시지에는 요청 값이 섞일 수 있어 넘기지 않는다

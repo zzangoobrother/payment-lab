@@ -242,7 +242,6 @@ class PaymentEventApiTest extends OrderIntegrationTest {
                 paid.replace("\"sequence\":1", "\"sequence\":\"1\""),
                 paid.replace("\"sequence\":1", "\"sequence\":1.5"),
                 paid.replace("\"sequence\":1", "\"sequence\":1,\"sequence\":1"),
-                paid.replace("\"sequence\":1", "\"sequence\":1,\"extra\":1"),
                 paid.replace("2026-01-02T03:04:05.123456Z", "어제"),
                 paid.replace("\"paymentId\":10", "\"paymentId\":0"),
                 paid.replace("\"ONLINE\"", "\"WEB\""),
@@ -271,6 +270,18 @@ class PaymentEventApiTest extends OrderIntegrationTest {
         }
         assertOrder("O-1", "PAYMENT_PENDING", 0, 0);
         assertThat(countInbox()).isZero();
+    }
+
+    /** 결제가 필드를 먼저 더해 배포해도 이벤트가 격리되지 않는다. */
+    @Test
+    void ignoresUnknownFields() throws Exception {
+        putOrder("O-1", SAMPLE);
+
+        assertApplied(send(paid("E-1", "O-1", 10).replace("\"sequence\":1", "\"sequence\":1,\"extra\":1")));
+        assertApplied(send(cancel("E-2", "O-1", 10, 2, 26_000, 8_000, 34_000, "\"B\"")
+                .replace("\"cancelId\":3", "\"cancelId\":3,\"extra\":{\"a\":[1]}")));
+
+        assertOrder("O-1", "PARTIALLY_CANCELED", 34_000, 2);
     }
 
     /** 취소 품목이 많아 등록의 상한(128KB)을 넘는 본문도 받는다. */

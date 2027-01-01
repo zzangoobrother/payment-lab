@@ -49,4 +49,23 @@ class PayloadHasherTest {
         assertThat(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "PREMIUM"))
                 .isNotEqualTo(PayloadHasher.hash("O-1001", Channel.ONLINE, List.of(CARD), "GOLD"));
     }
+
+    @Test
+    void cancelHashWithoutItemsIsUnchanged() {
+        assertThat(PayloadHasher.hashCancel(1001, null)).isEqualTo(PayloadHasher.hashCancel(1001));
+    }
+
+    @Test
+    void cancelHashIgnoresItemOrder() {
+        assertThat(PayloadHasher.hashCancel(1001, List.of("B", "A")))
+                .isEqualTo(PayloadHasher.hashCancel(1001, List.of("A", "B")))
+                .isNotEqualTo(PayloadHasher.hashCancel(1001))
+                .isNotEqualTo(PayloadHasher.hashCancel(1002, List.of("A", "B")));
+    }
+
+    @Test
+    void cancelHashKeepsItemBoundaries() {
+        assertThat(PayloadHasher.hashCancel(1001, List.of("A|1:B")))
+                .isNotEqualTo(PayloadHasher.hashCancel(1001, List.of("A", "B")));
+    }
 }

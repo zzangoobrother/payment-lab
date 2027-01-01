@@ -33,6 +33,11 @@ final class PaymentProblems {
             case PAYMENT_NOT_CANCELABLE -> "취소할 수 없는 상태의 결제입니다";
             case CANCEL_NOT_SUPPORTED -> "지원하지 않는 결제 구성의 취소입니다";
             case CANCEL_REJECTED -> "결제사가 취소를 거절했습니다";
+            case PARTIAL_CANCEL_NOT_SUPPORTED -> "품목을 골라 취소할 수 없는 결제입니다";
+            case CANCEL_IN_PROGRESS -> "진행 중인 다른 취소가 있습니다";
+            case ITEM_ALREADY_CANCELED -> "이미 취소한 품목이 있습니다";
+            case UNKNOWN_ITEM -> "결제에 없는 품목이 있습니다";
+            case NOTHING_TO_CANCEL -> "취소할 금액이 없습니다";
             case PROVIDER_UNAVAILABLE -> "결제사를 사용할 수 없습니다";
             case INSUFFICIENT_POINTS -> "사용 가능한 포인트가 부족합니다";
             case UNAUTHENTICATED -> "호출자 인증에 실패했습니다";
@@ -43,9 +48,11 @@ final class PaymentProblems {
         return switch (code) {
             case IDEMPOTENCY_KEY_REQUIRED, INVALID_REQUEST, UNSUPPORTED_PAYMENT_METHOD -> HttpStatus.BAD_REQUEST;
             case ORDER_NOT_FOUND, PAYMENT_NOT_FOUND -> HttpStatus.NOT_FOUND;
-            case AMOUNT_MISMATCH, CANCEL_REJECTED, INSUFFICIENT_POINTS -> HttpStatus.UNPROCESSABLE_CONTENT;
+            case AMOUNT_MISMATCH, CANCEL_REJECTED, INSUFFICIENT_POINTS, UNKNOWN_ITEM, NOTHING_TO_CANCEL ->
+                    HttpStatus.UNPROCESSABLE_CONTENT;
             case IDEMPOTENCY_KEY_REUSED, ORDER_ALREADY_HAS_ACTIVE_PAYMENT, PAYMENT_NOT_CANCELABLE,
-                    CANCEL_NOT_SUPPORTED -> HttpStatus.CONFLICT;
+                    CANCEL_NOT_SUPPORTED, PARTIAL_CANCEL_NOT_SUPPORTED, CANCEL_IN_PROGRESS, ITEM_ALREADY_CANCELED ->
+                    HttpStatus.CONFLICT;
             case PROVIDER_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
             case UNAUTHENTICATED -> HttpStatus.UNAUTHORIZED;
         };

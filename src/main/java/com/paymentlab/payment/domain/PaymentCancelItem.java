@@ -38,6 +38,14 @@ public class PaymentCancelItem {
         return new PaymentCancelItem(cancelId, quoteLineId);
     }
 
+    public long cancelId() {
+        return cancelId;
+    }
+
+    public long quoteLineId() {
+        return quoteLineId;
+    }
+
     public void complete() {
         this.completedLineId = quoteLineId;
     }

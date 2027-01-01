@@ -15,6 +15,7 @@ import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.shared.money.Money;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import org.springframework.http.HttpStatus;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * 결제 생성·조회 API. 요청을 PayCommand로, PayOutcome을 응답 코드로 바꾸는 일만 한다.
@@ -42,8 +44,11 @@ public class PaymentController {
     private final CancelService cancelService;
     private final PaymentQuery paymentQuery;
 
+    private final JsonMapper jsonMapper;
+
     public PaymentController(PaymentService paymentService, CancelService cancelService,
-            PaymentQuery paymentQuery) {
+            PaymentQuery paymentQuery, JsonMapper jsonMapper) {
+        this.jsonMapper = jsonMapper;
         this.paymentService = paymentService;
         this.cancelService = cancelService;
         this.paymentQuery = paymentQuery;
@@ -59,13 +64,17 @@ public class PaymentController {
         return ResponseEntity.status(statusOf(outcome)).body(outcome.view());
     }
 
-    /** 전액 취소. 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다. */
+    /**
+     * 취소. 본문이 없으면 남은 것 전부를, 있으면 그 품목만 취소한다.
+     * 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다.
+     */
     @PostMapping("/{id}/cancel")
     public ResponseEntity<PaymentView> cancel(@PathVariable long id,
             @RequestAttribute(ClientAuthInterceptor.CALLER_ATTRIBUTE) Caller caller,
-            HttpServletRequest servletRequest) {
+            HttpServletRequest servletRequest) throws IOException {
         String idempotencyKey = idempotencyKeyOf(servletRequest);
-        CancelOutcome outcome = cancelService.cancel(new CancelCommand(caller, idempotencyKey, id));
+        List<String> itemRefs = CancelRequest.itemRefsOf(servletRequest, jsonMapper);
+        CancelOutcome outcome = cancelService.cancel(new CancelCommand(caller, idempotencyKey, id, itemRefs));
         return switch (outcome.kind()) {
             case CANCELED -> ResponseEntity.ok(outcome.view());
             case IN_PROGRESS -> ResponseEntity.accepted().body(outcome.view());

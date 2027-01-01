@@ -13,7 +13,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 전액 취소 진입점. 이 클래스에는 트랜잭션이 없다.
+ * 취소 진입점. 이 클래스에는 트랜잭션이 없다.
  * TX1(준비) → 트랜잭션 밖 결제사 호출 → TX2(결과 반영) 순서로 각각 별도 빈에 위임한다.
  * 카드 몫이 없는 취소(포인트 단독 결제 등)는 TX1에서 끝난다.
  * 상위 트랜잭션 안에서 호출되면 TX1·TX2가 거기에 합류하므로 NEVER로 막는다.

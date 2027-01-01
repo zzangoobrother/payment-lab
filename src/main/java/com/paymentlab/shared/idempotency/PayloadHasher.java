@@ -5,6 +5,7 @@ import com.paymentlab.shared.Channel;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -35,9 +36,25 @@ public final class PayloadHasher {
         return sha256Hex(canonical);
     }
 
-    /** 취소 요청에는 본문이 없으므로 대상 결제 ID만 정규화해 해시한다(예: {@code CANCEL|1001}). */
+    /** 본문이 없는 취소 요청은 대상 결제 ID만 정규화해 해시한다(예: {@code CANCEL|1001}). */
     public static String hashCancel(long paymentId) {
         return sha256Hex("CANCEL|" + paymentId);
+    }
+
+    /**
+     * 품목을 고른 취소의 해시. itemRefs가 null이면 {@link #hashCancel(long)}과 같다. 아니면 UTF-8 바이트 순으로
+     * 정렬한 품목마다 바이트 길이를 붙여, 구분 문자가 든 품목이 있어도 다른 목록이 같은 문자열이 되지 않게 한다.
+     */
+    public static String hashCancel(long paymentId, List<String> itemRefs) {
+        if (itemRefs == null) {
+            return hashCancel(paymentId);
+        }
+        String items = itemRefs.stream()
+                .map(itemRef -> itemRef.getBytes(StandardCharsets.UTF_8))
+                .sorted(Arrays::compareUnsigned)
+                .map(bytes -> "|" + bytes.length + ":" + new String(bytes, StandardCharsets.UTF_8))
+                .collect(Collectors.joining());
+        return sha256Hex("CANCEL|" + paymentId + "|ITEMS" + items);
     }
 
     private static String sha256Hex(String canonical) {

@@ -4,28 +4,39 @@ import com.paymentlab.payment.domain.CancelStatus;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentStatus;
+import com.paymentlab.payment.infrastructure.PaymentCancelItemRepository;
 import com.paymentlab.payment.infrastructure.PaymentCancelRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRow;
+import com.paymentlab.payment.infrastructure.PaymentQuoteLineRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
 import java.util.List;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
-/** 결제 조회. 단일 JOIN 쿼리로 Payment와 Leg를 함께 읽어 일관된 스냅샷을 만든다. */
+/**
+ * 결제 조회. Payment와 Leg는 단일 JOIN으로 읽고, 품목과 취소 상태까지 한 읽기 트랜잭션(REPEATABLE_READ)의 같은
+ * 스냅샷에서 읽는다.
+ */
 @Service
 public class PaymentQuery {
 
     private final PaymentRepository payments;
     private final PaymentCancelRepository cancels;
 
-    public PaymentQuery(PaymentRepository payments, PaymentCancelRepository cancels) {
+    private final PaymentCancelItemRepository cancelItems;
+    private final PaymentQuoteLineRepository quoteLines;
+
+    public PaymentQuery(PaymentRepository payments, PaymentCancelRepository cancels,
+            PaymentCancelItemRepository cancelItems, PaymentQuoteLineRepository quoteLines) {
         this.payments = payments;
         this.cancels = cancels;
+        this.cancelItems = cancelItems;
+        this.quoteLines = quoteLines;
     }
 
     /** API의 조회. 호출자의 결제가 아니면 없는 결제와 같은 오류를 낸다. */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PaymentView viewOwnedBy(Caller caller, long paymentId) {
         List<PaymentLegRow> rows = rowsOf(paymentId);
         PaymentLegRow head = rows.getFirst();
@@ -37,7 +48,7 @@ public class PaymentQuery {
     }
 
     /** 소유권을 검사하지 않는 내부 조회. 이미 검사한 결제의 응답을 만드는 서비스만 쓴다. */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     PaymentView view(long paymentId) {
         return toView(rowsOf(paymentId));
     }
@@ -85,12 +96,14 @@ public class PaymentQuery {
         return rows;
     }
 
-    private static PaymentView toView(List<PaymentLegRow> rows) {
+    private PaymentView toView(List<PaymentLegRow> rows) {
         PaymentLegRow head = rows.getFirst();
         List<LegView> legs = rows.stream()
-                .map(row -> new LegView(row.method(), row.legAmount(), row.legStatus()))
+                .map(row -> new LegView(row.method(), row.legAmount(), row.legStatus(), row.legCanceledAmount()))
                 .toList();
-        return new PaymentView(head.paymentId(), head.paymentStatus(), head.paymentAmount(), legs,
+        List<ItemView> items = ItemView.listOf(quoteLines.findByPaymentId(head.paymentId()),
+                cancelItems.findCompletedLineIds(head.paymentId()));
+        return PaymentView.of(head.paymentId(), head.paymentStatus(), head.paymentAmount(), legs, items,
                 head.updatedAt());
     }
 

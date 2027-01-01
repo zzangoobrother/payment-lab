@@ -196,6 +196,17 @@ class OrderRegistrationApiTest extends IntegrationTest {
         assertThat(storedRows()).isEqualTo(before);
     }
 
+    /** 품목이 없으면 합계 검증에 걸리지 않으므로 금액만 다른 요청을 만들 수 있다. */
+    @Test
+    void differentAmountAloneIsConflict() throws Exception {
+        assertThat(register("O-1", order("1", "10", "0", "")).status()).isEqualTo(201);
+
+        Response response = register("O-1", order("1", "11", "0", ""));
+
+        assertThat(response.status()).isEqualTo(409);
+        assertThat(response.code()).isEqualTo("ORDER_CONFLICT");
+    }
+
     @Test
     void existingSqlOrderIsAlwaysDifferent() throws Exception {
         testOrders.create("O-1", Channel.ONLINE, 10);

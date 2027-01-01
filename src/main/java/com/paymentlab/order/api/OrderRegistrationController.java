@@ -70,7 +70,7 @@ class OrderRegistrationController {
             case AMOUNT_MISMATCH ->
                     problem(HttpStatus.UNPROCESSABLE_CONTENT, reason.name(), "품목 금액이 주문 금액과 맞지 않습니다");
             case ORDER_CONFLICT ->
-                    problem(HttpStatus.CONFLICT, reason.name(), "같은 주문 번호가 다른 내용으로 이미 있습니다");
+                    problem(HttpStatus.CONFLICT, reason.name(), "같은 주문 번호나 등록 식별자가 다른 내용으로 이미 있습니다");
         };
         return ResponseEntity.status(body.getStatus()).body(body);
     }

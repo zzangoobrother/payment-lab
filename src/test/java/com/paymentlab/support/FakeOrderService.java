@@ -33,6 +33,7 @@ public final class FakeOrderService implements AutoCloseable {
     private volatile int status = 200;
     private volatile Duration delay = Duration.ZERO;
     private volatile boolean disconnect;
+    private volatile boolean stallBody;
     private volatile Consumer<Received> onRequest = request -> { };
 
     public FakeOrderService() {
@@ -69,6 +70,16 @@ public final class FakeOrderService implements AutoCloseable {
         this.disconnect = true;
     }
 
+    /** 끊기를 멈추고 다시 응답한다. 받은 요청 기록은 남긴다. */
+    public void reconnect() {
+        this.disconnect = false;
+    }
+
+    /** 상태 코드와 헤더만 보내고 본문은 보내지 않은 채 연결을 잡고 있는다. */
+    public void stallBody() {
+        this.stallBody = true;
+    }
+
     /** 응답하기 전에 서버 스레드에서 부른다. */
     public void onRequest(Consumer<Received> onRequest) {
         this.onRequest = onRequest;
@@ -79,6 +90,7 @@ public final class FakeOrderService implements AutoCloseable {
         status = 200;
         delay = Duration.ZERO;
         disconnect = false;
+        stallBody = false;
         onRequest = request -> { };
     }
 
@@ -101,6 +113,18 @@ public final class FakeOrderService implements AutoCloseable {
         if (status >= 300 && status < 400) {
             // 따라가면 같은 서버에 요청이 하나 더 기록된다
             exchange.getResponseHeaders().add("Location", url() + "/moved");
+        }
+        if (stallBody) {
+            exchange.sendResponseHeaders(status, 100);
+            exchange.getResponseBody().flush();
+            try {
+                // close()가 서버 스레드를 중단시켜 끝난다
+                Thread.sleep(Duration.ofSeconds(30).toMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.close();
+            return;
         }
         exchange.sendResponseHeaders(status, -1);
         exchange.close();

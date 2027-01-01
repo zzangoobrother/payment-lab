@@ -1,0 +1,126 @@
+package com.paymentlab.outbox;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+
+import com.paymentlab.outbox.adapter.OrderEventClient;
+import com.paymentlab.outbox.application.OutboxSender;
+import com.paymentlab.outbox.infrastructure.OutboxStore;
+import com.paymentlab.outbox.worker.OutboxConfig;
+import com.paymentlab.outbox.worker.OutboxScheduler;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Clock;
+import java.time.Duration;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Configuration;
+
+/** 전송 설정의 기동 검사와 빈 등록(Phase 6c 설계 5.6, O-16). */
+class OutboxPropertiesTest {
+
+    @Configuration
+    @EnableConfigurationProperties(OutboxProperties.class)
+    static class PropertiesOnly {
+    }
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withUserConfiguration(PropertiesOnly.class);
+
+    private final ApplicationContextRunner workers = runner.withUserConfiguration(OutboxConfig.class)
+            .withBean(OutboxStore.class, () -> mock(OutboxStore.class))
+            .withBean(OrderEventClient.class, () -> mock(OrderEventClient.class))
+            .withBean(Clock.class, Clock::systemUTC)
+            .withBean(SimpleMeterRegistry.class);
+
+    private static final String URL = "payment.outbox.order-service-url=http://localhost:8070";
+    private static final String TOKEN = "payment.outbox.order-service-token=secret-token";
+
+    @Test
+    void defaults() {
+        runner.run(context -> {
+            OutboxProperties properties = context.getBean(OutboxProperties.class);
+            assertThat(properties.senders()).isEqualTo(4);
+            assertThat(properties.batchSize()).isEqualTo(10);
+            assertThat(properties.pollInterval()).isEqualTo(Duration.ofMillis(500));
+            assertThat(properties.lease()).isEqualTo(Duration.ofSeconds(30));
+            assertThat(properties.pauseOnFailure()).isEqualTo(Duration.ofSeconds(5));
+            assertThat(properties.senderEnabled()).isTrue();
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"senders, 0", "senders, 9", "batch-size, 0", "batch-size, 11", "lease, 23s", "connect-timeout, 0ms",
+            "read-timeout, 0ms", "poll-interval, 0ms", "pause-on-failure, 0ms"})
+    void outOfRangeFailsStartup(String name, String value) {
+        runner.withPropertyValues("payment.outbox." + name + "=" + value).run(context -> assertThat(context)
+                .hasFailed().getFailure().hasStackTraceContaining("payment.outbox." + name));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"senders, 1", "senders, 8", "batch-size, 1", "lease, 23001ms"})
+    void boundariesStart(String name, String value) {
+        runner.withPropertyValues("payment.outbox." + name + "=" + value)
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"localhost:8070", "ftp://secret-host", "http://", "/", "http://bad host",
+            "//secret-host", "secret-host"})
+    void invalidUrlFailsStartupWithoutTheValue(String url) {
+        runner.withPropertyValues("payment.outbox.order-service-url=" + url, TOKEN).run(context -> {
+            assertThat(context).hasFailed();
+            StringBuilder messages = new StringBuilder();
+            for (Throwable t = context.getStartupFailure(); t != null; t = t.getCause()) {
+                messages.append(t.getMessage()).append('\n');
+            }
+            assertThat(messages.toString()).contains("payment.outbox.order-service-url은 http 또는 https")
+                    .doesNotContain("secret-host", "localhost:8070", "secret-token");
+        });
+    }
+
+    @Test
+    void httpsUrlStarts() {
+        runner.withPropertyValues("payment.outbox.order-service-url=https://order.example:443/", TOKEN)
+                .run(context -> assertThat(context.getBean(OutboxProperties.class).orderServiceUrl())
+                        .isEqualTo("https://order.example:443"));
+    }
+
+    @Test
+    void environmentVariablesReachTheProperties() {
+        runner.withInitializer(new ConfigDataApplicationContextInitializer())
+                .withPropertyValues("PAYMENT_ORDER_SERVICE_URL=http://order.example:8070",
+                        "ORDER_PAYMENT_EVENT_TOKEN=from-environment")
+                .run(context -> {
+                    OutboxProperties properties = context.getBean(OutboxProperties.class);
+                    assertThat(properties.orderServiceUrl()).isEqualTo("http://order.example:8070");
+                    assertThat(properties.orderServiceToken()).isEqualTo("from-environment");
+                });
+    }
+
+    @Test
+    void noBeansWithoutUrl() {
+        workers.run(context -> assertThat(context).doesNotHaveBean(OutboxSender.class)
+                .doesNotHaveBean(OutboxScheduler.class));
+        workers.withPropertyValues("payment.outbox.order-service-url= ", TOKEN)
+                .run(context -> assertThat(context).doesNotHaveBean(OutboxSender.class)
+                        .doesNotHaveBean(OutboxScheduler.class));
+    }
+
+    @Test
+    void urlRegistersSenderAndScheduler() {
+        workers.withPropertyValues(URL, TOKEN).run(context -> assertThat(context).hasSingleBean(OutboxSender.class)
+                .hasSingleBean(OutboxScheduler.class));
+    }
+
+    @Test
+    void senderCanBeDisabled() {
+        workers.withPropertyValues(URL, TOKEN, "payment.outbox.sender-enabled=false")
+                .run(context -> assertThat(context).hasSingleBean(OutboxSender.class)
+                        .doesNotHaveBean(OutboxScheduler.class));
+    }
+}

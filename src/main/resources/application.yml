@@ -73,6 +73,17 @@ payment:
     order-service-token: ${ORDER_PAYMENT_EVENT_TOKEN:}
     connect-timeout: 300ms
     read-timeout: 2s
+    # 전송 스레드 수(1~8)와 한 번에 선점하는 이벤트 수(1~10)
+    senders: 4
+    batch-size: 10
+    # 보낼 것이 없을 때 쉬는 시간
+    poll-interval: 500ms
+    # 선점 기한. batch-size × (connect-timeout + read-timeout)보다 길지 않으면 기동에 실패한다
+    lease: 30s
+    # 주문 서비스가 응답하지 않을 때 그 스레드가 쉬는 시간
+    pause-on-failure: 5s
+    # 배경 전송 스레드. 테스트에서는 false로 두고 OutboxSender.runOnce를 직접 호출한다
+    sender-enabled: true
 
   order:
     # 주문 서비스가 주문을 등록할 때의 비밀값(X-Service-Token). 비어 있으면 등록 API 전체가 401이다

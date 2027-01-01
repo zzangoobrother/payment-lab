@@ -28,6 +28,9 @@ import com.paymentlab.support.PartialCancelScenarios;
 import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies.Rule;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -128,6 +131,9 @@ class PaymentEventRecorderTest extends PartialCancelScenarios {
             assertThat(row.get("sent_at")).isNull();
             assertThat(row.get("next_attempt_at")).isEqualTo(row.get("created_at"));
             JsonNode body = body(row);
+            // DB의 시각은 UTC다. JVM 시간대로 저장하면 어긋난다
+            assertThat(row.get("created_at")).isEqualTo(
+                    LocalDateTime.ofInstant(Instant.parse(body.path("occurredAt").asString()), ZoneOffset.UTC));
             assertThat(body.path("eventId").asString()).isEqualTo(row.get("event_id"));
             assertThat(body.path("type").asString()).isEqualTo("PAYMENT_PAID");
             assertThat(body.path("sequence").asInt()).isEqualTo(1);

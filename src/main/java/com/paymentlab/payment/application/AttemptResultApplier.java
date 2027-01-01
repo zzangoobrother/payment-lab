@@ -252,7 +252,7 @@ public class AttemptResultApplier {
      */
     public void cancel(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String cancelExtTxId, Instant now) {
         requireConsistent(payment, leg, attempt);
-        PaymentCancel cancel = cancelOf(attempt);
+        PaymentCancel cancel = cancelOf(payment, attempt);
         attempt.markSucceeded(cancelExtTxId, now);
         // 유일 제약(source_ref, leg_id+action+cancel_key) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
         PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, cancel.id(), now));
@@ -263,7 +263,7 @@ public class AttemptResultApplier {
     /** 결제사가 취소를 거절했다. 결제는 PAID로 돌아간다. 활성 Attempt는 취소 Attempt 그대로 둔다. */
     public void cancelRejected(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
-        PaymentCancel cancel = cancelOf(attempt);
+        PaymentCancel cancel = cancelOf(payment, attempt);
         attempt.markRejected(now);
         leg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
         payment.restorePaid(CancelEvidence.GATEWAY_CANCEL_REJECTED, now);
@@ -276,17 +276,19 @@ public class AttemptResultApplier {
      */
     public void cancelNotProcessed(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
-        PaymentCancel cancel = cancelOf(attempt);
+        PaymentCancel cancel = cancelOf(payment, attempt);
         attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, now);
         leg.restoreApproved(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED);
         payment.restorePaid(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED, now);
         cancel.markNotProcessed(now);
     }
 
-    /** 고객 취소 시도에는 취소 건이 있다. 없으면 아무것도 바꾸기 전에 거부한다. */
-    private PaymentCancel cancelOf(PaymentAttempt attempt) {
-        return cancels.findByAttemptId(attempt.id())
+    /** 고객 취소 시도에는 이 결제의 취소 건이 있다. 없거나 다른 결제의 것이면 아무것도 바꾸기 전에 거부한다. */
+    private PaymentCancel cancelOf(Payment payment, PaymentAttempt attempt) {
+        PaymentCancel cancel = cancels.findByAttemptId(attempt.id())
                 .orElseThrow(() -> new IllegalStateException("취소 건이 없습니다: attemptId=" + attempt.id()));
+        CancelFinalizer.requireBelongsTo(cancel, payment);
+        return cancel;
     }
 
     /** 취소 결과를 아직 확정하지 못했다. Attempt만 UNKNOWN으로 옮기고 Leg·Payment는 CANCELING을 유지한다. */

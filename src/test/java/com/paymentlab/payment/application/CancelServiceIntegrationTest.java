@@ -13,15 +13,26 @@ import static org.mockito.Mockito.verify;
 
 import com.paymentlab.gateway.port.CancelResult;
 import com.paymentlab.gateway.port.CancellationRequest;
-import com.paymentlab.payment.domain.PaymentErrorCode;
+import com.paymentlab.payment.domain.AttemptStatus;
 import com.paymentlab.payment.domain.LegSpec;
+import com.paymentlab.payment.domain.LegStatus;
+import com.paymentlab.payment.domain.Payment;
+import com.paymentlab.payment.domain.PaymentAttempt;
+import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
+import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.domain.PaymentMethod;
+import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.domain.QuoteItem;
+import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.payment.infrastructure.PaymentCancelRepository;
+import com.paymentlab.payment.infrastructure.PaymentLegRepository;
+import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.recovery.application.RecoveryWorker;
 import com.paymentlab.recovery.domain.RecoveryTask;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
+import com.paymentlab.support.PointInvariants;
 import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestCallers;
 import java.time.Duration;
@@ -43,6 +54,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @ExtendWith(OutputCaptureExtension.class)
@@ -69,6 +81,16 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     PlatformTransactionManager transactionManager;
     @Autowired
     RecoveryWorker recoveryWorker;
+    @Autowired
+    CancelFinalizer finalizer;
+    @Autowired
+    PaymentRepository payments;
+    @Autowired
+    PaymentLegRepository legs;
+    @Autowired
+    PaymentAttemptRepository attempts;
+    @Autowired
+    PaymentCancelRepository cancels;
 
     private CancelOutcome cancel(String key, long paymentId) {
         return cancelService.cancel(new CancelCommand(TestCallers.MEMBER, key, paymentId));
@@ -422,6 +444,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         assertThat(second.kind()).isEqualTo(CancelResultKind.IN_PROGRESS);
         assertThat(cancelAttempts(paymentId)).hasSize(1);
         assertThat(mockGateway.stats().cancelCalls()).isEqualTo(1);
+        // 새 키의 멱등 행은 관찰한 취소 건을 가리킨다
+        assertThat(linkedCancelId("c-2")).isEqualTo(cancelId(paymentId));
     }
 
     @Test
@@ -1074,6 +1098,100 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
         assertThat(paymentStatus(paymentId)).isEqualTo("CANCELING");
         assertThat(attemptStatus(prepared.cancelAttemptId())).isEqualTo("SENDING");
         assertThat(count("SELECT SUM(canceled_amount) FROM payment_leg WHERE payment_id = ?", paymentId)).isZero();
+    }
+
+    private long cancelId(long paymentId) {
+        return ((Number) cancelRecords(paymentId).getFirst().get("id")).longValue();
+    }
+
+    private interface CancelApply {
+        void apply(Payment payment, PaymentLeg cardLeg, PaymentAttempt attempt);
+    }
+
+    /**
+     * 복구·TX2와 같은 순서로 잠근 뒤 부른다. 거부는 아무것도 바꾸기 전이어야 하므로 롤백 전의 객체 상태도 본다.
+     */
+    private void assertRejectedBeforeAnyChange(long attemptId, CancelApply action, String message) {
+        List<List<Map<String, Object>>> before = snapshot();
+        List<Map<String, Object>> cancelsBefore = jdbcTemplate.queryForList("SELECT * FROM payment_cancel ORDER BY id");
+
+        assertThatThrownBy(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            long legId = attempts.findLegIdById(attemptId).orElseThrow();
+            Payment payment = payments.findForUpdateById(legs.findPaymentIdById(legId).orElseThrow()).orElseThrow();
+            PaymentLeg leg = legs.findForUpdateById(legId).orElseThrow();
+            PaymentAttempt attempt = attempts.findForUpdateById(attemptId).orElseThrow();
+            assertThatThrownBy(() -> action.apply(payment, leg, attempt))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageStartingWith(message);
+            assertThat(payment.status()).isEqualTo(PaymentStatus.CANCELING);
+            assertThat(leg.status()).isEqualTo(LegStatus.CANCELING);
+            assertThat(attempt.status()).isEqualTo(AttemptStatus.SENDING);
+        })).isInstanceOf(UnexpectedRollbackException.class);
+
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(jdbcTemplate.queryForList("SELECT * FROM payment_cancel ORDER BY id")).isEqualTo(cancelsBefore);
+    }
+
+    private void assertEveryCancelResultRejected(long attemptId, String message) {
+        assertRejectedBeforeAnyChange(attemptId,
+                (payment, leg, attempt) -> applier.cancel(payment, leg, attempt, "cx-1", testTime.now()), message);
+        assertRejectedBeforeAnyChange(attemptId,
+                (payment, leg, attempt) -> applier.cancelRejected(payment, leg, attempt, testTime.now()), message);
+        assertRejectedBeforeAnyChange(attemptId,
+                (payment, leg, attempt) -> applier.cancelNotProcessed(payment, leg, attempt, testTime.now()), message);
+    }
+
+    @Test
+    void attemptWithoutCancelRecordIsRejected() {
+        long paymentId = paidPayment("O-7010");
+        long attemptId = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", paymentId))
+                .cancelAttemptId();
+        jdbcTemplate.update("UPDATE payment_cancel SET attempt_id = NULL WHERE attempt_id = ?", attemptId);
+
+        assertEveryCancelResultRejected(attemptId, "취소 건이 없습니다");
+    }
+
+    @Test
+    void cancelRecordOfAnotherPaymentIsRejected() {
+        long first = paidPayment("O-7011");
+        long second = paidPayment("O-7012");
+        long attemptId = cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-1", first))
+                .cancelAttemptId();
+        cancelPreparation.prepare(new CancelCommand(TestCallers.MEMBER, "c-2", second));
+        // 첫 결제의 시도를 둘째 결제의 취소 건이 가리키게 한다
+        jdbcTemplate.update("UPDATE payment_cancel SET attempt_id = NULL WHERE attempt_id = ?", attemptId);
+        jdbcTemplate.update("UPDATE payment_cancel SET attempt_id = ? WHERE payment_id = ?", attemptId, second);
+
+        assertEveryCancelResultRejected(attemptId, "취소 건이 결제에 속하지 않습니다");
+
+        // 확정 공통부도 스스로 거부한다
+        assertRejectedBeforeAnyChange(attemptId, (payment, leg, attempt) -> finalizer.complete(payment,
+                cancels.findByAttemptId(attemptId).orElseThrow(), leg, null, testTime.now()),
+                "취소 건이 결제에 속하지 않습니다");
+    }
+
+    @Test
+    void ledgerMismatchAfterPointRestoreRollsBackPoints() {
+        long paymentId = paidComposite("O-7013", false);
+        PreparedCancel prepared = cancelPreparation.prepare(
+                new CancelCommand(TestCallers.MEMBER, "c-1", paymentId));
+        // 확정 전에 CARD Leg에 다른 취소 원장을 끼워 넣어 누적액과 원장 합이 어긋나게 한다.
+        // 검사는 포인트를 복원한 뒤에 돈다
+        assertThat(jdbcTemplate.update("INSERT INTO payment_entry (leg_id, action, amount, source_ref, created_at)"
+                + " SELECT id, 'CANCEL', 1, CONCAT('CANCEL:X:', id), NOW(6) FROM payment_leg"
+                + " WHERE payment_id = ? AND method = 'CARD'", paymentId)).isEqualTo(1);
+        List<List<Map<String, Object>>> before = snapshot();
+        List<Map<String, Object>> cancelsBefore = cancelRecords(paymentId);
+        PointInvariants.Snapshot pointsBefore = PointInvariants.snapshot(jdbcTemplate, ORDER_MEMBER);
+
+        assertThatThrownBy(() -> cancelCompletion.applyResult(prepared.cancelAttemptId(),
+                new CancelResult.Canceled("cx-broken", Money.won(AMOUNT))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("취소 근거 불일치(I-03)");
+
+        assertThat(PointInvariants.snapshot(jdbcTemplate, ORDER_MEMBER)).isEqualTo(pointsBefore);
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(cancelRecords(paymentId)).isEqualTo(cancelsBefore);
     }
 
     /**

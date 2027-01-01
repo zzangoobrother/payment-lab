@@ -53,6 +53,7 @@ public class CancelFinalizer {
      */
     public void complete(Payment payment, PaymentCancel cancel, PaymentLeg cardLeg, PaymentEntry cardEntry,
             Instant now) {
+        requireBelongsTo(cancel, payment);
         boolean cardShare = cancel.cardAmount().isPositive();
         if (cardShare != (cardEntry != null) || (cardShare && cardLeg == null)) {
             throw new IllegalStateException("카드 몫과 카드 취소 원장이 맞지 않습니다: cancelId=" + cancel.id());
@@ -80,6 +81,14 @@ public class CancelFinalizer {
         cancelItems.findByCancelId(cancel.id()).forEach(PaymentCancelItem::complete);
         cancel.complete(now);
         payment.completeCancel(cancel.id(), ledgers, now);
+    }
+
+    /** 다른 결제의 취소 건으로는 아무것도 바꾸지 않는다. 메시지에는 ID만 담는다. */
+    static void requireBelongsTo(PaymentCancel cancel, Payment payment) {
+        if (cancel.paymentId() != payment.id()) {
+            throw new IllegalStateException(
+                    "취소 건이 결제에 속하지 않습니다: cancelId=" + cancel.id() + ", paymentId=" + payment.id());
+        }
     }
 
     /** 승인 원장이 없으면 Payment의 I-03 검사가 거부한다. 이번 원장은 몫과 상관없이 DB에서 찾는다. */

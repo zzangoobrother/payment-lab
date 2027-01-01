@@ -440,7 +440,22 @@ DELETE FROM flyway_schema_history WHERE version = '15' AND success = 0;
 
 **적용한 뒤에는 이전 버전으로 되돌리지 않는다.** 이전 버전(6b)도 V16이 적용된 DB에서 그대로 뜬다. Flyway가 "DB의 버전이 더 새롭다"는 WARN만 남긴다. 그동안 한 결제와 취소는 오류 없이 이벤트가 빠진다.
 
-그래도 되돌려야 하면 **결제와 취소 요청을 앞단에서 먼저 막는다.** 새 버전을 다시 올린 뒤 아래 SQL로 세 경우를 찾는다(`paymentlab` 계정으로 실행할 수 있다).
+그래도 되돌려야 하면 아래 순서로 한다. **요청만 막아서는 부족하다.** 복구 작업자는 기본으로 켜져 있어, 새 요청이 없어도 이전 버전이 미확정 결제와 취소를 이벤트 없이 확정한다.
+
+1. 결제와 취소 요청을 앞단에서 막고, 운영자 재시도(`/retry`)도 하지 않는다.
+2. 새 버전을 띄운 채 아래 SQL의 세 수가 모두 0이 될 때까지 기다린다. 격리된 작업은 저절로 줄지 않으므로 먼저 정리한다("격리(PARKED) 작업 점검 절차", "결제 이벤트 전송 점검 (Phase 6c)").
+
+   ```sql
+   SELECT (SELECT COUNT(*) FROM payment_lab.payment_attempt WHERE status IN ('SENDING', 'UNKNOWN')) AS attempts,
+          (SELECT COUNT(*) FROM payment_lab.recovery_task WHERE state IN ('PENDING', 'PARKED')) AS tasks,
+          (SELECT COUNT(*) FROM payment_lab.outbox_event WHERE state <> 'SENT') AS events;
+   ```
+
+3. 새 버전을 모두 내리고, 이전 버전을 `--payment.recovery.enabled=false`로 띄운다. 2를 기다리지 못했다면 이것이 이벤트 없는 확정을 막는 유일한 방법이다.
+4. 이전 버전이 떠 있는 동안에도 결제와 취소는 막아 둔다. 그동안 받은 결제는 아래 1, 받은 취소는 아래 3이 된다.
+5. 이전 버전을 모두 내리고 새 버전을 띄운다. 아래 SQL로 세 경우를 찾아 모두 0행인 것을 확인한 뒤 요청을 다시 받는다.
+
+아래 SQL은 `paymentlab` 계정으로 실행할 수 있다.
 
 ```sql
 -- 1. 이전 버전이 시작한 결제: 주문은 등록됐는데 결제에 등록 식별자가 없다
@@ -467,7 +482,8 @@ WHERE p.order_registration_id IS NOT NULL AND c.status = 'COMPLETED'
 | 경우 | 남는 상태(6b jar로 한 번 확인) |
 |---|---|
 | 1 | 주문이 `PAYMENT_PENDING`으로 남는다 |
-| 2 | 주문이 `PAYMENT_PENDING`으로 남는다. 새 버전에서 취소하면 순번 CHECK(`chk_outbox_event_sequence`)에 걸려 **확정이 롤백된다.** 응답은 202 `CANCELING`이고, 조회 작업도 3번 실패해 `PARKED`(`APPLY_ROLLBACK`)가 된다. 결제사에 취소 요청은 이미 나간 뒤다 |
+| 2, 카드 몫이 있는 취소 | 주문이 `PAYMENT_PENDING`으로 남는다. 새 버전에서 취소하면 순번 CHECK(`chk_outbox_event_sequence`)에 걸려 **확정이 롤백된다.** 응답은 202 `CANCELING`이고, 조회 작업도 3번 실패해 `PARKED`(`APPLY_ROLLBACK`)가 된다. 결제사에 취소 요청은 이미 나간 뒤다 |
+| 2, 카드 몫이 0원인 취소 | 결제사를 부르지 않고 한 트랜잭션에서 끝내므로 취소 전체가 롤백된다. 응답은 오류이고 결제는 `PAID` 그대로다. 결제사 기록도 복구 작업도 없다(자동 테스트로 확인) |
 | 3 | 주문의 취소액이 결제보다 적다. 그 결제를 새 버전에서 더 취소하면 그 이벤트는 422로 격리된다 |
 
 빠진 이벤트를 만들어 넣는 기능은 없다. 찾은 주문은 결제 원장과 대조해 따로 처리해야 하며, 그 절차는 만들지 않았다. 2번의 결제는 새 버전에서 취소하지 않는다.
@@ -827,7 +843,7 @@ curl -s -X POST http://localhost:8080/v1/ops/outbox-events/3/retry \
   -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
 ```
 
-200이면 곧 다시 나간다(응답의 `lastResult`는 앞 전송의 값이다). 없는 ID는 404 `OUTBOX_EVENT_NOT_FOUND`, 이미 `PENDING`이면 409 `OUTBOX_EVENT_PENDING`이다. 바꾼 요청은 `ops_audit_log`에 남는다.
+200은 다시 보내기로 **예약했다**는 뜻이다(응답의 `lastResult`는 앞 전송의 값이다). 전송 작업이 켜져 있고 같은 결제의 앞 순번이 모두 `SENT`여야 실제로 나간다. 없는 ID는 404 `OUTBOX_EVENT_NOT_FOUND`, 이미 `PENDING`이면 409 `OUTBOX_EVENT_PENDING`이다. 바꾼 요청은 `ops_audit_log`에 남는다.
 
 여러 건은 순번 순으로 하나씩 다시 보낸다. 주소의 경로가 틀려 모두 404로 격리된 경우라면 주소를 고쳐 앱을 다시 띄운 뒤 실행한다. 격리된 앞 이벤트를 보내면 기다리던 뒤 이벤트는 저절로 따라 나간다.
 

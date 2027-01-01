@@ -195,6 +195,19 @@ python3 bench/payment/bench.py outbox-kill --mode outbox --jar bench/payment/wor
 
 jar는 셋이다. **전**(`before`)은 주문 반영이 없는 6b의 `c5d9f02`, **직접 전송**(`direct`)은 커밋 직후 한 번 보내는 `a771533`, **Outbox**(`outbox`)는 지금 코드다. 앞의 둘은 "잴 jar 만들기"의 방법으로 그 커밋에서 만든다.
 
+1차 측정은 `a771533` 그대로의 jar를 썼다. 2차 측정(결과 문서의 값)의 직접 전송 jar에는 1차에서 찾은 경합의 수정(`aa109e3`의 앱 코드)을 얹었다. 비교 대상에만 결함이 남지 않게 하려는 것이다.
+
+```bash
+git worktree add --detach /tmp/payment-lab-direct a771533
+git diff aa109e3~1 aa109e3 -- src/main | git -C /tmp/payment-lab-direct apply
+(cd /tmp/payment-lab-direct && ./gradlew :bootJar)
+cp /tmp/payment-lab-direct/build/libs/payment-lab-0.0.1-SNAPSHOT.jar bench/payment/work/direct-fixed.jar
+echo "$(git rev-parse a771533) + aa109e3의 src/main" > bench/payment/work/direct-fixed.jar.commit
+git worktree remove --force /tmp/payment-lab-direct
+```
+
+바뀐 파일이 컨트롤러 3개(8줄)뿐이고 jar에 `DirectDelivery`가 들어 있으면 같은 조건이다.
+
 | 명령 | `--mode` | 하는 일 | 설계의 값(바꾸는 인자) | 한 회차 |
 |---|---|---|---|---|
 | `outbox-kill` | `direct`, `outbox` | `cancel-kill`과 같은 강제 종료. 주문은 주문 서비스 API로 만들고, 이벤트는 `OrderProxy`(18094, 응답 200ms 지연)를 거친다 | 주문 300건(`--orders`) | `outbox` 103초(잰 값), `direct` 약 140초(추정, 60초 대기 포함) |

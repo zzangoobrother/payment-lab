@@ -1,6 +1,6 @@
 # 결정 기록 (ADR)
 
-중요한 결정 11개를 하나씩 정리했다. 시간순 전체 기록은 [decisions.md](../spec/decisions.md)에 있다.
+중요한 결정 12개를 하나씩 정리했다. 시간순 전체 기록은 [decisions.md](../spec/decisions.md)에 있다.
 
 ## 목록
 
@@ -17,6 +17,7 @@
 | [0009](0009-pull-forward-on-provider-recovery.md) | 결제사가 살아나면 밀린 조회를 앞당긴다 | 조회 간격을 지키면서 긴 장애 뒤를 빨리 끝낸다 |
 | [0010](0010-no-kafka-outbox-saga.md) | Kafka, Outbox, Saga를 도입하지 않는다 | 지금은 앱 하나, DB 하나다 |
 | [0011](0011-reserve-slots-for-pos.md) | 승인 한도에 매장 몫을 남기는 설정을 두고, 기본은 끈다 | 과부하에서 매장을 지키지만, 원래 견디던 부하를 아주 조금 깼다 |
+| [0012](0012-one-cancel-at-a-time.md) | 한 결제의 취소는 한 번에 하나만 진행한다 | 지금의 잠금·상태·복구 구조를 그대로 쓴다. 대신 앞 취소를 기다린다 |
 
 ## 명세의 기술 선택과 실제
 

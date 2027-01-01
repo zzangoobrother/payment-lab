@@ -6,14 +6,15 @@
 
 | 항목 | 값 |
 |---|---|
-| 자동 테스트 | 2,041건(앱 1,889건, mock-gateway 152건). 실패 0, 오류 0, 건너뜀 0 |
-| 실행 | 2027-01-01 00:33~00:40, 커밋 `2264219`. 그 뒤로는 문서만 바뀐다 |
+| 자동 테스트 | 2,195건(앱 2,033건, mock-gateway 162건). 실패 0, 오류 0, 건너뜀 0 |
+| 실행 | 2027-01-01 17:39~17:49, 커밋 `c5d9f02`의 내용(실행 뒤 커밋 전에 주석의 줄바꿈만 바꿨다). 그 뒤로 `src`와 `mock-gateway`는 바뀌지 않았다 |
 | 앞 실행의 실패 | 2026-12-31 23:58의 전체 실행(커밋 `dbe5a57`, 2,035건)에서 포인트 적립의 동시 요청 테스트 1건이 DB 교착으로 실패했다. 원인을 찾아 `2264219`에서 고쳤다([결정 기록](spec/decisions.md) "포인트 적립 교착 수정") |
 | 명령 | `caffeinate -is ./gradlew --offline --parallel -I <힙 2GB init 스크립트> :mock-gateway:test --rerun :test --rerun` |
-| 측정 도구의 파이썬 테스트 | `bench/payment` 88건 통과(2026-12-31), `bench/settlement` 58건 통과(2026-12-28) |
+| 측정 도구의 파이썬 테스트 | `bench/payment` 116건, `bench/settlement` 60건 통과(2027-01-01) |
 
 - I-01\~I-06과 T01\~T11에 이어지는 테스트가 있다. 다만 명세의 조건을 일부만, 또는 다른 방법으로 확인한 곳이 있다(2, 3절).
-- 프로세스를 강제로 끝내는 시험은 자동 테스트에 없다. 5c·5d의 측정에서 확인했다.
+- 프로세스를 강제로 끝내는 시험은 자동 테스트에 없다. 5c·5d·6b의 측정에서 확인했다.
+- 부분 취소(Phase 6b)의 불변식과 테스트의 대응은 2절 끝의 표에 있다.
 
 ## 2. 불변식
 
@@ -25,7 +26,7 @@
 |---|---|---|
 | I-01 요청 금액 = Leg 금액 합. 모든 금액은 양수 KRW 정수 | `Payment.start`, 설정 `accept-float-as-int: false`, `chk_payment_amount`, `chk_payment_leg_amount` | `PaymentTest.rejectsLegSumMismatch`, `rejectsNonPositiveLegAmount`, `legSumOverflowIsAmountMismatch`, `PaymentServiceIntegrationTest.amountMismatchCreatesNothing`, `MoneyTest.rejectsNegativeValue`, `PaymentApiTest.fractionalAmountIsRejected` |
 | I-02 PAID면 모든 Leg가 승인·사용 확정이고 합계가 결제액과 같다 | `Payment.markPaid`, `CardLedgerEvidence` | `PaymentTest.markPaidRequiresAllLegsApprovedAndSumEqualsAmount`, `markPaidRejectsDuplicateOrMissingLeg`, `rejectsInvalidApprovalEvidence`, `CardLedgerEvidenceTest.cardLedgerEvidenceKeepsAttemptChecks`, `PointPaymentTest.pointOnlyPaymentIsPaidInOneTransaction` |
-| I-03 Leg 누적 취소액 ≤ 승인액. CANCELED면 순결제액 0 | `Payment.markCanceled`, `uk_payment_entry_leg_action_cancel` | `PaymentTest.markCanceledRequiresCancelEqualToAuthorizationPerLeg`, `markCanceledRejectsMissingCancellation`, `PointAcceptanceTest.t08bLostCancelResponseRestoresExactlyOnce` |
+| I-03 Leg 누적 취소액 ≤ 승인액. CANCELED면 순결제액 0 | `Payment.completeCancel`, `chk_payment_leg_canceled_amount`, `uk_payment_entry_leg_action_cancel` | `PaymentTest.completeCancelRequiresCancelEqualToShareAndLedgerSumPerLeg`, `completeCancelRejectsMissingCancellation`, `SchemaConstraintTest.canceledAmountCannotLeaveLegAmount`, `CancellationControllerTest.cancelBeyondRemainingIsConflict`, `concurrentPartialCancelsNeverExceedOriginal`, `PointAcceptanceTest.t08bLostCancelResponseRestoresExactlyOnce` |
 | I-04 총 잔액 = 원장 합. 사용 가능 = 총 잔액 − 예약 ≥ 0 | 계정 행 잠금, `chk_point_account_amounts` | `PointAcceptanceTest.t06ConcurrentPointUseKeepsAvailableNonNegative`, `t07CardDeclineAfterReservationLeavesNoUse`, `t08bLostCancelResponseRestoresExactlyOnce`(셋 다 `PointInvariants.check` 호출), `PointSchemaTest.accountReservedAboveBalanceIsRejected` |
 | I-05 같은 명령·외부 참조는 원장에 최대 1회. UNKNOWN은 새 승인의 근거가 아니다 | `uk_idempotency_scope_operation_key`, `uk_payment_entry_source_ref`, `uk_point_ledger_ref_action`, `uk_payment_attempt_provider_request`, 주문 행 잠금 | `PaymentConcurrencyAcceptanceTest.t01_sameKeyConcurrent20Requests`, `SchemaConstraintTest.duplicateSourceRefIsRejected`, `duplicateIdempotencyKeyIsRejected`, `PointSchemaTest.duplicateUseLedgerForSameLegIsRejected`, `PaymentServiceIntegrationTest.newPaymentRejectedWhileUnknown`, `RecoveryAcceptanceTest.t03_responseLostIsRecoveredToPaid` |
 | I-06 확정한 정산 스냅샷은 고치지 않고 변화는 조정으로 남긴다 | 항목·라인·조정 엔티티의 `updatable = false`, `uk_settlement_item_source_ref` | `SettlementAcceptanceTest.t11a_closedRunSurvivesRetroactivePolicy`, `t11c_depositShortIsAdjustedClosedAndConfirmedLater`, `CloseSettlementJobTest.adjustmentDoesNotChangeTargetItemOrItsRunHash`, `staleRunCannotWriteAfterNewRunClosed`, `InsertOnlyEntitiesTest.insertOnlyEntitiesHaveNoUpdatableColumnOrMutator`, `SettlementSchemaTest.sameSourceRefCannotBeItemTwice` |
@@ -34,10 +35,40 @@
 
 - **I-01:** Leg 합이 요청 금액과 같다는 조건은 코드만 지킨다. 금액 `CHECK` 두 개를 DB에 직접 어겨 보는 테스트는 없다.
 - **I-02:** DB 제약은 없고 코드가 지킨다.
-- **I-03:** 전액 취소만 지원한다. 그래서 "≤"가 아니라 "승인액과 같다"를 검사한다. 승인액보다 큰 취소를 따로 넣어 보는 테스트는 없다.
+- **I-03:** 앱의 누적 취소액이 원장의 합과 같다는 것은 DB 제약이 아니고 코드가 지킨다. 승인액보다 큰 취소는 Mock의 판정과 DB의 `CHECK`로 확인한다. 앱 API는 품목만 받으므로 승인액을 넘는 요청 자체를 만들 수 없다.
 - **I-04:** 원장 합과 잔액이 같다는 등식은 DB 제약이 아니다. 테스트가 정해 둔 회원 한 명에 대해 확인한다.
 - **I-05:** `uk_payment_attempt_provider_request`를 DB에 직접 어겨 보는 테스트는 없다.
 - **I-06:** DB는 `UPDATE`를 막지 않는다. 앱의 코드 구조와, 저장된 행에서 해시를 다시 계산해 견주는 테스트로 지킨다.
+
+### 부분 취소 (Phase 6b)
+
+번호는 [6b 설계](superpowers/specs/2027-01-01-phase6b-partial-cancel-design.md) 6.1의 것이다. 용어: 확정본은 결제할 때 품목별 카드·포인트 부담액을 확정해 저장한 것이고, 취소 건은 고객 취소 한 번의 기록(`payment_cancel`)이다.
+
+| 번호 | 확인한 것 | 검증하는 테스트 |
+|---|---|---|
+| C-1 | 예시 주문의 배분, 품목 하나의 취소 금액 | `QuoteAllocatorTest.splitsCouponAndPointsByPayableAmount`, `QuotePaymentTest.cardAndPointPaymentStoresQuote`, `PartialCancelTest.cancelingOneItemCancelsExactlyItsShares` |
+| C-2 | 무작위 주문 1,000건에서 몫이 0 이상이고 합이 맞는다 | `QuoteAllocatorTest.keepsInvariantsOnRandomOrders` |
+| C-3 | 주문 가격이 바뀌어도 확정본으로 환불 | `PartialCancelTest.refundFollowsTheQuoteEvenIfItemPricesChange` |
+| C-4 | 같은 품목을 다른 키 20개로 동시에 요청해도 취소 1건 | `PartialCancelAcceptanceTest.sameItemWithTwentyKeysIsCanceledOnce` |
+| C-5 | 다른 품목을 동시에 취소해도 모두 완료되고 합이 맞는다 | `PartialCancelAcceptanceTest.differentItemsCanceledConcurrentlyAllComplete` |
+| C-6 | 둘째 취소의 응답 유실을 복구가 한 번만 확정 | `PartialCancelTest.lostResponseOfSecondPartialCancelIsRecoveredOnce` |
+| C-7 | 결제사에 닿지 않은 취소는 `NOT_PROCESSED`, 새 키로 다시 | `PartialCancelTest.secondCancelThatNeverReachedProviderIsClosedAndCanBeRetried` |
+| C-8, C-9 | 둘째 취소의 거절은 첫 취소를 바꾸지 않고, 같은 키 재생은 각자의 결과 | `PartialCancelTest.rejectedSecondCancelKeepsTheFirstAndReplaysKeepTheirResults` |
+| C-9a | 복구가 먼저 확정해도 최초 요청은 자기 취소 건의 결과 | `PartialCancelTest.firstRequestReportsItsOwnPartialCancelWhenRecoveryWins`, `firstRequestReportsItsOwnCancelWhileTheNextOneIsInProgress` |
+| C-10 | 만료가 늦은 적립분부터 나눠 복원하고 만료분은 만료 | `PointReservationServiceTest.restoresInThreePartsLatestExpiryFirst`, `RestoreAllocatorTest.restoresLatestExpiryFirst` |
+| C-11 | 일부 취소 뒤 본문 없는 취소는 남은 것만 | `PartialCancelTest.cancelWithoutBodyCancelsOnlyWhatIsLeft` |
+| C-12 | 카드 몫이 0이면 결제사 호출 없이 완료, 회로가 열려도 된다 | `PartialCancelTest.itemsOfPointOnlyPaymentAreCanceledLocally`, `openCircuitBlocksOnlyItemsWithCardShare` |
+| C-12a | 카드나 포인트가 먼저 다 취소되는 순서 | `PartialCancelTest.pointLegFinishesFirst`, `cardLegFinishesFirst` |
+| C-12b | 낼 금액이 0인 품목은 마지막 취소에 함께, 혼자는 422 | `PartialCancelTest.freeItemIsCanceledWithTheLastPaidItem`, `CancelPlannerTest.lastPaidItemTakesFreeItemsWithIt`, `row5OnlyFreeItemsHaveNothingToCancel` |
+| C-13 | DB 제약이 겹친 취소, 중복 완료, 중복 원장·복원을 막는다 | `SchemaConstraintTest.canceledAmountCannotLeaveLegAmount`, `onlyOneCancelInProgressPerPayment`, `lineCanBeCompletedOnlyOnce`, `oneEntryPerCancel`, `onlyOneCompensationEntryPerLeg`, `onePointRestorePerCancelAndLot`, `restoredAmountCannotLeaveReservedAmount` |
+| C-14 | 판정 표의 응답, 멱등 행의 유무, 품목 이름의 대소문자 | `CancelPlannerTest.row4UnknownItemIsRefusedAndRefsAreCaseSensitive`, `PartialCancelApiTest.rowsAfterStartFollowTheDecisionTable`, `refusalsBeforeStartLeaveNoIdempotencyRow`, `rejectionAfterStartKeepsTheIdempotencyRow`, `sameKeyFinishedWhileWaitingIsReplayedInsteadOfRefused` |
+| C-15 | 매입 전·후 부분 취소, 나눠서 전액 취소의 청구와 지급, 마감 | `SettlementAcceptanceTest.c15_partialCancelBeforeAcquisitionStillClaimsTheRest`, `c15_partialCancelAfterAcquisitionIsRefunded`, `c15_stepwiseFullCancelBeforeAcquisitionIsNetted`, `c15_mixedCancelsReconcileThroughDepositAndClose` |
+| C-15a, C-15b | 매입 응답 유실 뒤 전액 취소는 상계하지 않는다. 환불만 있는 날은 `NEGATIVE_PAYOUT` | `SettlementAcceptanceTest.c15a_lostPurchaseResponseIsNotNetted`, `c15b_refundOnlyDayOpensNegativePayout` |
+| C-15c | 매입 전 부분 취소한 날의 일별 체인(청구 기한 안과 밖) | `DailyChainWorkerTest.deferredRefundIsSubmittedAgainBeforeTheChainMovesOn`, `refundStillDeferredAtTheDeadlineIsClaimedOnALaterDay` |
+| C-16 | `CANCELING`이 남으면 V15가 실패하고, 기존 값을 채운다 | `V15MigrationTest.cancelingPaymentBlocksMigration`, `canceledLegsAreBackfilled`, `restoredReservationsAreBackfilled`, `existingEntriesKeepUniqueness` |
+| C-17 | 품목 없는 결제, 전액 취소, 보상 취소는 그대로 | `QuotePaymentTest.orderWithoutItemsStoresNoQuote`, `CancelServiceIntegrationTest.fullCancelCreatesOneCancelRecord`, `compensationHasNoCancelRecord`, `closedKeyStaysRejected`, `PayloadHasherTest.cancelHashWithoutItemsIsUnchanged` |
+| 추가 | 잘못된 본문(multipart, 폼, 서로게이트)을 전체 취소로 읽지 않는다 | `PartialCancelAcceptanceTest.multipartBodyWithLengthIsRejected`, `chunkedMultipartBodyIsRejected`, `formBodyIsRejected`, `CancelRequestTest.drainedFormBodyOfUnknownLengthIsRejected`, `unpairedSurrogateItemRefIsRejected` |
+| 추가 | 정산의 조회가 전액 취소 판정에서 대상 Leg만 읽는다 | `BatchPlanTest.fullCancelsByLegReadOnlyThoseLegs` |
 
 ## 3. 시나리오
 
@@ -68,6 +99,9 @@
 | A의 전체 정지 5분. 미확정 56건 중 결과가 있는 42~43건의 1분 내 확정 | 97.7%, 97.7%, 100%(목표 95%, 여유가 작다) | [5d](performance/phase5d-payment-load-recovery.md) |
 | 중복 승인·원장 불일치 | 46회 모두 검산 통과 | [5d](performance/phase5d-payment-load-recovery.md) |
 | 정산 10만 건, 원천 파일 적재부터 마감까지 | 중앙값 56.06초(목표 600초) | [5c](performance/phase5c-settlement-batch.md) |
+| 부분 취소 900개 도중 앱 `SIGKILL`(결제 300건, 동시 10, 3회) | 품목마다 완료된 취소 정확히 1건, 초과 취소·합계 불일치·포인트 중복 복원 0건 | [6b](performance/phase6b-partial-cancel.md#강제-종료-실험) |
+| 정산 회귀(전액 취소만 있는 입력). 바꾸기 전과 뒤의 결과 대조 | 4,000건 `normal`·`mismatch` 차이 0 | [6b](performance/phase6b-partial-cancel.md#결과-대조) |
+| 같은 조건의 10만 건 ②~⑥ 중앙값(각 3회) | 53.25초 → 53.39초(1.003배, 기준 1.2배). 차이는 확인되지 않았다 | [6b](performance/phase6b-partial-cancel.md#10만-건의-시간) |
 
 ### 채널 격리 (Phase 6a)
 
@@ -118,6 +152,22 @@
 - **다시 확인:** `RecoveryWorkerTest.expiredFailedTaskDoesNotStarveOtherDueTasks`는 실패한 작업이 한 번만 선점되고 다른 결제는 PAID가 되며, 실패한 작업은 5초 뒤로 재예약되는 것을 확인한다. 지금은 재예약만으로도 이 결과가 나오므로 후보 제외를 따로 고정하지는 않는다. 제외 목록을 받은 선점이 그 작업을 건너뛰는 것은 `ProviderRecoveryTest.excludedTasksAreSkipped`가 본다.
 - 근거: [2a 결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)(당시 원인), [2b 결정 기록](spec/decisions.md#phase-2b-취소-결정-2026-12-19)(재예약과 격리)
 
+### 5.5 부분 취소하면 남은 금액이 청구되지 않음
+
+- **증상:** 카드 65,000원에서 26,000원을 취소하고 정산하면 매입 청구가 통째로 상계돼 남은 39,000원이 청구되지 않았다. 부분 취소를 만들면서 정산을 고치기 전에 테스트로 먼저 재현했다.
+- **원인:** 정산이 "취소 원장이 있다"를 "전액 취소됐다"로 읽었다. 전액 취소만 있을 때는 같은 말이었다.
+- **고친 방법:** `CANCEL` 원장의 합이 승인 금액과 같을 때만 전액 취소로 본다.
+- **다시 확인:** `SettlementAcceptanceTest.c15_partialCancelBeforeAcquisitionStillClaimsTheRest`에서 매입 65,000원과 환불 26,000원이 모두 접수된다.
+- 근거: [6b 측정 결과](performance/phase6b-partial-cancel.md#정산에서-빠지던-39000원)
+
+### 5.6 multipart 본문의 품목 취소가 전액 취소가 됨
+
+- **증상:** 품목 하나를 고른 `multipart/form-data` 취소 요청이 전액 취소로 실행됐다. 병합 전 검토에서 실제 HTTP 요청으로 찾았다.
+- **원인:** 프레임워크의 multipart 처리가 컨트롤러보다 먼저 본문을 읽어, 취소 API에는 빈 본문(전부 취소)으로 보였다.
+- **고친 방법:** multipart 처리를 끄고(`spring.servlet.multipart.enabled: false`), 0바이트여도 multipart거나 길이가 있는 요청은 400으로 거절한다.
+- **다시 확인:** `PartialCancelAcceptanceTest.multipartBodyWithLengthIsRejected`, `chunkedMultipartBodyIsRejected`.
+- 근거: [결정 기록](spec/decisions.md) "Phase 6b 부분 취소 결정"
+
 ## 6. 검증하지 않은 것과 한계
 
 **환경**
@@ -137,9 +187,17 @@
 - 알림 `RecoveryStuck`, `RecoveryClaimFailing`, `PaymentApiSlow`는 실측에서 켜지는 것을 확인하지 않았다. `ConnectionPoolExhausted`는 Phase 6a의 온라인 초당 300건에서 켜지는 것을 봤다.
 - "기록 없음"을 미처리로 확정하는 것은 결제사의 승인 기록이 끊김 없이 보존된다는 전제 위에 있다. 기록이 유실되거나 승인 전 시점으로 복원되면, 유효 기한(5분)이 지난 조회가 실제 승인을 찾지 못해 FAILED로 확정하고 재결제를 허용한다. 이때 이중 승인이 될 수 있다. 의심되면 복구 작업자와 신규 결제를 멈추고 기록을 대조해야 한다([결정 기록](spec/decisions.md#phase-2a-복구-결정-2026-12-19)).
 
+**부분 취소**
+
+- 앞 취소의 결과를 모르는 동안 같은 결제의 다음 취소는 409다. 기다리는 시간과 409의 비율은 재지 않았다.
+- 강제 종료는 완료가 3분의 1을 넘은 한 시점에서만, 앱 한 대로, "저장한 뒤 답을 늦춤" 장애 하나만 넣어 했다.
+- 커밋 뒤 결제사에 닿기 전에 죽은 취소는 3회 모두 없었다. `NOT_PROCESSED`로 닫고 새 키로 다시 취소하는 경로는 자동 테스트로만 확인했다.
+- 품목 저장으로 늘어난 결제 쓰기의 비용, 부분 취소가 섞인 정산의 시간, 청구 단계(①)의 시간은 재지 않았다.
+- 결제사의 부분 취소 계약은 Mock의 것이다. 앱 밖에서 원거래가 일부만 취소되면 취소 조회로는 알 수 없고 승인 대사에서 드러난다.
+
 **정산**
 
 - 10만 건을 넘는 규모는 확인하지 않았다. 그룹 하나는 한 트랜잭션이라 수십만 건이면 1분을 넘을 수 있다.
 - 청구 전송 단계(①)는 1회만 쟀다(829.85초).
 
-측정의 전체 한계는 [5d](performance/phase5d-payment-load-recovery.md#한계), [5c](performance/phase5c-settlement-batch.md#한계), [6a](performance/phase6a-channel-isolation.md#한계) 문서에 있다.
+측정의 전체 한계는 [5d](performance/phase5d-payment-load-recovery.md#한계), [5c](performance/phase5c-settlement-batch.md#한계), [6a](performance/phase6a-channel-isolation.md#한계), [6b](performance/phase6b-partial-cancel.md#한계) 문서에 있다.

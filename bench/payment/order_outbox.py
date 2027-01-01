@@ -3,7 +3,7 @@
 명령 하나가 한 회차다. outbox-kill은 취소 도중의 강제 종료, order-outage는 부하 중의 주문 서비스 중단,
 order-cost는 비용, outbox-blocked는 막힌 이벤트가 쌓였을 때의 선점 후보 조회 시간이다.
 """
-import concurrent.futures
+import argparse
 import contextlib
 import csv
 import json
@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import statistics
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +40,13 @@ DESIGN = {
 }
 
 
+def _count(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f'0 이상이어야 합니다: {value}')
+    return number
+
+
 def add_commands(measured, positive):
     def command(name, help_text, modes):
         added = measured(name, help_text)
@@ -52,7 +60,7 @@ def add_commands(measured, positive):
     command('order-outage', '부하 중에 주문 서비스를 SIGKILL하고 다시 띄운다', ('direct', 'outbox'))
     command('order-cost', '같은 부하로 전과 Outbox의 비용을 잰다', ('before', 'outbox'))
     blocked = measured('outbox-blocked', '막힌 이벤트가 쌓였을 때의 선점 후보 조회 시간')
-    blocked.add_argument('--counts', type=int, nargs='+', default=[0, 1000, 10000], help='막힌 뒤 이벤트 수')
+    blocked.add_argument('--counts', type=_count, nargs='+', default=[0, 1000, 10000], help='막힌 뒤 이벤트 수')
     blocked.add_argument('--repeats', type=positive, default=21)
 
 
@@ -144,6 +152,70 @@ def load_verdict(responses, p95, missing=0, outage_p95=None, outage=False):
     if missing != 0:
         failed.append(f'부하가 끝나고 {REFLECT_SECONDS}초 안에 주문에 반영되지 않은 것: {missing}')
     return {'valid': True, 'passed': not failed, 'failed': failed}
+
+
+def invalidate(verdict, reason):
+    """회차를 무효로 하고 까닭을 남긴다. 판정이 없는 회차(passed None)는 그대로 둔다."""
+    verdict.update(valid=False, passed=None if verdict['passed'] is None else False)
+    verdict['failed'].append(reason)
+
+
+def jar_problem(mode, outbox_events):
+    """방식과 jar가 어긋난 까닭. 없으면 None이다. outbox_events는 회차가 끝난 뒤 outbox_event의 행 수다."""
+    if mode == 'direct' and outbox_events:
+        return f'direct인데 outbox_event에 {outbox_events}행이 있습니다. jar가 방식과 다릅니다'
+    if mode == 'outbox' and not outbox_events:
+        return 'outbox인데 outbox_event가 비어 있습니다. jar가 방식과 다르거나 이벤트를 저장하지 않았습니다'
+    return None
+
+
+def event_problem(mode, counts):
+    """반영을 따질 대상이 제대로 생기지 않은 까닭. 없으면 None이다. 대상이 없으면 어긋남도 0이라 합격처럼 보인다.
+
+    counts는 facts(등록 식별자가 있는 완료 결제), paid_payments(완료 결제, 예열 포함), responded(본 구간의 201 PAID),
+    outbox_events(outbox_event의 행)다."""
+    mismatch = jar_problem(mode, counts['outbox_events'])
+    if mismatch:
+        return mismatch
+    facts = counts['facts']
+    if not facts:
+        return '이벤트 대상(등록 식별자가 있는 완료 결제)이 0건입니다'
+    if facts != counts['paid_payments']:
+        return f'이벤트 대상 {facts}건이 완료 결제 {counts["paid_payments"]}건과 다릅니다'
+    if facts < counts['responded']:
+        return f'이벤트 대상 {facts}건이 본 구간의 201 PAID {counts["responded"]}건보다 적습니다'
+    # 부하에는 취소가 없어 결제마다 이벤트가 하나다
+    if mode == 'outbox' and counts['outbox_events'] != facts:
+        return f'outbox_event {counts["outbox_events"]}행이 이벤트 대상 {facts}건과 다릅니다'
+    return None
+
+
+def judge_load(mode, outage, summary, missing, outage_p95, order_audit, event_counts, backlog, audit_passed, drained):
+    """부하 실험 한 회차의 판정을 모은다. before는 missing, order_audit, event_counts가 None이다."""
+    if mode == 'direct':
+        # 직접 전송에는 합격 기준이 없다. 반영되지 않은 수를 적는다
+        verdict = {'valid': True, 'passed': None, 'failed': []}
+    else:
+        verdict = load_verdict(summary['responses'], summary['p95'], missing=0 if mode == 'before' else missing,
+                               outage_p95=outage_p95, outage=outage)
+        # 비용의 Outbox 회차는 실제로 전송한 것이어야 하고, 두 실험 모두 반영 뒤의 두 DB가 맞아야 한다
+        for key, value in (order_audit or {}).items():
+            if value:
+                verdict['failed'].append(f'{CRITERIA[key]}: {value}')
+                verdict['passed'] = False
+    reasons = [measure.load_problem(summary) or measure.unfinished_problem(summary)]
+    if mode != 'before':
+        reasons.append(event_problem(mode, {**event_counts, 'responded': summary['responses'].get('201:PAID', 0)}))
+    if outage and mode == 'outbox' and not backlog['at_ready']:
+        reasons.append('주문 서비스가 준비됐을 때 밀린 이벤트가 0건이라 중단이 밀림을 만들지 못했습니다')
+    # 결제 쪽 검산과 남은 복구는 어느 방식이든 맞아야 한다
+    if not audit_passed:
+        reasons.append('결제 검산에 실패했습니다')
+    elif not drained:
+        reasons.append('남은 복구가 끝나지 않았습니다')
+    for reason in filter(None, reasons):
+        invalidate(verdict, reason)
+    return verdict
 
 
 def paid_samples(lines):
@@ -242,6 +314,25 @@ def audit_sql(statements):
 
 def run_audit(statements):
     return {key: int(value) for key, value in environment.sql(audit_sql(statements), 'mysql')}
+
+
+def require_schema(mode):
+    """앱이 뜬 뒤의 스키마가 방식과 맞는지 본다. 주문 반영이 없는 전의 jar에만 outbox_event가 없다."""
+    found = int(environment.scalar('SELECT COUNT(*) FROM information_schema.tables '
+                                   "WHERE table_schema = 'payment_lab' AND table_name = 'outbox_event'", 'mysql'))
+    if bool(found) == (mode == 'before'):
+        state = '있습니다' if found else '없습니다'
+        raise SystemExit(f'--mode {mode}인데 outbox_event 표가 {state}. jar가 방식과 다릅니다')
+
+
+def outbox_event_count():
+    return int(environment.scalar('SELECT COUNT(*) FROM outbox_event'))
+
+
+def event_counts():
+    paid = "SELECT COUNT(*) FROM payment p WHERE p.status IN ('PAID', 'CANCELING', 'CANCELED')"
+    return {'facts': int(environment.scalar(f'SELECT COUNT(*) FROM payment p WHERE {_PAID}')),
+            'paid_payments': int(environment.scalar(paid)), 'outbox_events': outbox_event_count()}
 
 
 def missing_count():
@@ -361,7 +452,7 @@ def finish(args, result, result_file, skew):
     print(f'합격: {passed} (유효 {verdict["valid"]})')
     for reason in verdict['failed']:
         print(f'실패: {reason}')
-    for key in ('kill_states', 'order_audit', 'reflected_after_seconds', 'load', 'outage_p95_ms', 'backlog',
+    for key in ('kill_states', 'event_counts', 'order_audit', 'reflected_after_seconds', 'load', 'outage_p95_ms', 'backlog',
                 'connections', 'delivery_lag'):
         if key in result:
             print(f'{key}: {json.dumps(result[key], ensure_ascii=False)}')
@@ -424,11 +515,13 @@ def outbox_kill(args):
             with OrderProxy(environment.ORDER_PROXY_PORT, environment.ORDER_URL, PROXY_DELAY_MILLIS, proxy_log), \
                     payment_app(args, app_log, url) as app:
                 app.start()
+                require_schema(args.mode)
                 described = describe(args)
                 measured = cancel_kill.experiment(app, seed=place_orders, before_kill=before_kill,
                                                   while_down=while_down)
                 delivery = wait_delivered(args.mode, measured['restarted_at'])
                 order_audit = run_audit(audit_statements(args.orders, outbox))
+                outbox_events = outbox_event_count()
 
     payment_side = measured.pop('verdict')
     states = kill_states(seen['pending'], seen['proxy'], seen['kill_at'])
@@ -440,6 +533,9 @@ def outbox_kill(args):
     else:
         # 직접 전송에는 합격 기준이 없다. 어긋난 수를 적고, 회차가 성립했는지만 본다
         verdict = {'valid': payment_side['valid'], 'passed': None, 'failed': list(payment_side['failed'])}
+    mismatch = jar_problem(args.mode, outbox_events)
+    if mismatch:
+        invalidate(verdict, mismatch)
     result = {'started_at': started, 'environment': described, 'verdict': mark_reduced(verdict, args),
               'payment_side': payment_side, 'order_audit': order_audit,
               'kill_states': {**states, 'pending_while_down': len(seen['pending'])} if outbox else None,
@@ -457,6 +553,29 @@ def wait_main_started(load, warm):
             raise SystemExit(f'본 구간의 시작을 보지 못했습니다. {load.log_file}를 보세요')
         time.sleep(0.1)
     return started
+
+
+class Background:
+    """함수를 데몬 스레드에서 돌린다. 본 흐름이 예외나 신호로 빠져나갈 때 끝나기를 기다리지 않아,
+    그 함수가 자는 동안에도 k6와 앱이 바로 내려간다."""
+
+    def __init__(self, function, *args):
+        self.value = self.error = None
+
+        def run():
+            try:
+                self.value = function(*args)
+            except BaseException as error:
+                self.error = error
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def result(self):
+        self.thread.join()
+        if self.error:
+            raise self.error
+        return self.value
 
 
 def wait_backlog(load, ready):
@@ -524,14 +643,14 @@ def load_experiment(args, outage):
         if ordered:
             order_app.start()
         app.start()
+        require_schema(args.mode)
         environment.seed_orders(registered=ordered)
         if ordered:
             environment.copy_orders_to_order_service()
         described = describe(args)
         with environment.Load(args.label, args.rps, args.seconds, args.warm, mark=True,
-                              csv_file=csv_file) as load, \
-                concurrent.futures.ThreadPoolExecutor(1) as pool:
-            window = pool.submit(channel.read_window, load, args.warm, args.seconds)
+                              csv_file=csv_file) as load:
+            window = Background(channel.read_window, load, args.warm, args.seconds)
             main_start = wait_main_started(load, args.warm)
             if outage:
                 time.sleep(max(0, main_start + args.kill_at - time.time()))
@@ -546,12 +665,13 @@ def load_experiment(args, outage):
             load_ended = load.summary_file.stat().st_mtime
             window_result = window.result()
         summary = load.result()
-        missing = reflected_after = order_audit = None
+        missing = reflected_after = order_audit = counts = None
         if ordered:
             missing, reflected_after = wait_reflected(args.mode, load_ended)
         drained = faults.drain()
         if ordered:
             order_audit = run_audit(audit_statements(outbox=args.mode == 'outbox'))
+            counts = event_counts()
         checked = audit.run()
         lag = delivery_lag(lag_rows(main_start)) if args.mode == 'outbox' else None
 
@@ -563,30 +683,13 @@ def load_experiment(args, outage):
     if outage:
         extra.update(outage_p95_ms=outage_p95,
                      outage_samples=sum(extra['killed_at'] <= at <= extra['ready_at'] for at, _ in samples))
-    if args.mode == 'direct':
-        # 직접 전송에는 합격 기준이 없다. 반영되지 않은 수를 적는다
-        verdict = {'valid': True, 'passed': None, 'failed': []}
-    else:
-        verdict = load_verdict(summary['responses'], summary['p95'], missing=missing or 0,
-                               outage_p95=outage_p95, outage=outage)
-        # 비용의 Outbox 회차는 실제로 전송한 것이어야 하고, 두 실험 모두 반영 뒤의 두 DB가 맞아야 한다
-        for key, value in (order_audit or {}).items():
-            if value:
-                verdict['failed'].append(f'{CRITERIA[key]}: {value}')
-                verdict['passed'] = False
-    invalid = measure.load_problem(summary) or measure.unfinished_problem(summary)
-    if invalid:
-        verdict.update(valid=False, passed=False if verdict['passed'] is not None else None)
-        verdict['failed'].append(invalid)
-    # 결제 쪽 검산과 남은 복구는 어느 방식이든 맞아야 한다
-    if not (checked['passed'] and drained):
-        verdict.update(valid=False, passed=False if verdict['passed'] is not None else None)
-        verdict['failed'].append('결제 검산에 실패했습니다' if not checked['passed'] else '남은 복구가 끝나지 않았습니다')
+    verdict = judge_load(args.mode, outage, summary, missing, outage_p95, order_audit, counts, extra.get('backlog'),
+                         checked['passed'], drained)
     connections = connection_stats(window_result, summary['started'])
     result = {'started_at': started, 'environment': described, 'verdict': mark_reduced(verdict, args),
               'load': summary, 'load_ended_at': load_ended, 'main_started_at': main_start, **extra,
               'unreflected_payments': missing, 'reflected_after_seconds': reflected_after,
-              'order_audit': order_audit, 'connections': connections, 'delivery_lag': lag,
+              'event_counts': counts, 'order_audit': order_audit, 'connections': connections, 'delivery_lag': lag,
               'audit': checked, 'drained': drained}
     return finish(args, result, result_file, skew)
 
@@ -669,14 +772,17 @@ def outbox_blocked(args):
                  "SELECT 'elapsed', TIMESTAMPDIFF(MICROSECOND, @started, SYSDATE(6));")
         output = environment.sql(session + timed * args.repeats)
         micros = [int(row[1]) for row in output if row[0] == 'elapsed']
-        returned = (len(output) - len(micros)) // args.repeats
+        returned = (len(output) - len(micros)) / args.repeats
+        if returned != BATCH_SIZE:
+            raise SystemExit(f'후보가 {BATCH_SIZE}건이어야 하는데 {returned:g}건입니다(막힌 뒤 이벤트 {count}건). '
+                             '넣은 자료나 조회가 잘못됐습니다')
         plan = environment.sql(f'{session} EXPLAIN ANALYZE {query};')
-        runs.append({'blocked': count, 'returned': returned,
+        runs.append({'blocked': count, 'returned': int(returned),
                      'median_ms': statistics.median(micros) / 1000, 'min_ms': min(micros) / 1000,
                      'max_ms': max(micros) / 1000,
                      # mysql -B는 계획의 줄바꿈을 글자 \n으로 남긴다
                      'plan': plan[0][0].split('\\n')})
-        print(f'막힌 뒤 이벤트 {count}건: 후보 {returned}건, 중앙값 {runs[-1]["median_ms"]}ms '
+        print(f'막힌 뒤 이벤트 {count}건: 후보 {returned:g}건, 중앙값 {runs[-1]["median_ms"]}ms '
               f'(최소 {runs[-1]["min_ms"]}, 최대 {runs[-1]["max_ms"]}, {args.repeats}회)')
     cancel_kill.save({'command': args.command, 'args': vars(args), 'started_at': started, 'finished_at': time.time(),
                       'environment': described, 'batch_size': BATCH_SIZE, 'runs': runs}, result_file)

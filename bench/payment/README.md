@@ -200,11 +200,17 @@ jar는 셋이다. **전**(`before`)은 주문 반영이 없는 6b의 `c5d9f02`, 
 | `outbox-kill` | `direct`, `outbox` | `cancel-kill`과 같은 강제 종료. 주문은 주문 서비스 API로 만들고, 이벤트는 `OrderProxy`(18094, 응답 200ms 지연)를 거친다 | 주문 300건(`--orders`) | `outbox` 103초(잰 값), `direct` 약 140초(추정, 60초 대기 포함) |
 | `order-outage` | `direct`, `outbox` | 온라인 초당 100건. 본 구간 30초에 주문 서비스를 `SIGKILL`하고 30초 뒤 다시 띄운다 | `--rps 100 --warm 30 --seconds 120 --kill-at 30 --down 30` | `outbox` 약 170초, `direct` 약 230초(추정) |
 | `order-cost` | `before`, `outbox` | 같은 부하를 중단 없이 건다 | `--rps 100 --warm 30 --seconds 120` | 약 170초(추정) |
-| `outbox-blocked` | 없음(`--jar`, `--label`만) | 앞 이벤트가 `PARKED`인 뒤 이벤트를 쌓고 선점 후보 조회의 시간을 잰다. 합격 기준은 없다 | `--counts 0 1000 10000 --repeats 21` | 8초(잰 값) |
+| `outbox-blocked` | 없음(`--jar`, `--label`만) | 앞 이벤트가 `PARKED`인 뒤 이벤트를 쌓고 선점 후보 조회의 시간을 잰다. 합격 기준은 없다. 후보가 10건이 아니면 실패한다 | `--counts 0 1000 10000 --repeats 21` | 8초(잰 값) |
 
 **설계의 값과 다르게 돌린 회차는 합격이 아니다.** `verdict.non_design`에 바꾼 값이 남고 `passed`는 `false`(직접 전송은 `null`)다. `verdict.failed`의 첫 줄이 그 까닭이며, 이 한 줄뿐이면 기준은 모두 채운 것이다.
 
 **직접 전송에는 합격 기준이 없다.** `passed`와 `verdict.passed`가 `null`이고, 어긋난 수는 `order_audit`(부하 실험은 `unreflected_payments`도)에 그대로 남는다. 회차가 성립하면(`verdict.valid`) 0으로 끝난다.
+
+**무효 회차.** 아래면 `verdict.valid`가 `false`이고 까닭이 `verdict.failed`에 남는다(직접 전송도 같다).
+
+- 부하 실험의 `direct`, `outbox`에서 `event_counts.facts`(등록 식별자가 있는 완료 결제)가 0이거나, 완료 결제 수(`paid_payments`, 예열 포함)와 다르거나, 본 구간의 201 `PAID`보다 적다. `outbox`는 `outbox_events`도 같아야 한다.
+- `direct`인데 회차 뒤 `outbox_event`에 행이 있거나 `outbox`인데 비어 있다(`outbox-kill`도 같다). 앱이 뜬 뒤 `outbox_event` 표가 `before`에 있거나 나머지에 없으면 결과를 남기지 않고 바로 멈춘다.
+- `order-outage`의 `outbox`에서 `backlog.at_ready`가 0이다(중단이 밀림을 만들지 못했다).
 
 **검산(`order_audit`).** 값은 어긋난 수라 모두 0이어야 한다. 확정 사실은 완료한 결제(순번 1)와 `COMPLETED` 취소(순번 2부터)다.
 

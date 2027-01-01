@@ -895,6 +895,200 @@ class OrderOutboxVerdictTest(unittest.TestCase):
         self.assertEqual([(1767000000.123, 104.5)], order_outbox.paid_samples(io.StringIO(text)))
 
 
+class OrderOutboxEventTest(unittest.TestCase):
+    """대상이 없거나 방식과 jar가 어긋난 회차는 무효다."""
+
+    SUMMARY = {'responses': {'201:PAID': 5}, 'p95': 100.0, 'dropped': 0, 'started': 5, 'k6_exit_code': 0,
+               'interrupted': False}
+    OUTBOX = {'facts': 8, 'paid_payments': 8, 'outbox_events': 8}
+    DIRECT = {'facts': 8, 'paid_payments': 8, 'outbox_events': 0}
+
+    def judge(self, mode='outbox', outage=False, counts=None, **changed):
+        values = dict(summary=self.SUMMARY, missing=0, outage_p95=100.0, order_audit={'missing_events': 0},
+                      event_counts=counts or (self.DIRECT if mode == 'direct' else self.OUTBOX),
+                      backlog={'at_ready': 3}, audit_passed=True, drained=True)
+        if mode == 'before':
+            values.update(missing=None, order_audit=None, event_counts=None)
+        values.update(changed)
+        return order_outbox.judge_load(mode, outage, **values)
+
+    def test_a_round_with_its_events_is_valid(self):
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, self.judge())
+        self.assertEqual({'valid': True, 'passed': None, 'failed': []}, self.judge('direct'))
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, self.judge('before'))
+
+    def test_a_round_without_event_targets_is_invalid_in_both_deliveries(self):
+        for mode, passed in (('direct', None), ('outbox', False)):
+            for counts in ({'facts': 0, 'paid_payments': 8}, {'facts': 7, 'paid_payments': 8},
+                           {'facts': 4, 'paid_payments': 4}):
+                rows = 0 if mode == 'direct' else counts['facts'] or 1
+                verdict = self.judge(mode, counts={**counts, 'outbox_events': rows})
+                self.assertEqual((False, passed), (verdict['valid'], verdict['passed']), (mode, counts))
+                self.assertIn('이벤트 대상', verdict['failed'][-1])
+
+    def test_the_outbox_rows_must_match_the_event_targets(self):
+        verdict = self.judge(counts={**self.OUTBOX, 'outbox_events': 7})
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertIn('outbox_event 7행', verdict['failed'][0])
+
+    def test_a_jar_that_does_not_fit_the_mode_is_invalid(self):
+        self.assertFalse(self.judge('direct', counts=self.OUTBOX)['valid'])
+        self.assertFalse(self.judge('outbox', counts=self.DIRECT)['valid'])
+        self.assertIsNone(order_outbox.jar_problem('before', 0))
+
+    def test_an_unchecked_reflection_is_not_read_as_zero(self):
+        self.assertFalse(self.judge(missing=None)['passed'])
+
+    def test_an_outage_without_a_backlog_is_invalid(self):
+        verdict = self.judge(outage=True, backlog={'at_ready': 0})
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertTrue(self.judge('direct', outage=True, backlog=None)['valid'])
+
+    def test_the_schema_must_fit_the_mode(self):
+        for mode, tables, fits in (('before', '0', True), ('before', '1', False), ('direct', '1', True),
+                                   ('direct', '0', False), ('outbox', '1', True), ('outbox', '0', False)):
+            with mock.patch.object(environment, 'scalar', return_value=tables):
+                if fits:
+                    order_outbox.require_schema(mode)
+                else:
+                    with self.assertRaises(SystemExit, msg=(mode, tables)):
+                        order_outbox.require_schema(mode)
+
+
+class OrderOutboxLoadExperimentTest(unittest.TestCase):
+    """load_experiment()의 조립. 앱, k6, SQL, 시계를 바꿔 끼운다."""
+
+    def run_experiment(self, mode='outbox', counts=(8, 8, 8), backlog_counts=(3, 0), missing=(0,),
+                       read_window=None, wait=None):
+        facts, paid, rows = counts
+        backlog, unreflected = list(backlog_counts), list(missing)
+        clock = [1000.0]
+        saved, self.calls = [], []
+
+        def scalar(query, db='payment_lab'):
+            if 'information_schema' in query:
+                return '0' if mode == 'before' else '1'
+            if "state <> 'SENT'" in query:
+                return str(backlog.pop(0))
+            if 'order_lab.inbox_event' in query:
+                return str(unreflected.pop(0))
+            if 'outbox_event' in query:
+                return str(rows)
+            return str(facts if 'order_registration_id' in query else paid)
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / 'summary.json').write_text('{}')
+            (tmp / 'k6.csv').write_text('metric_name,timestamp,metric_value\npaid_ms,1030000,50\n')
+            os.utime(tmp / 'summary.json', (1100.0, 1100.0))
+            load = mock.MagicMock(summary_file=tmp / 'summary.json')
+            load.__enter__.return_value = load
+            load.__exit__.side_effect = lambda *args: self.calls.append('k6_stopped') and False
+            load.process.poll.return_value = 0
+            load.result.return_value = {'responses': {'201:PAID': 5}, 'p95': 100.0, 'dropped': 0, 'started': 5,
+                                        'k6_exit_code': 0, 'interrupted': False}
+            if wait:
+                load.wait.side_effect = wait
+            order_app = mock.MagicMock()
+            order_app.start.return_value = 1052.0
+            patches = [mock.patch.object(environment, name, return_value=value) for name, value in (
+                ('require_k6', None), ('reset_databases', None), ('reset_order_database', None),
+                ('OrderApp', order_app), ('seed_orders', None), ('copy_orders_to_order_service', None),
+                ('Load', load))]
+            patches += [
+                mock.patch.object(environment, 'scalar', side_effect=scalar),
+                mock.patch.object(environment, 'sql', return_value=[]),
+                mock.patch.object(order_outbox, 'prepare',
+                                  return_value=(tmp / 'out.json', lambda suffix: tmp / suffix, 0.0)),
+                mock.patch.object(order_outbox, 'payment_app', return_value=mock.MagicMock()),
+                mock.patch.object(order_outbox, 'describe', return_value={}),
+                mock.patch.object(order_outbox, 'wait_main_started', return_value=990.0),
+                mock.patch.object(order_outbox, 'run_audit', return_value={'missing_events': 0}),
+                mock.patch.object(order_outbox, 'finish',
+                                  side_effect=lambda args, result, *rest: saved.append(result) or 0),
+                mock.patch.object(channel, 'read_window',
+                                  side_effect=read_window or (lambda *args: (990.0, [], {}, {}, '수집 실패'))),
+                mock.patch.object(faults, 'drain', return_value=True),
+                mock.patch.object(audit, 'run', return_value={'passed': True}),
+                mock.patch.object(order_outbox.time, 'time', side_effect=lambda: clock[0]),
+                mock.patch.object(order_outbox.time, 'sleep', side_effect=sleep),
+            ]
+            outage = mode != 'before'
+            args = bench.parse(['order-outage' if outage else 'order-cost', '--mode', mode, '--jar', 'a',
+                                '--order-jar', 'b', '--label', 'unit'])
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                order_outbox.load_experiment(args, outage)
+        return saved[0]
+
+    def test_the_outage_round_joins_the_backlog_the_reflection_and_the_counts(self):
+        result = self.run_experiment(missing=(2, 0))
+        self.assertEqual((True, True, []), tuple(result['verdict'][key] for key in ('valid', 'passed', 'failed')))
+        self.assertEqual((3, 0, 0), (result['backlog']['at_ready'], result['backlog']['remaining'],
+                                     result['unreflected_payments']))
+        self.assertEqual({'facts': 8, 'paid_payments': 8, 'outbox_events': 8}, result['event_counts'])
+
+    def test_unreflected_payments_after_the_limit_fail_the_round(self):
+        result = self.run_experiment(missing=[2] * 200)
+        self.assertEqual((2, None, False), (result['unreflected_payments'], result['reflected_after_seconds'],
+                                            result['verdict']['passed']))
+
+    def test_an_outage_that_left_no_backlog_is_invalid(self):
+        result = self.run_experiment(backlog_counts=(0,))
+        self.assertFalse(result['verdict']['valid'])
+
+    def test_a_direct_round_without_event_targets_is_invalid(self):
+        result = self.run_experiment('direct', counts=(0, 8, 0))
+        self.assertEqual((False, None, 0), (result['verdict']['valid'], result['verdict']['passed'],
+                                            result['unreflected_payments']))
+
+    def test_the_before_round_has_nothing_to_reflect(self):
+        result = self.run_experiment('before')
+        self.assertEqual((True, None, None), (result['verdict']['valid'], result['event_counts'],
+                                              result['unreflected_payments']))
+
+    def test_a_failure_does_not_wait_for_the_window_reader(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def sleeping(*args):
+            release.wait(30)
+
+        started = time.monotonic()
+        with self.assertRaises(SystemExit):
+            self.run_experiment('before', read_window=sleeping, wait=SystemExit('k6가 끝나지 않습니다'))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(['k6_stopped'], self.calls)
+
+
+class OrderOutboxBlockedTest(unittest.TestCase):
+
+    def test_negative_counts_are_refused(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parse(['outbox-blocked', '--jar', 'a', '--label', 'x', '--counts', '0', '-1'])
+
+    def test_a_query_that_does_not_return_a_full_batch_fails_the_run(self):
+        def sql(text, db='payment_lab'):
+            # 후보 9건과 시간 한 줄
+            return [['1', 'x']] * 9 + [['elapsed', '100']] if 'SYSDATE' in text else []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            patches = [mock.patch.object(environment, name, return_value=value) for name, value in (
+                ('require_free_ports', None), ('require_mocks', None), ('reset_databases', None),
+                ('describe', {}), ('App', mock.MagicMock()), ('scalar', '2027-01-01 00:00:00'))]
+            patches += [mock.patch.object(environment, 'WORK', pathlib.Path(tmp)),
+                        mock.patch.object(environment, 'sql', side_effect=sql)]
+            args = bench.parse(['outbox-blocked', '--jar', __file__, '--label', 'unit', '--repeats', '1'])
+            with contextlib.ExitStack() as stack, self.assertRaisesRegex(SystemExit, '9건'):
+                for patch in patches:
+                    stack.enter_context(patch)
+                order_outbox.outbox_blocked(args)
+
+
 class OrderOutboxSqlTest(unittest.TestCase):
 
     def test_the_audit_has_one_statement_per_counted_name(self):

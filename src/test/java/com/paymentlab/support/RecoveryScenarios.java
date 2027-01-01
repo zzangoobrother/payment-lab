@@ -153,6 +153,11 @@ public abstract class RecoveryScenarios extends IntegrationTest {
      */
     protected long compensatedPayment(String orderRef) {
         testOrders.create(orderRef, Channel.ONLINE, 100_000);
+        return compensateExistingOrder(orderRef);
+    }
+
+    /** {@link #compensatedPayment}의 흐름을 이미 만든 100,000원 주문에 돌린다. */
+    protected long compensateExistingOrder(String orderRef) {
         doAnswer(invocation -> {
             Object result = invocation.callRealMethod();
             jdbcTemplate.update("UPDATE point_reservation SET status = 'RELEASED'"

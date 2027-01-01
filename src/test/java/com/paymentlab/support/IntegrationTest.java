@@ -38,6 +38,7 @@ import org.testcontainers.mysql.MySQLContainer;
         "payment.metrics.snapshot.enabled=false",
         "payment.client.online-token=" + IntegrationTest.ONLINE_TOKEN,
         "payment.client.pos-token=" + IntegrationTest.POS_TOKEN,
+        "payment.order.registration-token=" + IntegrationTest.REGISTRATION_TOKEN,
         // 테스트 중 배경 갱신이 끼어들지 않게 한다. 정책을 바꾸는 테스트는 reload()를 직접 부른다
         "payment.routing.refresh-interval=1h"})
 public abstract class IntegrationTest {
@@ -48,6 +49,9 @@ public abstract class IntegrationTest {
     /** 결제 API 테스트가 쓰는 채널별 비밀값. */
     public static final String ONLINE_TOKEN = "test-online-token";
     public static final String POS_TOKEN = "test-pos-token";
+
+    /** 주문 등록 API 테스트가 쓰는 주문 서비스의 비밀값. */
+    public static final String REGISTRATION_TOKEN = "test-registration-token";
 
     private static final int MOCK_GATEWAY_PORT = 8090;
 
@@ -60,7 +64,7 @@ public abstract class IntegrationTest {
             "acquisition_request", "settlement_job_run", "settlement_schedule_day",
             "point_restore_lot", "point_reservation_lot", "point_reservation", "point_ledger", "point_lot", "point_account",
             "ops_audit_log", "recovery_task", "payment_entry", "idempotency_request",
-            "payment_cancel_item", "payment_cancel", "payment_attempt", "payment_leg",
+            "outbox_event", "payment_cancel_item", "payment_cancel", "payment_attempt", "payment_leg",
             "payment_quote_line", "payment_quote", "order_item", "orders", "payment");
 
     private static final Network NETWORK = Network.newNetwork();

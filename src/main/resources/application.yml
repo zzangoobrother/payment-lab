@@ -66,6 +66,10 @@ payment:
     # 운영 API 인증 토큰. 비어 있으면 운영 API 전체가 401이다. 값은 환경 변수로만 주입한다
     token: ${PAYMENT_OPS_TOKEN:}
 
+  order:
+    # 주문 서비스가 주문을 등록할 때의 비밀값(X-Service-Token). 비어 있으면 등록 API 전체가 401이다
+    registration-token: ${PAYMENT_ORDER_REGISTRATION_TOKEN:}
+
   client:
     # 결제 API 앞단의 채널별 비밀값. 비어 있으면 그 채널의 요청은 전부 401이다. 값은 환경 변수로만 주입한다
     online-token: ${PAYMENT_ONLINE_TOKEN:}

@@ -2,6 +2,7 @@ package com.paymentlab.support;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.paymentlab.order.OrderStub;
 import com.paymentlab.payment.application.PayCommand;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.PaymentMethod;
@@ -35,7 +36,7 @@ public abstract class PartialCancelScenarios extends RecoveryScenarios {
 
     /** 품목이 있는 주문을 만들어 끝까지 결제한다. point만큼 적립해 쓰고 나머지는 카드다. */
     protected long paidItems(String orderRef, long coupon, long point, QuoteItem... items) {
-        long total = testOrders.createWithItems(orderRef, Channel.ONLINE, coupon, items).amount().value();
+        long total = newOrder(orderRef, coupon, items).amount().value();
         List<LegSpec> legs = new ArrayList<>();
         if (total > point) {
             legs.add(new LegSpec(PaymentMethod.CARD, Money.won(total - point)));
@@ -48,6 +49,11 @@ public abstract class PartialCancelScenarios extends RecoveryScenarios {
                 Channel.ONLINE, legs, total > point ? "mock-approve" : null)).view().paymentId();
         assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
         return paymentId;
+    }
+
+    /** {@link #paidItems}가 결제할 주문을 만든다. 주문 서비스가 등록한 주문이 필요한 테스트가 재정의한다. */
+    protected OrderStub newOrder(String orderRef, long coupon, QuoteItem... items) {
+        return testOrders.createWithItems(orderRef, Channel.ONLINE, coupon, items);
     }
 
     /** Leg별 {@code 수단:상태:누적 취소액}. */

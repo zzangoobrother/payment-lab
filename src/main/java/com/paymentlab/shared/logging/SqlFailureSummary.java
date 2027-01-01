@@ -148,6 +148,17 @@ public final class SqlFailureSummary {
             Map.entry("fk_point_restore_lot_reservation_lot", "point_restore_lot"),
             Map.entry("uk_point_restore_lot", "point_restore_lot"),
             Map.entry("chk_point_restore_lot_amount", "point_restore_lot"),
+            Map.entry("uk_orders_registration", "orders"),
+            Map.entry("fk_outbox_event_payment", "outbox_event"),
+            Map.entry("fk_outbox_event_cancel", "outbox_event"),
+            Map.entry("uk_outbox_event_id", "outbox_event"),
+            Map.entry("uk_outbox_event_sequence", "outbox_event"),
+            Map.entry("uk_outbox_event_cancel", "outbox_event"),
+            Map.entry("chk_outbox_event_type", "outbox_event"),
+            Map.entry("chk_outbox_event_sequence", "outbox_event"),
+            Map.entry("chk_outbox_event_cancel", "outbox_event"),
+            Map.entry("chk_outbox_event_state", "outbox_event"),
+            Map.entry("chk_outbox_event_sent_at", "outbox_event"),
             Map.entry("chk_settlement_schedule_state_id", "settlement_schedule_state"));
 
     private static final String UNKNOWN = "UNKNOWN";

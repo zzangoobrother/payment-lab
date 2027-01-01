@@ -56,6 +56,11 @@ public class Payment {
     @Column(nullable = false, length = 16)
     private PaymentStatus status;
 
+    /** 결제를 시작할 때 주문에서 복사한 등록 식별자. 값이 있는 결제만 주문 서비스에 이벤트를 보낸다. */
+    @JdbcTypeCode(SqlTypes.CHAR)
+    @Column(name = "order_registration_id", length = 36, updatable = false)
+    private String orderRegistrationId;
+
     @Version
     private long version;
 
@@ -81,9 +86,15 @@ public class Payment {
         this.updatedAt = now;
     }
 
-    /** 불변식 I-01(Leg 금액 합 = Payment 금액, 모두 양수)을 검사한 뒤 PROCESSING으로 시작한다. */
+    /** 등록되지 않은 주문의 결제를 시작한다. */
     public static Payment start(String orderRef, Channel channel, long memberId, Money amount,
             List<LegSpec> legs, String cardGroup, Instant now) {
+        return start(orderRef, channel, memberId, amount, legs, cardGroup, null, now);
+    }
+
+    /** 불변식 I-01(Leg 금액 합 = Payment 금액, 모두 양수)을 검사한 뒤 PROCESSING으로 시작한다. */
+    public static Payment start(String orderRef, Channel channel, long memberId, Money amount,
+            List<LegSpec> legs, String cardGroup, String orderRegistrationId, Instant now) {
         if (legs == null || legs.isEmpty()) {
             throw amountMismatch("Leg가 비어 있습니다");
         }
@@ -107,7 +118,9 @@ public class Payment {
         if (!legSum.equals(amount)) {
             throw amountMismatch("Leg 금액 합계가 결제 금액과 다릅니다");
         }
-        return new Payment(orderRef, channel, memberId, amount, cardGroup, now);
+        Payment payment = new Payment(orderRef, channel, memberId, amount, cardGroup, now);
+        payment.orderRegistrationId = orderRegistrationId;
+        return payment;
     }
 
     private static PaymentException amountMismatch(String message) {
@@ -318,6 +331,11 @@ public class Payment {
 
     public String cardGroup() {
         return cardGroup;
+    }
+
+    /** 등록되지 않은 주문의 결제면 NULL. */
+    public String orderRegistrationId() {
+        return orderRegistrationId;
     }
 
     public PaymentStatus status() {

@@ -20,6 +20,8 @@ public interface OrderStubRepository extends JpaRepository<OrderStub, Long> {
             where o.channel = :channel and o.orderRef = :orderRef""")
     Optional<OrderOwner> findOwner(@Param("channel") Channel channel, @Param("orderRef") String orderRef);
 
+    Optional<OrderStub> findByChannelAndOrderRef(Channel channel, String orderRef);
+
     /** 같은 주문에 대한 동시 결제 시작을 직렬화하기 위해 주문 행을 잠그고 조회한다. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select o from OrderStub o where o.id = :id")

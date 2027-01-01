@@ -47,6 +47,11 @@ public class OrderStub {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    /** 주문 서비스가 등록한 주문의 식별자. SQL로 넣은 주문은 NULL이다. */
+    @JdbcTypeCode(SqlTypes.CHAR)
+    @Column(name = "registration_id", length = 36, updatable = false)
+    private String registrationId;
+
     protected OrderStub() {
     }
 
@@ -70,6 +75,14 @@ public class OrderStub {
         }
         OrderStub order = new OrderStub(orderRef, channel, memberId, amount, now);
         order.couponDiscount = couponDiscount;
+        return order;
+    }
+
+    /** 주문 서비스가 등록하는 주문. */
+    static OrderStub registered(String orderRef, Channel channel, long memberId, Money amount, Money couponDiscount,
+            String registrationId, Instant now) {
+        OrderStub order = of(orderRef, channel, memberId, amount, couponDiscount, now);
+        order.registrationId = registrationId;
         return order;
     }
 
@@ -103,5 +116,10 @@ public class OrderStub {
 
     public Long activePaymentId() {
         return activePaymentId;
+    }
+
+    /** 등록하지 않은 주문이면 NULL. */
+    public String registrationId() {
+        return registrationId;
     }
 }

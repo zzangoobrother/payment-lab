@@ -188,7 +188,7 @@ public class PaymentPreparation {
 
     private Payment startPayment(PayCommand command, OrderStub order, Instant now) {
         return payments.save(Payment.start(command.orderRef(), command.channel(), order.memberId(),
-                order.amount(), command.legs(), command.cardGroup(), now));
+                order.amount(), command.legs(), command.cardGroup(), order.registrationId(), now));
     }
 
     /** 부족하면 예외로 TX1 전체가 롤백되어 결제·멱등 행이 남지 않고, 같은 키로 다시 요청할 수 있다. */

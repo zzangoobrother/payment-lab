@@ -22,6 +22,7 @@ import com.paymentlab.support.IntegrationTest;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -537,6 +538,106 @@ class SchemaConstraintTest extends IntegrationTest {
             assertThat(entry.sourceRef()).isEqualTo("S-1");
             assertThat(entry.cancelId()).isNull();
         });
+    }
+
+    // 아래는 V16의 제약(Phase 6c 설계 5.4)
+
+    @Test
+    void orderRegistrationIdIsUnique() {
+        OrderStub first = testOrders.create("O-1", Channel.ONLINE, 1_000);
+        OrderStub second = testOrders.create("O-2", Channel.ONLINE, 1_000);
+        String registrationId = testOrders.register(first);
+
+        assertDuplicate("uk_orders_registration", () -> jdbcTemplate.update(
+                "UPDATE orders SET registration_id = ? WHERE id = ?", registrationId, second.id()));
+        // 등록하지 않은 주문은 몇 건이든 있을 수 있다
+        testOrders.create("O-3", Channel.ONLINE, 1_000);
+    }
+
+    @Test
+    void outboxEventIdSequenceAndCancelAreUnique() {
+        long paymentId = savedPaymentId("O-1");
+        long otherPaymentId = savedPaymentId("O-2");
+        long cancelId = insertCancel(paymentId, "COMPLETED");
+        String eventId = UUID.randomUUID().toString();
+        insertOutbox(eventId, paymentId, 1, "PAYMENT_PAID", null, "PENDING", null);
+        insertOutbox(newEventId(), paymentId, 2, "PAYMENT_CANCELED", cancelId, "PENDING", null);
+
+        assertDuplicate("uk_outbox_event_id",
+                () -> insertOutbox(eventId, otherPaymentId, 1, "PAYMENT_PAID", null, "PENDING", null));
+        assertDuplicate("uk_outbox_event_sequence",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "PENDING", null));
+        assertDuplicate("uk_outbox_event_cancel",
+                () -> insertOutbox(newEventId(), paymentId, 3, "PAYMENT_CANCELED", cancelId, "PENDING", null));
+    }
+
+    @Test
+    void outboxEventTypeSequenceAndCancelAreConsistent() {
+        long paymentId = savedPaymentId("O-1");
+        long cancelId = insertCancel(paymentId, "COMPLETED");
+
+        assertCheckViolation("chk_outbox_event_type",
+                () -> insertOutbox(newEventId(), paymentId, 2, "PAYMENT_FAILED", null, "PENDING", null));
+        assertCheckViolation("chk_outbox_event_type",
+                () -> insertOutbox(newEventId(), paymentId, 2, "payment_paid", null, "PENDING", null));
+        // 순번 1의 취소, 순번 2의 결제 완료, 0 이하의 순번
+        assertCheckViolation("chk_outbox_event_sequence",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_CANCELED", cancelId, "PENDING", null));
+        assertCheckViolation("chk_outbox_event_sequence",
+                () -> insertOutbox(newEventId(), paymentId, 2, "PAYMENT_PAID", null, "PENDING", null));
+        assertCheckViolation("chk_outbox_event_sequence",
+                () -> insertOutbox(newEventId(), paymentId, 0, "PAYMENT_CANCELED", cancelId, "PENDING", null));
+        // 취소 건은 취소 이벤트에만, 그리고 반드시 있다
+        assertCheckViolation("chk_outbox_event_cancel",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", cancelId, "PENDING", null));
+        assertCheckViolation("chk_outbox_event_cancel",
+                () -> insertOutbox(newEventId(), paymentId, 2, "PAYMENT_CANCELED", null, "PENDING", null));
+    }
+
+    @Test
+    void outboxEventStateAndSentAtAreConsistent() {
+        long paymentId = savedPaymentId("O-1");
+        java.sql.Timestamp now = java.sql.Timestamp.from(Instant.now());
+
+        assertCheckViolation("chk_outbox_event_state",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "FAILED", null));
+        assertCheckViolation("chk_outbox_event_state",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "pending", null));
+        assertCheckViolation("chk_outbox_event_sent_at",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "SENT", null));
+        assertCheckViolation("chk_outbox_event_sent_at",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "PENDING", now));
+        assertCheckViolation("chk_outbox_event_sent_at",
+                () -> insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "PARKED", now));
+        insertOutbox(newEventId(), paymentId, 1, "PAYMENT_PAID", null, "SENT", now);
+    }
+
+    @Test
+    void outboxEventMustReferToExistingPaymentAndCancel() {
+        long paymentId = savedPaymentId("O-1");
+
+        assertForeignKey("fk_outbox_event_payment",
+                () -> insertOutbox(newEventId(), 999_999L, 1, "PAYMENT_PAID", null, "PENDING", null));
+        assertForeignKey("fk_outbox_event_cancel",
+                () -> insertOutbox(newEventId(), paymentId, 2, "PAYMENT_CANCELED", 999_999L, "PENDING", null));
+    }
+
+    private static String newEventId() {
+        return UUID.randomUUID().toString();
+    }
+
+    private void insertOutbox(String eventId, long paymentId, int sequence, String eventType, Long cancelId,
+            String state, java.sql.Timestamp sentAt) {
+        jdbcTemplate.update("INSERT INTO outbox_event (event_id, payment_id, sequence, event_type, cancel_id,"
+                + " payload, state, attempt_count, next_attempt_at, created_at, sent_at)"
+                + " VALUES (?, ?, ?, ?, ?, '{}', ?, 0, NOW(6), NOW(6), ?)",
+                eventId, paymentId, sequence, eventType, cancelId, state, sentAt);
+    }
+
+    private void assertForeignKey(String constraint, ThrowingCallable insert) {
+        assertThatThrownBy(insert)
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(e -> assertViolation(e, MYSQL_FK_CHILD_ROW, constraint));
     }
 
     private void assertCheckViolation(String constraint, ThrowingCallable insert) {

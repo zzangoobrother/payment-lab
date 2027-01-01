@@ -26,11 +26,11 @@ final class OpsProblems {
             case TASK_NOT_FOUND, ISSUE_NOT_FOUND, PAYOUT_GROUP_NOT_FOUND, ADJUSTMENT_NOT_FOUND,
                     SETTLEMENT_CLOSE_NOT_FOUND, SETTLEMENT_ITEM_NOT_FOUND,
                     SETTLEMENT_JOB_RUN_NOT_FOUND, SCHEDULE_DAY_NOT_FOUND,
-                    SOURCE_FILE_NOT_FOUND -> HttpStatus.NOT_FOUND;
+                    SOURCE_FILE_NOT_FOUND, OUTBOX_EVENT_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case TASK_IN_PROGRESS, TASK_DONE, OPS_RETRY_NOT_ALLOWED, EARN_REF_CONFLICT, SETTLEMENT_JOB_RUNNING,
                     FEE_POLICY_VERSION_CONFLICT, ISSUE_NOT_OPEN, SETTLEMENT_CLOSE_IN_PROGRESS,
                     SETTLEMENT_CLOSE_NOT_READY, SETTLEMENT_CLOSE_NOT_ABORTABLE, ADJUSTMENT_REF_CONFLICT,
-                    SETTLEMENT_RUN_LOST, SOURCE_FILE_ALREADY_LOADED -> HttpStatus.CONFLICT;
+                    SETTLEMENT_RUN_LOST, SOURCE_FILE_ALREADY_LOADED, OUTBOX_EVENT_PENDING -> HttpStatus.CONFLICT;
             case POINT_BALANCE_LIMIT_EXCEEDED -> HttpStatus.UNPROCESSABLE_CONTENT;
             case SETTLEMENT_SOURCE_UNAVAILABLE, SETTLEMENT_PROVIDER_UNRESPONSIVE -> HttpStatus.BAD_GATEWAY;
             case SETTLEMENT_ASYNC_BUSY -> HttpStatus.SERVICE_UNAVAILABLE;
@@ -68,6 +68,8 @@ final class OpsProblems {
             case SETTLEMENT_ITEM_NOT_FOUND -> "확정한 정산 항목을 찾을 수 없습니다";
             case PAYOUT_GROUP_NOT_FOUND -> "지급 그룹을 찾을 수 없습니다";
             case FEE_POLICY_VERSION_CONFLICT -> "같은 버전이 다른 내용으로 이미 등록되었습니다";
+            case OUTBOX_EVENT_NOT_FOUND -> "결제 이벤트를 찾을 수 없습니다";
+            case OUTBOX_EVENT_PENDING -> "보내기를 기다리는 결제 이벤트는 재전송할 수 없습니다";
         };
     }
 }

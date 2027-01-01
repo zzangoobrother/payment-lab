@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 /** 전송 테스트의 공통 도우미. 결제와 취소 행을 직접 넣고 그 이벤트를 만든다. 본문은 전송만 보므로 최소한만 담는다. */
-abstract class OutboxScenarios extends IntegrationTest {
+public abstract class OutboxScenarios extends IntegrationTest {
 
     protected void insertPayment(long paymentId) {
         LocalDateTime now = utc(testTime.now());

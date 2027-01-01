@@ -8,6 +8,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Isolation;
@@ -143,6 +144,52 @@ public class OutboxStore {
     public int lastSequence(long paymentId) {
         return jdbcTemplate.queryForObject("SELECT COALESCE(MAX(sequence), 0) FROM outbox_event WHERE payment_id = ?",
                 Integer.class, paymentId);
+    }
+
+    /** 운영자가 보는 이벤트 한 행. lastResult와 sentAt은 없으면 null이다. */
+    public record EventRow(long id, String eventId, long paymentId, int sequence, String eventType, String state,
+            int attemptCount, String lastResult, Instant createdAt, Instant sentAt) {
+    }
+
+    /** 행을 잠그고 읽는다. 호출자의 트랜잭션이 끝날 때까지 선점과 결과 기록이 이 행을 바꾸지 못한다. */
+    public Optional<EventRow> findForUpdate(long id) {
+        return jdbcTemplate.query("SELECT id, event_id, payment_id, sequence, event_type, state, attempt_count,"
+                + " last_result, created_at, sent_at FROM outbox_event WHERE id = ? FOR UPDATE",
+                (rs, rowNum) -> new EventRow(rs.getLong("id"), rs.getString("event_id"), rs.getLong("payment_id"),
+                        rs.getInt("sequence"), rs.getString("event_type"), rs.getString("state"),
+                        rs.getInt("attempt_count"), rs.getString("last_result"),
+                        instant(rs.getObject("created_at", LocalDateTime.class)),
+                        instant(rs.getObject("sent_at", LocalDateTime.class))),
+                id).stream().findFirst();
+    }
+
+    /**
+     * 바로 보낼 수 있는 PENDING으로 돌린다. 횟수를 0으로 되돌려 백오프가 처음부터 시작하고, 선점을 지워 옛 작업자의
+     * 결과가 무시되게 한다. 호출자가 {@link #findForUpdate}로 잠그고 상태를 확인해야 한다.
+     */
+    public void requeue(long id, Instant now) {
+        jdbcTemplate.update("UPDATE outbox_event SET state = 'PENDING', next_attempt_at = ?, attempt_count = 0,"
+                + " lease_owner = NULL, lease_until = NULL, sent_at = NULL WHERE id = ?", utc(now), id);
+    }
+
+    /**
+     * 보내지 못한 이벤트의 상태별 수.
+     *
+     * @param oldestPendingAt 가장 오래된 PENDING의 만든 시각(UTC). 없으면 null
+     */
+    public record Backlog(long pending, long parked, LocalDateTime oldestPendingAt) {
+    }
+
+    /** @param reader 집계에 쓸 JdbcTemplate. 업무 쿼리와 다른 쿼리 제한 시간을 둘 수 있게 받는다 */
+    public Backlog backlog(JdbcTemplate reader) {
+        return reader.queryForObject("SELECT COALESCE(SUM(state = 'PENDING'), 0),"
+                + " COALESCE(SUM(state = 'PARKED'), 0), MIN(CASE WHEN state = 'PENDING' THEN created_at END)"
+                + " FROM outbox_event WHERE state IN ('PENDING', 'PARKED')",
+                (rs, rowNum) -> new Backlog(rs.getLong(1), rs.getLong(2), rs.getObject(3, LocalDateTime.class)));
+    }
+
+    private static Instant instant(LocalDateTime utc) {
+        return utc == null ? null : utc.toInstant(ZoneOffset.UTC);
     }
 
     /** 바로 보낼 수 있는 PENDING 행을 넣는다. */

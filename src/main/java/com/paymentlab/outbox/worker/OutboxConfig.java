@@ -24,9 +24,9 @@ public class OutboxConfig {
 
     /**
      * {@link OutboxProperties#enabled()}와 같은 판단이다. application.yml이 주소에 빈 기본값을 두므로 속성이 있는지만
-     * 보는 조건은 쓸 수 없다.
+     * 보는 조건은 쓸 수 없다. 적체 지표(ops의 OutboxSnapshot)도 이 조건을 쓴다.
      */
-    static class OrderServiceConfigured implements Condition {
+    public static class OrderServiceConfigured implements Condition {
 
         @Override
         public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {

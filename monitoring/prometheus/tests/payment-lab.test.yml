@@ -731,3 +731,66 @@ tests:
       - eval_time: 2m
         alertname: AppDown
         exp_alerts: []
+
+  - name: '가장 오래된 이벤트가 300초를 넘은 채 1분이 지나면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_outbox_oldest_pending_age_seconds{instance="a"}'
+        values: '301x20'
+      - series: 'payment_outbox_oldest_pending_age_seconds{instance="b"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: OutboxStuck
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: OutboxStuck
+        exp_alerts:
+          - exp_labels:
+              severity: 'critical'
+            exp_annotations:
+              summary: '5분 넘게 보내지 못한 결제 이벤트가 있습니다'
+              runbook: 'docs/operations.md "결제 이벤트 전송 점검 (Phase 6c)" 절'
+
+  - name: '가장 오래된 이벤트가 300초면 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_outbox_oldest_pending_age_seconds{instance="a"}'
+        values: '300x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: OutboxStuck
+        exp_alerts: []
+
+  - name: '격리된 이벤트가 하나라도 있으면 켜진다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_outbox_events{instance="a",state="PARKED"}'
+        values: '1x20'
+      - series: 'payment_outbox_events{instance="b",state="PARKED"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: OutboxParked
+        exp_alerts:
+          - exp_labels:
+              severity: 'warning'
+            exp_annotations:
+              summary: '격리(PARKED)된 결제 이벤트가 있습니다'
+              runbook: 'docs/operations.md "결제 이벤트 전송 점검 (Phase 6c)" 절'
+
+  - name: '격리가 없으면 PENDING이 쌓여도 켜지지 않는다'
+    interval: 15s
+    start_timestamp: 1767225600
+    input_series:
+      - series: 'payment_outbox_events{instance="a",state="PARKED"}'
+        values: '0x20'
+      - series: 'payment_outbox_events{instance="a",state="PENDING"}'
+        values: '50x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OutboxParked
+        exp_alerts: []

@@ -8,7 +8,7 @@ public interface SnapshotGroup {
     /** 갱신 주기. FAST는 {@code interval}, SLOW는 {@code settlement-interval}이다. */
     enum Cadence { FAST, SLOW }
 
-    /** 마지막 성공 시각의 {@code group} 태그 값: recovery, db_lock, settlement, point. */
+    /** 마지막 성공 시각의 {@code group} 태그 값: recovery, db_lock, settlement, point, outbox. */
     String name();
 
     Cadence cadence();

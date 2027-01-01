@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -724,6 +725,30 @@ class CancelKillTest(unittest.TestCase):
                          | set(cancel_kill.REQUIRED), set(checks))
 
 
+class DelayEvidenceQueryTest(unittest.TestCase):
+    """만든 조회를 작은 DB에 실제로 돌린다."""
+
+    def test_an_unknown_that_came_from_the_kill_is_not_evidence(self):
+        database = sqlite3.connect(':memory:')
+        database.executescript(
+            'CREATE TABLE orders (id INTEGER, channel TEXT, order_ref TEXT);'
+            'CREATE TABLE payment (id INTEGER, channel TEXT, order_ref TEXT);'
+            'CREATE TABLE payment_leg (id INTEGER, payment_id INTEGER);'
+            'CREATE TABLE payment_attempt (id INTEGER, leg_id INTEGER, operation TEXT, status TEXT, version INTEGER);')
+        # 주문 1, 4, 7은 지연을 예약한 것이고 2는 아니다
+        for order in (1, 2, 4, 7):
+            database.execute('INSERT INTO orders VALUES (?, ?, ?)', (order, 'ONLINE', str(order)))
+            database.execute('INSERT INTO payment VALUES (?, ?, ?)', (order, 'ONLINE', str(order)))
+            database.execute('INSERT INTO payment_leg VALUES (?, ?)', (order, order))
+        # (시도, Leg, version). 10은 응답 제한으로, 40은 죽을 때 SENDING이었다가 복구 조회가 실패해 version 2다
+        for attempt, leg, version in ((10, 1, 2), (11, 1, 2), (20, 2, 2), (40, 4, 2), (70, 7, 1)):
+            database.execute("INSERT INTO payment_attempt VALUES (?, ?, 'CANCEL', 'SUCCEEDED', ?)",
+                             (attempt, leg, version))
+        for sending, expected in (((), 2), ((40, 99), 1)):
+            query = cancel_kill.checks(9, 3, sending)['unknown_delayed_cancels']
+            self.assertEqual(expected, database.execute(query).fetchone()[0], sending)
+
+
 class CancelClientTest(unittest.TestCase):
 
     def run_client(self, answers):
@@ -804,9 +829,11 @@ class ExperimentTest(unittest.TestCase):
     # 죽인 직후 진행 중이던 취소 2건과 그 최종 상태. (상태, 건수, 마지막 확정 시각)
     INTERRUPTED = [['COMPLETED', '1', '607.5'], ['NOT_PROCESSED', '1', '912.25']]
 
-    def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None, interrupted=None):
+    def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None, interrupted=None,
+                       statuses=(('COMPLETED', '9'),)):
         app = app or FakeApp()
         made, drained = [], []
+        self.audited = []
 
         def client(tasks, sender):
             made.append(FakeClient(tasks, done_at_first))
@@ -821,7 +848,9 @@ class ExperimentTest(unittest.TestCase):
                 return [['7'], ['8']]
             if 'WHERE id IN (7,8)' in query:
                 return interrupted
-            return [['COMPLETED', '9']]
+            if query.startswith('SELECT id FROM payment_attempt'):
+                return [['5'], ['6']]
+            return [list(row) for row in statuses]
 
         patches = [
             mock.patch.object(cancel_kill, 'ORDERS', 3),
@@ -829,7 +858,8 @@ class ExperimentTest(unittest.TestCase):
             mock.patch.object(cancel_kill, 'seed_orders'),
             mock.patch.object(cancel_kill, 'pay', side_effect=lambda n: n + 1),
             mock.patch.object(cancel_kill, 'arm_delays', return_value=armed),
-            mock.patch.object(cancel_kill, 'audit', return_value=dict(self.SQL)),
+            mock.patch.object(cancel_kill, 'audit',
+                              side_effect=lambda *args: self.audited.append(args) or dict(self.SQL)),
             mock.patch.object(environment, 'scalar', side_effect=lambda query, db='payment_lab':
                               '950.0' if 'UNIX_TIMESTAMP' in query else '0'),
             mock.patch.object(environment, 'sql', side_effect=sql),
@@ -862,6 +892,19 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual({'COMPLETED': 1, 'NOT_PROCESSED': 1}, result['interrupted_statuses'])
         # 재시작 600초부터. 전체 완료(950초)와 따로 남긴다
         self.assertEqual((312.25, 350.0), (result['seconds_to_recover_interrupted'], result['seconds_to_all_done']))
+
+    def test_attempts_cut_while_sending_are_kept_out_of_the_delay_evidence(self):
+        result, _, _, _ = self.run_experiment()
+        self.assertEqual([5, 6], result['sending_at_kill'])
+        self.assertEqual((True, 3, 30, [5, 6]), (self.audited[0][0], self.audited[0][1], self.audited[0][2],
+                                                  self.audited[0][3]))
+
+    def test_all_done_time_needs_every_item_completed_and_nothing_in_progress(self):
+        for statuses in ((('COMPLETED', '8'),), (('COMPLETED', '9'), ('IN_PROGRESS', '1')), ()):
+            result, _, _, _ = self.run_experiment(statuses=statuses)
+            self.assertIsNone(result['seconds_to_all_done'], statuses)
+        result, _, _, _ = self.run_experiment(statuses=(('COMPLETED', '9'), ('NOT_PROCESSED', '1')))
+        self.assertEqual(350.0, result['seconds_to_all_done'])
 
     def test_recovery_time_is_unknown_while_one_of_them_is_still_in_progress(self):
         result, _, _, _ = self.run_experiment(interrupted=[['COMPLETED', '1', '607.5'], ['IN_PROGRESS', '1', 'NULL']])

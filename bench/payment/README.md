@@ -113,17 +113,17 @@ python3 bench/payment/bench.py cancel-kill --jar bench/payment/work/6b.jar --lab
 | `unfinished_items`, `unexpected_responses` | 기한 안에 못 끝낸 품목, 다시 보낼 수 없는 응답(도구의 오류 포함) |
 | `missing_delays` | 예약한 지연 수와 기대 수(결제 3건 중 1건)의 차이 |
 
-`compared_cancels`(완료한 취소)와 `compared_provider_cancels`(결제사의 성공한 취소)는 주문 수 × 3과 정확히 같아야 한다(입력의 모든 품목에 카드 몫이 있다). `unknown_delayed_cancels`는 지연을 예약한 결제의 첫 취소 시도 가운데 `UNKNOWN`을 거쳐 확정된 수(`payment_attempt.version`이 2 이상)이며, 0이면 실패다. 0은 응답 지연으로 결과를 모르는 경로를 시험하지 않은 것이다. 지연 중에 앱이 죽은 시도는 `SENDING`에서 바로 확정돼 이 수에 들지 않는다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
+`compared_cancels`(완료한 취소)와 `compared_provider_cancels`(결제사의 성공한 취소)는 주문 수 × 3과 정확히 같아야 한다(입력의 모든 품목에 카드 몫이 있다). `unknown_delayed_cancels`는 지연을 예약한 결제의 첫 취소 시도 가운데 `UNKNOWN`을 거쳐 확정된 수(`payment_attempt.version`이 2 이상)이며, 0이면 실패다. 0은 응답 지연으로 결과를 모르는 경로를 시험하지 않은 것이다. 죽은 직후 `SENDING`이던 시도(결과의 `sending_at_kill`)는 이 수에서 뺀다. 지연 중에 끊겨 바로 확정되거나, 재시작 뒤 첫 조회가 실패해 `UNKNOWN`을 거치더라도 강제 종료 때문이지 지연의 증거가 아니다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
 
 `audit` 명령은 카드 단독 결제만 전제하므로 이 실험 뒤의 DB에는 쓰지 않는다.
 
 **무효 회차.** 죽인 순간 진행 중이던 취소 건(`in_progress_at_kill`)이 0이면, 강제 종료까지 가지 못했거나 앱이 스스로 죽었으면(`app_returncode`가 -9가 아니다) `verdict.valid`가 `false`다. 아무것도 시험하지 않은 것이므로 그 회차는 다시 돌린다.
 
-결과에는 `in_progress_at_kill`, `completed_at_kill`, `not_processed`(커밋 뒤 결제사에 닿기 전에 죽어 5분 뒤 미처리로 닫힌 취소), `new_key_resubmissions`(새 키로 다시 보낸 수), `seconds_to_recover_interrupted`(죽는 순간 `IN_PROGRESS`이던 취소 건만의, 재시작해 상태 점검이 성공한 때부터 마지막 확정까지. 하나라도 확정되지 않았으면 `null`)와 그 건들의 최종 상태별 건수 `interrupted_statuses`, `seconds_to_all_done`(같은 시각부터 전체 취소가 끝날 때까지. 재시작 뒤 새로 시작한 취소가 섞여 복구 시간이 아니다). 응답별 건수가 남는다. 두 시간에는 기준이 없다.
+결과에는 `in_progress_at_kill`, `completed_at_kill`, `not_processed`(커밋 뒤 결제사에 닿기 전에 죽어 5분 뒤 미처리로 닫힌 취소), `new_key_resubmissions`(새 키로 다시 보낸 수), `seconds_to_recover_interrupted`(죽는 순간 `IN_PROGRESS`이던 취소 건만의, 재시작해 상태 점검이 성공한 때부터 마지막 확정까지. 하나라도 확정되지 않았으면 `null`)와 그 건들의 최종 상태별 건수 `interrupted_statuses`, `seconds_to_all_done`(같은 시각부터 전체 취소가 끝날 때까지. 완료된 취소가 주문 수 × 3이 아니거나 `IN_PROGRESS`가 남으면 `null`. 재시작 뒤 새로 시작한 취소가 섞여 복구 시간이 아니다). 응답별 건수가 남는다. 두 시간에는 기준이 없다.
 
 ### 검산이 어긋남을 잡는지 다시 확인하기
 
-`cancel-kill`이 끝난 뒤 DB가 남아 있을 때(MySQL이 떠 있어야 한다), 트랜잭션 안에서 일부러 어긋나게 하고 검산 조회를 돌린 뒤 되돌린다.
+`cancel-kill`이 끝난 뒤 DB가 남아 있을 때(MySQL이 떠 있어야 한다), 트랜잭션 안에서 일부러 어긋나게 하고 검산 조회를 돌린 뒤 되돌린다. **전체 실행(주문 300건, 회원 30명)이 통과한 DB에서만** 바꾸지 않은 상태의 `CRITERIA` 키가 모두 0이다. 상수를 줄여 돌린 DB나 중간에 실패한 DB에서는 그대로 어긋남이 나온다. 여기서 세는 `unknown_delayed_cancels`는 `sending_at_kill`을 빼지 않아 결과 파일의 값보다 클 수 있다.
 
 ```bash
 python3 - <<'EOF'
@@ -133,17 +133,45 @@ import cancel_kill, environment
 held = environment.lock()
 checks = cancel_kill.checks(cancel_kill.ORDERS, cancel_kill.MEMBERS)
 body = ';'.join(f"SELECT '{key}', ({query})" for key, query in checks.items())
-for mutation in ("DO 0",
-                 "UPDATE point_account SET balance = balance + 1 LIMIT 1",
-                 "DELETE FROM mockpg.mock_cancellation WHERE status = 'CANCELED' LIMIT 1",
-                 "UPDATE payment_attempt SET version = 1 WHERE operation = 'CANCEL'"):
+# 서로 다른 결제의 취소 두 건(@c1, @c2)과 첫 건의 결제(@p1), 두 건의 시도(@a1, @a2)를 고른다
+pick = ("SELECT id, payment_id, attempt_id INTO @c1, @p1, @a1 FROM payment_cancel WHERE card_amount > 0 "
+        "ORDER BY id LIMIT 1; SELECT id, attempt_id INTO @c2, @a2 FROM payment_cancel "
+        "WHERE card_amount > 0 AND payment_id <> @p1 ORDER BY id LIMIT 1; ")
+for mutation in (
+        "DO 0",
+        "UPDATE point_account SET balance = balance + 1 LIMIT 1",
+        "DELETE FROM mockpg.mock_cancellation WHERE status = 'CANCELED' LIMIT 1",
+        "UPDATE payment_attempt SET version = 1 WHERE operation = 'CANCEL'",
+        # cancel_item_wrong_payment
+        pick + "SELECT l.id INTO @l FROM payment_quote_line l JOIN payment_quote q ON q.id = l.quote_id "
+        "WHERE q.payment_id <> @p1 LIMIT 1; "
+        "UPDATE payment_cancel_item SET completed_line_id = NULL, quote_line_id = @l WHERE cancel_id = @c1",
+        # cancel_entry_wrong_payment
+        pick + "SELECT id INTO @e1 FROM payment_entry WHERE cancel_id = @c1 AND attempt_id IS NOT NULL; "
+        "SELECT id INTO @e2 FROM payment_entry WHERE cancel_id = @c2 AND attempt_id IS NOT NULL; "
+        "UPDATE payment_entry SET cancel_id = IF(id = @e1, @c2, @c1) WHERE id IN (@e1, @e2)",
+        # cancel_attempt_wrong_payment
+        pick + "UPDATE payment_cancel SET attempt_id = NULL WHERE id IN (@c1, @c2); "
+        "UPDATE payment_cancel SET attempt_id = @a2 WHERE id = @c1; "
+        "UPDATE payment_cancel SET attempt_id = @a1 WHERE id = @c2",
+        # restore_wrong_member
+        "UPDATE point_ledger SET member_id = member_id % 3 + 1 WHERE action = 'RESTORE' ORDER BY id LIMIT 1",
+        # restore_lot_wrong_payment
+        pick + "SELECT rl.id INTO @rl FROM point_reservation_lot rl "
+        "JOIN point_reservation v ON v.id = rl.reservation_id JOIN payment_leg g ON g.id = v.leg_id "
+        "WHERE g.payment_id <> @p1 LIMIT 1; "
+        "UPDATE point_restore_lot SET reservation_lot_id = @rl WHERE cancel_id = @c1 LIMIT 1",
+        # completed_without_one_item
+        pick + "SELECT l.id INTO @l FROM payment_quote_line l JOIN payment_quote q ON q.id = l.quote_id "
+        "WHERE q.payment_id = @p1 AND l.id NOT IN "
+        "(SELECT quote_line_id FROM payment_cancel_item WHERE cancel_id = @c1) LIMIT 1; "
+        "INSERT INTO payment_cancel_item (cancel_id, quote_line_id) VALUES (@c1, @l)"):
     found = dict(environment.sql(f'BEGIN; {mutation}; {body}; ROLLBACK;'))
-    print(mutation, {key: value for key, value in found.items()
-                     if key not in cancel_kill.CRITERIA or value != '0'})
+    print({key: value for key, value in found.items() if key not in cancel_kill.CRITERIA or value != '0'})
 EOF
 ```
 
-차례로 어긋남 없음, `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels`가 0으로 나와야 한다.
+출력은 한 줄씩 위 순서이며, 대조 수(`compared_*`, `unknown_delayed_cancels`)와 어긋난 키만 보인다. 첫 줄은 어긋난 키가 없고, 차례로 `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels` 0, `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment`, `completed_without_one_item`이 나와야 한다(함께 어긋나는 다른 키도 있다).
 
 ## 만들고 지우는 것
 

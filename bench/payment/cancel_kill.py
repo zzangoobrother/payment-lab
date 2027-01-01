@@ -150,9 +150,11 @@ _RESTORES = ("FROM point_ledger g WHERE g.ref_type = 'PAYMENT_CANCEL' AND g.acti
              'AND g.ref_id = CONCAT(c.id)')
 
 
-def checks(orders, members):
+def checks(orders, members, sending_at_kill=()):
     """이름: 수 하나를 돌려주는 조회. CRITERIA의 것은 어긋난 수, COMPARED와 REQUIRED의 것은 센 수다."""
     items = orders * len(ITEMS)
+    # 죽을 때 SENDING이던 시도는 재시작 뒤 첫 조회가 실패하면 UNKNOWN을 거친다. 지연 때문이 아니므로 증거에서 뺀다
+    cut = f' AND a.id NOT IN ({",".join(map(str, sending_at_kill))})' if sending_at_kill else ''
     balance = LOT_POINTS * len(LOT_DAYS)
 
     def count(source):
@@ -242,7 +244,7 @@ def checks(orders, members):
                   'JOIN orders o ON o.channel = p.channel AND o.order_ref = p.order_ref '
                   "WHERE a.operation = 'CANCEL' AND a.status = 'SUCCEEDED' AND a.version >= 2 "
                   f'AND (o.id - 1) % {DELAY_EVERY} = 0 AND a.id = (SELECT MIN(b.id) FROM payment_attempt b '
-                  "WHERE b.leg_id = a.leg_id AND b.operation = 'CANCEL')"),
+                  "WHERE b.leg_id = a.leg_id AND b.operation = 'CANCEL')" + cut),
         'compared_cancels': count(completed),
         'compared_provider_cancels': count(f'{_PROVIDER_CANCELS} p'),
     }
@@ -252,8 +254,8 @@ def checks(orders, members):
 _ALWAYS = ('parked_tasks', 'unsettled', 'unknown_delayed_cancels')
 
 
-def audit(drained, orders, members):
-    found = checks(orders, members)
+def audit(drained, orders, members, sending_at_kill=()):
+    found = checks(orders, members, sending_at_kill)
     settled = drained and environment.scalar(found['unsettled']) == '0'
     return {key: int(environment.scalar(query)) for key, query in found.items() if settled or key in _ALWAYS}
 
@@ -485,6 +487,7 @@ def experiment(app):
     killed_at = ready = in_progress = completed_at_kill = returncode = None
     alive_before_kill = None
     interrupted = []
+    sending_at_kill = []
 
     def app_died():
         return app.process.poll() is not None
@@ -507,6 +510,8 @@ def experiment(app):
             interrupted = [int(row[0]) for row in environment.sql(
                 "SELECT id FROM payment_cancel WHERE status = 'IN_PROGRESS' ORDER BY id")]
             in_progress = len(interrupted)
+            sending_at_kill = [int(row[0]) for row in environment.sql(
+                "SELECT id FROM payment_attempt WHERE operation = 'CANCEL' AND status = 'SENDING' ORDER BY id")]
             print(f'강제 종료: 완료 {completed_at_kill}/{total}, 진행 중인 취소 {in_progress}건', flush=True)
             time.sleep(max(0, killed_at + DOWN_SECONDS - time.time()))
             ready = app.start()
@@ -517,13 +522,21 @@ def experiment(app):
     deadline = (ready or time.time()) + DEADLINE_SECONDS
     # 스스로 죽은 앱은 남은 작업을 처리하지 않으므로 오래 기다리지 않는다
     drained = faults.drain(10 if alive_before_kill is False else max(deadline - time.time(), 10))
-    counts = audit(drained, ORDERS, MEMBERS)
+    counts = audit(drained, ORDERS, MEMBERS, sending_at_kill)
     expected_delays = len(range(0, ORDERS, DELAY_EVERY))
-    counts.update(expected_cancels=ORDERS * len(ITEMS), in_progress_at_kill=in_progress, app_returncode=returncode, unfinished_items=total - client.done,
-                  unexpected_responses=len(client.unexpected), missing_delays=abs(expected_delays - armed))
+    counts.update(
+        expected_cancels=total,
+        in_progress_at_kill=in_progress,
+        app_returncode=returncode,
+        unfinished_items=total - client.done,
+        unexpected_responses=len(client.unexpected),
+        missing_delays=abs(expected_delays - armed),
+    )
     statuses = dict(environment.sql('SELECT status, COUNT(*) FROM payment_cancel GROUP BY status'))
     last = environment.scalar('SELECT UNIX_TIMESTAMP(MAX(completed_at)) FROM payment_cancel')
     interrupted_statuses, recovered_after = recovery_of(interrupted, ready)
+    # 못 끝낸 품목이 있으면 전체 완료 시간은 없다
+    all_done = int(statuses.get('COMPLETED', 0)) == total and not int(statuses.get('IN_PROGRESS', 0))
     return {
         'verdict': {**verdict(counts), 'counts': counts}, 'drained': drained,
         'orders': ORDERS, 'members': MEMBERS, 'items': total,
@@ -535,7 +548,8 @@ def experiment(app):
         'new_key_resubmissions': client.new_keys,
         # 죽는 순간 진행 중이던 취소만의 복구 시간과, 재시작 뒤 새로 시작한 취소까지 섞인 전체 완료 시간. 기준은 없다
         'interrupted_statuses': interrupted_statuses, 'seconds_to_recover_interrupted': recovered_after,
-        'seconds_to_all_done': None if ready is None or last == 'NULL' else round(float(last) - ready, 3),
+        'seconds_to_all_done': round(float(last) - ready, 3) if all_done and ready is not None else None,
+        'sending_at_kill': sending_at_kill,
         'responses': dict(sorted(client.responses.items())), 'unexpected': client.unexpected[:20],
     }
 
@@ -609,9 +623,21 @@ def summarize(result, result_file):
     print(f'합격: {result["passed"]} (유효 {found["valid"]}, 남은 복구 완료 {result["drained"]})')
     for reason in found['failed']:
         print(f'실패: {reason}')
-    shown = {key: result[key] for key in (
-        'completed_at_kill', 'in_progress_at_kill', 'app_returncode', 'not_processed', 'new_key_resubmissions',
-        'interrupted_statuses', 'seconds_to_recover_interrupted', 'seconds_to_all_done', 'armed_delays', 'unknown_delayed_cancels', 'cancel_statuses', 'responses')}
+    keys = (
+        'completed_at_kill',
+        'in_progress_at_kill',
+        'app_returncode',
+        'not_processed',
+        'new_key_resubmissions',
+        'interrupted_statuses',
+        'seconds_to_recover_interrupted',
+        'seconds_to_all_done',
+        'armed_delays',
+        'unknown_delayed_cancels',
+        'cancel_statuses',
+        'responses',
+    )
+    shown = {key: result[key] for key in keys}
     print(json.dumps(shown, ensure_ascii=False))
     print(f'검산: {json.dumps(found["counts"], ensure_ascii=False)}')
     print(f'결과: {result_file}')

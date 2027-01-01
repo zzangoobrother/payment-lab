@@ -43,15 +43,14 @@ public class PaymentController {
     private final PaymentService paymentService;
     private final CancelService cancelService;
     private final PaymentQuery paymentQuery;
-
     private final JsonMapper jsonMapper;
 
     public PaymentController(PaymentService paymentService, CancelService cancelService,
             PaymentQuery paymentQuery, JsonMapper jsonMapper) {
-        this.jsonMapper = jsonMapper;
         this.paymentService = paymentService;
         this.cancelService = cancelService;
         this.paymentQuery = paymentQuery;
+        this.jsonMapper = jsonMapper;
     }
 
     @PostMapping

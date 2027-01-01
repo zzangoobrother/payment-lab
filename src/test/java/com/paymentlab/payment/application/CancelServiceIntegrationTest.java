@@ -1195,8 +1195,8 @@ class CancelServiceIntegrationTest extends RecoveryScenarios {
     }
 
     /**
-     * API로는 아직 부분 취소를 시작할 수 없어, TX1이 만든 취소 건의 몫을 SQL로 줄여 확정 경로를 확인한다.
-     * 남은 취소는 TX1이 남은 금액으로 계산한다. 카드 몫이 남지 않으면 결제사를 부르지 않고 TX1에서 끝난다.
+     * 확정본이 없는 결제는 품목을 골라 취소할 수 없으므로, TX1이 만든 취소 건의 몫을 SQL로 줄여 품목 없이 확정
+     * 경로를 확인한다. 남은 취소는 TX1이 남은 금액으로 계산한다. 카드 몫이 남지 않으면 결제사를 부르지 않고 TX1에서 끝난다.
      */
     @Test
     void partialSharesAreConfirmedAndTheRestIsCanceledLater() {

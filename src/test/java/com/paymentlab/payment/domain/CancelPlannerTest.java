@@ -155,6 +155,15 @@ class CancelPlannerTest {
                 .isEqualTo(new Start(won(10_000), won(0), List.of(1L, 3L)));
     }
 
+    /** 0원 품목은 양쪽에서 빼고 비교하므로(6행) 요청에 섞여 있어도 같은 취소를 관찰한다. */
+    @Test
+    void freeItemInRequestDoesNotChangeWhichCancelIsObserved() {
+        List<LineState> lines = lines(line(1, "A", 10_000, 0), line(2, "B", 0, 5_000), line(3, "GIFT", 0, 0));
+
+        assertThat(plan(PAID, lines, List.of(new CancelState(7, COMPLETED, Set.of(1L))), List.of("A", "GIFT")))
+                .isEqualTo(new Observe(7));
+    }
+
     @Test
     void sameItemsAsCompletedCancelAreObservedEvenIfItTookFreeItems() {
         CancelPlan plan = plan(CANCELED, lines(line(1, "A", 10_000, 0), line(2, "GIFT", 0, 0)),

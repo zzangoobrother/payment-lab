@@ -23,7 +23,6 @@ public class PaymentQuery {
 
     private final PaymentRepository payments;
     private final PaymentCancelRepository cancels;
-
     private final PaymentCancelItemRepository cancelItems;
     private final PaymentQuoteLineRepository quoteLines;
 

@@ -40,8 +40,8 @@ class OrderRegistrationController {
 
     /** 본문은 원본 바이트로 읽어 한곳에서 검증한다. */
     @PutMapping
-    ResponseEntity<ProblemDetail> register(@PathVariable String channel, @PathVariable String orderRef,
-            HttpServletRequest request) throws IOException {
+    ResponseEntity<ProblemDetail> register(@PathVariable("channel") String channel,
+            @PathVariable("orderRef") String orderRef, HttpServletRequest request) throws IOException {
         Channel parsedChannel = channelOf(channel);
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (parsedChannel == null || !ORDER_REF.matcher(orderRef).matches() || body.length > MAX_BODY_BYTES

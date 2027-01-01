@@ -28,8 +28,10 @@ public class CancellationInquiryController {
     }
 
     @GetMapping("/{cancelRequestId}")
-    public ResponseEntity<CancellationStore.CancelView> inquire(@PathVariable String cancelRequestId,
-            @RequestParam String requestedAt, @RequestParam String originalExtTxId,
+    public ResponseEntity<CancellationStore.CancelView> inquire(
+            @PathVariable("cancelRequestId") String cancelRequestId,
+            @RequestParam("requestedAt") String requestedAt,
+            @RequestParam("originalExtTxId") String originalExtTxId,
             HttpServletRequest request) {
         // 반복된 파라미터는 Spring이 쉼표로 합치므로, 합쳐진 값이 잘못된 행을 만들기 전에 원본 요청에서 걸러낸다
         if (!exactlyOnce(request, "requestedAt") || !exactlyOnce(request, "originalExtTxId")) {

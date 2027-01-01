@@ -29,7 +29,7 @@ public class InquiryController {
 
     @GetMapping("/{requestId}")
     public ResponseEntity<AuthorizationStore.InquiryView> inquire(
-            @PathVariable String requestId, @RequestParam String requestedAt) {
+            @PathVariable("requestId") String requestId, @RequestParam("requestedAt") String requestedAt) {
         Instant parsed = RequestedAtParser.parseOrNull(requestedAt);
         if (parsed == null || requestId.isBlank() || requestId.length() > AuthorizationStore.REQUEST_ID_MAX_LENGTH) {
             return ResponseEntity.badRequest().build();

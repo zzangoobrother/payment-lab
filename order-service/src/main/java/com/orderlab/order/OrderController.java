@@ -34,7 +34,7 @@ class OrderController {
 
     /** 본문은 원본 바이트로 읽어 한곳에서 검증한다. */
     @PutMapping
-    ResponseEntity<OrderView> place(@PathVariable String channel, @PathVariable String orderRef,
+    ResponseEntity<OrderView> place(@PathVariable("channel") String channel, @PathVariable("orderRef") String orderRef,
             HttpServletRequest request) throws IOException {
         Channel parsedChannel = channelOf(channel, orderRef);
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
@@ -47,7 +47,7 @@ class OrderController {
     }
 
     @GetMapping
-    OrderView get(@PathVariable String channel, @PathVariable String orderRef) {
+    OrderView get(@PathVariable("channel") String channel, @PathVariable("orderRef") String orderRef) {
         return orders.find(channelOf(channel, orderRef), orderRef)
                 .orElseThrow(() -> new ProblemException(Problems.Code.ORDER_NOT_FOUND));
     }

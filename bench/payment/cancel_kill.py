@@ -64,6 +64,7 @@ CRITERIA = {
     'cancel_item_wrong_payment': '취소 품목의 확정본이 다른 결제의 것',
     'cancel_entry_wrong_payment': '취소 원장의 Leg가 다른 결제의 것',
     'cancel_attempt_wrong_payment': '취소 시도의 Leg가 다른 결제의 것',
+    'cancel_entry_wrong_attempt': '취소 원장이 취소 건이나 그 결제사 시도에 이어지지 않음',
     'restore_wrong_member': 'RESTORE 원장의 회원이 취소한 결제의 회원이 아님',
     'restore_lot_wrong_payment': '복원한 적립분의 예약이 다른 결제의 것',
 }
@@ -224,6 +225,13 @@ def checks(orders, members, sending_at_kill=()):
         'cancel_attempt_wrong_payment':
             count('payment_cancel c JOIN payment_attempt a ON a.id = c.attempt_id '
                   'JOIN payment_leg g ON g.id = a.leg_id WHERE g.payment_id <> c.payment_id'),
+        # 정산은 카드 취소 원장을 시도와 내부 조인해 읽으므로 연결이 없거나 틀리면 환불을 놓친다.
+        # 이 실험에는 보상 취소가 없어 취소 건이 없는 취소 원장도 없어야 한다
+        'cancel_entry_wrong_attempt':
+            count('payment_entry e JOIN payment_leg g ON g.id = e.leg_id '
+                  "LEFT JOIN payment_cancel c ON c.id = e.cancel_id WHERE e.action = 'CANCEL' AND (e.cancel_id IS NULL "
+                  "OR (g.method = 'CARD' AND (e.attempt_id IS NULL OR c.attempt_id IS NULL "
+                  "OR e.attempt_id <> c.attempt_id)) OR (g.method = 'POINT' AND e.attempt_id IS NOT NULL))"),
         'restore_wrong_member':
             count("point_ledger g JOIN payment_cancel c ON g.ref_id = CONCAT(c.id) "
                   'JOIN payment p ON p.id = c.payment_id '

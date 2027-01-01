@@ -110,6 +110,7 @@ python3 bench/payment/bench.py cancel-kill --jar bench/payment/work/6b.jar --lab
 | `parked_tasks`, `unsettled` | 격리된 작업, 미확정 시도와 대기 작업 |
 | `completed_without_one_item` | `COMPLETED` 취소 건마다 취소 품목이 정확히 1개(부분 취소가 전체 취소로 처리되지 않았다) |
 | `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment` | 취소 품목, 취소 원장, 취소 시도, 복원 원장의 회원, 복원한 적립분이 모두 그 취소 건의 결제에 속한다 |
+| `cancel_entry_wrong_attempt` | 취소 원장은 모두 취소 건이 있고, 카드 원장의 `attempt_id`는 그 취소 건의 시도이며 포인트 원장은 비어 있다 |
 | `unfinished_items`, `unexpected_responses` | 기한 안에 못 끝낸 품목, 다시 보낼 수 없는 응답(도구의 오류 포함) |
 | `missing_delays` | 예약한 지연 수와 기대 수(결제 3건 중 1건)의 차이 |
 
@@ -165,13 +166,17 @@ for mutation in (
         pick + "SELECT l.id INTO @l FROM payment_quote_line l JOIN payment_quote q ON q.id = l.quote_id "
         "WHERE q.payment_id = @p1 AND l.id NOT IN "
         "(SELECT quote_line_id FROM payment_cancel_item WHERE cancel_id = @c1) LIMIT 1; "
-        "INSERT INTO payment_cancel_item (cancel_id, quote_line_id) VALUES (@c1, @l)"):
+        "INSERT INTO payment_cancel_item (cancel_id, quote_line_id) VALUES (@c1, @l)",
+        # cancel_entry_wrong_attempt: 카드 취소 원장의 시도를 NULL로
+        pick + "UPDATE payment_entry SET attempt_id = NULL WHERE cancel_id = @c1 AND attempt_id IS NOT NULL",
+        # cancel_entry_wrong_attempt: 카드 취소 원장이 다른 취소의 시도를 가리키게
+        pick + "UPDATE payment_entry SET attempt_id = @a2 WHERE cancel_id = @c1 AND attempt_id IS NOT NULL"):
     found = dict(environment.sql(f'BEGIN; {mutation}; {body}; ROLLBACK;'))
     print({key: value for key, value in found.items() if key not in cancel_kill.CRITERIA or value != '0'})
 EOF
 ```
 
-출력은 한 줄씩 위 순서이며, 대조 수(`compared_*`, `unknown_delayed_cancels`)와 어긋난 키만 보인다. 첫 줄은 어긋난 키가 없고, 차례로 `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels` 0, `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment`, `completed_without_one_item`이 나와야 한다(함께 어긋나는 다른 키도 있다).
+출력은 한 줄씩 위 순서이며, 대조 수(`compared_*`, `unknown_delayed_cancels`)와 어긋난 키만 보인다. 첫 줄은 어긋난 키가 없고, 차례로 `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels` 0, `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment`, `completed_without_one_item`, `cancel_entry_wrong_attempt`(NULL), `cancel_entry_wrong_attempt`(다른 시도)가 나와야 한다(함께 어긋나는 다른 키도 있다).
 
 ## 만들고 지우는 것
 

@@ -670,7 +670,7 @@ class CancelKillTest(unittest.TestCase):
                     'completed_without_one_restore', 'member_balance_changed', 'parked_tasks', 'unsettled',
                     'unfinished_items', 'unexpected_responses', 'missing_delays', 'completed_without_one_item',
                     'cancel_item_wrong_payment', 'cancel_entry_wrong_payment', 'cancel_attempt_wrong_payment',
-                    'restore_wrong_member', 'restore_lot_wrong_payment'}
+                    'restore_wrong_member', 'restore_lot_wrong_payment', 'cancel_entry_wrong_attempt'}
         self.assertEqual(expected, set(cancel_kill.CRITERIA))
         for key, label in cancel_kill.CRITERIA.items():
             result = cancel_kill.verdict({**self.CLEAN, key: 1})
@@ -747,6 +747,29 @@ class DelayEvidenceQueryTest(unittest.TestCase):
         for sending, expected in (((), 2), ((40, 99), 1)):
             query = cancel_kill.checks(9, 3, sending)['unknown_delayed_cancels']
             self.assertEqual(expected, database.execute(query).fetchone()[0], sending)
+
+
+class CancelEntryAttemptQueryTest(unittest.TestCase):
+    """카드 취소 원장은 그 취소 건의 시도를 가리켜야 한다. 만든 조회를 작은 DB에 실제로 돌린다."""
+
+    def count(self, method, cancel_id, attempt_id):
+        database = sqlite3.connect(':memory:')
+        database.executescript(
+            'CREATE TABLE payment_leg (id INTEGER, method TEXT);'
+            'CREATE TABLE payment_cancel (id INTEGER, attempt_id INTEGER);'
+            'CREATE TABLE payment_entry (leg_id INTEGER, cancel_id INTEGER, attempt_id INTEGER, action TEXT);'
+            "INSERT INTO payment_cancel VALUES (1, 10), (2, 20);")
+        database.execute('INSERT INTO payment_leg VALUES (1, ?)', (method,))
+        # 승인 원장은 취소 건이 없어도 세지 않는다
+        database.execute("INSERT INTO payment_entry VALUES (1, NULL, 99, 'AUTHORIZE')")
+        database.execute("INSERT INTO payment_entry VALUES (1, ?, ?, 'CANCEL')", (cancel_id, attempt_id))
+        return database.execute(cancel_kill.checks(9, 3)['cancel_entry_wrong_attempt']).fetchone()[0]
+
+    def test_which_cancel_entries_are_counted(self):
+        cases = {('CARD', 1, 10): 0, ('CARD', 1, None): 1, ('CARD', 1, 20): 1, ('CARD', None, 10): 1,
+                 ('POINT', 1, None): 0, ('POINT', 1, 10): 1, ('POINT', None, None): 1}
+        for case, expected in cases.items():
+            self.assertEqual(expected, self.count(*case), case)
 
 
 class CancelClientTest(unittest.TestCase):

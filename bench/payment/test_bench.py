@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import socket
 import sqlite3
 import tempfile
@@ -23,6 +24,7 @@ import channel
 import environment
 import faults
 import measure
+import order_outbox
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
@@ -801,6 +803,151 @@ class CancelClientTest(unittest.TestCase):
         self.assertEqual((0, 1), (client.done, len(client.unexpected)))
 
 
+class OrderOutboxVerdictTest(unittest.TestCase):
+    """주문 반영 실험의 판정 함수(Phase 6c 설계 6.3~6.5)."""
+
+    CLEAN = {**{key: 0 for key in order_outbox.CRITERIA}, 'before_send': 2, 'applied_before_mark': 3}
+
+    @staticmethod
+    def log(event, received=1.0, answered=None, status=None):
+        lines = [{'request': 1, 'eventId': event, 'receivedAt': int(received * 1e6)}]
+        if answered is not None:
+            lines.append({'request': 1, 'eventId': event, 'answeredAt': int(answered * 1e6), 'status': status})
+        return lines
+
+    def test_kill_states_read_the_proxy_log_up_to_the_kill(self):
+        log = (self.log('before', answered=9.0, status=200) + self.log('after', answered=11.0, status=200)
+               + self.log('refused', answered=9.0, status=409) + self.log('waiting')
+               + self.log('done', answered=8.0, status=200))
+        pending = ['never', 'before', 'after', 'refused', 'waiting']
+        # done은 PENDING이 아니어서 어느 쪽에도 세지 않는다
+        self.assertEqual({'before_send': 1, 'applied_before_mark': 1},
+                         order_outbox.kill_states(pending, log, kill_at=10.0))
+
+    def test_a_received_event_is_not_before_send_even_without_an_answer(self):
+        self.assertEqual({'before_send': 0, 'applied_before_mark': 0},
+                         order_outbox.kill_states(['a'], self.log('a'), kill_at=10.0))
+
+    def test_any_of_the_retries_answered_before_the_kill_counts_once(self):
+        log = self.log('a', answered=5.0, status=503) + self.log('a', answered=6.0, status=200) * 2
+        self.assertEqual(1, order_outbox.kill_states(['a'], log, kill_at=10.0)['applied_before_mark'])
+
+    def test_without_a_kill_time_nothing_is_applied_before_it(self):
+        log = self.log('a', answered=6.0, status=200)
+        self.assertEqual(0, order_outbox.kill_states(['a'], log, kill_at=None)['applied_before_mark'])
+
+    def test_clean_counts_pass(self):
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, order_outbox.outbox_verdict(self.CLEAN))
+
+    def test_the_criteria_are_the_ones_of_the_design(self):
+        self.assertEqual({'missing_events', 'excess_events', 'outbox_not_sent_count', 'inbox_count',
+                          'event_id_mismatch', 'order_status_mismatch', 'canceled_amount_mismatch', 'item_mismatch',
+                          'orders_not_canceled', 'items_not_canceled', 'amount_not_full', 'sequence_mismatch',
+                          'outbox_pending', 'outbox_parked', 'payment_side_failed'}, set(order_outbox.CRITERIA))
+
+    def test_every_criterion_alone_fails_and_is_named(self):
+        for key, label in order_outbox.CRITERIA.items():
+            result = order_outbox.outbox_verdict({**self.CLEAN, key: 1})
+            self.assertEqual((True, False, [f'{label}: 1']), (result['valid'], result['passed'], result['failed']), key)
+
+    def test_a_missing_value_is_a_failure(self):
+        counts = dict(self.CLEAN)
+        del counts['missing_events']
+        result = order_outbox.outbox_verdict(counts)
+        self.assertFalse(result['passed'])
+        self.assertIn('확인하지 못함', result['failed'][0])
+
+    def test_a_round_without_either_state_is_invalid(self):
+        for key in ('before_send', 'applied_before_mark'):
+            for value in (0, None):
+                result = order_outbox.outbox_verdict({**self.CLEAN, key: value})
+                self.assertEqual((False, False), (result['valid'], result['passed']), (key, value))
+                self.assertIn('무효', result['failed'][0])
+
+    def test_window_p95_ignores_samples_outside_the_window(self):
+        samples = [(9.9, 900.0), (10.0, 10.0), (15.0, 20.0), (20.0, 30.0), (20.1, 900.0)]
+        self.assertEqual(30.0, order_outbox.window_p95(samples, 10.0, 20.0))
+
+    def test_window_p95_without_samples_is_none_and_fails(self):
+        self.assertIsNone(order_outbox.window_p95([(1.0, 5.0)], 10.0, 20.0))
+        self.assertIsNone(order_outbox.window_p95([(1.0, 5.0)], None, None))
+        verdict = order_outbox.load_verdict({'201:PAID': 5}, 100.0, missing=0, outage_p95=None, outage=True)
+        self.assertFalse(verdict['passed'])
+
+    def test_load_verdict_follows_responses_latency_and_reflection(self):
+        ok = dict(responses={'201:PAID': 5}, p95=100.0, missing=0, outage_p95=200.0, outage=True)
+        self.assertTrue(order_outbox.load_verdict(**ok)['passed'])
+        for broken in ({'responses': {'201:PAID': 5, '503:NONE': 1}}, {'p95': 501.0}, {'p95': None},
+                       {'outage_p95': 501.0}, {'missing': 1}, {'missing': None}):
+            self.assertFalse(order_outbox.load_verdict(**{**ok, **broken})['passed'], broken)
+        # 비용 측정은 지연의 기준을 회차마다 두지 않는다. 전의 jar와 견주는 값이다
+        self.assertTrue(order_outbox.load_verdict({'201:PAID': 5}, 900.0)['passed'])
+
+    def test_delivery_lag_is_in_milliseconds(self):
+        rows = [(100.0, 100.0 + n / 1000) for n in range(1, 101)]
+        self.assertEqual({'count': 100, 'p50_ms': 50.0, 'p95_ms': 95.0}, order_outbox.delivery_lag(rows))
+        self.assertEqual({'count': 0, 'p50_ms': None, 'p95_ms': None}, order_outbox.delivery_lag([]))
+
+    def test_paid_samples_are_read_from_the_k6_csv(self):
+        text = ('metric_name,timestamp,metric_value,check\n'
+                'http_reqs,1767000000100,1.000000,\n'
+                'paid_ms,1767000000123,104.500000,\n')
+        self.assertEqual([(1767000000.123, 104.5)], order_outbox.paid_samples(io.StringIO(text)))
+
+
+class OrderOutboxSqlTest(unittest.TestCase):
+
+    def test_the_audit_has_one_statement_per_counted_name(self):
+        outbox = order_outbox.audit_statements(orders=300, outbox=True)
+        self.assertEqual(set(order_outbox.CRITERIA) - {'payment_side_failed'}, set(outbox))
+        direct = order_outbox.audit_statements(orders=300, outbox=False)
+        # 직접 전송은 outbox_event가 비어 있어 그 표를 보는 조회를 돌리지 않는다
+        self.assertFalse([key for key, query in direct.items() if 'outbox_event' in query])
+        # 부하 실험에는 취소가 없어 강제 종료의 고정 기대값을 보지 않는다
+        load = order_outbox.audit_statements()
+        self.assertFalse({'orders_not_canceled', 'sequence_mismatch', 'inbox_count'} & set(load))
+
+    def test_the_blocked_query_is_the_one_the_app_runs(self):
+        source = (REPO / 'src/main/java/com/paymentlab/outbox/infrastructure/OutboxStore.java').read_text()
+        constants = {}
+        for name in ('CLAIMABLE', 'CANDIDATES'):
+            expression = re.search(rf'private static final String {name} = (.*?);\n', source, re.S)[1]
+            constants[name] = ''.join(constants[word] if word else literal for literal, word in
+                                      re.findall(r'"((?:[^"\\]|\\.)*)"|\b([A-Z_]+)\b', expression))
+        self.assertEqual(constants['CANDIDATES'], order_outbox.CANDIDATES)
+        self.assertEqual(7, order_outbox.CANDIDATES.count('?'))
+        self.assertNotIn('?', order_outbox.candidates_sql('2027-01-01 00:00:00.000000', 10))
+
+
+class OrderOutboxCommandTest(unittest.TestCase):
+
+    def parse(self, *argv):
+        return bench.parse([argv[0], '--jar', 'a', '--order-jar', 'b', '--label', 'x', *argv[1:]])
+
+    def test_the_defaults_are_the_design_values(self):
+        args = self.parse('order-outage', '--mode', 'outbox')
+        self.assertEqual((100, 30, 120, 30, 30), (args.rps, args.warm, args.seconds, args.kill_at, args.down))
+        self.assertEqual({}, order_outbox.non_design(args))
+        self.assertEqual({}, order_outbox.non_design(self.parse('outbox-kill', '--mode', 'direct')))
+        self.assertEqual({}, order_outbox.non_design(self.parse('order-cost', '--mode', 'before')))
+
+    def test_a_shortened_round_cannot_pass(self):
+        args = self.parse('outbox-kill', '--mode', 'outbox', '--orders', '30')
+        self.assertEqual({'orders': 30}, order_outbox.non_design(args))
+        verdict = order_outbox.mark_reduced({'valid': True, 'passed': True, 'failed': []}, args)
+        self.assertEqual((True, False, {'orders': 30}), (verdict['valid'], verdict['passed'], verdict['non_design']))
+        self.assertIn('orders=30', verdict['failed'][0])
+
+    def test_the_modes_of_each_command(self):
+        for argv in (('outbox-kill', '--mode', 'before'), ('order-cost', '--mode', 'direct')):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.parse(*argv)
+
+    def test_the_outage_must_end_inside_the_load(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.parse('order-outage', '--mode', 'outbox', '--seconds', '60')
+
+
 class FakeApp:
     """강제 종료와 재시작만 흉내 낸다."""
 
@@ -853,7 +1000,7 @@ class ExperimentTest(unittest.TestCase):
     INTERRUPTED = [['COMPLETED', '1', '607.5'], ['NOT_PROCESSED', '1', '912.25']]
 
     def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None, interrupted=None,
-                       statuses=(('COMPLETED', '9'),)):
+                       statuses=(('COMPLETED', '9'),), **hooks):
         app = app or FakeApp()
         made, drained = [], []
         self.audited = []
@@ -896,7 +1043,7 @@ class ExperimentTest(unittest.TestCase):
         with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
             for patch in patches:
                 stack.enter_context(patch)
-            result = cancel_kill.experiment(app)
+            result = cancel_kill.experiment(app, **hooks)
         return result, app, made, drained
 
     def test_kill_restart_and_deadline_from_the_restart(self):
@@ -950,6 +1097,16 @@ class ExperimentTest(unittest.TestCase):
     def test_no_armed_delay_fails(self):
         result, _, _, _ = self.run_experiment(armed=0)
         self.assertEqual([f"{cancel_kill.CRITERIA['missing_delays']}: 1"], result['verdict']['failed'])
+
+    def test_the_hooks_run_around_the_kill_and_replace_the_seeding(self):
+        calls = []
+        app = FakeApp()
+        app.calls = calls
+        result, _, _, _ = self.run_experiment(
+            app=app, seed=lambda: calls.append('seed'), before_kill=lambda: calls.append('before_kill'),
+            while_down=lambda: calls.append('while_down'))
+        self.assertEqual(['seed', 'before_kill', 'kill', 'while_down', 'start'], calls)
+        self.assertTrue(result['verdict']['passed'])
 
     def test_a_thread_that_died_of_a_tool_error_cannot_pass(self):
         def send(task):
@@ -1428,6 +1585,51 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(200, after['requests'] - before['requests'])
         self.assertTrue(0.1 <= delayed / 200 <= 0.3, delayed)
         self.assertGreaterEqual(slow, delayed)
+
+
+class OrderProxyTest(unittest.TestCase):
+    """OrderProxy.java를 가짜 주문 서비스 앞에 띄운다. java 21이 필요하다."""
+
+    DELAY_MILLIS = 300
+
+    def test_it_delays_the_answer_forwards_the_headers_and_logs_each_value_as_it_appears(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                seen.append((self.path, self.headers['Content-Type'], self.headers['X-Service-Token'], body))
+                self.send_response(409)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        target = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / 'proxy.log'
+            with order_outbox.OrderProxy(0, f'http://127.0.0.1:{target.server_port}', self.DELAY_MILLIS, log) as proxy:
+                request = urllib.request.Request(
+                    f'http://127.0.0.1:{proxy.port}/v1/payment-events', data=b'{"eventId":"e-1","type":"X"}',
+                    headers={'Content-Type': 'application/json', 'X-Service-Token': 'secret'})
+                started = time.time()
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(request, timeout=10)
+                self.assertGreaterEqual(time.time() - started, self.DELAY_MILLIS / 1000)
+                self.assertEqual(409, raised.exception.code)
+                time.sleep(0.2)
+            lines = order_outbox.read_proxy_log(log)
+        self.assertEqual([('/v1/payment-events', 'application/json', 'secret', b'{"eventId":"e-1","type":"X"}')], seen)
+        self.assertEqual([['eventId', 'receivedAt', 'request'], ['answeredAt', 'eventId', 'request', 'status'],
+                          ['eventId', 'request', 'returnedAt']], [sorted(line) for line in lines])
+        received, answered, returned = lines
+        self.assertEqual(('e-1', 409), (received['eventId'], answered['status']))
+        self.assertLessEqual(abs(received['receivedAt'] / 1e6 - started), 2)
+        self.assertGreaterEqual(returned['returnedAt'] - answered['answeredAt'], self.DELAY_MILLIS * 1000)
 
 
 if __name__ == '__main__':

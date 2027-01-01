@@ -29,10 +29,19 @@ PROJECT = 'paylab-payment'
 APP_PORT = 18080
 MANAGEMENT_PORT = 18081
 PROXY_PORT = 18093
+# 주문 반영 실험(order_outbox.py)의 주문 서비스와 그 앞의 프록시
+ORDER_PORT = 18070
+ORDER_PROXY_PORT = 18094
+ORDER_URL = f'http://127.0.0.1:{ORDER_PORT}'
+ORDER_HEAP = '1g'
 APP_URL = f'http://127.0.0.1:{APP_PORT}'
 MOCK_URL = {'A': 'http://127.0.0.1:18091', 'B': 'http://127.0.0.1:18092'}
 PROXY_URL = f'http://127.0.0.1:{PROXY_PORT}'
 PROMETHEUS_URL = 'http://127.0.0.1:19090'
+# 측정 전용 비밀값. 호출 방향마다 다르게 준다
+ORDER_CLIENT_TOKEN = 'bench-order-client'
+ORDER_REGISTRATION_TOKEN = 'bench-order-registration'
+PAYMENT_EVENT_TOKEN = 'bench-payment-event'
 HEAP = '2g'
 ORDERS = 200_000
 POS_ORDERS = 20_000
@@ -173,12 +182,28 @@ def reset_databases():
         + 'RESET BINARY LOGS AND GTIDS;', 'mysql')
 
 
-def seed_orders(count=ORDERS, prefix='B-', channel='ONLINE'):
+def reset_order_database():
+    """주문 서비스의 DB를 지운다. 서비스가 뜨면서 다시 만들고 마이그레이션한다. 서비스가 내려간 동안에만 부른다."""
+    sql('DROP DATABASE IF EXISTS order_lab;', 'mysql')
+
+
+def seed_orders(count=ORDERS, prefix='B-', channel='ONLINE', registered=False):
+    """registered면 주문 서비스가 등록한 주문처럼 등록 식별자를 채운다. V16 전의 스키마에는 그 열이 없다."""
+    column, value = (', registration_id', ', UUID()') if registered else ('', '')
     sql(f'SET SESSION cte_max_recursion_depth = {count + 1};'
-        'INSERT INTO orders (order_ref, channel, member_id, amount, created_at) '
+        f'INSERT INTO orders (order_ref, channel, member_id, amount, created_at{column}) '
         f'WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < {count - 1}) '
-        f"SELECT CONCAT('{prefix}', n), '{channel}', 1, 10000, UTC_TIMESTAMP(6) FROM s;"
+        f"SELECT CONCAT('{prefix}', n), '{channel}', 1, 10000, UTC_TIMESTAMP(6){value} FROM s;"
         'ANALYZE TABLE orders;')
+
+
+def copy_orders_to_order_service():
+    """등록 식별자가 있는 결제 쪽 주문을 주문 서비스에 결제 대기로 옮긴다. 품목 없는 주문만 옮긴다."""
+    sql('INSERT INTO order_lab.orders (channel, order_ref, registration_id, member_id, amount, coupon_discount, '
+        'status, registered_at, created_at, updated_at) SELECT channel, order_ref, registration_id, member_id, '
+        "amount, coupon_discount, 'PAYMENT_PENDING', created_at, created_at, created_at FROM payment_lab.orders "
+        'WHERE registration_id IS NOT NULL;'
+        'ANALYZE TABLE order_lab.orders;', 'mysql')
 
 
 def seed_pos_orders():
@@ -231,9 +256,10 @@ def require_free_ports(ports=(APP_PORT, MANAGEMENT_PORT, PROXY_PORT)):
 class App:
     """지정한 jar를 직접 띄운다. 신호는 직접 띄운 java 프로세스에만 보낸다."""
 
-    def __init__(self, jar, log, a_url, options=()):
-        # options는 실행 인자에 덧붙인다
+    def __init__(self, jar, log, a_url, options=(), env=None):
+        # options는 실행 인자에, env는 환경 변수에 덧붙인다
         self.options = list(options)
+        self.env = dict(env or {})
         self.jar = pathlib.Path(jar).resolve()
         self.log = pathlib.Path(log)
         self.a_url = a_url
@@ -248,6 +274,7 @@ class App:
                    SPRING_DATASOURCE_URL='jdbc:mysql://localhost:13306/payment_lab?connectionTimeZone=UTC'
                                          '&forceConnectionTimeZoneToSession=true&characterEncoding=UTF-8',
                    SPRING_DATASOURCE_USERNAME='paymentlab', SPRING_DATASOURCE_PASSWORD='paymentlab')
+        env.update(self.env)
         # 결제사 URL은 환경 변수로 주면 이름이 소문자가 되어 기동에 실패하므로 실행 인자로 준다
         command = [java(), f'-Xmx{HEAP}', '-Dstdout.encoding=UTF-8', '-jar', str(self.jar),
                    '--spring.profiles.active=local', '--logging.charset.console=UTF-8',
@@ -255,12 +282,15 @@ class App:
                    '--server.address=127.0.0.1',
                    f'--payment.gateway.providers.A.base-url={self.a_url}',
                    f'--payment.gateway.providers.B.base-url={MOCK_URL["B"]}', *self.options]
+        return self._launch(command, env, f'http://127.0.0.1:{MANAGEMENT_PORT}/actuator/health', any_status=False)
+
+    def _launch(self, command, env, ready_url, any_status):
+        """프로세스를 띄우고 ready_url이 처음 응답한 시각을 돌려준다."""
         self.log.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log, 'ab') as log:
             self.process = subprocess.Popen(command, cwd=WORK, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
-            return wait_http(f'http://127.0.0.1:{MANAGEMENT_PORT}/actuator/health', 120,
-                             alive=lambda: self.process.poll() is None, any_status=False)
+            return wait_http(ready_url, 120, alive=lambda: self.process.poll() is None, any_status=any_status)
         except BaseException:
             self.stop()
             raise
@@ -285,26 +315,53 @@ class App:
         self.stop()
 
 
+class OrderApp(App):
+    """주문 서비스를 호스트 프로세스로 띄운다. 등록은 결제 앱(APP_URL)에 한다."""
+
+    def __init__(self, jar, log):
+        super().__init__(jar, log, None)
+
+    def start(self):
+        """띄우고 주문 조회에 처음 응답한 시각을 돌려준다."""
+        require_free_ports((ORDER_PORT,))
+        env = dict(os.environ,
+                   SERVER_PORT=str(ORDER_PORT),
+                   ORDER_DB_URL='jdbc:mysql://localhost:13306/order_lab?createDatabaseIfNotExist=true'
+                                '&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true'
+                                '&characterEncoding=UTF-8',
+                   ORDER_DB_USERNAME='root', ORDER_DB_PASSWORD='root',
+                   ORDER_CLIENT_TOKEN=ORDER_CLIENT_TOKEN, ORDER_PAYMENT_EVENT_TOKEN=PAYMENT_EVENT_TOKEN,
+                   PAYMENT_BASE_URL=APP_URL, PAYMENT_ORDER_REGISTRATION_TOKEN=ORDER_REGISTRATION_TOKEN)
+        command = [java(), f'-Xmx{ORDER_HEAP}', '-Dstdout.encoding=UTF-8', '-jar', str(self.jar),
+                   '--logging.charset.console=UTF-8', '--server.address=127.0.0.1']
+        return self._launch(command, env, f'{ORDER_URL}/v1/orders/ONLINE/none', any_status=True)
+
+
 # ---- k6 ----
 
 class Load:
     """k6를 띄운다. 멈출 때는 SIGINT를 보내 handleSummary까지 돌게 한다."""
 
-    def __init__(self, label, rate, seconds, warm=0, pos_rate=0, mark=False, delay=100):
+    def __init__(self, label, rate, seconds, warm=0, pos_rate=0, mark=False, delay=100, csv_file=None):
         self.summary_file = WORK / f'{label}.k6-summary.json'
         self.console_file = WORK / f'{label}.k6-console.log'
         self.log_file = WORK / f'{label}.k6.log'
+        # 표본마다의 시각이 필요한 측정만 남긴다
+        self.csv_file = csv_file
         self.env = {'RATE': str(rate), 'SECONDS': str(seconds), 'WARM': str(warm), 'BASE': APP_URL,
                     'SUMMARY': str(self.summary_file), 'POS_RATE': str(pos_rate), 'MARK': '1' if mark else '',
                     'DELAY': str(delay)}
+        if csv_file:
+            self.env['K6_CSV_TIME_FORMAT'] = 'unix_milli'
         self.process = None
         self.interrupted = False
 
     def __enter__(self):
         for path in (self.summary_file, self.console_file):
             path.unlink(missing_ok=True)
+        output = ['--out', f'csv={self.csv_file}'] if self.csv_file else []
         command = ['k6', 'run', '--quiet', '--no-usage-report', '--console-output', str(self.console_file),
-                   str(HERE / 'load.js')]
+                   *output, str(HERE / 'load.js')]
         with open(self.log_file, 'wb') as log:
             self.process = subprocess.Popen(command, env=dict(os.environ, **self.env), stdout=log,
                                             stderr=subprocess.STDOUT)

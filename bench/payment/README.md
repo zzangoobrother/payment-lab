@@ -45,6 +45,7 @@ python3 bench/payment/bench.py down
 | `channel --online 50\|100\|150\|200\|300\|400\|500 --pos 0\|5 --reserved 0\|4 [--delay 100\|300] [--warm 15] [--seconds 120]` | 온라인과 매장을 섞은 부하(아래 "채널 격리 측정") | [Phase 6a](../../docs/superpowers/specs/2026-12-30-phase6a-channel-isolation-design.md) 6.1 | 20초 부하가 82~92초(다른 행과 달리 Phase 6a jar를 배터리 전원에서 잰 값) |
 | `audit` | 지금 DB에 검산만 한다. 아무것도 초기화하지 않고 앱이 없어도 된다 | 6.1 | 몇 초 |
 | `cancel-kill` | 부분 취소 도중에 앱을 `SIGKILL`하고 다시 띄운 뒤 SQL로 검산한다(아래 "취소 도중 강제 종료") | [Phase 6b](../../docs/superpowers/specs/2027-01-01-phase6b-partial-cancel-design.md) 6.2 | 주문 30건으로 줄인 실행이 약 40초. 300건은 재지 않았다. 결제사에 닿지 못한 취소가 있으면 5분 이상 늘어난다 |
+| `outbox-kill`, `order-outage`, `order-cost`, `outbox-blocked` | 주문 반영 실험(아래 "주문 반영 실험") | [Phase 6c](../../docs/superpowers/specs/2027-01-01-phase6c-order-outbox-design.md) 6.3~6.5 | 아래 표 |
 
 걸리는 시간은 개선 전 jar를 Apple M2 Pro에서 한 번씩 돌린 값이다(`single`은 30초 대기를 넣기 전의 37초에 더한 추정). 수집 확인과 알림을 읽기 전의 30초 대기가 들어 있다. 장애가 길거나 확정이 늦으면 판정 대기(최대 10분)와 검산 전의 남은 복구 대기(최대 10분)만큼 늘어난다.
 
@@ -178,13 +179,95 @@ EOF
 
 출력은 한 줄씩 위 순서이며, 대조 수(`compared_*`, `unknown_delayed_cancels`)와 어긋난 키만 보인다. 첫 줄은 어긋난 키가 없고, 차례로 `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels` 0, `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment`, `completed_without_one_item`, `cancel_entry_wrong_attempt`(NULL), `cancel_entry_wrong_attempt`(다른 시도)가 나와야 한다(함께 어긋나는 다른 키도 있다).
 
+## 주문 반영 실험
+
+결제 앱과 주문 서비스(`order-service`)를 함께 띄우고, 앱을 거치지 않고 두 DB를 SQL로 맞춘다. 주문 서비스는 호스트 프로세스(18070, 힙 1GB)이고 DB는 같은 MySQL의 `order_lab`(root)이다. k6는 부하 명령에만 쓰고 Prometheus는 쓰지 않는다.
+
+```bash
+./gradlew --offline :bootJar :order-service:bootJar :mock-gateway:bootJar
+cp build/libs/payment-lab-0.0.1-SNAPSHOT.jar bench/payment/work/outbox.jar
+cp order-service/build/libs/order-service.jar bench/payment/work/order-service.jar
+for j in outbox order-service; do git rev-parse HEAD > bench/payment/work/$j.jar.commit; done
+python3 bench/payment/bench.py up
+python3 bench/payment/bench.py outbox-kill --mode outbox --jar bench/payment/work/outbox.jar \
+  --order-jar bench/payment/work/order-service.jar --label kill-outbox-1
+```
+
+jar는 셋이다. **전**(`before`)은 주문 반영이 없는 6b의 `c5d9f02`, **직접 전송**(`direct`)은 커밋 직후 한 번 보내는 `a771533`, **Outbox**(`outbox`)는 지금 코드다. 앞의 둘은 "잴 jar 만들기"의 방법으로 그 커밋에서 만든다.
+
+| 명령 | `--mode` | 하는 일 | 설계의 값(바꾸는 인자) | 한 회차 |
+|---|---|---|---|---|
+| `outbox-kill` | `direct`, `outbox` | `cancel-kill`과 같은 강제 종료. 주문은 주문 서비스 API로 만들고, 이벤트는 `OrderProxy`(18094, 응답 200ms 지연)를 거친다 | 주문 300건(`--orders`) | `outbox` 103초(잰 값), `direct` 약 140초(추정, 60초 대기 포함) |
+| `order-outage` | `direct`, `outbox` | 온라인 초당 100건. 본 구간 30초에 주문 서비스를 `SIGKILL`하고 30초 뒤 다시 띄운다 | `--rps 100 --warm 30 --seconds 120 --kill-at 30 --down 30` | `outbox` 약 170초, `direct` 약 230초(추정) |
+| `order-cost` | `before`, `outbox` | 같은 부하를 중단 없이 건다 | `--rps 100 --warm 30 --seconds 120` | 약 170초(추정) |
+| `outbox-blocked` | 없음(`--jar`, `--label`만) | 앞 이벤트가 `PARKED`인 뒤 이벤트를 쌓고 선점 후보 조회의 시간을 잰다. 합격 기준은 없다 | `--counts 0 1000 10000 --repeats 21` | 8초(잰 값) |
+
+**설계의 값과 다르게 돌린 회차는 합격이 아니다.** `verdict.non_design`에 바꾼 값이 남고 `passed`는 `false`(직접 전송은 `null`)다. `verdict.failed`의 첫 줄이 그 까닭이며, 이 한 줄뿐이면 기준은 모두 채운 것이다.
+
+**직접 전송에는 합격 기준이 없다.** `passed`와 `verdict.passed`가 `null`이고, 어긋난 수는 `order_audit`(부하 실험은 `unreflected_payments`도)에 그대로 남는다. 회차가 성립하면(`verdict.valid`) 0으로 끝난다.
+
+**검산(`order_audit`).** 값은 어긋난 수라 모두 0이어야 한다. 확정 사실은 완료한 결제(순번 1)와 `COMPLETED` 취소(순번 2부터)다.
+
+| 키 | 뜻 | 보는 곳 |
+|---|---|---|
+| `missing_events`, `excess_events` | 확정 사실과 `inbox_event`를 등록 식별자·순번으로 맞춘 누락과 초과 | 모두 |
+| `order_status_mismatch`, `canceled_amount_mismatch`, `item_mismatch` | 주문의 상태·결제 ID, 취소 누적액, 품목의 취소 표시가 결제와 다름 | 모두 |
+| `orders_not_canceled`, `items_not_canceled`, `amount_not_full`, `sequence_mismatch` | 주문이 모두 `CANCELED`, 품목 모두 취소, 누적액 = 금액, 주문마다 순번 1~4 | `outbox-kill` |
+| `outbox_not_sent_count`, `inbox_count` | `SENT` 이벤트와 수신 기록이 각각 주문 수 × 4 | `outbox-kill`의 `outbox` |
+| `event_id_mismatch`, `outbox_pending`, `outbox_parked` | 두 표의 이벤트 ID가 일대일, 남은 `PENDING`과 `PARKED` | `outbox` |
+
+직접 전송은 `outbox_event`에 쓰지 않으므로 아래 두 행의 키가 없다.
+
+**강제 종료의 유효 조건(`outbox`).** `kill_states.before_send`(다시 띄우기 전에 `PENDING`이고 프록시가 받은 적이 없음)와 `applied_before_mark`(`PENDING`이고 주문 서비스가 죽이기 전에 2xx로 답함)가 모두 1 이상이어야 한다. 기준 시각은 `SIGKILL`을 보내기 직전에 적은 `kill_sent_at`이다. 6b 검산의 결과는 `payment_side`에 남는다. 모든 취소가 끝난 뒤 `outbox`는 `PENDING`이 0이 될 때까지(재시작 뒤 720초가 상한), `direct`는 마지막 확정 뒤 60초까지 기다려 맞춘다.
+
+**부하 실험의 결과.**
+
+| 키 | 내용 |
+|---|---|
+| `load` | 본 구간의 응답과 지연. 유효 판정은 `load` 명령과 같다(버려진 요청, 끝나지 않은 요청, k6의 비정상 종료) |
+| `outage_p95_ms`, `outage_samples`, `killed_at`, `ready_at`, `outage_seconds` | `order-outage`만. 중단 구간은 죽인 때부터 주문 서비스가 다시 응답한 때(0.5초 간격으로 확인)까지다. p95는 그 안에 응답을 받은 201 `PAID` 표본(`work/<label>.k6.csv`)으로 구한다 |
+| `backlog` | `order-outage`의 `outbox`만. 준비되기 전에 만든 이벤트 가운데 `SENT`가 아닌 수(`at_ready`)가 처음 0이 되기까지의 `seconds`. 부하가 끝나고 120초 안에 0이 안 되면 `unresolved`와 `remaining` |
+| `unreflected_payments`, `reflected_after_seconds` | 주문에 반영되지 않은 결제 수. `outbox`는 부하가 끝난 뒤 0이 되기까지의 초(120초 상한), `direct`는 60초 뒤에 한 번 센다 |
+| `connections` | 본 구간에서 늘어난 커넥션 대여 수(`borrowed`, 요청당 `borrowed_per_request`)와 획득 p95. 전송 작업자가 빌린 것도 들어 있다 |
+| `delivery_lag` | `outbox`만. 본 구간이 시작한 뒤 만든 이벤트의 `outbox_event.created_at`부터 `inbox_event.received_at`까지의 p50, p95(ms) |
+
+`passed`의 조건은 이렇다. `order-outage`의 `outbox`는 본 구간의 응답이 모두 201 `PAID`, 본 구간 전체와 중단 구간의 p95가 각각 500ms 이하, 부하가 끝나고 120초 안에 모두 반영이고 두 DB의 검산이 맞아야 한다. `order-cost`는 모두 201 `PAID`(`outbox`는 반영과 검산까지)이며, **전과 Outbox의 p95 비교(1.2배 이하)는 3회씩의 중앙값이라 도구가 판정하지 않는다.** 두 명령 모두 결제 쪽 검산과 남은 복구 완료가 필요하다.
+
+### 검산이 어긋남을 잡는지 다시 확인하기
+
+`outbox-kill --mode outbox --orders 30`처럼 작은 회차를 통과시킨 DB에서, 트랜잭션 안에서 어긋나게 하고 검산한 뒤 되돌린다. `orders`는 그 회차의 주문 수로 맞춘다.
+
+```bash
+python3 - <<'EOF'
+import sys
+sys.path.insert(0, 'bench/payment')
+import environment, order_outbox
+held = environment.lock()
+statements = order_outbox.audit_statements(orders=30, outbox=True)
+for mutation in (
+        'DO 0',
+        'DELETE FROM order_lab.inbox_event ORDER BY id LIMIT 1',
+        "UPDATE order_lab.orders SET status = 'PAID', canceled_amount = 0 ORDER BY id LIMIT 1",
+        "UPDATE order_lab.orders SET status = 'PARTIALLY_CANCELED', canceled_amount = amount - 1 ORDER BY id LIMIT 1",
+        'UPDATE order_lab.order_item SET canceled_at = NULL ORDER BY id LIMIT 1',
+        "UPDATE payment_lab.outbox_event SET state = 'PENDING', sent_at = NULL ORDER BY id LIMIT 1",
+        'UPDATE order_lab.inbox_event SET event_id = UUID() ORDER BY id LIMIT 1'):
+    rows = environment.sql(f'START TRANSACTION; {mutation}; {order_outbox.audit_sql(statements)} ROLLBACK;', 'mysql')
+    print(mutation, {key: int(value) for key, value in rows if value != '0'})
+print('되돌린 뒤', {key: value for key, value in order_outbox.run_audit(statements).items() if value})
+EOF
+```
+
+첫 줄과 마지막 줄은 비어 있고, 나머지 여섯 줄은 모두 어긋난 키가 있어야 한다.
+
 ## 만들고 지우는 것
 
 - compose 프로젝트 `paylab-payment`: MySQL(13306), Mock A·B(18091·18092), Prometheus(19090), 볼륨 `paylab-payment_payment-data`, Mock 이미지. 개발용 compose와 5c의 `paylab-bench`는 건드리지 않는다. `down`은 컨테이너와 볼륨을 지우고 이미지는 남긴다.
 - **측정 명령은 시작할 때 `payment_lab` DB를 새로 만들고 두 Mock의 승인·취소 기록을 비운 뒤 주문 20만 건을 넣는다(`cancel-kill`은 주문 300건만 넣는다).** 앞 측정의 DB를 더 보려면 다음 측정 전에 본다.
 - Prometheus는 측정마다 컨테이너를 새로 만든다. 저장소는 tmpfs다.
 - 앱(18080, 관리 18081, 힙 2GB)과 프록시(18093)는 `127.0.0.1`에만 열어 명령마다 띄우고 끝낼 때 내린다. 측정하는 동안 `caffeinate`로 잠들지 않게 한다.
-- `bench/payment/work/`(커밋하지 않는다): jar, 결과, label마다의 앱·k6·프록시 로그.
+- 주문 반영 실험: 시작할 때 `order_lab`도 지운다. 주문 서비스(18070)와 `OrderProxy`(18094)는 명령마다 띄우고 내린다. 비밀값은 측정 전용의 고정값이고 호출 방향마다 다르다.
+- `bench/payment/work/`(커밋하지 않는다): jar, 결과, label마다의 앱·주문 서비스·k6·프록시 로그와 k6의 CSV(`order-outage`, 회차마다 수십 MB).
 - `~/.cache/paylab-bench/lock`: 5c 도구와 같이 쓰는 잠금 파일. 두 도구는 동시에 돌지 않는다.
 - MySQL 데이터 디스크의 여유가 10GB 미만이면 측정을 시작하지 않는다.
 
@@ -199,6 +282,8 @@ EOF
 | `slow` | **요청마다** 20% 확률로 답을 3초 늦춘다 |
 
 `POST /__mode?name=…`은 모드를 바꾸고 바뀐 시각(에포크 마이크로초)을 돌려주며, `GET /__stats`는 모드별 요청 수와 늦춘 수를 준다. `--fault paused`는 프록시가 아니라 `docker compose pause mock-a`로 만든다.
+
+`OrderProxy.java`는 결제 앱과 주문 서비스 사이에 선다(`outbox-kill`만). 본문과 `Content-Type`, `X-Service-Token`을 전달하고 주문 서비스의 답을 200ms 붙들었다가 돌려준다. 요청마다 `receivedAt`, `answeredAt`·`status`, `returnedAt`(에포크 마이크로초)을 값이 생길 때마다 한 줄씩 `work/<label>.order-proxy.log`에 남긴다.
 
 ## 결과와 판정
 

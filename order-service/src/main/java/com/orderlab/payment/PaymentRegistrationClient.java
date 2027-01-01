@@ -54,13 +54,14 @@ public class PaymentRegistrationClient {
     private static URI parseBaseUrl(String baseUrl) {
         try {
             URI uri = URI.create(baseUrl.replaceAll("/+$", ""));
-            if (uri.getHost() != null && ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))) {
+            if (uri.getHost() != null && ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                    && uri.getRawUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null) {
                 return uri;
             }
         } catch (IllegalArgumentException e) {
             // 아래에서 값 없이 던진다
         }
-        throw new IllegalStateException("payment.base-url은 http 또는 https 주소여야 합니다");
+        throw new IllegalStateException("payment.base-url은 사용자 정보와 쿼리가 없는 http 또는 https 주소여야 합니다");
     }
 
     public Outcome register(Channel channel, String orderRef, OrderContent content, String registrationId) {

@@ -78,7 +78,8 @@ class OutboxPropertiesTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"localhost:8070", "ftp://secret-host", "http://", "/", "http://bad host",
-            "//secret-host", "secret-host"})
+            "//secret-host", "secret-host", "http://user:secret-host@localhost:8070",
+            "http://localhost:8070?key=secret-host", "http://localhost:8070/#secret-host"})
     void invalidUrlFailsStartupWithoutTheValue(String url) {
         runner.withPropertyValues("payment.outbox.order-service-url=" + url, TOKEN).run(context -> {
             assertThat(context).hasFailed();
@@ -86,7 +87,7 @@ class OutboxPropertiesTest {
             for (Throwable t = context.getStartupFailure(); t != null; t = t.getCause()) {
                 messages.append(t.getMessage()).append('\n');
             }
-            assertThat(messages.toString()).contains("payment.outbox.order-service-url은 http 또는 https")
+            assertThat(messages.toString()).contains("payment.outbox.order-service-url은 사용자 정보와 쿼리가 없는 http 또는 https")
                     .doesNotContain("secret-host", "localhost:8070", "secret-token");
         });
     }

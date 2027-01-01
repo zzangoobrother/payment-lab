@@ -62,13 +62,15 @@ public record OutboxProperties(@DefaultValue("") String orderServiceUrl,
     private static String requireHttpUrl(String url) {
         try {
             URI uri = URI.create(url);
-            if (uri.getHost() != null && ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))) {
+            // 사용자 정보는 toString과 로그에 남고, 쿼리가 있으면 뒤에 붙는 경로가 쿼리로 들어간다
+            if (uri.getHost() != null && ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                    && uri.getRawUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null) {
                 return url;
             }
         } catch (IllegalArgumentException e) {
             // 아래에서 값 없이 던진다
         }
-        throw new IllegalArgumentException("payment.outbox.order-service-url은 http 또는 https 주소여야 합니다");
+        throw new IllegalArgumentException("payment.outbox.order-service-url은 사용자 정보와 쿼리가 없는 http 또는 https 주소여야 합니다");
     }
 
     private static void requirePositive(Duration value, String name) {

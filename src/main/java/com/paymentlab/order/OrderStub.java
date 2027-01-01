@@ -37,6 +37,10 @@ public class OrderStub {
     @Column(nullable = false)
     private Money amount;
 
+    /** 품목에 나눠 적용하는 주문 쿠폰 할인. amount는 이 금액을 이미 뺀 값이다. */
+    @Column(name = "coupon_discount", nullable = false)
+    private Money couponDiscount = Money.ZERO;
+
     @Column(name = "active_payment_id")
     private Long activePaymentId;
 
@@ -55,10 +59,18 @@ public class OrderStub {
     }
 
     public static OrderStub of(String orderRef, Channel channel, long memberId, Money amount, Instant now) {
+        return of(orderRef, channel, memberId, amount, Money.ZERO, now);
+    }
+
+    /** 쿠폰이 적용된 주문. */
+    public static OrderStub of(String orderRef, Channel channel, long memberId, Money amount, Money couponDiscount,
+            Instant now) {
         if (amount == null || !amount.isPositive()) {
             throw new IllegalArgumentException("주문 금액은 0보다 커야 합니다");
         }
-        return new OrderStub(orderRef, channel, memberId, amount, now);
+        OrderStub order = new OrderStub(orderRef, channel, memberId, amount, now);
+        order.couponDiscount = couponDiscount;
+        return order;
     }
 
     public void assignActivePayment(long paymentId) {
@@ -83,6 +95,10 @@ public class OrderStub {
 
     public Money amount() {
         return amount;
+    }
+
+    public Money couponDiscount() {
+        return couponDiscount;
     }
 
     public Long activePaymentId() {

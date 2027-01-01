@@ -6,7 +6,6 @@ import com.paymentlab.gateway.routing.Router;
 import com.paymentlab.order.OrderOwner;
 import com.paymentlab.order.OrderStub;
 import com.paymentlab.order.OrderStubRepository;
-import com.paymentlab.payment.domain.CardLedgerEvidence;
 import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.LegSpec;
 import com.paymentlab.payment.domain.Payment;
@@ -174,7 +173,7 @@ public class PaymentPreparation {
             throw new IllegalStateException("방금 만든 포인트 예약을 확정할 수 없습니다: paymentId=" + payment.id()
                     + ", reason=" + blocked.reason());
         }
-        PaymentEntry entry = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        PaymentEntry entry = entries.findAuthorization(leg.id()).orElse(null);
         payment.markPaid(List.of(new LegLedger(leg, entry, null)), confirmedAt);
         linkOrderAndSaveIdempotencyRow(command, order, payment, payloadHash, now);
         return PreparedPayment.completedLocally(payment.id());

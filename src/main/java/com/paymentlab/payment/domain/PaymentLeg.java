@@ -36,6 +36,10 @@ public class PaymentLeg {
     @Column(nullable = false)
     private Money amount;
 
+    /** 지금까지 취소가 확정된 누적액. 0 이상 {@code amount} 이하다(chk_payment_leg_canceled_amount). */
+    @Column(name = "canceled_amount", nullable = false)
+    private Money canceledAmount = Money.ZERO;
+
     @Enumerated(EnumType.STRING)
     @JdbcTypeCode(SqlTypes.VARCHAR)
     @Column(nullable = false, length = 16)
@@ -150,6 +154,7 @@ public class PaymentLeg {
     public void markCanceled() {
         requireStatus(LegStatus.CANCELED, LegStatus.CANCELING);
         this.status = LegStatus.CANCELED;
+        this.canceledAmount = amount;
     }
 
     /** 취소가 이뤄지지 않았음이 확정되면 APPROVED로 되돌린다. 활성 Attempt는 취소 Attempt 그대로 둔다. */
@@ -173,6 +178,7 @@ public class PaymentLeg {
         requireMethod(PaymentMethod.POINT);
         requireStatus(LegStatus.CANCELED, LegStatus.APPROVED);
         this.status = LegStatus.CANCELED;
+        this.canceledAmount = amount;
     }
 
     /**
@@ -236,6 +242,10 @@ public class PaymentLeg {
 
     public Money amount() {
         return amount;
+    }
+
+    public Money canceledAmount() {
+        return canceledAmount;
     }
 
     public LegStatus status() {

@@ -2,7 +2,6 @@ package com.paymentlab.recovery.application;
 
 import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.payment.domain.AttemptStatus;
-import com.paymentlab.payment.domain.CardLedgerEvidence;
 import com.paymentlab.payment.domain.LegStatus;
 import com.paymentlab.payment.domain.PaymentAttempt;
 import com.paymentlab.payment.domain.PaymentEntry;
@@ -93,7 +92,7 @@ class CompensationSendGuard {
     }
 
     private boolean ledgerMatches(long legId, Money legAmount, PaymentAttempt compensation) {
-        PaymentEntry entry = entries.findByLegIdAndAction(legId, CardLedgerEvidence.AUTHORIZE).orElseThrow();
+        PaymentEntry entry = entries.findAuthorization(legId).orElseThrow();
         PaymentAttempt authorization = attempts.findById(entry.attemptId()).orElseThrow();
         return entry.sourceRef().equals(authorization.sourceRef())
                 && entry.amount().equals(legAmount)

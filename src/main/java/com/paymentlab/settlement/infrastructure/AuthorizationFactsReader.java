@@ -116,8 +116,8 @@ public class AuthorizationFactsReader {
                     FROM payment_attempt a FORCE INDEX (uk_payment_attempt_provider_request)
                     JOIN payment_leg l FORCE INDEX (PRIMARY) ON l.id = a.leg_id
                     LEFT JOIN payment_entry e FORCE INDEX (fk_payment_entry_attempt) ON e.attempt_id = a.id
-                    LEFT JOIN payment_entry auth FORCE INDEX (uk_payment_entry_leg_action)
-                        ON auth.leg_id = a.leg_id AND auth.action = 'AUTHORIZE'
+                    LEFT JOIN payment_entry auth FORCE INDEX (uk_payment_entry_leg_action_cancel)
+                        ON auth.leg_id = a.leg_id AND auth.action = 'AUTHORIZE' AND auth.cancel_key = 0
                     LEFT JOIN payment_attempt auth_attempt FORCE INDEX (PRIMARY) ON auth_attempt.id = auth.attempt_id
                     WHERE a.provider = ? AND a.provider COLLATE utf8mb4_0900_bin = ?
                       AND a.operation = ? AND a.merchant_request_id IN (%s)"""

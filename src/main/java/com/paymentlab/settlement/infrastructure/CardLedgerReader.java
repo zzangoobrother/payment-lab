@@ -33,12 +33,13 @@ public class CardLedgerReader {
             JOIN payment_attempt a ON a.id = e.attempt_id
             JOIN payment_leg l ON l.id = e.leg_id
             LEFT JOIN payment_entry auth ON auth.leg_id = e.leg_id AND auth.action = 'AUTHORIZE'
+                AND auth.cancel_key = 0
             LEFT JOIN payment_attempt auth_attempt ON auth_attempt.id = auth.attempt_id
             """;
 
     /** 원장 ID 묶음 조회의 SELECT. 인덱스와 조인 순서를 정하는 까닭은 {@link SqlBatches}를 본다. */
     private static final String SELECT_BY_IDS = "SELECT /*+ JOIN_FIXED_ORDER() INDEX(e PRIMARY) INDEX(a PRIMARY)"
-            + " INDEX(l PRIMARY) INDEX(auth uk_payment_entry_leg_action) INDEX(auth_attempt PRIMARY) */ ";
+            + " INDEX(l PRIMARY) INDEX(auth uk_payment_entry_leg_action_cancel) INDEX(auth_attempt PRIMARY) */ ";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -97,7 +98,7 @@ public class CardLedgerReader {
         for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(legIds))) {
             List<Object> args = new ArrayList<>(batch);
             args.add(action);
-            jdbcTemplate.query("SELECT leg_id, id FROM payment_entry FORCE INDEX (uk_payment_entry_leg_action)"
+            jdbcTemplate.query("SELECT leg_id, id FROM payment_entry FORCE INDEX (uk_payment_entry_leg_action_cancel)"
                             + " WHERE leg_id IN ("
                             + SqlBatches.placeholders(batch.size()) + ") AND action = ? AND attempt_id IS NOT NULL",
                     rs -> {

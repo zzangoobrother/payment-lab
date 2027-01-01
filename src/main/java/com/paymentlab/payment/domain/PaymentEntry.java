@@ -33,6 +33,10 @@ public class PaymentEntry {
     @Column(name = "source_ref", nullable = false, length = 128)
     private String sourceRef;
 
+    /** 이 원장이 속한 취소 건. 승인, 보상 취소, 취소 건이 없던 때의 취소는 null이다. */
+    @Column(name = "cancel_id")
+    private Long cancelId;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -105,6 +109,10 @@ public class PaymentEntry {
 
     public Long attemptId() {
         return attemptId;
+    }
+
+    public Long cancelId() {
+        return cancelId;
     }
 
     public String action() {

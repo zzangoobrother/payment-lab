@@ -91,7 +91,7 @@ public class AttemptResultApplier {
                 compensate(payment, leg, point, blocked, now);
                 return;
             }
-            PaymentEntry use = entries.findByLegIdAndAction(point.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+            PaymentEntry use = entries.findAuthorization(point.id()).orElse(null);
             ledgers.add(new LegLedger(point, use, null));
         }
         payment.markPaid(ledgers, now);
@@ -251,7 +251,7 @@ public class AttemptResultApplier {
         leg.markCanceled();
         CardLedgerEvidence.require(leg, attempt, entry, CardLedgerEvidence.CANCEL);
         // 승인 원장이 없으면 Payment의 I-03 검사가 거부한다
-        PaymentEntry authorization = entries.findByLegIdAndAction(leg.id(), CardLedgerEvidence.AUTHORIZE)
+        PaymentEntry authorization = entries.findAuthorization(leg.id())
                 .orElse(null);
         List<LegLedger> ledgers = new ArrayList<>();
         ledgers.add(new LegLedger(leg, authorization, entry));
@@ -261,7 +261,7 @@ public class AttemptResultApplier {
     }
 
     private LegLedger restorePoint(Payment payment, PaymentLeg pointLeg, Instant now) {
-        PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        PaymentEntry use = entries.findAuthorization(pointLeg.id()).orElse(null);
         return new LegLedger(pointLeg, use, pointLegs.restore(payment, pointLeg, now));
     }
 

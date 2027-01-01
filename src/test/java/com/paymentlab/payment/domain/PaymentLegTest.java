@@ -207,6 +207,28 @@ class PaymentLegTest {
         rejectsSwitch(approved, notProcessed(10L, 100L), cancelAttempt(10L, 201L));
     }
 
+    @Test
+    void confirmedCancelFillsCanceledAmount() {
+        PaymentLeg card = approvedLeg();
+        card.startCancel(200L);
+        assertThat(card.canceledAmount()).isEqualTo(Money.ZERO);
+        card.markCanceled();
+        assertThat(card.canceledAmount()).isEqualTo(Money.won(80000));
+
+        PaymentLeg point = pointLeg();
+        point.approvePoint();
+        point.cancelPoint();
+        assertThat(point.canceledAmount()).isEqualTo(Money.won(20000));
+    }
+
+    @Test
+    void restoredCancelLeavesCanceledAmountZero() {
+        PaymentLeg card = approvedLeg();
+        card.startCancel(200L);
+        card.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
+        assertThat(card.canceledAmount()).isEqualTo(Money.ZERO);
+    }
+
     private static final String CARD_ONLY = "CARD Leg에서만 할 수 있습니다";
 
     @Test

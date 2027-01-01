@@ -2,7 +2,6 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.gateway.routing.ProviderCircuits;
-import com.paymentlab.payment.domain.CardLedgerEvidence;
 import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
@@ -164,7 +163,7 @@ public class CancelPreparation {
             Instant now) {
         PaymentLeg pointLeg = pointLegs.lockPointLeg(payment.id())
                 .orElseThrow(() -> new IllegalStateException("취소할 Leg가 없습니다: paymentId=" + payment.id()));
-        PaymentEntry use = entries.findByLegIdAndAction(pointLeg.id(), CardLedgerEvidence.AUTHORIZE).orElse(null);
+        PaymentEntry use = entries.findAuthorization(pointLeg.id()).orElse(null);
         payment.startCancel(now);
         PaymentEntry restored = pointLegs.restore(payment, pointLeg, now);
         payment.markCanceled(List.of(new LegLedger(pointLeg, use, restored)), now);

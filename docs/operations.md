@@ -196,10 +196,9 @@ curl -i -X POST http://localhost:8080/v1/payments \
 docker exec -i payment-lab-mysql mysql -upaymentlab -ppaymentlab payment_lab <<'SQL'
 INSERT INTO orders (order_ref, channel, member_id, amount, coupon_discount, created_at)
 VALUES ('O-3001', 'ONLINE', 1, 85000, 5000, NOW(6));
+SET @order_id = LAST_INSERT_ID();
 INSERT INTO order_item (order_id, item_ref, list_amount, product_discount)
-SELECT id, 'A', 60000, 6000 FROM orders WHERE order_ref = 'O-3001'
-UNION ALL
-SELECT id, 'B', 40000, 4000 FROM orders WHERE order_ref = 'O-3001';
+VALUES (@order_id, 'A', 60000, 6000), (@order_id, 'B', 40000, 4000);
 SQL
 ```
 
@@ -256,9 +255,9 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 
 | 응답 | 의미 | 호출자가 할 일 |
 |---|---|---|
-| 200 | 이 취소가 완료됐다. 결제는 남은 것이 있으면 `PAID`, 없으면 `CANCELED` | 없음 |
-| 202 | 처리 중(`status: CANCELING`). 결제사 응답이 유실됐거나 아직 확정되지 않았다. 복구 작업자가 조회로 확정한다 | **같은 키**로 다시 보내거나 `GET /v1/payments/{id}`로 확인한다. 결제가 `PAID`로 돌아왔는데 그 품목이 `canceled: false`면 같은 키로 다시 보내 422를 확인한다 |
-| 422 `CANCEL_REJECTED` | 이 취소 건이 결제사의 거절이나 미처리 확정으로 닫혔다(항상 명시적 거절은 아니다). 누적 취소액과 품목은 그대로다 | 다시 취소하려면 **새 키**. 같은 키는 계속 422다 |
+| 200 | 이 취소가 완료됐다(본문 없는 요청이 이미 `CANCELED`인 결제를 만난 경우 포함). 결제는 보통 남은 것이 있으면 `PAID`, 없으면 `CANCELED`다. 다만 그사이 다음 취소가 시작됐으면 본문의 `status`는 `CANCELING`일 수 있다 | 없음. 이 취소의 성공은 상태 코드로 판단한다 |
+| 202 | 이 취소가 처리 중이다(보통 `status: CANCELING`). 결제사 응답이 유실됐거나 아직 확정되지 않았다. 복구 작업자가 조회로 확정한다 | **같은 키**로 다시 보내거나 `GET /v1/payments/{id}`로 확인한다. 결제가 `PAID`로 돌아왔는데 그 품목이 `canceled: false`면 같은 키로 다시 보내 422를 확인한다 |
+| 422 `CANCEL_REJECTED` | 이 취소 건이 결제사의 거절이나 미처리 확정으로 닫혔다(항상 명시적 거절은 아니다). 누적 취소액과 품목은 그대로다 | 다시 취소하려면 **새 키**. 취소 건에 연결된 같은 키는 계속 422다(V15 이전의 키는 아래 참고) |
 | 409 `CANCEL_IN_PROGRESS` | 다른 품목의 취소가 진행 중이다 | 앞 취소가 끝난 뒤 다시 보낸다. **같은 키**를 써도 된다 |
 | 409 `ITEM_ALREADY_CANCELED` | 대상에 이미 취소한 품목이 있다 | 조회해 남은 품목만 보낸다 |
 | 409 `PARTIAL_CANCEL_NOT_SUPPORTED` | 확정본이 없는 결제다 | 본문 없이 전액 취소한다 |
@@ -271,7 +270,9 @@ curl -i -X POST http://localhost:8080/v1/payments/$PAYMENT_ID/cancel \
 | 401 `UNAUTHENTICATED` | 신원 헤더가 없거나 틀림(위 "결제 API의 호출자") | 헤더를 고친다 |
 | 404 `PAYMENT_NOT_FOUND` | 대상 결제가 없거나 호출자의 결제가 아니다 | paymentId를 확인한다 |
 
-답을 받지 못했으면 **같은 키**로 다시 보낸다. 새 취소를 만들지 않고 그 취소의 상태로 답한다. 취소를 시작하기 전에 거절한 요청(409 `PAYMENT_NOT_CANCELABLE`·`PARTIAL_CANCEL_NOT_SUPPORTED`·`CANCEL_IN_PROGRESS`·`ITEM_ALREADY_CANCELED`, 422 `UNKNOWN_ITEM`·`NOTHING_TO_CANCEL`, 503)은 멱등 기록을 남기지 않는다.
+답을 받지 못했으면 **같은 키**로 다시 보낸다. 새 취소를 만들지 않고 그 키가 가리키는 취소 건의 상태로 답한다. 취소를 시작하기 전에 거절한 요청(409 `PAYMENT_NOT_CANCELABLE`·`PARTIAL_CANCEL_NOT_SUPPORTED`·`CANCEL_IN_PROGRESS`·`ITEM_ALREADY_CANCELED`, 422 `UNKNOWN_ITEM`·`NOTHING_TO_CANCEL`, 503)은 멱등 기록을 남기지 않는다.
+
+**V15 이전에 만든 취소 키는 다르다.** 취소 건에 연결돼 있지 않아 **지금의 결제 상태**로 답한다. `CANCELED`면 200, `CANCELING`이면 202, `PAID`면 422다. 그래서 거절돼 422였던 키도 뒤에 다른 키의 취소가 진행 중이면 202, 전액 취소가 완료됐으면 200이 나온다. 이 200과 202는 옛 키의 취소가 성공했다는 뜻이 아니다.
 
 ### 응답 본문
 

@@ -44,15 +44,14 @@
 | 결제 생성, 결과가 비최종 상태(PROCESSING/UNKNOWN/RECOVERING) | 202 |
 | 같은 Idempotency-Key 재요청 | 현재 상태가 최종이면 200, 비최종이면 202 |
 | 같은 Idempotency-Key에 다른 내용 | 409 |
-| 취소(`POST /v1/payments/{id}/cancel`), 결과가 CANCELED이거나 이미 CANCELED | 200 |
-| 취소, 처리 중(CANCELING): 결제사 미확정(`Unknown`·금액 불일치), 이미 진행 중인 취소를 만남 | 202 |
-| 취소, 결제사가 거절(`Rejected`). 같은 키 재요청이 거절·미처리로 PAID에 돌아온 것을 볼 때도 같다(다시 취소하려면 새 키) | 422 `CANCEL_REJECTED` (본문에 결제사 거절 코드는 넣지 않는다) |
+| 취소(`POST /v1/payments/{id}/cancel`), 이 취소가 완료됐거나, 본문 없는 요청이 이미 CANCELED인 결제를 만남. 결제는 전액 취소면 CANCELED, 부분 취소면 PAID이며, 그사이 다음 취소가 시작됐으면 CANCELING일 수 있다(Phase 6b) | 200 |
+| 취소, 처리 중(CANCELING): 결제사 미확정(`Unknown`·금액 불일치), 같은 대상의 진행 중인 취소를 만남(Phase 6b부터 다른 대상이면 409 `CANCEL_IN_PROGRESS`) | 202 |
+| 취소, 결제사가 거절(`Rejected`). 같은 키 재요청의 취소 건이 거절·미처리로 닫혔을 때도 같다(다시 취소하려면 새 키. 취소 건이 없는 V15 이전의 키는 지금의 결제 상태로 답한다) | 422 `CANCEL_REJECTED` (본문에 결제사 거절 코드는 넣지 않는다) |
 | 취소, PROCESSING·UNKNOWN·RECOVERING·FAILED 결제 (PDF "미확정 결제에 대한 취소 409") | 409 `PAYMENT_NOT_CANCELABLE` |
-| 취소, 포인트 단독 결제(결제사 호출 없이 한 트랜잭션에서 복원, Phase 3) | 200 CANCELED |
+| 취소, 포인트 단독 결제(결제사 호출 없이 한 트랜잭션에서 복원, Phase 3) | 200. 전액 취소면 CANCELED, 부분 취소면 PAID |
 | 결제 생성, 포인트 부족(계정 없음, 사용 가능 잔액 부족, 유효 Lot 가용액 부족). 결제·멱등 행을 만들지 않아 같은 키로 재시도할 수 있다(Phase 3) | 422 `INSUFFICIENT_POINTS` |
 | 취소, 같은 Idempotency-Key에 다른 paymentId | 409 `IDEMPOTENCY_KEY_REUSED` |
 | 결제 API, 신원이 없거나 틀림(Phase 5a) | 401 `UNAUTHENTICATED` |
-| 부분 취소 성공(Phase 6b). 결제는 `PAID`로 남는다 | 200 |
 | 취소, 품목을 고를 수 없는 결제 / 다른 취소가 진행 중 / 이미 취소한 품목(Phase 6b) | 409 `PARTIAL_CANCEL_NOT_SUPPORTED` / `CANCEL_IN_PROGRESS` / `ITEM_ALREADY_CANCELED` |
 | 취소, 결제에 없는 품목 / 대상의 낼 금액이 0(Phase 6b) | 422 `UNKNOWN_ITEM` / `NOTHING_TO_CANCEL` |
 | 결제 생성, 호출자의 주문이 아니거나 호출자의 채널이 아님(Phase 5a) | 404 `ORDER_NOT_FOUND` (없는 주문과 같은 본문) |
@@ -209,7 +208,7 @@
 - **거절 응답의 금액 계약 통일(5.1, 리뷰 M-4)**: 취소 응답·취소 조회의 `REJECTED`도 `CANCELED`처럼 양의 정수 `amount`를 싣고, 앱은 취소 Attempt 금액과 대조한다. 다르면 확정하지 않고 UNKNOWN을 유지한다. 비어 있지 않은 `rejectCode`도 필수다(없거나 공백이면 `INVALID_DECLINE_CODE`).
 - **PARKED 작업에 늦게 도착한 TX2(5.3, 리뷰 H-2)**: 확정 결과(금액 일치한 성공·거절)는 도메인 전이와 원장을 기록하고 같은 트랜잭션에서 작업을 DONE으로 바꾼다. `apply_failure_count`는 0으로 돌리고 `parked_at`·`last_failure`는 이력으로 남긴다. Unknown·금액 불일치는 작업을 PARKED로 두고 `next_run_at`·`retry_count`를 바꾸지 않으며 자동 재예약하지 않는다. DONE 작업에 도달한 TX2는 아무것도 바꾸지 않는다.
 - **작업 유형과 operation 일치 검사(5.5, 리뷰 M-2)**: `INQUIRE_AUTHORIZATION`은 AUTHORIZE, `INQUIRE_CANCELLATION`은 CANCEL Attempt에만 쓸 수 있다. 어긋나면 조회 전에 `TASK_OPERATION_MISMATCH`로 버리고 반영 실패로 센다(승인 조회가 취소 Attempt를 확정하는 일을 막는다). 알 수 없는 작업 유형도 반영 실패다.
-- **동시 취소의 보장 범위(5.3, 리뷰 M-1)**: 진행 중(SENDING/UNKNOWN)인 취소 Attempt는 결제당 최대 1개다. 키가 다른 두 요청은 Payment 잠금으로 직렬화되고 응답은 경로에 따라 정해진다. 직접 시작한 요청은 자기 TX2 결과, 새 키가 이미 CANCELING·CANCELED를 만나면 잠금을 얻은 시점의 상태(202·200), 같은 키 재요청은 현재 상태다. 첫 요청이 거절·미처리로 PAID에 돌아간 뒤라면 두 번째는 새 취소로 진행한다.
+- **동시 취소의 보장 범위(5.3, 리뷰 M-1)**: 진행 중(SENDING/UNKNOWN)인 취소 Attempt는 결제당 최대 1개다. 키가 다른 두 요청은 Payment 잠금으로 직렬화되고 응답은 경로에 따라 정해진다. 직접 시작한 요청은 자기 TX2 결과, 새 키가 이미 CANCELING·CANCELED를 만나면 잠금을 얻은 시점의 상태(202·200), 같은 키 재요청은 현재 상태다. 첫 요청이 거절·미처리로 PAID에 돌아간 뒤라면 두 번째는 새 취소로 진행한다. (Phase 6b부터 같은 키 재요청은 그 취소 건의 상태로 답한다.)
 - **취소 API의 scope와 소유자 확인 부재(5.3)**: 멱등 행의 `client_scope`는 대상 결제의 channel, payload 해시는 paymentId다(본문이 없다). 지금은 `GET /v1/payments/{id}`에도 소유자 확인이 없어 취소도 같은 수준이며, paymentId만 알면 취소할 수 있다. 인증을 도입할 때 조회와 취소를 함께 막는다. (5a에서 해소: 조회·취소·생성이 호출자의 소유권을 검사하고, 범위는 호출자별이다.)
 - **조회 예외를 반영 실패로 세는 이유(5.6)**: 어댑터는 timeout·연결 실패·4xx/5xx·검증 실패를 모두 `Failed`로 바꿔 돌려주므로, 조회가 예외를 던지면 결제사 상태가 아니라 앱 쪽 결함이다. 그래서 `INQUIRY_EXCEPTION`으로 센다.
 - **반영 실패의 범위와 격리(5.6)**: 반영 트랜잭션 롤백(`APPLY_ROLLBACK`), 불변식 폐기(`TASK_ATTEMPT_MISMATCH`, `TASK_OPERATION_MISMATCH`, `REQUEST_MISMATCH`, `MEMBERSHIP_MISMATCH`, `ATTEMPT_RESOLVED`, `PAYMENT_OR_LEG_NOT_OPEN`, 알 수 없는 유형), 조회 예외가 반영 실패다. `VERSION_CHANGED`·`OWNER_CHANGED`·`TASK_NOT_PENDING` 같은 정상 경합과 결제사 미해결(NOT_FOUND, PENDING, Failed, CONFLICT, AMOUNT_MISMATCH)은 세지 않고 격리하지 않는다. `RecoveryFailureRecorder`가 별도 짧은 트랜잭션에서 횟수와 사유를 기록하고 5초 → 15초 백오프로 재예약하며 3회(`max-apply-failures`)에 PARKED로 격리한다. 격리는 작업 행만 바꿔 Payment·Leg·Attempt는 격리 시점 상태 그대로 남는다. 반영 트랜잭션이 커밋되면(확정이든 재예약이든) 횟수는 0이 된다.
@@ -222,7 +221,7 @@
 - **취소 원장 `source_ref` 형식**: `CANCEL:<provider>:<cancelExtTxId>`다(설계 문서의 `<provider>:CANCEL:<id>`를 바꿨다). 결제사 이름은 `^[A-Za-z0-9_-]{1,16}$`를 따라야 하고 `CANCEL`은 예약어라 결제사 이름으로 쓸 수 없다. 승인 `source_ref`(`<provider>:<extTxId>`)와 접두어로 구분돼 충돌하지 않는다.
 - **반영 실패 백오프는 증가 전의 횟수를 쓴다**: 첫 실패는 5초, 둘째는 15초이며 셋째에서 격리한다.
 - **재시도 시각은 MICROS로 절삭한다**: `DATETIME(6)` 저장과 응답·감사 로그의 시각이 어긋나지 않게 한다.
-- **취소 응답은 경로별로 정한다**: 직접 시작한 요청은 자기 TX2 결과, 새 키가 CANCELING·CANCELED를 만나면 잠금 시점의 상태, 같은 키 재요청은 현재 상태다(위 "동시 취소의 보장 범위").
+- **취소 응답은 경로별로 정한다**: 직접 시작한 요청은 자기 TX2 결과, 새 키가 CANCELING·CANCELED를 만나면 잠금 시점의 상태, 같은 키 재요청은 현재 상태다(위 "동시 취소의 보장 범위"). (Phase 6b부터 같은 키 재요청은 취소 건의 상태로 답한다.)
 - **운영 목록 조회 입력 규칙(최종 리뷰 2차 M-1, M-2, L-1)**: `from`/`to`는 원본 값으로 `from <= to`를 검증한 뒤 마이크로초로 올림해 `from <= created_at < to`로 비교한다(절삭 금지). 올림 후 `1000-01-01T00:00:00Z` ~ `9999-12-31T23:59:59.999999Z` 밖이면 조회 전에 400이다. `state`/`outcome`을 빈 값으로 보내면 400, 생략하면 필터 없음이다.
 - **운영 헤더는 각각 정확히 한 번**: `X-Ops-Token`과 `X-Operator-Id`가 중복되면 인증 실패(401)다.
 - **존재하지 않는 운영 경로(최종 리뷰 F-1)**: 인증이 라우팅보다 먼저라 `/v1/ops/**`의 없는 경로도 토큰이 없으면 401(`OPS_UNAUTHORIZED`), 유효한 토큰이면 404다. 매칭 컨트롤러가 없으면 컨트롤러 예외 처리기가 동작하지 않아 인터셉터가 401 ProblemDetail을 직접 쓴다(본문은 컨트롤러 경로와 같은 공용 생성 지점을 쓰고 토큰은 담지 않는다). 이전에는 이 경우 500이 나갔다.

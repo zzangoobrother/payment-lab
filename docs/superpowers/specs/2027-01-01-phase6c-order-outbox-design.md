@@ -124,6 +124,7 @@
   - `items`는 0~100개. `itemRef`는 1~64자이고 공백만 있을 수 없으며 중복 불가. `listAmount`는 양수, `productDiscount`는 0 이상 `listAmount` 이하
   - 품목이 있으면 (`listAmount` − `productDiscount`)의 합 − `couponDiscount` = `amount`. 품목이 없으면 `couponDiscount`는 0이어야 한다
   - 알 수 없는 필드, 소수 금액, 중복 키는 거절한다
+  - 본문의 필드는 모두 필수다. 품목이 없으면 `items`를 빈 배열로 보낸다. 본문은 JSON이고 128KB 이하이며, `itemRef`에 짝 없는 서로게이트가 있으면 400이다
 
 **주문 서비스의 처리**
 1. 트랜잭션에서 주문과 품목을 `PAYMENT_PENDING`, `registered_at` NULL로 저장하고 `registration_id`(UUID)를 한 번만 만든다. 같은 번호가 있으면 내용을 비교한다. 다르면 409 `ORDER_CONFLICT`다. 동시에 만들다 유일 제약에서 진 쪽은 새 트랜잭션에서 다시 읽어 비교한다.
@@ -159,8 +160,8 @@
 |---|---|---|
 | `PAYMENT_PENDING` | 결제 전 | `payment_id` NULL, 취소액 0, `last_sequence` 0 |
 | `PAID` | 결제 완료 | `payment_id` 있음, 취소액 0 |
-| `PARTIALLY_CANCELED` | 일부 취소 | 취소액이 0보다 크고 `amount`보다 작다 |
-| `CANCELED` | 전액 취소 | 취소액 = `amount` |
+| `PARTIALLY_CANCELED` | 일부 취소 | `payment_id` 있음, 취소액이 0보다 크고 `amount`보다 작다 |
+| `CANCELED` | 전액 취소 | `payment_id` 있음, 취소액 = `amount` |
 
 ### 5.4 Outbox 스키마 (결제 V16)
 

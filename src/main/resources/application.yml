@@ -66,6 +66,14 @@ payment:
     # 운영 API 인증 토큰. 비어 있으면 운영 API 전체가 401이다. 값은 환경 변수로만 주입한다
     token: ${PAYMENT_OPS_TOKEN:}
 
+  outbox:
+    # 결제 확정을 알릴 주문 서비스 주소. 비어 있으면 보내지 않는다
+    order-service-url: ${PAYMENT_ORDER_SERVICE_URL:}
+    # 이벤트 수신 API의 비밀값(X-Service-Token). 주소가 있는데 비면 기동에 실패한다
+    order-service-token: ${ORDER_PAYMENT_EVENT_TOKEN:}
+    connect-timeout: 300ms
+    read-timeout: 2s
+
   order:
     # 주문 서비스가 주문을 등록할 때의 비밀값(X-Service-Token). 비어 있으면 등록 API 전체가 401이다
     registration-token: ${PAYMENT_ORDER_REGISTRATION_TOKEN:}

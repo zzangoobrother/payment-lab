@@ -56,10 +56,11 @@ public class AttemptResultApplier {
     private final CompensationPolicy compensationPolicy;
     private final PaymentCancelRepository cancels;
     private final CancelFinalizer finalizer;
+    private final PaymentEvents events;
 
     public AttemptResultApplier(PaymentEntryRepository entries, PointLegSettlement pointLegs,
             PaymentAttemptRepository attempts, RecoveryScheduling recovery, CompensationPolicy compensationPolicy,
-            PaymentCancelRepository cancels, CancelFinalizer finalizer) {
+            PaymentCancelRepository cancels, CancelFinalizer finalizer, PaymentEvents events) {
         this.entries = entries;
         this.pointLegs = pointLegs;
         this.attempts = attempts;
@@ -67,6 +68,7 @@ public class AttemptResultApplier {
         this.compensationPolicy = compensationPolicy;
         this.cancels = cancels;
         this.finalizer = finalizer;
+        this.events = events;
     }
 
     /** 확정 미처리로 닫은 보상 시도 뒤의 처리. */
@@ -102,6 +104,7 @@ public class AttemptResultApplier {
             ledgers.add(new LegLedger(point, use, null));
         }
         payment.markPaid(ledgers, now);
+        events.paid(payment, now);
     }
 
     /** 카드 승인 기록은 둔 채 POINT Leg만 실패시키고 보상 취소를 시작한다. 예약·계정·Lot·포인트 원장은 건드리지 않는다. */

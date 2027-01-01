@@ -47,18 +47,21 @@ import tools.jackson.databind.json.JsonMapper;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 // 컨테이너의 첫 응답이 느려도 흔들리지 않게 읽기 제한을 늘린다. 선점 기한은 묶음의 최대 전송 시간보다 길어야 한다
 @TestPropertySource(properties = {"payment.outbox.order-service-token=" + OrderServiceContainer.EVENT_TOKEN,
-        "payment.outbox.sender-enabled=false", "payment.outbox.read-timeout=10s", "payment.outbox.lease=5m"})
+        "payment.outbox.sender-enabled=false", "payment.outbox.read-timeout=10s",
+        "payment.outbox.lease=" + OrderOutboxAcceptanceTest.LEASE_MINUTES + "m"})
 class OrderOutboxAcceptanceTest extends IntegrationTest {
 
     private static final long MEMBER_ID = 1L;
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
-    private static final Duration LEASE = Duration.ofMinutes(5);
+    static final int LEASE_MINUTES = 5;
     private static final OrderServiceRelay RELAY = new OrderServiceRelay();
 
     /** 설계 5.2의 예시. 85,000원이고 B의 몫은 34,000원이다. */
     private static final List<Item> EXAMPLE = List.of(new Item("A", 60_000, 6_000), new Item("B", 40_000, 4_000));
 
     private static OrderServiceContainer orderService;
+    /** 한 번 뜨지 못했으면 남은 테스트가 기동 제한 시간을 되풀이해 기다리지 않게 한다. */
+    private static boolean startFailed;
     private static SingleConnectionDataSource orderDataSource;
 
     private record Item(String itemRef, long listAmount, long productDiscount) {
@@ -110,8 +113,15 @@ class OrderOutboxAcceptanceTest extends IntegrationTest {
     }
 
     private void startContainer() {
+        assertThat(startFailed).as("앞 테스트에서 주문 서비스가 뜨지 못했습니다").isFalse();
         OrderServiceContainer container = OrderServiceContainer.create(port);
-        container.start();
+        try {
+            container.start();
+        } catch (RuntimeException e) {
+            startFailed = true;
+            container.stop();
+            throw e;
+        }
         orderService = container;
         RELAY.target(container.url());
     }
@@ -326,7 +336,7 @@ class OrderOutboxAcceptanceTest extends IntegrationTest {
         try {
             Future<RunResult> first = executor.submit(() -> sender.runOnce());
             assertThat(held.forwarded().await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
-            testTime.advance(LEASE.plusSeconds(1));
+            testTime.advance(Duration.ofMinutes(LEASE_MINUTES).plusSeconds(1));
 
             assertThat(sender.runOnce()).isEqualTo(RunResult.MORE);
 

@@ -10,7 +10,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -28,8 +27,8 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class OrderServiceRelay implements AutoCloseable {
 
-    /** 전달을 마친 요청 하나. status는 주문 서비스가 답한 코드다. */
-    public record Forwarded(String body, int status) {
+    /** 전달을 마친 요청 하나. body는 받은 바이트 그대로, status는 주문 서비스가 답한 코드다. */
+    public record Forwarded(byte[] body, int status) {
     }
 
     /** 붙잡은 응답. forwarded가 열리면 주문 서비스는 이미 답했고, release를 열면 그 답을 돌려준다. */
@@ -117,8 +116,7 @@ public final class OrderServiceRelay implements AutoCloseable {
             Held held = holdNext.getAndSet(null);
             boolean drop = dropNext.getAndSet(false);
             HttpResponse<byte[]> response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
-            forwarded.add(new Forwarded(new String(body, StandardCharsets.UTF_8),
-                    response.statusCode()));
+            forwarded.add(new Forwarded(body, response.statusCode()));
             if (held != null) {
                 held.forwarded().countDown();
                 held.release().await(TIMEOUT.toSeconds(), TimeUnit.SECONDS);

@@ -53,6 +53,11 @@ tasks.test {
     dependsOn(":mock-gateway:bootJar", ":order-service:bootJar")
     systemProperty("mockpg.dir", project(":mock-gateway").projectDir.absolutePath)
     systemProperty("orderservice.dir", project(":order-service").projectDir.absolutePath)
+    // 컨테이너로 띄우는 jar다. 입력으로 두지 않으면 그 모듈만 고쳤을 때 UP-TO-DATE로 건너뛴다
+    inputs.files(
+        project(":mock-gateway").layout.buildDirectory.file("libs/mock-gateway.jar"),
+        project(":order-service").layout.buildDirectory.file("libs/order-service.jar"),
+    ).withPathSensitivity(PathSensitivity.NONE)
     // 알림 규칙과 대시보드를 검사하는 테스트가 읽는다. 입력으로 두지 않으면 이 파일만 고쳤을 때 UP-TO-DATE로 건너뛴다
     inputs.dir("monitoring").withPathSensitivity(PathSensitivity.RELATIVE)
 }

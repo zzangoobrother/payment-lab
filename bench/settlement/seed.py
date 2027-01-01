@@ -118,6 +118,11 @@ def cancel(sequences, first_entry_id, day):
     """
     environment.sql('CREATE TABLE IF NOT EXISTS mockpg.bench_cancel (n INT PRIMARY KEY, entry_id INT); '
                     'TRUNCATE mockpg.bench_cancel')
+    # V15부터 전액 취소한 Leg는 누적 취소액이 Leg 금액이다. V15 전의 jar가 만든 DB에는 열이 없다
+    has_canceled_amount = environment.sql(
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'payment_lab' "
+        "AND table_name = 'payment_leg' AND column_name = 'canceled_amount'") != [['0']]
+    canceled_amount = ', l.canceled_amount = l.amount' if has_canceled_amount else ''
     values = ','.join(f'({n},{first_entry_id + i})' for i, n in enumerate(sequences))
     environment.sql(f'INSERT INTO mockpg.bench_cancel VALUES {values}')
     at = f"TIMESTAMPADD(MINUTE, 1, TIMESTAMPADD(DAY, DATEDIFF('{day}', DATE(a.created_at)), a.created_at))"
@@ -134,7 +139,7 @@ INSERT INTO payment_entry (id, leg_id, attempt_id, action, amount, source_ref, c
 UPDATE payment p JOIN mockpg.bench_cancel c ON c.n = p.id JOIN payment_attempt a ON a.id = c.entry_id
   SET p.status = 'CANCELED', p.updated_at = a.created_at;
 UPDATE payment_leg l JOIN mockpg.bench_cancel c ON c.n = l.id
-  SET l.status = 'CANCELED', l.active_attempt_id = c.entry_id""")
+  SET l.status = 'CANCELED', l.active_attempt_id = c.entry_id{canceled_amount}""")
     for name, db in environment.MOCK_DB.items():
         environment.sql(f"""
 INSERT INTO mock_cancellation (cancel_request_id, original_ext_tx_id, status, amount, cancel_ext_tx_id,

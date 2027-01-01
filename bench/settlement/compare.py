@@ -341,10 +341,12 @@ def audit(input_name, row_count):
         f"WHERE (a.status <> 'ACQUIRED' OR r.status <> 'ACCEPTED'){scope}"), 0)
     check('② 제외된 확정 행', number(f'{lines} WHERE (NOT l.counted OR l.exclusion IS NOT NULL){scope}'), 0)
 
+    # 전액 취소(CANCEL 원장의 합 = 승인 금액)된 Leg만 매입에서 빠진다. 일부 취소한 Leg는 승인 원금으로 청구한다.
+    # V15 전의 jar가 만든 DB에도 돌아야 하므로 원장만 본다
     ledger = pairs(
         'SELECT a.provider, SUM(e.amount) FROM payment_entry e JOIN payment_attempt a ON a.id = e.attempt_id '
-        "WHERE e.action = 'AUTHORIZE' AND NOT EXISTS (SELECT 1 FROM payment_entry c WHERE c.leg_id = e.leg_id "
-        "AND c.action = 'CANCEL') GROUP BY a.provider")
+        "WHERE e.action = 'AUTHORIZE' AND e.amount <> (SELECT COALESCE(SUM(c.amount), 0) FROM payment_entry c "
+        "WHERE c.leg_id = e.leg_id AND c.action = 'CANCEL') GROUP BY a.provider")
     if input_name == 'mismatch':
         ledger.pop(('B',), None)
     check('③ 항목의 매입 합계', pairs(

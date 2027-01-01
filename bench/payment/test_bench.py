@@ -4,16 +4,20 @@ import http.client
 import http.server
 import io
 import json
+import os
 import pathlib
 import socket
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 import audit
 import bench
+import cancel_kill
 import channel
 import environment
 import faults
@@ -637,6 +641,119 @@ class MeasurementTest(unittest.TestCase):
         for extra_argv, delay in (((), 100), (('--delay', '300'), 300)):
             _, result, _ = self.measure('channel', {'valid': True, 'passed': True}, extra_argv=extra_argv)
             self.assertEqual(delay, result['delay_ms'], extra_argv)
+
+
+class CancelKillTest(unittest.TestCase):
+    """강제 종료 실험의 판정 함수."""
+
+    CLEAN = {**{key: 0 for key in cancel_kill.CRITERIA}, 'in_progress_at_kill': 3,
+             'compared_cancels': 900, 'compared_provider_cancels': 900}
+
+    def test_next_action(self):
+        cases = {(200, None): 'done', (202, None): 'same-key', (409, 'CANCEL_IN_PROGRESS'): 'same-key',
+                 (503, 'PROVIDER_UNAVAILABLE'): 'same-key', (None, None): 'same-key',
+                 (422, 'CANCEL_REJECTED'): 'new-key', (409, 'ITEM_ALREADY_CANCELED'): 'fail', (500, None): 'fail'}
+        for (status, code), expected in cases.items():
+            self.assertEqual(expected, cancel_kill.next_action(status, code), (status, code))
+
+    def test_clean_counts_pass(self):
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, cancel_kill.verdict(self.CLEAN))
+
+    def test_every_criterion_alone_fails_and_is_named(self):
+        # 설계 6.2 기준 표의 항목과 클라이언트가 본 것
+        expected = {'items_without_one_completed', 'payments_not_canceled', 'other_status_cancels',
+                    'rejected_cancels', 'not_processed_with_effects', 'over_canceled', 'cancel_sum_mismatch',
+                    'leg_canceled_amount_mismatch', 'cancel_record_mismatch', 'provider_record_mismatch',
+                    'completed_without_one_restore', 'member_balance_changed', 'parked_tasks', 'unsettled',
+                    'unfinished_items', 'unexpected_responses'}
+        self.assertEqual(expected, set(cancel_kill.CRITERIA))
+        for key, label in cancel_kill.CRITERIA.items():
+            result = cancel_kill.verdict({**self.CLEAN, key: 1})
+            self.assertEqual((True, False, [f'{label}: 1']), (result['valid'], result['passed'], result['failed']), key)
+
+    def test_a_kill_without_cancels_in_progress_is_invalid(self):
+        for value in (0, None):
+            result = cancel_kill.verdict({**self.CLEAN, 'in_progress_at_kill': value})
+            self.assertEqual((False, False), (result['valid'], result['passed']), value)
+            self.assertIn('무효', result['failed'][0])
+
+    def test_nothing_compared_is_a_failure(self):
+        for key in ('compared_cancels', 'compared_provider_cancels'):
+            result = cancel_kill.verdict({**self.CLEAN, key: 0})
+            self.assertEqual((False, 1), (result['passed'], len(result['failed'])), key)
+
+    def test_an_unchecked_criterion_is_a_failure(self):
+        counts = dict(self.CLEAN)
+        del counts['over_canceled']
+        result = cancel_kill.verdict(counts)
+        self.assertFalse(result['passed'])
+        self.assertIn('확인하지 못함', result['failed'][0])
+
+    def test_every_sql_check_has_a_criterion(self):
+        checks = cancel_kill.checks(300, 30)
+        measured_by_client = {'unfinished_items', 'unexpected_responses'}
+        self.assertEqual(set(cancel_kill.CRITERIA) - measured_by_client | set(cancel_kill.COMPARED), set(checks))
+
+
+class CancelClientTest(unittest.TestCase):
+
+    def run_client(self, answers):
+        sent = []
+
+        def send(task):
+            sent.append((task['item'], task['key']))
+            return answers[task['item']].pop(0)
+
+        tasks = [{'item': item, 'key': f'k-{item}'} for item in answers]
+        client = cancel_kill.Client(tasks, send, threads=2, retry_seconds=0.01)
+        client.start()
+        self.assertTrue(client.wait(lambda: False, 5))
+        client.stop()
+        return client, sent
+
+    def test_same_key_until_answered_and_a_new_key_after_rejection(self):
+        client, sent = self.run_client({
+            'A': [(None, None), (202, None), (409, 'CANCEL_IN_PROGRESS'), (200, None)],
+            'B': [(422, 'CANCEL_REJECTED'), (200, None)]})
+        self.assertEqual({'k-A'}, {key for item, key in sent if item == 'A'})
+        self.assertEqual(2, len({key for item, key in sent if item == 'B'}))
+        self.assertEqual((2, 1, 0, []), (client.done, client.new_keys, client.remaining, client.unexpected))
+
+    def test_an_unexpected_answer_is_recorded_and_not_counted_as_done(self):
+        client, _ = self.run_client({'A': [(500, None)]})
+        self.assertEqual((0, 1), (client.done, len(client.unexpected)))
+
+
+class CancelPostTest(unittest.TestCase):
+
+    def test_an_error_without_json_is_an_answer_and_a_cut_connection_is_not(self):
+        error = urllib.error.HTTPError('http://x', 500, 'x', {}, io.BytesIO(b'<html>'))
+        for raised, expected in ((error, (500, {})), (ConnectionRefusedError(), (None, None))):
+            with mock.patch.object(urllib.request, 'urlopen', side_effect=raised):
+                self.assertEqual(expected, cancel_kill.post('/x', {}, {}), raised)
+
+
+class MockFaultTest(unittest.TestCase):
+    """장애 주입은 이 명령에서만 켜지고, 중간에 끊겨도 기본값으로 돌아간다."""
+
+    def test_compose_defaults_to_off_on_both_mocks(self):
+        text = (REPO / 'bench/payment/compose.yml').read_text()
+        self.assertEqual(2, text.count('MOCKPG_ADMIN_FAULT_INJECTION_ENABLED: "${BENCH_MOCK_FAULTS:-false}"'))
+
+    def test_faults_are_restored_when_the_run_is_interrupted(self):
+        for error in (KeyboardInterrupt, SystemExit, RuntimeError):
+            seen = []
+            with mock.patch.object(environment, 'compose',
+                                   side_effect=lambda *args: seen.append((os.environ.get('BENCH_MOCK_FAULTS'), args))), \
+                    mock.patch.object(environment, 'wait_mocks'), \
+                    mock.patch.object(cancel_kill, 'require_faults'), \
+                    self.assertRaises(error):
+                with cancel_kill.mock_faults():
+                    raise error()
+            self.assertEqual(['true', 'false'], [value for value, _ in seen], error)
+            for _, args in seen:
+                self.assertEqual(('up', '-d', '--force-recreate', '--no-deps', 'mock-a', 'mock-b'), args)
+            self.assertNotIn('BENCH_MOCK_FAULTS', os.environ)
 
 
 class ChannelTest(unittest.TestCase):

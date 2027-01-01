@@ -2,10 +2,11 @@ package com.paymentlab.payment.application;
 
 import com.paymentlab.gateway.port.CancellationRequest;
 import com.paymentlab.gateway.routing.ProviderCircuits;
-import com.paymentlab.payment.domain.LegLedger;
+import com.paymentlab.payment.domain.CancelStatus;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
-import com.paymentlab.payment.domain.PaymentEntry;
+import com.paymentlab.payment.domain.PaymentCancel;
+import com.paymentlab.payment.domain.PaymentCancelItem;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import com.paymentlab.payment.domain.PaymentLeg;
@@ -13,13 +14,16 @@ import com.paymentlab.payment.domain.PaymentMethod;
 import com.paymentlab.payment.domain.PaymentStatus;
 import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
-import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
+import com.paymentlab.payment.infrastructure.PaymentCancelItemRepository;
+import com.paymentlab.payment.infrastructure.PaymentCancelRepository;
 import com.paymentlab.payment.infrastructure.PaymentLegRepository;
 import com.paymentlab.payment.infrastructure.PaymentOwner;
+import com.paymentlab.payment.infrastructure.PaymentQuoteLineRepository;
 import com.paymentlab.payment.infrastructure.PaymentRepository;
 import com.paymentlab.shared.idempotency.IdempotencyRequest;
 import com.paymentlab.shared.idempotency.IdempotencyRequestRepository;
 import com.paymentlab.shared.idempotency.PayloadHasher;
+import com.paymentlab.shared.money.Money;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -31,8 +35,8 @@ import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 취소 TX1. 멱등 행을 확인하고 Payment → Leg를 잠근 뒤 취소 Attempt와 복구 작업을 만든다.
- * 포인트 단독 결제는 결제사 호출이 없어 이 트랜잭션에서 복원까지 마치고 CANCELED로 끝낸다.
+ * 취소 TX1. 멱등 행을 확인하고 Payment → Leg를 잠근 뒤 취소 건, 취소 Attempt, 복구 작업을 만든다.
+ * 카드 몫이 없으면(포인트 단독 결제 등) 결제사 호출이 없어 이 트랜잭션에서 확정까지 끝낸다.
  * CancelService와 다른 빈이어야 프록시를 거쳐 트랜잭션 경계가 지켜진다.
  */
 @Service
@@ -47,14 +51,17 @@ public class CancelPreparation {
     private final RecoveryScheduling recovery;
     private final CancelHooks hooks;
     private final ProviderCircuits circuits;
-    private final PaymentEntryRepository entries;
-    private final PointLegSettlement pointLegs;
+    private final PaymentCancelRepository cancels;
+    private final PaymentCancelItemRepository cancelItems;
+    private final PaymentQuoteLineRepository quoteLines;
+    private final CancelFinalizer finalizer;
     private final Clock clock;
 
     public CancelPreparation(PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
             RecoveryScheduling recovery, CancelHooks hooks, ProviderCircuits circuits,
-            PaymentEntryRepository entries, PointLegSettlement pointLegs, Clock clock) {
+            PaymentCancelRepository cancels, PaymentCancelItemRepository cancelItems,
+            PaymentQuoteLineRepository quoteLines, CancelFinalizer finalizer, Clock clock) {
         this.payments = payments;
         this.legs = legs;
         this.attempts = attempts;
@@ -62,8 +69,10 @@ public class CancelPreparation {
         this.recovery = recovery;
         this.hooks = hooks;
         this.circuits = circuits;
-        this.entries = entries;
-        this.pointLegs = pointLegs;
+        this.cancels = cancels;
+        this.cancelItems = cancelItems;
+        this.quoteLines = quoteLines;
+        this.finalizer = finalizer;
         this.clock = clock;
     }
 
@@ -91,8 +100,13 @@ public class CancelPreparation {
         return switch (payment.status()) {
             case PAID -> start(command, payment, payloadHash, now);
             case CANCELING, CANCELED -> {
-                // 새 시도를 만들지 않는다. 같은 키 재생이 같은 응답을 받도록 멱등 행만 남긴다
-                saveIdempotencyRow(command, payloadHash, paymentId, now);
+                // 새 시도를 만들지 않는다. 같은 키 재생이 같은 응답을 받도록 멱등 행만 남긴다.
+                // 진행 중이거나 마지막으로 완료된 취소 건에 연결한다(취소 건이 없던 때의 취소면 null)
+                Long observed = cancels.findFirstByPaymentIdAndStatusInOrderByIdDesc(paymentId,
+                        List.of(CancelStatus.IN_PROGRESS, CancelStatus.COMPLETED))
+                        .map(PaymentCancel::id)
+                        .orElse(null);
+                saveIdempotencyRow(command, payloadHash, paymentId, observed, now);
                 // 응답은 잠금을 쥔 지금의 상태로 정한다. 커밋 뒤에 다시 조회하면 첫 요청의 완료가 섞여 들어온다
                 yield PreparedCancel.observed(paymentId, lockedView(payment),
                         payment.status() == PaymentStatus.CANCELED ? CancelResultKind.CANCELED
@@ -114,18 +128,37 @@ public class CancelPreparation {
         return replay(row, PayloadHasher.hashCancel(command.paymentId()));
     }
 
+    /**
+     * 남은 금액 전부를 대상으로 취소 건을 만든다. 카드 몫이 있으면 카드 취소를 시작하고 POINT Leg는 결과 반영 때
+     * 복원한다. 카드 몫이 0이면(포인트 단독 결제 포함) 결제사 호출·회로 검사·Attempt·복구 작업 없이 이
+     * 트랜잭션에서 확정까지 끝낸다.
+     */
     private PreparedCancel start(CancelCommand command, Payment payment, String payloadHash, Instant now) {
         long paymentId = payment.id();
         // Payment 잠금을 쥔 채 읽는다. Leg 상태는 Payment 잠금 아래에서만 바뀐다
         List<PaymentLeg> paymentLegs = legs.findByPaymentIdOrderByIdAsc(paymentId);
-        // 허용 조합은 {CARD}, {CARD, POINT}, {POINT}다. CARD Leg가 있으면 카드 취소를 시작하고 POINT Leg는 결과 반영 때 복원한다
+        if (paymentLegs.isEmpty()) {
+            throw new IllegalStateException("취소할 Leg가 없습니다: paymentId=" + paymentId);
+        }
+        // 허용 조합은 {CARD}, {CARD, POINT}, {POINT}다
         Optional<PaymentLeg> cardLeg = paymentLegs.stream()
                 .filter(found -> found.method() == PaymentMethod.CARD)
-                .findFirst();
-        if (cardLeg.isEmpty()) {
-            return cancelPointsOnly(command, payment, payloadHash, now);
+                .findFirst()
+                .map(found -> legs.findForUpdateById(found.id()).orElseThrow());
+        Money cardShare = cardLeg.map(CancelPreparation::remaining).orElse(Money.ZERO);
+        Money pointShare = paymentLegs.stream()
+                .filter(found -> found.method() == PaymentMethod.POINT)
+                .findFirst()
+                .map(CancelPreparation::remaining)
+                .orElse(Money.ZERO);
+        if (!cardShare.isPositive()) {
+            PaymentCancel cancel = saveCancel(paymentId, cardShare, pointShare, null, now);
+            payment.startCancel(now);
+            finalizer.complete(payment, cancel, cardLeg.orElse(null), null, now);
+            saveIdempotencyRow(command, payloadHash, paymentId, cancel.id(), now);
+            return PreparedCancel.completedLocally(paymentId, cancel.id());
         }
-        PaymentLeg leg = legs.findForUpdateById(cardLeg.get().id()).orElseThrow();
+        PaymentLeg leg = cardLeg.orElseThrow();
 
         long legId = leg.id();
         AuthorizationReference reference = attempts.findAuthorizationReferenceByLegId(legId)
@@ -146,29 +179,29 @@ public class CancelPreparation {
         int attemptNo = attempts.maxAttemptNo(legId, "CANCEL") + 1;
         String merchantRequestId = UUID.randomUUID().toString();
         PaymentAttempt attempt = attempts.save(
-                PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(), merchantRequestId, leg.amount(), now));
+                PaymentAttempt.cancelSending(legId, attemptNo, reference.provider(), merchantRequestId, cardShare, now));
+        PaymentCancel cancel = saveCancel(paymentId, cardShare, pointShare, attempt.id(), now);
         leg.startCancel(attempt.id());
         payment.startCancel(now);
         // 첫 조회는 SENDING lease가 끝나는 시각에 맞춘다. 요청 경로가 끝내지 못해도 작업이 남는다
         recovery.scheduleInquiry(attempt.id(), RecoveryScheduling.INQUIRE_CANCELLATION, attempt.leaseUntil(), now);
-        saveIdempotencyRow(command, payloadHash, paymentId, now);
+        saveIdempotencyRow(command, payloadHash, paymentId, cancel.id(), now);
 
-        return PreparedCancel.started(paymentId, attempt.id(),
-                new CancellationRequest(reference.provider(), merchantRequestId, reference.extTxId(), leg.amount(),
+        return PreparedCancel.started(paymentId, cancel.id(), attempt.id(),
+                new CancellationRequest(reference.provider(), merchantRequestId, reference.extTxId(), cardShare,
                         attempt.createdAt()));
     }
 
-    /** 포인트 단독 결제 취소. 회로 검사·Attempt·복구 작업 없이 복원 → CANCELED까지 이 트랜잭션에서 끝낸다. */
-    private PreparedCancel cancelPointsOnly(CancelCommand command, Payment payment, String payloadHash,
-            Instant now) {
-        PaymentLeg pointLeg = pointLegs.lockPointLeg(payment.id())
-                .orElseThrow(() -> new IllegalStateException("취소할 Leg가 없습니다: paymentId=" + payment.id()));
-        PaymentEntry use = entries.findAuthorization(pointLeg.id()).orElse(null);
-        payment.startCancel(now);
-        PaymentEntry restored = pointLegs.restore(payment, pointLeg, now);
-        payment.markCanceled(List.of(new LegLedger(pointLeg, use, restored)), now);
-        saveIdempotencyRow(command, payloadHash, payment.id(), now);
-        return PreparedCancel.completedLocally(payment.id());
+    private static Money remaining(PaymentLeg leg) {
+        return leg.amount().minus(leg.canceledAmount());
+    }
+
+    /** 취소 건을 저장한다. 확정본이 있는 결제면 모든 품목이 대상이다. */
+    private PaymentCancel saveCancel(long paymentId, Money cardShare, Money pointShare, Long attemptId, Instant now) {
+        PaymentCancel cancel = cancels.save(PaymentCancel.start(paymentId, cardShare, pointShare, attemptId, now));
+        quoteLines.findByPaymentId(paymentId)
+                .forEach(line -> cancelItems.save(PaymentCancelItem.of(cancel.id(), line.id())));
+        return cancel;
     }
 
     /** Payment 잠금을 쥔 채 잠근 Payment와 새로 읽은 Leg로 응답 본문을 만든다. */
@@ -179,9 +212,10 @@ public class CancelPreparation {
         return new PaymentView(payment.id(), payment.status(), payment.amount(), legViews, payment.updatedAt());
     }
 
-    private void saveIdempotencyRow(CancelCommand command, String payloadHash, long paymentId, Instant now) {
+    private void saveIdempotencyRow(CancelCommand command, String payloadHash, long paymentId, Long cancelId,
+            Instant now) {
         idempotencyRequests.save(IdempotencyRequest.of(command.caller().idempotencyScope(), OPERATION_CANCEL_PAYMENT,
-                command.idempotencyKey(), payloadHash, paymentId, now));
+                command.idempotencyKey(), payloadHash, paymentId, cancelId, now));
         // 유일 제약 위반을 커밋 전에, 이 메서드 안에서 드러내기 위해 flush한다
         idempotencyRequests.flush();
     }
@@ -196,7 +230,7 @@ public class CancelPreparation {
             throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_KEY_REUSED,
                     "같은 멱등 키가 다른 요청 내용으로 사용되었습니다");
         }
-        return PreparedCancel.replay(row.paymentId());
+        return PreparedCancel.replay(row.paymentId(), row.paymentCancelId());
     }
 
     /** 남의 결제는 없는 결제와 같은 오류다. 회원과 채널은 바뀌지 않으므로 잠근 뒤에 다시 검사하지 않는다. */

@@ -79,8 +79,9 @@ class PointSchemaTest extends IntegrationTest {
         assertViolation(catchThrowable(() -> ledger.saveAndFlush(
                 PointLedgerEntry.use(MEMBER, Money.won(100), 5L, NOW))),
                 MYSQL_DUPLICATE_ENTRY, "uk_point_ledger_ref_action");
-        // 같은 Leg의 RESTORE는 action이 달라 허용된다
-        ledger.saveAndFlush(PointLedgerEntry.restore(MEMBER, Money.won(100), 5L, NOW));
+        // 참조가 같아도 action이 다르면 허용된다. 지금의 복원은 다른 참조를 쓰므로 같은 참조의 행을 직접 만든다
+        assertThat(jdbcTemplate.update("INSERT INTO point_ledger (member_id, action, delta, ref_type, ref_id,"
+                + " created_at) VALUES (?, 'RESTORE', 100, 'PAYMENT_LEG', '5', ?)", MEMBER, AT)).isEqualTo(1);
     }
 
     @Test

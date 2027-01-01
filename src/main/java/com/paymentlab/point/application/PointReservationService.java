@@ -9,17 +9,23 @@ import com.paymentlab.point.domain.PointLot;
 import com.paymentlab.point.domain.PointReservation;
 import com.paymentlab.point.domain.PointReservationLot;
 import com.paymentlab.point.domain.PointReservationStatus;
+import com.paymentlab.point.domain.PointRestoreLot;
+import com.paymentlab.point.domain.RestoreAllocator;
+import com.paymentlab.point.domain.RestoreAllocator.LotRestore;
 import com.paymentlab.point.infrastructure.PointAccountRepository;
 import com.paymentlab.point.infrastructure.PointLedgerRepository;
 import com.paymentlab.point.infrastructure.PointLotRepository;
 import com.paymentlab.point.infrastructure.PointReservationLotRepository;
 import com.paymentlab.point.infrastructure.PointReservationRepository;
+import com.paymentlab.point.infrastructure.PointRestoreLotRepository;
 import com.paymentlab.shared.money.Money;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
@@ -41,16 +47,18 @@ public class PointReservationService {
     private final PointLedgerRepository ledger;
     private final PointReservationRepository reservations;
     private final PointReservationLotRepository reservationLots;
+    private final PointRestoreLotRepository restoreLots;
     private final Clock clock;
 
     public PointReservationService(PointAccountRepository accounts, PointLotRepository lots,
             PointLedgerRepository ledger, PointReservationRepository reservations,
-            PointReservationLotRepository reservationLots, Clock clock) {
+            PointReservationLotRepository reservationLots, PointRestoreLotRepository restoreLots, Clock clock) {
         this.accounts = accounts;
         this.lots = lots;
         this.ledger = ledger;
         this.reservations = reservations;
         this.reservationLots = reservationLots;
+        this.restoreLots = restoreLots;
         this.clock = clock;
     }
 
@@ -149,68 +157,107 @@ public class PointReservationService {
     }
 
     /**
-     * 확정한 포인트를 원래 Lot으로 복원한다(설계 5.6). 이미 만료된 Lot의 몫은 같은 트랜잭션에서 만료한다.
-     * 이미 RESTORED면 회원·금액·RESTORE 원장이 기대값과 맞는지 확인한 뒤 아무것도 바꾸지 않고 ALREADY_RESTORED다.
-     * 상태만 RESTORED이고 근거가 없으면 예외다. 결제 원장(payment_entry)은 호출자가 쓴다.
-     * memberId와 amount는 호출자가 결제 원본(Payment 회원, POINT Leg 금액)에서 넘긴다.
+     * 취소 건 하나의 몫만큼 만료가 늦은 적립분부터 복원한다. 이미 만료된 Lot의 몫은 같은 트랜잭션에서 만료한다.
+     * 모두 복원되면 예약은 RESTORED, 아니면 CONFIRMED를 유지한다. 같은 취소 건으로 다시 부르면 RESTORE 원장과
+     * 나눈 결과의 합이 기대값과 같을 때만 아무것도 바꾸지 않고 ALREADY_RESTORED다. 결제 원장(payment_entry)은
+     * 호출자가 쓴다. memberId와 legAmount는 호출자가 결제 원본에서, amount는 취소 건의 포인트 몫에서 넘긴다.
      * 검사를 모두 마친 뒤에 상태를 바꾼다.
      *
      * @throws IllegalStateException 예약·계정이 없거나, CONFIRMED·RESTORED가 아니거나, 예약의 회원·금액이 결제 기대값과
      *         다르거나, USE 원장이 없거나 어긋나거나, 배분 합계가 예약 금액과 다르거나, 배분 Lot이 회원 소유가 아니거나,
-     *         Lot의 적립액을 넘겨 복원하게 될 때. 이미 RESTORED인데 회원·금액·RESTORE 원장이 어긋날 때
+     *         남은 복원 가능액이나 Lot의 적립액을 넘겨 복원하게 될 때. 이 취소 건의 기록이 기대값과 어긋날 때
      */
-    public RestoreOutcome restore(long legId, long memberId, Money amount) {
+    public RestoreOutcome restore(long legId, long memberId, Money legAmount, long cancelId, Money amount) {
         PointReservation reservation = reservations.findByLegIdForUpdate(legId)
                 .orElseThrow(() -> new IllegalStateException("포인트 예약이 없습니다: legId=" + legId));
-        boolean alreadyRestored = reservation.status() == PointReservationStatus.RESTORED;
-        if (!alreadyRestored && reservation.status() != PointReservationStatus.CONFIRMED) {
+        boolean fullyRestored = reservation.status() == PointReservationStatus.RESTORED;
+        if (!fullyRestored && reservation.status() != PointReservationStatus.CONFIRMED) {
             throw new IllegalStateException("확정되지 않은 예약은 복원할 수 없습니다: reservationId=" + reservation.id());
         }
-        if (reservation.memberId() != memberId || !reservation.amount().equals(amount)) {
+        if (reservation.memberId() != memberId || !reservation.amount().equals(legAmount)) {
             throw new IllegalStateException("예약이 결제 기대값과 다릅니다: reservationId=" + reservation.id());
         }
-        if (alreadyRestored) {
-            if (!hasLegLedger(legId, PointLedgerAction.RESTORE, memberId, amount.value())) {
-                throw new IllegalStateException("RESTORE 원장이 없거나 예약과 다릅니다: reservationId=" + reservation.id());
+        List<PointRestoreLot> restored = restoreLots.findByCancelId(cancelId);
+        Optional<PointLedgerEntry> restoreEntry = cancelLedger(cancelId);
+        if (fullyRestored || !restored.isEmpty() || restoreEntry.isPresent()) {
+            boolean matches = restoreEntry
+                    .filter(entry -> entry.memberId() == memberId && entry.signedDelta() == amount.value())
+                    .isPresent() && sumsToRestored(reservation, restored, amount);
+            if (!matches) {
+                throw new IllegalStateException("RESTORE 원장이 없거나 취소 몫과 다릅니다: reservationId="
+                        + reservation.id() + ", cancelId=" + cancelId);
             }
             return RestoreOutcome.ALREADY_RESTORED;
         }
         PointAccount account = accounts.findForUpdate(memberId)
                 .orElseThrow(() -> new IllegalStateException("포인트 계정이 없습니다: reservationId=" + reservation.id()));
-        boolean used = hasLegLedger(legId, PointLedgerAction.USE, memberId, -amount.value());
-        if (!used) {
+        if (!hasLegLedger(legId, PointLedgerAction.USE, memberId, -legAmount.value())) {
             throw new IllegalStateException("USE 원장이 없거나 예약과 다릅니다: reservationId=" + reservation.id());
         }
         List<PointReservationLot> allocations = allocationsOf(reservation);
-        if (!sumsTo(allocations, amount)) {
+        if (!sumsTo(allocations, legAmount)) {
             throw new IllegalStateException("배분 합계가 예약 금액과 다릅니다: reservationId=" + reservation.id());
         }
         Map<Long, PointLot> locked = lockLots(memberId, allocations);
         if (!coversAll(locked, allocations)) {
             throw new IllegalStateException("배분 Lot이 예약 회원의 것이 아닙니다: reservationId=" + reservation.id());
         }
-        if (allocations.stream().anyMatch(allocation -> {
-            PointLot lot = locked.get(allocation.lotId());
-            return allocation.amount().isGreaterThan(lot.earnedAmount().minus(lot.remaining()));
+        // 만료 판정은 잠금을 모두 얻은 뒤의 시각으로 한다
+        Instant now = clock.instant();
+        List<LotRestore> restores = RestoreAllocator.allocate(allocations, locked, amount);
+        if (restores.stream().anyMatch(restore -> {
+            PointLot lot = locked.get(restore.lotId());
+            return restore.amount().isGreaterThan(lot.earnedAmount().minus(lot.remaining()));
         })) {
             throw new IllegalStateException("Lot의 적립액을 넘겨 복원할 수 없습니다: reservationId=" + reservation.id());
         }
 
-        Instant now = clock.instant();
-        reservation.restore(now);
-        allocations.forEach(allocation -> locked.get(allocation.lotId()).restore(allocation.amount()));
+        Map<Long, PointReservationLot> allocationById = allocations.stream()
+                .collect(Collectors.toMap(PointReservationLot::id, Function.identity()));
+        List<PointRestoreLot> saved = new ArrayList<>();
+        for (LotRestore restore : restores) {
+            allocationById.get(restore.reservationLotId()).restore(restore.amount());
+            locked.get(restore.lotId()).restore(restore.amount());
+            saved.add(restoreLots.save(PointRestoreLot.of(cancelId, restore.reservationLotId(), restore.amount())));
+        }
         account.credit(amount, now);
-        ledger.save(PointLedgerEntry.restore(memberId, amount, legId, now));
-
-        for (PointReservationLot allocation : allocations) {
-            PointLot lot = locked.get(allocation.lotId());
+        ledger.save(PointLedgerEntry.cancelRestored(memberId, amount, cancelId, now));
+        for (PointRestoreLot restoreLot : saved) {
+            PointLot lot = locked.get(allocationById.get(restoreLot.reservationLotId()).lotId());
             if (lot.isExpiredAt(now)) {
-                lot.expire(allocation.amount());
-                account.debit(allocation.amount(), now);
-                ledger.save(PointLedgerEntry.expireRestored(memberId, allocation.amount(), allocation.id(), now));
+                lot.expire(restoreLot.amount());
+                account.debit(restoreLot.amount(), now);
+                ledger.save(PointLedgerEntry.expireCancelRestored(memberId, restoreLot.amount(), restoreLot.id(),
+                        now));
             }
         }
+        if (allocations.stream().noneMatch(allocation -> allocation.remaining().isPositive())) {
+            reservation.restore(now);
+        }
         return RestoreOutcome.RESTORED;
+    }
+
+    /** 취소 건의 RESTORE 원장. ref_type 열은 대소문자를 구분하지 않는 정렬이라 조회된 값을 Java에서 다시 비교한다. */
+    private Optional<PointLedgerEntry> cancelLedger(long cancelId) {
+        return ledger
+                .findByRefTypeAndRefIdAndAction(PointLedgerEntry.PAYMENT_CANCEL_REF_TYPE, Long.toString(cancelId),
+                        PointLedgerAction.RESTORE)
+                .filter(entry -> PointLedgerEntry.PAYMENT_CANCEL_REF_TYPE.equals(entry.refType()));
+    }
+
+    /** 나눈 결과가 모두 이 예약의 배분이고 합이 취소 몫과 같은지 본다. */
+    private boolean sumsToRestored(PointReservation reservation, List<PointRestoreLot> restored, Money amount) {
+        Set<Long> allocationIds = allocationsOf(reservation).stream()
+                .map(PointReservationLot::id)
+                .collect(Collectors.toSet());
+        Money remaining = amount;
+        for (PointRestoreLot restoreLot : restored) {
+            if (!allocationIds.contains(restoreLot.reservationLotId()) || restoreLot.amount().isGreaterThan(remaining)) {
+                return false;
+            }
+            remaining = remaining.minus(restoreLot.amount());
+        }
+        return !restored.isEmpty() && remaining.value() == 0;
     }
 
     /** POINT Leg를 참조하는 원장 행이 회원·부호 있는 금액까지 맞게 있는지 본다. */

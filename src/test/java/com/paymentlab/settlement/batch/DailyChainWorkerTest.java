@@ -1980,9 +1980,11 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     }
 
     private void paymentsAgain() {
+        jdbcTemplate.update("DELETE FROM point_restore_lot");
         jdbcTemplate.update("DELETE FROM point_reservation_lot");
-        for (String table : List.of("recovery_task", "payment_entry", "payment_attempt", "payment_leg",
-                "idempotency_request", "orders", "payment")) {
+        // 취소 건은 멱등 행·원장보다 뒤, 시도보다 앞에 지운다
+        for (String table : List.of("recovery_task", "payment_entry", "idempotency_request", "payment_cancel_item",
+                "payment_cancel", "payment_attempt", "payment_leg", "orders", "payment")) {
             jdbcTemplate.update("DELETE FROM " + table);
         }
         testTime.set(TestTime.BASE_TIME);

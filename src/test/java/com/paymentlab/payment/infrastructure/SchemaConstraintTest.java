@@ -347,14 +347,14 @@ class SchemaConstraintTest extends IntegrationTest {
         assertThat(cancel.sourceRef()).isEqualTo("CANCEL:A:cx-1");
 
         entryRepository.saveAndFlush(PaymentEntry.authorized(authorize, Instant.now()));
-        entryRepository.saveAndFlush(PaymentEntry.canceled(cancel, Instant.now()));
+        entryRepository.saveAndFlush(PaymentEntry.canceled(cancel, null, Instant.now()));
         assertThat(entryRepository.count()).isEqualTo(2);
 
         // 같은 취소 sourceRef를 다른 Leg에서 다시 저장하면 uk_payment_entry_source_ref 위반
         PaymentLeg otherLeg = savedLeg("O-3");
         PaymentAttempt duplicate = succeededCancelAttempt(otherLeg, "M-C2", "cx-1");
         assertThat(duplicate.sourceRef()).isEqualTo(cancel.sourceRef());
-        assertThatThrownBy(() -> entryRepository.saveAndFlush(PaymentEntry.canceled(duplicate, Instant.now())))
+        assertThatThrownBy(() -> entryRepository.saveAndFlush(PaymentEntry.canceled(duplicate, null, Instant.now())))
                 .isInstanceOf(DataIntegrityViolationException.class)
                 .satisfies(e -> assertViolation(e, MYSQL_DUPLICATE_ENTRY, "uk_payment_entry_source_ref"));
         assertThat(entryRepository.count()).isEqualTo(2);

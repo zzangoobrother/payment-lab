@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -32,6 +33,8 @@ class PointReservationServiceTest extends IntegrationTest {
     private TransactionTemplate transactions;
 
     private int legSequence;
+    /** 예약을 한 번에 다 복원하는 도우미가 다시 부를 때 같은 취소 건을 쓰게 한다. */
+    private final Map<Long, Long> fullCancels = new HashMap<>();
 
     @Test
     void reserveLocksAccountAndAllocatesByExpiry() {
@@ -282,7 +285,8 @@ class PointReservationServiceTest extends IntegrationTest {
         assertThat(snapshot()).isEqualTo(restored);
         assertThat(ledger("RESTORE")).singleElement().satisfies(row -> assertThat(row)
                 .containsEntry("delta", 20_000L)
-                .containsEntry("ref_id", Long.toString(legId)));
+                .containsEntry("ref_type", "PAYMENT_CANCEL")
+                .containsEntry("ref_id", Long.toString(fullCancels.get(legId))));
         assertThat(ledger("EXPIRE")).isEmpty();
         assertThat(remaining(first)).isEqualTo(15_000);
         assertThat(remaining(second)).isEqualTo(15_000);
@@ -303,7 +307,7 @@ class PointReservationServiceTest extends IntegrationTest {
         jdbcTemplate.update("UPDATE point_ledger SET delta = 20000, member_id = ? WHERE action = 'RESTORE'", OTHER);
         assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "RESTORE 원장");
 
-        jdbcTemplate.update("UPDATE point_ledger SET member_id = ?, ref_type = 'payment_leg'"
+        jdbcTemplate.update("UPDATE point_ledger SET member_id = ?, ref_type = 'payment_cancel'"
                 + " WHERE action = 'RESTORE'", MEMBER);
         assertRestoreThrowsUnchanged(legId, MEMBER, 20_000, "RESTORE 원장");
     }
@@ -319,15 +323,15 @@ class PointReservationServiceTest extends IntegrationTest {
 
         restore(legId);
 
-        long reservationLotId = jdbcTemplate.queryForObject(
-                "SELECT id FROM point_reservation_lot WHERE reservation_id = ? AND lot_id = ?", Long.class,
-                reservationId, expiring);
+        long restoreLotId = jdbcTemplate.queryForObject("SELECT x.id FROM point_restore_lot x"
+                + " JOIN point_reservation_lot rl ON rl.id = x.reservation_lot_id"
+                + " WHERE rl.reservation_id = ? AND rl.lot_id = ?", Long.class, reservationId, expiring);
         assertThat(ledger("RESTORE")).singleElement()
                 .satisfies(row -> assertThat(row).containsEntry("delta", 20_000L));
         assertThat(ledger("EXPIRE")).singleElement().satisfies(row -> assertThat(row)
                 .containsEntry("delta", -15_000L)
-                .containsEntry("ref_type", "RESTORE_LOT")
-                .containsEntry("ref_id", Long.toString(reservationLotId)));
+                .containsEntry("ref_type", "CANCEL_RESTORE")
+                .containsEntry("ref_id", Long.toString(restoreLotId)));
         assertThat(remaining(expiring)).isZero();
         assertThat(remaining(alive)).isEqualTo(15_000);
         assertThat(account()).containsEntry("balance", 15_000L);
@@ -493,6 +497,127 @@ class PointReservationServiceTest extends IntegrationTest {
         assertRestoreThrowsUnchanged(confirmedLeg, MEMBER, 20_000, "배분 합계");
     }
 
+    /** C-10: 만료가 늦은 적립분부터 채우고, 만료된 적립분의 몫은 복원한 뒤 만료한다. */
+    @Test
+    void restoresInThreePartsLatestExpiryFirst() {
+        long expiring = testPoints.earn(MEMBER, 10_000, inDays(1));
+        long middle = testPoints.earn(MEMBER, 10_000, inDays(10));
+        long late = testPoints.earn(MEMBER, 10_000, inDays(30));
+        long legId = insertPointLeg();
+        long reservationId = reserve(legId, 25_000).id();
+        confirm(legId, 25_000);
+        testTime.advance(Duration.ofDays(1));
+
+        assertThat(restorePart(legId, 25_000, newCancel(legId, 8_000), 8_000)).isEqualTo(RestoreOutcome.RESTORED);
+        assertRemaining(expiring, 0, middle, 3_000, late, 10_000);
+        assertThat(restored(reservationId)).containsExactly(0L, 3_000L, 5_000L);
+        assertThat(status(legId)).isEqualTo("CONFIRMED");
+        assertThat(ledger("EXPIRE")).isEmpty();
+        PointInvariants.check(jdbcTemplate, MEMBER);
+
+        restorePart(legId, 25_000, newCancel(legId, 7_000), 7_000);
+        assertRemaining(expiring, 0, middle, 10_000, late, 10_000);
+        assertThat(restored(reservationId)).containsExactly(0L, 10_000L, 5_000L);
+        assertThat(status(legId)).isEqualTo("CONFIRMED");
+        PointInvariants.check(jdbcTemplate, MEMBER);
+
+        long last = newCancel(legId, 10_000);
+        restorePart(legId, 25_000, last, 10_000);
+        assertRemaining(expiring, 0, middle, 10_000, late, 10_000);
+        assertThat(restored(reservationId)).containsExactly(10_000L, 10_000L, 5_000L);
+        assertThat(status(legId)).isEqualTo("RESTORED");
+        assertThat(ledger("RESTORE")).extracting(row -> row.get("delta")).containsExactly(8_000L, 7_000L, 10_000L);
+        assertThat(ledger("EXPIRE")).singleElement()
+                .satisfies(row -> assertThat(row).containsEntry("delta", -10_000L));
+        assertThat(account()).containsEntry("balance", 20_000L);
+        PointInvariants.check(jdbcTemplate, MEMBER);
+
+        // 모두 복원돼 RESTORED가 된 뒤에도 같은 취소 건의 재호출은 아무것도 바꾸지 않는다
+        PointInvariants.Snapshot before = snapshot();
+        assertThat(restorePart(legId, 25_000, last, 10_000)).isEqualTo(RestoreOutcome.ALREADY_RESTORED);
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    void sameCancelRestoresOnce() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+        long cancelId = newCancel(legId, 5_000);
+        assertThat(restorePart(legId, 20_000, cancelId, 5_000)).isEqualTo(RestoreOutcome.RESTORED);
+        PointInvariants.Snapshot before = snapshot();
+
+        assertThat(restorePart(legId, 20_000, cancelId, 5_000)).isEqualTo(RestoreOutcome.ALREADY_RESTORED);
+        assertThat(snapshot()).isEqualTo(before);
+        assertRestorePartThrowsUnchanged(legId, cancelId, 6_000, "RESTORE 원장");
+
+        jdbcTemplate.update("UPDATE point_restore_lot SET amount = 4999 WHERE cancel_id = ?", cancelId);
+        assertRestorePartThrowsUnchanged(legId, cancelId, 5_000, "RESTORE 원장");
+    }
+
+    @Test
+    void restoreBeyondRemainingFails() {
+        long legId = reservedLeg();
+        confirm(legId, 20_000);
+        restorePart(legId, 20_000, newCancel(legId, 15_000), 15_000);
+
+        assertRestorePartThrowsUnchanged(legId, newCancel(legId, 5_001), 5_001, "남은 복원 가능액");
+    }
+
+    @Test
+    void restoreKeepsConcurrentUseAndEarn() {
+        long first = testPoints.earn(MEMBER, 30_000, inDays(30));
+        long legId = insertPointLeg();
+        reserve(legId, 20_000);
+        confirm(legId, 20_000);
+        restorePart(legId, 20_000, newCancel(legId, 5_000), 5_000);
+
+        long otherLeg = insertPointLeg();
+        reserve(otherLeg, 12_000);
+        long earned = testPoints.earn(MEMBER, 4_000, inDays(5));
+        PointInvariants.check(jdbcTemplate, MEMBER);
+
+        restorePart(legId, 20_000, newCancel(legId, 15_000), 15_000);
+
+        assertThat(account()).containsEntry("balance", 34_000L).containsEntry("reserved", 12_000L);
+        assertThat(remaining(first)).isEqualTo(30_000);
+        assertThat(remaining(earned)).isEqualTo(4_000);
+        assertThat(ledger("RESTORE")).extracting(row -> row.get("delta")).containsExactly(5_000L, 15_000L);
+        assertThat(status(legId)).isEqualTo("RESTORED");
+        assertThat(status(otherLeg)).isEqualTo("HELD");
+        PointInvariants.check(jdbcTemplate, MEMBER);
+    }
+
+    /** point_restore_lot.cancel_id는 FK라 실제 취소 건이 있어야 한다. 한 결제에 여러 건을 만들 수 있게 완료 상태로 넣는다. */
+    private long newCancel(long legId, long pointAmount) {
+        LocalDateTime at = LocalDateTime.ofInstant(testTime.now(), ZoneOffset.UTC);
+        jdbcTemplate.update("INSERT INTO payment_cancel (payment_id, card_amount, point_amount, status, created_at,"
+                + " completed_at) SELECT payment_id, 0, ?, 'COMPLETED', ?, ? FROM payment_leg WHERE id = ?",
+                pointAmount, at, at, legId);
+        return jdbcTemplate.queryForObject("SELECT MAX(id) FROM payment_cancel", Long.class);
+    }
+
+    private RestoreOutcome restorePart(long legId, long legAmount, long cancelId, long amount) {
+        return inTransaction(() -> service.restore(legId, MEMBER, Money.won(legAmount), cancelId, Money.won(amount)));
+    }
+
+    private void assertRestorePartThrowsUnchanged(long legId, long cancelId, long amount, String message) {
+        PointInvariants.Snapshot before = snapshot();
+        assertThatThrownBy(() -> restorePart(legId, 20_000, cancelId, amount))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(message);
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    private void assertRemaining(long lot1, long amount1, long lot2, long amount2, long lot3, long amount3) {
+        assertThat(List.of(remaining(lot1), remaining(lot2), remaining(lot3)))
+                .containsExactly(amount1, amount2, amount3);
+    }
+
+    private List<Long> restored(long reservationId) {
+        return jdbcTemplate.queryForList("SELECT restored_amount FROM point_reservation_lot"
+                + " WHERE reservation_id = ? ORDER BY lot_id", Long.class, reservationId);
+    }
+
     /** 두 Lot에 걸친 배분액을 합산이 long 범위를 넘는 값으로 바꾼다. */
     private void overflowAllocations(long reservationId) {
         List<Long> ids = jdbcTemplate.queryForList(
@@ -555,7 +680,9 @@ class PointReservationServiceTest extends IntegrationTest {
     }
 
     private RestoreOutcome restore(long legId, long memberId, long amount) {
-        return inTransaction(() -> service.restore(legId, memberId, Money.won(amount)));
+        long cancelId = fullCancels.computeIfAbsent(legId, id -> newCancel(id, amount));
+        return inTransaction(
+                () -> service.restore(legId, memberId, Money.won(amount), cancelId, Money.won(amount)));
     }
 
     private void assertInsufficient(long legId, long amount) {

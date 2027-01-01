@@ -188,6 +188,8 @@ class CompensationRecoveryTest extends CompensationScenarios {
         assertThat(worker.runOnce(OWNER)).isEqualTo(1);
 
         assertCompensated(s, s.attemptId());
+        assertThat(count("SELECT canceled_amount FROM payment_leg WHERE payment_id = ? AND method = 'CARD'",
+                s.paymentId())).isEqualTo(CARD);
         assertThat(task(s.attemptId(), SEND).get("state")).isEqualTo("DONE");
         assertThat(taskCount(INQUIRE)).isZero();
         assertThat(transactionActive).isFalse();

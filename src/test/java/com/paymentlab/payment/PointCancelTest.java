@@ -150,7 +150,8 @@ class PointCancelTest extends RecoveryScenarios {
         assertThat(ledgerCount("RESTORE")).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM payment_entry e JOIN payment_leg l ON l.id = e.leg_id"
                 + " WHERE l.method = 'POINT' AND e.action = 'CANCEL' AND e.attempt_id IS NULL"
-                + " AND e.amount = ? AND e.source_ref = CONCAT('POINT:RESTORE:', l.id)", POINT)).isEqualTo(1);
+                + " AND e.amount = ? AND e.source_ref = CONCAT('POINT:RESTORE:', l.id, ':', e.cancel_id)", POINT))
+                .isEqualTo(1);
     }
 
     @Test
@@ -165,6 +166,8 @@ class PointCancelTest extends RecoveryScenarios {
         assertThat(legStatus(paymentId, PaymentMethod.CARD)).isEqualTo("CANCELED");
         assertThat(reservationStatus()).isEqualTo("RESTORED");
         assertThat(cancelEntries()).isEqualTo(2);
+        assertThat(jdbcTemplate.queryForList("SELECT canceled_amount = amount FROM payment_leg WHERE payment_id = ?",
+                Long.class, paymentId)).containsExactly(1L, 1L);
         assertAccount(30_000, 0);
         PointInvariants.check(jdbcTemplate, MEMBER_ID);
     }

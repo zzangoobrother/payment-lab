@@ -15,7 +15,7 @@ import org.hibernate.type.SqlTypes;
 
 /**
  * 결제 수단별 한 줄. POINT Leg는 Attempt가 없어 PROCESSING → APPROVED | FAILED, APPROVED → CANCELED만 거치며
- * UNKNOWN·CANCELING이 되지 않는다.
+ * UNKNOWN·CANCELING이 되지 않는다. 일부만 취소하면 APPROVED에 남는다.
  */
 @Entity
 @Table(name = "payment_leg")
@@ -151,10 +151,37 @@ public class PaymentLeg {
         this.activeAttemptId = cancelAttemptId;
     }
 
+    /** 보상 취소의 확정. 카드 전액을 취소한다. 고객 취소는 {@link #completeCancel}을 쓴다. */
     public void markCanceled() {
         requireStatus(LegStatus.CANCELED, LegStatus.CANCELING);
         this.status = LegStatus.CANCELED;
         this.canceledAmount = amount;
+    }
+
+    /** 카드 취소 건의 확정. 누적액이 Leg 금액에 닿으면 CANCELED, 아니면 APPROVED로 돌아간다. */
+    public void completeCancel(Money share) {
+        requireMethod(PaymentMethod.CARD);
+        requireStatus(LegStatus.CANCELED, LegStatus.CANCELING);
+        accumulateCanceled(share);
+    }
+
+    /** 포인트 복원. 결제사 호출이 없어 APPROVED에서 바로 APPROVED(일부) 또는 CANCELED(전액)가 된다. */
+    public void cancelPoint(Money share) {
+        requireMethod(PaymentMethod.POINT);
+        requireStatus(LegStatus.CANCELED, LegStatus.APPROVED);
+        accumulateCanceled(share);
+    }
+
+    /** 누적액이 Leg 금액을 넘으면 아무것도 바꾸지 않고 거부한다. */
+    private void accumulateCanceled(Money share) {
+        if (share == null || !share.isPositive()) {
+            throw new IllegalArgumentException("취소 몫은 0보다 커야 합니다");
+        }
+        if (share.isGreaterThan(amount.minus(canceledAmount))) {
+            throw new IllegalStateException("Leg 금액을 넘겨 취소할 수 없습니다: legId=" + id);
+        }
+        this.canceledAmount = canceledAmount.plus(share);
+        this.status = canceledAmount.equals(amount) ? LegStatus.CANCELED : LegStatus.APPROVED;
     }
 
     /** 취소가 이뤄지지 않았음이 확정되면 APPROVED로 되돌린다. 활성 Attempt는 취소 Attempt 그대로 둔다. */
@@ -171,14 +198,6 @@ public class PaymentLeg {
         requireMethod(PaymentMethod.POINT);
         requireStatus(LegStatus.APPROVED, LegStatus.PROCESSING);
         this.status = LegStatus.APPROVED;
-    }
-
-    /** 포인트 복원. 결제사 호출이 없어 APPROVED에서 바로 CANCELED가 된다. */
-    public void cancelPoint() {
-        requireMethod(PaymentMethod.POINT);
-        requireStatus(LegStatus.CANCELED, LegStatus.APPROVED);
-        this.status = LegStatus.CANCELED;
-        this.canceledAmount = amount;
     }
 
     /**

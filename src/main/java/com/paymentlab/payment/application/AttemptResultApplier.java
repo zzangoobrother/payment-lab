@@ -8,10 +8,12 @@ import com.paymentlab.payment.domain.LegLedger;
 import com.paymentlab.payment.domain.NotSentReason;
 import com.paymentlab.payment.domain.Payment;
 import com.paymentlab.payment.domain.PaymentAttempt;
+import com.paymentlab.payment.domain.PaymentCancel;
 import com.paymentlab.payment.domain.PaymentEntry;
 import com.paymentlab.payment.domain.PaymentLeg;
 import com.paymentlab.payment.infrastructure.AuthorizationReference;
 import com.paymentlab.payment.infrastructure.PaymentAttemptRepository;
+import com.paymentlab.payment.infrastructure.PaymentCancelRepository;
 import com.paymentlab.payment.infrastructure.PaymentEntryRepository;
 import com.paymentlab.point.application.ConfirmBlock;
 import com.paymentlab.point.application.ConfirmResult;
@@ -52,14 +54,19 @@ public class AttemptResultApplier {
     private final PaymentAttemptRepository attempts;
     private final RecoveryScheduling recovery;
     private final CompensationPolicy compensationPolicy;
+    private final PaymentCancelRepository cancels;
+    private final CancelFinalizer finalizer;
 
     public AttemptResultApplier(PaymentEntryRepository entries, PointLegSettlement pointLegs,
-            PaymentAttemptRepository attempts, RecoveryScheduling recovery, CompensationPolicy compensationPolicy) {
+            PaymentAttemptRepository attempts, RecoveryScheduling recovery, CompensationPolicy compensationPolicy,
+            PaymentCancelRepository cancels, CancelFinalizer finalizer) {
         this.entries = entries;
         this.pointLegs = pointLegs;
         this.attempts = attempts;
         this.recovery = recovery;
         this.compensationPolicy = compensationPolicy;
+        this.cancels = cancels;
+        this.finalizer = finalizer;
     }
 
     /** 확정 미처리로 닫은 보상 시도 뒤의 처리. */
@@ -148,7 +155,7 @@ public class AttemptResultApplier {
         requireConsistent(payment, cardLeg, attempt);
         attempt.markSucceeded(cancelExtTxId, now);
         // 유일 제약 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
-        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, now));
+        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, null, now));
         cardLeg.markCanceled();
         CardLedgerEvidence.require(cardLeg, attempt, entry, CardLedgerEvidence.CANCEL);
         payment.markFailed(FailureEvidence.COMPENSATED, now);
@@ -240,37 +247,27 @@ public class AttemptResultApplier {
     }
 
     /**
-     * 취소 확정. 취소 Attempt를 SUCCEEDED로, 원장에 CANCEL을 기록하고 Leg·Payment를 CANCELED로 옮긴다.
-     * POINT Leg가 있으면 같은 트랜잭션에서 포인트를 복원한다.
+     * 취소 확정. 취소 Attempt를 SUCCEEDED로, 원장에 이 취소 건의 CANCEL을 기록한 뒤 {@link CancelFinalizer}로
+     * 확정한다. 취소 건은 시도 ID로 찾는다.
      */
     public void cancel(Payment payment, PaymentLeg leg, PaymentAttempt attempt, String cancelExtTxId, Instant now) {
         requireConsistent(payment, leg, attempt);
+        PaymentCancel cancel = cancelOf(attempt);
         attempt.markSucceeded(cancelExtTxId, now);
-        // 유일 제약(source_ref, leg_id+action) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
-        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, now));
-        leg.markCanceled();
-        CardLedgerEvidence.require(leg, attempt, entry, CardLedgerEvidence.CANCEL);
-        // 승인 원장이 없으면 Payment의 I-03 검사가 거부한다
-        PaymentEntry authorization = entries.findAuthorization(leg.id())
-                .orElse(null);
-        List<LegLedger> ledgers = new ArrayList<>();
-        ledgers.add(new LegLedger(leg, authorization, entry));
-        pointLegs.lockPointLeg(payment.id())
-                .ifPresent(pointLeg -> ledgers.add(restorePoint(payment, pointLeg, now)));
-        payment.markCanceled(ledgers, now);
-    }
-
-    private LegLedger restorePoint(Payment payment, PaymentLeg pointLeg, Instant now) {
-        PaymentEntry use = entries.findAuthorization(pointLeg.id()).orElse(null);
-        return new LegLedger(pointLeg, use, pointLegs.restore(payment, pointLeg, now));
+        // 유일 제약(source_ref, leg_id+action+cancel_key) 위반을 이 트랜잭션 안에서 드러내 전체를 롤백시킨다
+        PaymentEntry entry = entries.saveAndFlush(PaymentEntry.canceled(attempt, cancel.id(), now));
+        CardLedgerEvidence.requireCancel(leg, attempt, entry, cancel.id(), cancel.cardAmount());
+        finalizer.complete(payment, cancel, leg, entry, now);
     }
 
     /** 결제사가 취소를 거절했다. 결제는 PAID로 돌아간다. 활성 Attempt는 취소 Attempt 그대로 둔다. */
     public void cancelRejected(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
+        PaymentCancel cancel = cancelOf(attempt);
         attempt.markRejected(now);
         leg.restoreApproved(CancelEvidence.GATEWAY_CANCEL_REJECTED);
         payment.restorePaid(CancelEvidence.GATEWAY_CANCEL_REJECTED, now);
+        cancel.reject(now);
     }
 
     /**
@@ -279,9 +276,17 @@ public class AttemptResultApplier {
      */
     public void cancelNotProcessed(Payment payment, PaymentLeg leg, PaymentAttempt attempt, Instant now) {
         requireConsistent(payment, leg, attempt);
+        PaymentCancel cancel = cancelOf(attempt);
         attempt.markNotSent(NotSentReason.CONFIRMED_NOT_PROCESSED, now);
         leg.restoreApproved(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED);
         payment.restorePaid(CancelEvidence.CONFIRMED_CANCEL_NOT_PROCESSED, now);
+        cancel.markNotProcessed(now);
+    }
+
+    /** 고객 취소 시도에는 취소 건이 있다. 없으면 아무것도 바꾸기 전에 거부한다. */
+    private PaymentCancel cancelOf(PaymentAttempt attempt) {
+        return cancels.findByAttemptId(attempt.id())
+                .orElseThrow(() -> new IllegalStateException("취소 건이 없습니다: attemptId=" + attempt.id()));
     }
 
     /** 취소 결과를 아직 확정하지 못했다. Attempt만 UNKNOWN으로 옮기고 Leg·Payment는 CANCELING을 유지한다. */

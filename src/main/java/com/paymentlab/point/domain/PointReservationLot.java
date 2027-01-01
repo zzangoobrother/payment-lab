@@ -26,6 +26,10 @@ public class PointReservationLot {
     @Column(nullable = false)
     private Money amount;
 
+    /** 지금까지 복원한 누적액. 0 이상 {@code amount} 이하다(chk_point_reservation_lot_restored). */
+    @Column(name = "restored_amount", nullable = false)
+    private Money restoredAmount = Money.ZERO;
+
     protected PointReservationLot() {
     }
 
@@ -38,6 +42,20 @@ public class PointReservationLot {
     public static PointReservationLot of(long reservationId, LotAllocation allocation) {
         return new PointReservationLot(reservationId, allocation.lotId(),
                 Amounts.requirePositive(allocation.amount()));
+    }
+
+    public void restore(Money share) {
+        Amounts.requireWithin(share, remaining(), "배분액을 넘겨 복원할 수 없습니다");
+        this.restoredAmount = restoredAmount.plus(share);
+    }
+
+    /** 아직 복원하지 않은 몫. */
+    public Money remaining() {
+        return amount.minus(restoredAmount);
+    }
+
+    public Money restoredAmount() {
+        return restoredAmount;
     }
 
     public Long id() {

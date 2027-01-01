@@ -108,16 +108,18 @@ python3 bench/payment/bench.py cancel-kill --jar bench/payment/work/6b.jar --lab
 | `leg_canceled_amount_mismatch`, `cancel_record_mismatch`, `provider_record_mismatch` | `payment_leg.canceled_amount`, 취소 건과 취소 품목의 몫, 결제사의 취소 기록이 원장과 맞는다 |
 | `completed_without_one_restore`, `member_balance_changed` | `COMPLETED` 취소마다 `RESTORE` 1건, 회원의 잔액이 결제 전과 같다 |
 | `parked_tasks`, `unsettled` | 격리된 작업, 미확정 시도와 대기 작업 |
+| `completed_without_one_item` | `COMPLETED` 취소 건마다 취소 품목이 정확히 1개(부분 취소가 전체 취소로 처리되지 않았다) |
+| `cancel_item_wrong_payment`, `cancel_entry_wrong_payment`, `cancel_attempt_wrong_payment`, `restore_wrong_member`, `restore_lot_wrong_payment` | 취소 품목, 취소 원장, 취소 시도, 복원 원장의 회원, 복원한 적립분이 모두 그 취소 건의 결제에 속한다 |
 | `unfinished_items`, `unexpected_responses` | 기한 안에 못 끝낸 품목, 다시 보낼 수 없는 응답(도구의 오류 포함) |
 | `missing_delays` | 예약한 지연 수와 기대 수(결제 3건 중 1건)의 차이 |
 
-`compared_cancels`, `compared_provider_cancels`, `unknown_delayed_cancels`는 0이면 실패다. 앞의 둘은 대조한 수다. `unknown_delayed_cancels`는 지연을 예약한 결제의 첫 취소 시도 가운데 `UNKNOWN`을 거쳐 확정된 수(`payment_attempt.version`이 2 이상)이며, 0이면 응답 지연으로 결과를 모르는 경로를 시험하지 않은 것이다. 지연 중에 앱이 죽은 시도는 `SENDING`에서 바로 확정돼 이 수에 들지 않는다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
+`compared_cancels`(완료한 취소)와 `compared_provider_cancels`(결제사의 성공한 취소)는 주문 수 × 3과 정확히 같아야 한다(입력의 모든 품목에 카드 몫이 있다). `unknown_delayed_cancels`는 지연을 예약한 결제의 첫 취소 시도 가운데 `UNKNOWN`을 거쳐 확정된 수(`payment_attempt.version`이 2 이상)이며, 0이면 실패다. 0은 응답 지연으로 결과를 모르는 경로를 시험하지 않은 것이다. 지연 중에 앱이 죽은 시도는 `SENDING`에서 바로 확정돼 이 수에 들지 않는다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
 
 `audit` 명령은 카드 단독 결제만 전제하므로 이 실험 뒤의 DB에는 쓰지 않는다.
 
 **무효 회차.** 죽인 순간 진행 중이던 취소 건(`in_progress_at_kill`)이 0이면, 강제 종료까지 가지 못했거나 앱이 스스로 죽었으면(`app_returncode`가 -9가 아니다) `verdict.valid`가 `false`다. 아무것도 시험하지 않은 것이므로 그 회차는 다시 돌린다.
 
-결과에는 `in_progress_at_kill`, `completed_at_kill`, `not_processed`(커밋 뒤 결제사에 닿기 전에 죽어 5분 뒤 미처리로 닫힌 취소), `new_key_resubmissions`(새 키로 다시 보낸 수), `seconds_to_last_settlement`(재시작해 상태 점검이 성공한 때부터 마지막 취소 건이 확정될 때까지, 기준 없음), 응답별 건수가 남는다.
+결과에는 `in_progress_at_kill`, `completed_at_kill`, `not_processed`(커밋 뒤 결제사에 닿기 전에 죽어 5분 뒤 미처리로 닫힌 취소), `new_key_resubmissions`(새 키로 다시 보낸 수), `seconds_to_recover_interrupted`(죽는 순간 `IN_PROGRESS`이던 취소 건만의, 재시작해 상태 점검이 성공한 때부터 마지막 확정까지. 하나라도 확정되지 않았으면 `null`)와 그 건들의 최종 상태별 건수 `interrupted_statuses`, `seconds_to_all_done`(같은 시각부터 전체 취소가 끝날 때까지. 재시작 뒤 새로 시작한 취소가 섞여 복구 시간이 아니다). 응답별 건수가 남는다. 두 시간에는 기준이 없다.
 
 ### 검산이 어긋남을 잡는지 다시 확인하기
 
@@ -137,7 +139,7 @@ for mutation in ("DO 0",
                  "UPDATE payment_attempt SET version = 1 WHERE operation = 'CANCEL'"):
     found = dict(environment.sql(f'BEGIN; {mutation}; {body}; ROLLBACK;'))
     print(mutation, {key: value for key, value in found.items()
-                     if (key in cancel_kill.CRITERIA and value != '0') or key in cancel_kill.COMPARED})
+                     if key not in cancel_kill.CRITERIA or value != '0'})
 EOF
 ```
 

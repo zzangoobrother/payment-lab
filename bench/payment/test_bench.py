@@ -647,7 +647,8 @@ class CancelKillTest(unittest.TestCase):
     """강제 종료 실험의 판정 함수."""
 
     CLEAN = {**{key: 0 for key in cancel_kill.CRITERIA}, 'in_progress_at_kill': 3,
-             'compared_cancels': 900, 'compared_provider_cancels': 900, 'unknown_delayed_cancels': 90,
+             'expected_cancels': 900, 'compared_cancels': 900, 'compared_provider_cancels': 900,
+             'unknown_delayed_cancels': 90,
              'app_returncode': -9}
 
     def test_next_action(self):
@@ -666,7 +667,9 @@ class CancelKillTest(unittest.TestCase):
                     'rejected_cancels', 'not_processed_with_effects', 'over_canceled', 'cancel_sum_mismatch',
                     'leg_canceled_amount_mismatch', 'cancel_record_mismatch', 'provider_record_mismatch',
                     'completed_without_one_restore', 'member_balance_changed', 'parked_tasks', 'unsettled',
-                    'unfinished_items', 'unexpected_responses', 'missing_delays'}
+                    'unfinished_items', 'unexpected_responses', 'missing_delays', 'completed_without_one_item',
+                    'cancel_item_wrong_payment', 'cancel_entry_wrong_payment', 'cancel_attempt_wrong_payment',
+                    'restore_wrong_member', 'restore_lot_wrong_payment'}
         self.assertEqual(expected, set(cancel_kill.CRITERIA))
         for key, label in cancel_kill.CRITERIA.items():
             result = cancel_kill.verdict({**self.CLEAN, key: 1})
@@ -678,10 +681,28 @@ class CancelKillTest(unittest.TestCase):
             self.assertEqual((False, False), (result['valid'], result['passed']), value)
             self.assertIn('무효', result['failed'][0])
 
-    def test_nothing_compared_is_a_failure(self):
-        for key in ('compared_cancels', 'compared_provider_cancels', 'unknown_delayed_cancels'):
-            result = cancel_kill.verdict({**self.CLEAN, key: 0})
-            self.assertEqual((False, [f'{cancel_kill.COMPARED[key]}: 0건']), (result['passed'], result['failed']), key)
+    def test_the_compared_counts_must_be_exactly_three_per_order(self):
+        for key in cancel_kill.COMPARED:
+            for value in (0, 300, 899, 901, None):
+                result = cancel_kill.verdict({**self.CLEAN, key: value})
+                self.assertFalse(result['passed'], (key, value))
+                self.assertEqual([f'{cancel_kill.COMPARED[key]}: {value}건(기대 900)'], result['failed'])
+        # 첫 요청이 세 품목을 모두 취소하고 나머지에도 200을 주면 완료 취소는 주문 수만큼이다
+        whole = {**self.CLEAN, 'compared_cancels': 300, 'compared_provider_cancels': 300}
+        self.assertFalse(cancel_kill.verdict(whole)['passed'])
+        unknown = dict(self.CLEAN)
+        del unknown['expected_cancels']
+        self.assertFalse(cancel_kill.verdict(unknown)['passed'])
+
+    def test_no_delayed_cancel_left_unknown_is_a_failure(self):
+        result = cancel_kill.verdict({**self.CLEAN, 'unknown_delayed_cancels': 0})
+        self.assertEqual([f"{cancel_kill.REQUIRED['unknown_delayed_cancels']}: 0건"], result['failed'])
+
+    def test_every_item_has_a_card_share(self):
+        # 배분 몫은 쿠폰·포인트 전체보다 클 수 없으므로 품목 금액이 둘의 합보다 크면 카드 몫이 남는다
+        for n in range(cancel_kill.ORDERS):
+            items, coupon, _, point = cancel_kill.order(n)
+            self.assertGreater(min(price - discount for _, price, discount in items), coupon + point, n)
 
     def test_an_app_the_tool_did_not_kill_makes_the_round_invalid(self):
         for returncode in (None, 1, -15):
@@ -699,7 +720,8 @@ class CancelKillTest(unittest.TestCase):
     def test_every_sql_check_has_a_criterion(self):
         checks = cancel_kill.checks(300, 30)
         measured_by_client = {'unfinished_items', 'unexpected_responses', 'missing_delays'}
-        self.assertEqual(set(cancel_kill.CRITERIA) - measured_by_client | set(cancel_kill.COMPARED), set(checks))
+        self.assertEqual(set(cancel_kill.CRITERIA) - measured_by_client | set(cancel_kill.COMPARED)
+                         | set(cancel_kill.REQUIRED), set(checks))
 
 
 class CancelClientTest(unittest.TestCase):
@@ -779,14 +801,27 @@ class ExperimentTest(unittest.TestCase):
     SQL = {**{key: 0 for key in cancel_kill.CRITERIA
               if key not in ('unfinished_items', 'unexpected_responses', 'missing_delays')},
            'compared_cancels': 9, 'compared_provider_cancels': 9, 'unknown_delayed_cancels': 1}
+    # 죽인 직후 진행 중이던 취소 2건과 그 최종 상태. (상태, 건수, 마지막 확정 시각)
+    INTERRUPTED = [['COMPLETED', '1', '607.5'], ['NOT_PROCESSED', '1', '912.25']]
 
-    def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None):
+    def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None, interrupted=None):
         app = app or FakeApp()
         made, drained = [], []
 
         def client(tasks, sender):
             made.append(FakeClient(tasks, done_at_first))
             return made[0]
+
+        interrupted = self.INTERRUPTED if interrupted is None else interrupted
+        queried = []
+
+        def sql(query, db='payment_lab'):
+            queried.append(query)
+            if query.startswith('SELECT id FROM payment_cancel'):
+                return [['7'], ['8']]
+            if 'WHERE id IN (7,8)' in query:
+                return interrupted
+            return [['COMPLETED', '9']]
 
         patches = [
             mock.patch.object(cancel_kill, 'ORDERS', 3),
@@ -796,8 +831,8 @@ class ExperimentTest(unittest.TestCase):
             mock.patch.object(cancel_kill, 'arm_delays', return_value=armed),
             mock.patch.object(cancel_kill, 'audit', return_value=dict(self.SQL)),
             mock.patch.object(environment, 'scalar', side_effect=lambda query, db='payment_lab':
-                              'NULL' if 'UNIX_TIMESTAMP' in query else '2'),
-            mock.patch.object(environment, 'sql', return_value=[['COMPLETED', '9']]),
+                              '950.0' if 'UNIX_TIMESTAMP' in query else '0'),
+            mock.patch.object(environment, 'sql', side_effect=sql),
             mock.patch.object(faults, 'drain', side_effect=lambda timeout: drained.append(timeout) or True),
             mock.patch.object(cancel_kill.time, 'time', return_value=500.0),
             mock.patch.object(cancel_kill.time, 'sleep'),
@@ -820,6 +855,18 @@ class ExperimentTest(unittest.TestCase):
         # 재시작해 상태 점검이 성공한 600초부터 720초다. 지금은 500초다
         self.assertEqual(820.0, made[0].timeouts[1])
         self.assertEqual([820.0], drained)
+
+    def test_recovery_time_is_measured_only_for_the_cancels_cut_by_the_kill(self):
+        result, _, _, _ = self.run_experiment()
+        self.assertEqual(2, result['in_progress_at_kill'])
+        self.assertEqual({'COMPLETED': 1, 'NOT_PROCESSED': 1}, result['interrupted_statuses'])
+        # 재시작 600초부터. 전체 완료(950초)와 따로 남긴다
+        self.assertEqual((312.25, 350.0), (result['seconds_to_recover_interrupted'], result['seconds_to_all_done']))
+
+    def test_recovery_time_is_unknown_while_one_of_them_is_still_in_progress(self):
+        result, _, _, _ = self.run_experiment(interrupted=[['COMPLETED', '1', '607.5'], ['IN_PROGRESS', '1', 'NULL']])
+        self.assertIsNone(result['seconds_to_recover_interrupted'])
+        self.assertEqual({'COMPLETED': 1, 'IN_PROGRESS': 1}, result['interrupted_statuses'])
 
     def test_everything_done_before_the_kill_is_invalid(self):
         result, app, _, _ = self.run_experiment(done_at_first=9)

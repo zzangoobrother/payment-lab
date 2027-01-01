@@ -60,13 +60,20 @@ CRITERIA = {
     'unfinished_items': '기한 안에 취소를 끝내지 못한 품목',
     'unexpected_responses': '다시 보낼 수 없는 응답',
     'missing_delays': '예약한 지연 수가 기대와 다름',
+    'completed_without_one_item': 'COMPLETED 취소의 품목이 정확히 1개가 아님',
+    'cancel_item_wrong_payment': '취소 품목의 확정본이 다른 결제의 것',
+    'cancel_entry_wrong_payment': '취소 원장의 Leg가 다른 결제의 것',
+    'cancel_attempt_wrong_payment': '취소 시도의 Leg가 다른 결제의 것',
+    'restore_wrong_member': 'RESTORE 원장의 회원이 취소한 결제의 회원이 아님',
+    'restore_lot_wrong_payment': '복원한 적립분의 예약이 다른 결제의 것',
 }
-# 0이면 아무것도 대조하지 못한 것이다
+# 대조한 수. 품목을 하나씩 취소하므로 주문 수 × 품목 수(expected_cancels)와 정확히 같아야 한다
 COMPARED = {
     'compared_cancels': '대조한 COMPLETED 취소',
     'compared_provider_cancels': '대조한 결제사 취소',
-    'unknown_delayed_cancels': '지연이 걸려 앱이 결과를 몰랐던 취소',
 }
+# 0이면 시험하지 못한 것이다
+REQUIRED = {'unknown_delayed_cancels': '지연이 걸려 앱이 결과를 몰랐던 취소'}
 
 
 def next_action(status, code):
@@ -97,7 +104,10 @@ def verdict(counts):
             failed.append(f'{label}: 확인하지 못함')
         elif value:
             failed.append(f'{label}: {value}')
-    failed += [f'{label}: 0건' for key, label in COMPARED.items() if not counts.get(key)]
+    expected = counts.get('expected_cancels')
+    failed += [f'{label}: {counts.get(key)}건(기대 {expected})' for key, label in COMPARED.items()
+               if expected is None or counts.get(key) != expected]
+    failed += [f'{label}: 0건' for key, label in REQUIRED.items() if not counts.get(key)]
     return {'valid': valid, 'passed': not failed, 'failed': failed}
 
 
@@ -141,7 +151,7 @@ _RESTORES = ("FROM point_ledger g WHERE g.ref_type = 'PAYMENT_CANCEL' AND g.acti
 
 
 def checks(orders, members):
-    """이름: 수 하나를 돌려주는 조회. CRITERIA의 것은 어긋난 수, COMPARED의 것은 대조한 수다."""
+    """이름: 수 하나를 돌려주는 조회. CRITERIA의 것은 어긋난 수, COMPARED와 REQUIRED의 것은 센 수다."""
     items = orders * len(ITEMS)
     balance = LOT_POINTS * len(LOT_DAYS)
 
@@ -199,6 +209,28 @@ def checks(orders, members):
             'OR a.balance <> (SELECT COALESCE(SUM(l.remaining), 0) FROM point_lot l WHERE l.member_id = a.member_id) '
             'OR a.balance <> (SELECT COALESCE(SUM(g.delta), 0) FROM point_ledger g WHERE g.member_id = a.member_id)), 0) '
             'FROM point_account a',
+        'completed_without_one_item':
+            count(f'{completed} AND (SELECT COUNT(*) FROM payment_cancel_item i WHERE i.cancel_id = c.id) <> 1'),
+        # 아래는 소속 검사다. 취소 건별 합계만 보면 금액이 같은 두 취소의 참조가 서로 바뀌어도 맞는 것으로 나온다
+        'cancel_item_wrong_payment':
+            count('payment_cancel_item i JOIN payment_cancel c ON c.id = i.cancel_id '
+                  'JOIN payment_quote_line l ON l.id = i.quote_line_id JOIN payment_quote q ON q.id = l.quote_id '
+                  'WHERE q.payment_id <> c.payment_id'),
+        'cancel_entry_wrong_payment':
+            count('payment_entry e JOIN payment_cancel c ON c.id = e.cancel_id JOIN payment_leg g ON g.id = e.leg_id '
+                  'WHERE g.payment_id <> c.payment_id'),
+        'cancel_attempt_wrong_payment':
+            count('payment_cancel c JOIN payment_attempt a ON a.id = c.attempt_id '
+                  'JOIN payment_leg g ON g.id = a.leg_id WHERE g.payment_id <> c.payment_id'),
+        'restore_wrong_member':
+            count("point_ledger g JOIN payment_cancel c ON g.ref_id = CONCAT(c.id) "
+                  'JOIN payment p ON p.id = c.payment_id '
+                  "WHERE g.ref_type = 'PAYMENT_CANCEL' AND g.action = 'RESTORE' AND g.member_id <> p.member_id"),
+        'restore_lot_wrong_payment':
+            count('point_restore_lot r JOIN payment_cancel c ON c.id = r.cancel_id '
+                  'JOIN point_reservation_lot rl ON rl.id = r.reservation_lot_id '
+                  'JOIN point_reservation v ON v.id = rl.reservation_id JOIN payment_leg g ON g.id = v.leg_id '
+                  'WHERE g.payment_id <> c.payment_id'),
         'parked_tasks': count("recovery_task WHERE state = 'PARKED'"),
         'unsettled':
             "SELECT (SELECT COUNT(*) FROM payment_attempt WHERE status IN ('SENDING', 'UNKNOWN')) + "
@@ -452,6 +484,7 @@ def experiment(app):
     client = Client(tasks, send_cancel)
     killed_at = ready = in_progress = completed_at_kill = returncode = None
     alive_before_kill = None
+    interrupted = []
 
     def app_died():
         return app.process.poll() is not None
@@ -471,7 +504,9 @@ def experiment(app):
             app.kill()
             killed_at = time.time()
             returncode = app.process.returncode
-            in_progress = int(environment.scalar("SELECT COUNT(*) FROM payment_cancel WHERE status = 'IN_PROGRESS'"))
+            interrupted = [int(row[0]) for row in environment.sql(
+                "SELECT id FROM payment_cancel WHERE status = 'IN_PROGRESS' ORDER BY id")]
+            in_progress = len(interrupted)
             print(f'강제 종료: 완료 {completed_at_kill}/{total}, 진행 중인 취소 {in_progress}건', flush=True)
             time.sleep(max(0, killed_at + DOWN_SECONDS - time.time()))
             ready = app.start()
@@ -484,10 +519,11 @@ def experiment(app):
     drained = faults.drain(10 if alive_before_kill is False else max(deadline - time.time(), 10))
     counts = audit(drained, ORDERS, MEMBERS)
     expected_delays = len(range(0, ORDERS, DELAY_EVERY))
-    counts.update(in_progress_at_kill=in_progress, app_returncode=returncode, unfinished_items=total - client.done,
+    counts.update(expected_cancels=ORDERS * len(ITEMS), in_progress_at_kill=in_progress, app_returncode=returncode, unfinished_items=total - client.done,
                   unexpected_responses=len(client.unexpected), missing_delays=abs(expected_delays - armed))
     statuses = dict(environment.sql('SELECT status, COUNT(*) FROM payment_cancel GROUP BY status'))
     last = environment.scalar('SELECT UNIX_TIMESTAMP(MAX(completed_at)) FROM payment_cancel')
+    interrupted_statuses, recovered_after = recovery_of(interrupted, ready)
     return {
         'verdict': {**verdict(counts), 'counts': counts}, 'drained': drained,
         'orders': ORDERS, 'members': MEMBERS, 'items': total,
@@ -497,9 +533,24 @@ def experiment(app):
         'app_returncode': returncode, 'completed_at_kill': completed_at_kill, 'in_progress_at_kill': in_progress,
         'not_processed': int(statuses.get('NOT_PROCESSED', 0)), 'cancel_statuses': statuses,
         'new_key_resubmissions': client.new_keys,
-        'seconds_to_last_settlement': None if ready is None or last == 'NULL' else round(float(last) - ready, 3),
+        # 죽는 순간 진행 중이던 취소만의 복구 시간과, 재시작 뒤 새로 시작한 취소까지 섞인 전체 완료 시간. 기준은 없다
+        'interrupted_statuses': interrupted_statuses, 'seconds_to_recover_interrupted': recovered_after,
+        'seconds_to_all_done': None if ready is None or last == 'NULL' else round(float(last) - ready, 3),
         'responses': dict(sorted(client.responses.items())), 'unexpected': client.unexpected[:20],
     }
+
+
+def recovery_of(ids, ready):
+    """죽는 순간 진행 중이던 취소 건의 (최종 상태별 건수, 재시작부터 그 마지막 확정까지의 초).
+    하나라도 확정되지 않았으면 시간은 None이다."""
+    if not ids:
+        return {}, None
+    rows = environment.sql('SELECT status, COUNT(*), MAX(UNIX_TIMESTAMP(completed_at)) FROM payment_cancel '
+                           f'WHERE id IN ({",".join(map(str, ids))}) GROUP BY status')
+    statuses = {status: int(number) for status, number, _ in rows}
+    if ready is None or 'IN_PROGRESS' in statuses:
+        return statuses, None
+    return statuses, round(max(float(at) for _, _, at in rows) - ready, 3)
 
 
 def save(result, result_file):
@@ -560,7 +611,7 @@ def summarize(result, result_file):
         print(f'실패: {reason}')
     shown = {key: result[key] for key in (
         'completed_at_kill', 'in_progress_at_kill', 'app_returncode', 'not_processed', 'new_key_resubmissions',
-        'seconds_to_last_settlement', 'armed_delays', 'unknown_delayed_cancels', 'cancel_statuses', 'responses')}
+        'interrupted_statuses', 'seconds_to_recover_interrupted', 'seconds_to_all_done', 'armed_delays', 'unknown_delayed_cancels', 'cancel_statuses', 'responses')}
     print(json.dumps(shown, ensure_ascii=False))
     print(f'검산: {json.dumps(found["counts"], ensure_ascii=False)}')
     print(f'결과: {result_file}')

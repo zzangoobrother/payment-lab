@@ -101,6 +101,7 @@ CRITERIA = {
     'event_id_mismatch': 'outbox_event와 inbox_event의 ID가 일대일이 아님',
     'outbox_pending': '보내지 못하고 남은 PENDING 이벤트',
     'outbox_parked': '격리된 이벤트',
+    'after_deadline': '재시작 뒤의 기한까지 보내지 못한 이벤트',
     'payment_side_failed': '결제 쪽 6b 검산에서 어긋난 조건',
 }
 # 강제 종료 실험의 두 상태. 하나라도 0이면 죽인 순간이 그 경우를 만들지 못한 것이다
@@ -536,8 +537,12 @@ def wait_delivered(mode, ready):
     while True:
         pending = int(environment.scalar("SELECT COUNT(*) FROM outbox_event WHERE state = 'PENDING'"))
         if not pending or time.time() >= deadline:
-            return {'waited_seconds': round(time.time() - started, 3), 'pending_at_end': pending}
+            break
         time.sleep(1)
+    # 기한 뒤에 보낸 것은 검산할 때 SENT여도 기한 안에 반영한 것이 아니다
+    late = int(environment.scalar("SELECT COUNT(*) FROM outbox_event WHERE state = 'PENDING' "
+                                  f'OR sent_at > FROM_UNIXTIME({deadline:.6f})'))
+    return {'waited_seconds': round(time.time() - started, 3), 'pending_at_end': pending, 'after_deadline': late}
 
 
 def outbox_kill(args):
@@ -577,7 +582,8 @@ def outbox_kill(args):
     payment_side = measured.pop('verdict')
     states = kill_states(seen['pending'], seen['proxy'], seen['kill_at'])
     if outbox:
-        verdict = outbox_verdict({**order_audit, **states, 'payment_side_failed': len(payment_side['failed'])})
+        verdict = outbox_verdict({**order_audit, **states, 'after_deadline': delivery['after_deadline'],
+                                  'payment_side_failed': len(payment_side['failed'])})
         if not payment_side['valid']:
             verdict.update(valid=False, passed=False)
             verdict['failed'] += payment_side['failed']

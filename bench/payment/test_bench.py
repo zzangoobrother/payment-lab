@@ -843,7 +843,8 @@ class OrderOutboxVerdictTest(unittest.TestCase):
         self.assertEqual({'missing_events', 'excess_events', 'outbox_not_sent_count', 'inbox_count',
                           'event_id_mismatch', 'order_status_mismatch', 'canceled_amount_mismatch', 'item_mismatch',
                           'orders_not_canceled', 'items_not_canceled', 'amount_not_full', 'sequence_mismatch',
-                          'outbox_pending', 'outbox_parked', 'payment_side_failed'}, set(order_outbox.CRITERIA))
+                          'outbox_pending', 'outbox_parked', 'after_deadline', 'payment_side_failed'},
+                         set(order_outbox.CRITERIA))
 
     def test_every_criterion_alone_fails_and_is_named(self):
         for key, label in order_outbox.CRITERIA.items():
@@ -1129,6 +1130,25 @@ class OrderOutboxDeadlineTest(unittest.TestCase):
                              (found['seconds'], found['unresolved'], found['remaining']), now)
         self.assertEqual(0, self.backlog([950.0, 1119.0], 1000.0)['remaining'])
 
+    def delivered(self, sent, now, restarted=0.0):
+        """강제 종료 실험의 대기. 기한은 다시 띄우고 720초다. sent는 이벤트마다의 보낸 시각이다."""
+        def scalar(query, db='payment_lab'):
+            late = re.search(r'sent_at > FROM_UNIXTIME\(([0-9.]+)\)', query)
+            return str(sum(at > clock[0] or bool(late) and at > float(late[1]) for at in sent))
+
+        clock = [now]
+        with mock.patch.object(environment, 'scalar', side_effect=scalar), \
+                mock.patch.object(order_outbox.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(order_outbox.time, 'sleep',
+                                  side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            return order_outbox.wait_delivered('outbox', restarted)
+
+    def test_an_event_sent_after_the_kill_deadline_fails_the_round_even_when_counted_late(self):
+        # 기한을 걸쳐 기다리는 경우와, 기한이 지난 뒤에야 처음 세는 경우
+        for now in (700.0, 730.0):
+            self.assertEqual(1, self.delivered([10.0, 720.5], now, restarted=0.001)['after_deadline'], now)
+        self.assertEqual(0, self.delivered([10.0, 719.5], 700.0, restarted=0.001)['after_deadline'])
+
     def test_the_backlog_time_ends_when_the_last_event_was_sent_not_when_it_was_seen(self):
         self.assertEqual(50.25, self.backlog([910.0, 950.25], 1000.0)['seconds'])
 
@@ -1262,7 +1282,7 @@ class OrderOutboxSqlTest(unittest.TestCase):
 
     def test_the_audit_has_one_statement_per_counted_name(self):
         outbox = order_outbox.audit_statements(orders=300, outbox=True)
-        self.assertEqual(set(order_outbox.CRITERIA) - {'payment_side_failed'}, set(outbox))
+        self.assertEqual(set(order_outbox.CRITERIA) - {'payment_side_failed', 'after_deadline'}, set(outbox))
         direct = order_outbox.audit_statements(orders=300, outbox=False)
         # 직접 전송은 outbox_event가 비어 있어 그 표를 보는 조회를 돌리지 않는다
         self.assertFalse([key for key, query in direct.items() if 'outbox_event' in query])

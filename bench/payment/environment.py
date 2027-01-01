@@ -82,10 +82,29 @@ def fresh_prometheus():
     wait_http(PROMETHEUS_URL + '/-/ready', 60, any_status=False)
 
 
-def require_mocks():
-    """두 Mock이 응답해야 측정을 시작한다. 지난 측정이 멈춰 둔 채 남은 것을 여기서 거른다."""
+def require_mocks(faults_off=True):
+    """두 Mock이 응답해야 측정을 시작한다. 지난 측정이 멈춰 둔 채 남은 것을 여기서 거른다.
+    취소 장애 주입이 켜진 채 남은 것도 거른다. 스스로 켜고 끄는 cancel-kill만 faults_off를 끈다."""
     for url in MOCK_URL.values():
         wait_http(url + '/v1/settlement-files/ready', 10)
+    if faults_off:
+        require_faults(False)
+
+
+def require_faults(enabled):
+    """두 Mock의 취소 장애 주입 API가 원하는 상태인지 본다. 켜져 있으면 빈 요청에 400, 꺼져 있으면 404다."""
+    for name, url in MOCK_URL.items():
+        request = urllib.request.Request(url + '/admin/cancellation-faults', data=b'{}',
+                                         headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                status = response.status
+        except urllib.error.HTTPError as error:
+            status = error.code
+        if status != (400 if enabled else 404):
+            advice = ('`bench.py up`으로 이미지를 다시 만드세요' if enabled
+                      else '`bench.py up`으로 두 Mock을 기본값으로 다시 만드세요')
+            raise SystemExit(f'Mock {name}의 취소 장애 주입이 {"켜지지" if enabled else "꺼지지"} 않았습니다: {status}. {advice}')
 
 
 def wait_scraped(timeout=60):

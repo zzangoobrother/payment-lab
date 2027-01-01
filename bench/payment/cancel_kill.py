@@ -33,7 +33,8 @@ RETRY_SECONDS = 0.5
 DOWN_SECONDS = 5
 # 재시작 뒤의 기한. 결제사의 승인 기한(5분)에 복구의 조회 간격을 더한 값보다 넉넉하다
 DEADLINE_SECONDS = 720
-# 앱의 결제사 응답 제한(2초)보다 길어 앱이 결과를 모르게 된다
+# 앱의 결제사 응답 제한(2초)보다 길어 앱이 결과를 모르게 된다. 주문 n이 DELAY_EVERY의 배수인 결제에 건다
+DELAY_EVERY = 3
 DELAY_MILLIS = 3000
 # 회원마다 만료가 다른 적립분 2개를 이 금액씩 적립한다. 주문 10건의 포인트가 첫 적립분을 넘는다
 LOT_POINTS = 30_000
@@ -58,11 +59,13 @@ CRITERIA = {
     'unsettled': '미확정 시도와 대기 중인 작업',
     'unfinished_items': '기한 안에 취소를 끝내지 못한 품목',
     'unexpected_responses': '다시 보낼 수 없는 응답',
+    'missing_delays': '예약한 지연 수가 기대와 다름',
 }
 # 0이면 아무것도 대조하지 못한 것이다
 COMPARED = {
     'compared_cancels': '대조한 COMPLETED 취소',
     'compared_provider_cancels': '대조한 결제사 취소',
+    'unknown_delayed_cancels': '지연이 걸려 앱이 결과를 몰랐던 취소',
 }
 
 
@@ -80,8 +83,14 @@ def next_action(status, code):
 
 def verdict(counts):
     """검산과 클라이언트의 수로 판정한다. failed에 어긋난 조건의 이름이 남는다. 없는 값은 확인하지 못한 것이다."""
-    valid = bool(counts.get('in_progress_at_kill'))
-    failed = [] if valid else ['죽인 순간 진행 중이던 취소가 없어 무효입니다']
+    failed = []
+    returncode = counts.get('app_returncode')
+    if returncode != -signal.SIGKILL:
+        # 스스로 죽었거나 강제 종료까지 가지 못했다
+        failed.append(f'도구가 앱을 SIGKILL로 죽이지 못해 무효입니다(returncode {returncode})')
+    elif not counts.get('in_progress_at_kill'):
+        failed.append('죽인 순간 진행 중이던 취소가 없어 무효입니다')
+    valid = not failed
     for key, label in CRITERIA.items():
         value = counts.get(key)
         if value is None:
@@ -194,13 +203,21 @@ def checks(orders, members):
         'unsettled':
             "SELECT (SELECT COUNT(*) FROM payment_attempt WHERE status IN ('SENDING', 'UNKNOWN')) + "
             "(SELECT COUNT(*) FROM recovery_task WHERE state = 'PENDING')",
+        # 지연을 예약한 결제의 첫 취소 시도(지연을 쓰는 시도) 가운데 UNKNOWN을 거쳐 확정된 것. 시도의 version은 상태가 바뀔 때마다 늘어
+        # SENDING에서 바로 확정되면 1이고, UNKNOWN을 거치면 2 이상이다
+        'unknown_delayed_cancels':
+            count('payment_attempt a JOIN payment_leg g ON g.id = a.leg_id JOIN payment p ON p.id = g.payment_id '
+                  'JOIN orders o ON o.channel = p.channel AND o.order_ref = p.order_ref '
+                  "WHERE a.operation = 'CANCEL' AND a.status = 'SUCCEEDED' AND a.version >= 2 "
+                  f'AND (o.id - 1) % {DELAY_EVERY} = 0 AND a.id = (SELECT MIN(b.id) FROM payment_attempt b '
+                  "WHERE b.leg_id = a.leg_id AND b.operation = 'CANCEL')"),
         'compared_cancels': count(completed),
         'compared_provider_cancels': count(f'{_PROVIDER_CANCELS} p'),
     }
 
 
 # 미확정이 남아 있어도 셀 수 있는 것. 나머지 검산은 미확정과 대기 작업이 0이 된 뒤에만 한다
-_ALWAYS = ('parked_tasks', 'unsettled')
+_ALWAYS = ('parked_tasks', 'unsettled', 'unknown_delayed_cancels')
 
 
 def audit(drained, orders, members):
@@ -368,11 +385,12 @@ def pay(n):
 
 
 def arm_delays():
-    """n이 3의 배수인 결제의 승인 거래에 저장 뒤 응답 지연을 예약한다. 예약은 그 거래의 첫 취소가 쓴다."""
+    """n이 DELAY_EVERY의 배수인 결제의 승인 거래에 저장 뒤 응답 지연을 예약한다. 예약은 그 거래의 첫 취소가 쓴다."""
     rows = environment.sql(
         'SELECT a.provider, a.ext_tx_id FROM orders o JOIN payment_leg g ON g.payment_id = o.active_payment_id '
         "JOIN payment_entry e ON e.leg_id = g.id AND e.action = 'AUTHORIZE' "
-        "JOIN payment_attempt a ON a.id = e.attempt_id WHERE g.method = 'CARD' AND (o.id - 1) % 3 = 0")
+        "JOIN payment_attempt a ON a.id = e.attempt_id WHERE g.method = 'CARD' "
+        f'AND (o.id - 1) % {DELAY_EVERY} = 0')
     for provider, ext_tx_id in rows:
         request = urllib.request.Request(
             environment.MOCK_URL[provider] + '/admin/cancellation-faults', headers={'Content-Type': 'application/json'},
@@ -383,21 +401,6 @@ def arm_delays():
 
 
 # ---- 장애 주입 ----
-
-def require_faults(enabled):
-    """두 Mock의 장애 주입 API가 원하는 상태인지 본다. 켜져 있으면 빈 요청에 400, 꺼져 있으면 404다."""
-    for name, url in environment.MOCK_URL.items():
-        request = urllib.request.Request(url + '/admin/cancellation-faults', data=b'{}',
-                                         headers={'Content-Type': 'application/json'})
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                status = response.status
-        except urllib.error.HTTPError as error:
-            status = error.code
-        if status != (400 if enabled else 404):
-            raise SystemExit(f'Mock {name}의 취소 장애 주입이 {"켜지지" if enabled else "꺼지지"} 않았습니다: {status}. '
-                             '`bench.py up`으로 이미지를 다시 만드세요')
-
 
 def _recreate_mocks(enabled):
     """장애 주입 설정을 바꿔 두 Mock 컨테이너를 새로 만든다. 남은 예약은 프로세스와 함께 사라진다."""
@@ -411,7 +414,7 @@ def _recreate_mocks(enabled):
         else:
             os.environ[FAULT_ENV] = previous
     environment.wait_mocks()
-    require_faults(enabled)
+    environment.require_faults(enabled)
 
 
 @contextlib.contextmanager
@@ -447,14 +450,27 @@ def experiment(app):
     random.Random(0).shuffle(tasks)
     total = len(tasks)
     client = Client(tasks, send_cancel)
-    killed_at = ready = in_progress = completed_at_kill = None
+    killed_at = ready = in_progress = completed_at_kill = returncode = None
+    alive_before_kill = None
+
+    def app_died():
+        return app.process.poll() is not None
+
     try:
         client.start()
-        client.wait(lambda: client.done > total // 3, DEADLINE_SECONDS)
-        if client.done > total // 3 and client.remaining:
+        client.wait(lambda: client.done > total // 3 or app_died(), DEADLINE_SECONDS)
+        with client.changed:
+            done, remaining = client.done, client.remaining
+        if app_died():
+            returncode, alive_before_kill = app.process.returncode, False
+        elif done > total // 3 and remaining:
+            alive_before_kill = True
+            # 죽이기 직전의 완료 수다
+            with client.changed:
+                completed_at_kill = client.done
             app.kill()
             killed_at = time.time()
-            completed_at_kill = client.done
+            returncode = app.process.returncode
             in_progress = int(environment.scalar("SELECT COUNT(*) FROM payment_cancel WHERE status = 'IN_PROGRESS'"))
             print(f'강제 종료: 완료 {completed_at_kill}/{total}, 진행 중인 취소 {in_progress}건', flush=True)
             time.sleep(max(0, killed_at + DOWN_SECONDS - time.time()))
@@ -464,17 +480,21 @@ def experiment(app):
         client.stop()
 
     deadline = (ready or time.time()) + DEADLINE_SECONDS
-    drained = faults.drain(max(deadline - time.time(), 10))
+    # 스스로 죽은 앱은 남은 작업을 처리하지 않으므로 오래 기다리지 않는다
+    drained = faults.drain(10 if alive_before_kill is False else max(deadline - time.time(), 10))
     counts = audit(drained, ORDERS, MEMBERS)
-    counts.update(in_progress_at_kill=in_progress, unfinished_items=total - client.done,
-                  unexpected_responses=len(client.unexpected))
+    expected_delays = len(range(0, ORDERS, DELAY_EVERY))
+    counts.update(in_progress_at_kill=in_progress, app_returncode=returncode, unfinished_items=total - client.done,
+                  unexpected_responses=len(client.unexpected), missing_delays=abs(expected_delays - armed))
     statuses = dict(environment.sql('SELECT status, COUNT(*) FROM payment_cancel GROUP BY status'))
     last = environment.scalar('SELECT UNIX_TIMESTAMP(MAX(completed_at)) FROM payment_cancel')
     return {
         'verdict': {**verdict(counts), 'counts': counts}, 'drained': drained,
-        'orders': ORDERS, 'members': MEMBERS, 'items': total, 'armed_delays': armed,
-        'killed_at': killed_at, 'restarted_at': ready,
-        'completed_at_kill': completed_at_kill, 'in_progress_at_kill': in_progress,
+        'orders': ORDERS, 'members': MEMBERS, 'items': total,
+        'expected_delays': expected_delays, 'armed_delays': armed,
+        'unknown_delayed_cancels': counts.get('unknown_delayed_cancels'),
+        'killed_at': killed_at, 'restarted_at': ready, 'app_alive_before_kill': alive_before_kill,
+        'app_returncode': returncode, 'completed_at_kill': completed_at_kill, 'in_progress_at_kill': in_progress,
         'not_processed': int(statuses.get('NOT_PROCESSED', 0)), 'cancel_statuses': statuses,
         'new_key_resubmissions': client.new_keys,
         'seconds_to_last_settlement': None if ready is None or last == 'NULL' else round(float(last) - ready, 3),
@@ -482,17 +502,21 @@ def experiment(app):
     }
 
 
+def save(result, result_file):
+    result_file.parent.mkdir(parents=True, exist_ok=True)
+    result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def run(args):
     if not pathlib.Path(args.jar).is_file():
         raise SystemExit(f'jar가 없습니다: {args.jar}')
     environment.require_free_ports((environment.APP_PORT, environment.MANAGEMENT_PORT))
     environment.require_free_disk()
-    environment.require_mocks()
+    environment.require_mocks(faults_off=False)
     skew = environment.clock_skew()
     environment.require_clock_skew(skew)
 
-    results = environment.WORK / 'results'
-    result_file = results / f'{args.label}.json'
+    result_file = environment.WORK / 'results' / f'{args.label}.json'
     # 지난 측정의 것을 이번 것으로 읽지 않게 지운다
     result_file.unlink(missing_ok=True)
     app_log = environment.WORK / f'{args.label}.app.log'
@@ -502,22 +526,29 @@ def run(args):
         subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
 
     started = time.time()
-    with mock_faults():
-        environment.reset_databases()
-        with environment.App(args.jar, app_log, environment.MOCK_URL['A']) as app:
-            app.start()
-            described = environment.describe(args.jar)
-            measured = experiment(app)
-
-    end_skew = environment.clock_skew()
-    if abs(end_skew) > environment.MAX_SKEW_SECONDS:
-        measured['verdict'].update(valid=False, passed=False)
-        measured['verdict']['failed'].append('시계 차이가 1초를 넘었습니다')
-    result = {'passed': measured['verdict']['passed'], 'command': args.command, 'args': vars(args),
-              'started_at': started, 'finished_at': time.time(), 'environment': described,
-              'clock_skew_seconds': [skew, end_skew], **measured}
-    results.mkdir(parents=True, exist_ok=True)
-    result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    result = None
+    try:
+        with mock_faults():
+            environment.reset_databases()
+            with environment.App(args.jar, app_log, environment.MOCK_URL['A']) as app:
+                app.start()
+                described = environment.describe(args.jar)
+                measured = experiment(app)
+            end_skew = environment.clock_skew()
+            if abs(end_skew) > environment.MAX_SKEW_SECONDS:
+                measured['verdict'].update(valid=False, passed=False)
+                measured['verdict']['failed'].append('시계 차이가 1초를 넘었습니다')
+            result = {'passed': measured['verdict']['passed'], 'command': args.command, 'args': vars(args),
+                      'started_at': started, 'finished_at': time.time(), 'environment': described,
+                      'clock_skew_seconds': [skew, end_skew], **measured}
+            # 장애 주입을 되돌리다 실패해도 잰 것은 남는다
+            save(result, result_file)
+    except BaseException as error:
+        if result is not None:
+            result.update(passed=False, fault_restore_error=str(error))
+            save(result, result_file)
+            print(f'장애 주입을 되돌리지 못했습니다. `bench.py up`을 실행하세요. 결과: {result_file}', flush=True)
+        raise
     summarize(result, result_file)
     return 0 if result['passed'] else 1
 
@@ -528,8 +559,8 @@ def summarize(result, result_file):
     for reason in found['failed']:
         print(f'실패: {reason}')
     shown = {key: result[key] for key in (
-        'completed_at_kill', 'in_progress_at_kill', 'not_processed', 'new_key_resubmissions',
-        'seconds_to_last_settlement', 'armed_delays', 'cancel_statuses', 'responses')}
+        'completed_at_kill', 'in_progress_at_kill', 'app_returncode', 'not_processed', 'new_key_resubmissions',
+        'seconds_to_last_settlement', 'armed_delays', 'unknown_delayed_cancels', 'cancel_statuses', 'responses')}
     print(json.dumps(shown, ensure_ascii=False))
     print(f'검산: {json.dumps(found["counts"], ensure_ascii=False)}')
     print(f'결과: {result_file}')

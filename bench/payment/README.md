@@ -91,7 +91,7 @@ python3 bench/payment/bench.py cancel-kill --jar bench/payment/work/6b.jar --lab
 
 한 번 실행이 한 회차다. jar는 위 "잴 jar 만들기"의 방법으로 재려는 커밋에서 만든 것(부분 취소 API가 있어야 한다)이고, `up`을 먼저 실행해 Mock 이미지를 지금 코드로 만들어 둔다(`./gradlew --offline :mock-gateway:bootJar` 뒤). k6, 프록시, Prometheus는 쓰지 않고 주문 20만 건도 넣지 않는다.
 
-1. 두 Mock 컨테이너를 `BENCH_MOCK_FAULTS=true`로 새로 만들어 취소 장애 주입을 켠다(남은 예약은 비워진다). 이 명령만 켜며, 성공하든 실패하든 `Ctrl-C`·`SIGTERM`으로 끊든 끝날 때 꺼진 상태로 다시 만든다. 다른 명령에서는 꺼져 있다(`SIGKILL`로 도구를 죽였다면 `bench.py up`으로 되돌린다).
+1. 두 Mock 컨테이너를 `BENCH_MOCK_FAULTS=true`로 새로 만들어 취소 장애 주입을 켠다(남은 예약은 비워진다). 이 명령만 켜며, 성공하든 실패하든 `Ctrl-C`·`SIGTERM`으로 끊든 끝날 때 꺼진 상태로 다시 만든다. 다른 측정 명령은 시작할 때 두 Mock의 장애 주입이 꺼져 있는지 확인하고, 켜져 있으면(예: `SIGKILL`로 도구를 죽였다) 멈춘다. `bench.py up`으로 되돌린다. 끝날 때 되돌리기에 실패해도 결과는 남고(`fault_restore_error`, `passed` false) 0이 아닌 코드로 끝난다.
 2. `payment_lab`과 Mock의 기록을 비우고, 회원 30명에게 만료가 다른 적립분 2개씩을 운영 API로 적립한 뒤, 품목 3개·쿠폰·포인트를 쓰는 주문 300건을 결제한다.
 3. 결제 100건(주문 번호가 3의 배수)의 첫 취소에 결제사가 저장 뒤 3초 늦게 답하도록 예약한다(앱의 응답 제한은 2초).
 4. 품목 900개를 동시 10개로 하나씩 취소한다(순서는 고정 seed로 섞는다). 완료가 3분의 1을 넘으면 앱을 `kill -9`하고, 진행 중인 취소 건을 DB에서 센 뒤 5초 뒤 다시 띄운다.
@@ -108,15 +108,40 @@ python3 bench/payment/bench.py cancel-kill --jar bench/payment/work/6b.jar --lab
 | `leg_canceled_amount_mismatch`, `cancel_record_mismatch`, `provider_record_mismatch` | `payment_leg.canceled_amount`, 취소 건과 취소 품목의 몫, 결제사의 취소 기록이 원장과 맞는다 |
 | `completed_without_one_restore`, `member_balance_changed` | `COMPLETED` 취소마다 `RESTORE` 1건, 회원의 잔액이 결제 전과 같다 |
 | `parked_tasks`, `unsettled` | 격리된 작업, 미확정 시도와 대기 작업 |
-| `unfinished_items`, `unexpected_responses` | 기한 안에 못 끝낸 품목, 다시 보낼 수 없는 응답 |
+| `unfinished_items`, `unexpected_responses` | 기한 안에 못 끝낸 품목, 다시 보낼 수 없는 응답(도구의 오류 포함) |
+| `missing_delays` | 예약한 지연 수와 기대 수(결제 3건 중 1건)의 차이 |
 
-`compared_cancels`와 `compared_provider_cancels`는 대조한 수이며 0이면 실패다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
+`compared_cancels`, `compared_provider_cancels`, `unknown_delayed_cancels`는 0이면 실패다. 앞의 둘은 대조한 수다. `unknown_delayed_cancels`는 지연을 예약한 결제의 첫 취소 시도 가운데 `UNKNOWN`을 거쳐 확정된 수(`payment_attempt.version`이 2 이상)이며, 0이면 응답 지연으로 결과를 모르는 경로를 시험하지 않은 것이다. 지연 중에 앱이 죽은 시도는 `SENDING`에서 바로 확정돼 이 수에 들지 않는다. 미확정이 남으면 금액 검산은 하지 않고 "확인하지 못함"으로 실패한다.
 
 `audit` 명령은 카드 단독 결제만 전제하므로 이 실험 뒤의 DB에는 쓰지 않는다.
 
-**무효 회차.** 죽인 순간 진행 중이던 취소 건(`in_progress_at_kill`)이 0이면, 또는 강제 종료까지 가지 못했으면 `verdict.valid`가 `false`다. 아무것도 시험하지 않은 것이므로 그 회차는 다시 돌린다.
+**무효 회차.** 죽인 순간 진행 중이던 취소 건(`in_progress_at_kill`)이 0이면, 강제 종료까지 가지 못했거나 앱이 스스로 죽었으면(`app_returncode`가 -9가 아니다) `verdict.valid`가 `false`다. 아무것도 시험하지 않은 것이므로 그 회차는 다시 돌린다.
 
 결과에는 `in_progress_at_kill`, `completed_at_kill`, `not_processed`(커밋 뒤 결제사에 닿기 전에 죽어 5분 뒤 미처리로 닫힌 취소), `new_key_resubmissions`(새 키로 다시 보낸 수), `seconds_to_last_settlement`(재시작해 상태 점검이 성공한 때부터 마지막 취소 건이 확정될 때까지, 기준 없음), 응답별 건수가 남는다.
+
+### 검산이 어긋남을 잡는지 다시 확인하기
+
+`cancel-kill`이 끝난 뒤 DB가 남아 있을 때(MySQL이 떠 있어야 한다), 트랜잭션 안에서 일부러 어긋나게 하고 검산 조회를 돌린 뒤 되돌린다.
+
+```bash
+python3 - <<'EOF'
+import sys
+sys.path.insert(0, 'bench/payment')
+import cancel_kill, environment
+held = environment.lock()
+checks = cancel_kill.checks(cancel_kill.ORDERS, cancel_kill.MEMBERS)
+body = ';'.join(f"SELECT '{key}', ({query})" for key, query in checks.items())
+for mutation in ("DO 0",
+                 "UPDATE point_account SET balance = balance + 1 LIMIT 1",
+                 "DELETE FROM mockpg.mock_cancellation WHERE status = 'CANCELED' LIMIT 1",
+                 "UPDATE payment_attempt SET version = 1 WHERE operation = 'CANCEL'"):
+    found = dict(environment.sql(f'BEGIN; {mutation}; {body}; ROLLBACK;'))
+    print(mutation, {key: value for key, value in found.items()
+                     if (key in cancel_kill.CRITERIA and value != '0') or key in cancel_kill.COMPARED})
+EOF
+```
+
+차례로 어긋남 없음, `member_balance_changed`, `cancel_sum_mismatch`·`provider_record_mismatch`, `unknown_delayed_cancels`가 0으로 나와야 한다.
 
 ## 만들고 지우는 것
 

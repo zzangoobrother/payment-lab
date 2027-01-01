@@ -1110,6 +1110,8 @@ class OrderOutboxDeadlineTest(unittest.TestCase):
     def backlog(self, sent, now, ready=900.0):
         """sent는 준비 전에 만든 이벤트마다의 보낸 시각이다."""
         def scalar(query, db='payment_lab'):
+            if 'MAX(sent_at)' in query:
+                return str(max(at for at in sent if at <= clock[0]))
             late = re.search(r'sent_at > FROM_UNIXTIME\(([0-9.]+)\)', query)
             return str(sum(at > clock[0] or bool(late) and at > float(late[1]) for at in sent))
 
@@ -1126,6 +1128,9 @@ class OrderOutboxDeadlineTest(unittest.TestCase):
             self.assertEqual((None, '해소되지 않음', 1),
                              (found['seconds'], found['unresolved'], found['remaining']), now)
         self.assertEqual(0, self.backlog([950.0, 1119.0], 1000.0)['remaining'])
+
+    def test_the_backlog_time_ends_when_the_last_event_was_sent_not_when_it_was_seen(self):
+        self.assertEqual(50.25, self.backlog([910.0, 950.25], 1000.0)['seconds'])
 
 
 class OrderOutboxEvidenceTest(unittest.TestCase):
@@ -1171,7 +1176,10 @@ class AppEnvironmentTest(unittest.TestCase):
     PARENT = {'SPRING_DATASOURCE_URL': 'jdbc:mysql://elsewhere/db', 'SPRING_DATASOURCE_USERNAME': 'other',
               'SPRING_DATASOURCE_PASSWORD': 'other', 'SPRING_APPLICATION_JSON': '{}', 'ORDER_DB_URL': 'x',
               'PAYMENT_ORDER_SERVICE_URL': 'http://elsewhere', 'payment.outbox.senders': '8',
-              'SERVER_ADDRESS': '0.0.0.0', 'MANAGEMENT_SERVER_ADDRESS': '0.0.0.0', 'PATH': '/bin'}
+              'SERVER_ADDRESS': '0.0.0.0', 'MANAGEMENT_SERVER_ADDRESS': '0.0.0.0', 'PATH': '/bin',
+              # 시스템 속성은 환경 변수로 준 설정보다 우선한다
+              **dict.fromkeys(('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS'),
+                              '-Dspring.datasource.url=jdbc:mysql://elsewhere/db')}
 
     def launched(self, app):
         with mock.patch.dict(os.environ, self.PARENT, clear=True), \
@@ -1180,6 +1188,11 @@ class AppEnvironmentTest(unittest.TestCase):
                 mock.patch.object(environment.App, '_launch') as launch:
             app.start()
         return launch.call_args
+
+    def test_jvm_options_of_the_shell_do_not_reach_the_apps(self):
+        for app in (environment.OrderApp('a.jar', 'a.log'), environment.App('a.jar', 'a.log', 'http://a')):
+            env = self.launched(app).args[1]
+            self.assertFalse([key for key, value in env.items() if 'elsewhere' in value])
 
     def test_the_order_service_gets_the_measurement_database(self):
         command, env, url = self.launched(environment.OrderApp('a.jar', 'a.log')).args

@@ -254,8 +254,10 @@ def require_free_ports(ports=(APP_PORT, MANAGEMENT_PORT, PROXY_PORT)):
             raise SystemExit(f'포트 {port}를 이미 누가 쓰고 있습니다')
 
 
-# 앱의 설정이 되는 환경 변수의 이름. 도구를 돌리는 셸의 값이 측정 조건을 바꾸지 않게 물려주지 않는다
-_APP_SETTINGS = re.compile(r'(PAYMENT|ORDER|SPRING|SERVER|MANAGEMENT)[_.]', re.IGNORECASE)
+# 앱의 설정이 되는 환경 변수의 이름. 도구를 돌리는 셸의 값이 측정 조건을 바꾸지 않게 물려주지 않는다.
+# JVM 옵션 변수의 -D는 환경 변수로 준 설정보다 우선하므로 함께 뺀다
+_APP_SETTINGS = re.compile(r'(PAYMENT|ORDER|SPRING|SERVER|MANAGEMENT)[_.]|(JAVA_TOOL|JDK_JAVA|_JAVA)_OPTIONS$',
+                           re.IGNORECASE)
 
 
 def app_env(**values):

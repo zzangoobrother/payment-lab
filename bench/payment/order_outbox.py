@@ -657,7 +657,10 @@ def wait_backlog(load, ready):
             backlog + f"(state <> 'SENT' OR sent_at > FROM_UNIXTIME({deadline:.6f}))"))
     if remaining:
         return {'at_ready': first, 'seconds': None, 'unresolved': '해소되지 않음', 'remaining': remaining}
-    return {'at_ready': first, 'seconds': round(time.time() - ready, 3), 'remaining': 0}
+    # 센 때가 아니라 마지막 이벤트를 보낸 때까지다
+    last_sent = float(environment.scalar('SELECT COALESCE(UNIX_TIMESTAMP(MAX(sent_at)), 0) FROM outbox_event '
+                                         f'WHERE created_at < FROM_UNIXTIME({ready:.6f})'))
+    return {'at_ready': first, 'seconds': round(max(0, last_sent - ready), 3), 'remaining': 0}
 
 
 def reflect_deadline(mode, load_ended):

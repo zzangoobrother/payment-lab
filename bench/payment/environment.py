@@ -129,17 +129,18 @@ def wait_scraped(timeout=60):
     raise SystemExit(f'Prometheus가 {timeout}초 안에 앱을 수집하지 못해 측정을 시작하지 않습니다')
 
 
-def wait_http(url, timeout, alive=lambda: True, any_status=True):
-    """응답할 때까지 기다리고 처음 응답한 시각을 돌려준다."""
+def wait_http(url, timeout, alive=lambda: True, any_status=True, headers=None, ready_status=None):
+    """응답할 때까지 기다리고 처음 응답한 시각을 돌려준다. ready_status를 주면 그 상태 코드만 응답으로 본다."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not alive():
             raise SystemExit('기다리던 프로세스가 끝났습니다. work/의 로그를 보세요')
         try:
-            urllib.request.urlopen(url, timeout=2)
-            return time.time()
-        except urllib.error.HTTPError:
-            if any_status:
+            urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=2)
+            if ready_status is None:
+                return time.time()
+        except urllib.error.HTTPError as error:
+            if error.code == ready_status or (ready_status is None and any_status):
                 return time.time()
         except OSError:
             pass
@@ -253,6 +254,15 @@ def require_free_ports(ports=(APP_PORT, MANAGEMENT_PORT, PROXY_PORT)):
             raise SystemExit(f'포트 {port}를 이미 누가 쓰고 있습니다')
 
 
+# 앱의 설정이 되는 환경 변수의 이름. 도구를 돌리는 셸의 값이 측정 조건을 바꾸지 않게 물려주지 않는다
+_APP_SETTINGS = re.compile(r'(PAYMENT|ORDER|SPRING|SERVER|MANAGEMENT)[_.]', re.IGNORECASE)
+
+
+def app_env(**values):
+    """앱에 줄 환경 변수. 부모의 앱 설정은 빼고 values를 더한다."""
+    return {**{key: value for key, value in os.environ.items() if not _APP_SETTINGS.match(key)}, **values}
+
+
 class App:
     """지정한 jar를 직접 띄운다. 신호는 직접 띄운 java 프로세스에만 보낸다."""
 
@@ -268,12 +278,12 @@ class App:
     def start(self):
         """띄우고 상태 점검이 처음 200이 된 시각을 돌려준다."""
         require_free_ports((APP_PORT, MANAGEMENT_PORT))
-        env = dict(os.environ,
-                   PAYMENT_OPS_TOKEN='bench', PAYMENT_ONLINE_TOKEN='bench-on', PAYMENT_POS_TOKEN='bench-pos',
-                   SERVER_PORT=str(APP_PORT), MANAGEMENT_SERVER_PORT=str(MANAGEMENT_PORT),
-                   SPRING_DATASOURCE_URL='jdbc:mysql://localhost:13306/payment_lab?connectionTimeZone=UTC'
-                                         '&forceConnectionTimeZoneToSession=true&characterEncoding=UTF-8',
-                   SPRING_DATASOURCE_USERNAME='paymentlab', SPRING_DATASOURCE_PASSWORD='paymentlab')
+        env = app_env(
+            PAYMENT_OPS_TOKEN='bench', PAYMENT_ONLINE_TOKEN='bench-on', PAYMENT_POS_TOKEN='bench-pos',
+            SERVER_PORT=str(APP_PORT), MANAGEMENT_SERVER_PORT=str(MANAGEMENT_PORT),
+            SPRING_DATASOURCE_URL='jdbc:mysql://localhost:13306/payment_lab?connectionTimeZone=UTC'
+                                  '&forceConnectionTimeZoneToSession=true&characterEncoding=UTF-8',
+            SPRING_DATASOURCE_USERNAME='paymentlab', SPRING_DATASOURCE_PASSWORD='paymentlab')
         env.update(self.env)
         # 결제사 URL은 환경 변수로 주면 이름이 소문자가 되어 기동에 실패하므로 실행 인자로 준다
         command = [java(), f'-Xmx{HEAP}', '-Dstdout.encoding=UTF-8', '-jar', str(self.jar),
@@ -284,13 +294,13 @@ class App:
                    f'--payment.gateway.providers.B.base-url={MOCK_URL["B"]}', *self.options]
         return self._launch(command, env, f'http://127.0.0.1:{MANAGEMENT_PORT}/actuator/health', any_status=False)
 
-    def _launch(self, command, env, ready_url, any_status):
-        """프로세스를 띄우고 ready_url이 처음 응답한 시각을 돌려준다."""
+    def _launch(self, command, env, ready_url, **ready):
+        """프로세스를 띄우고 ready_url이 처음 응답한 시각을 돌려준다. ready는 wait_http의 응답 조건이다."""
         self.log.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log, 'ab') as log:
             self.process = subprocess.Popen(command, cwd=WORK, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
-            return wait_http(ready_url, 120, alive=lambda: self.process.poll() is None, any_status=any_status)
+            return wait_http(ready_url, 120, alive=lambda: self.process.poll() is None, **ready)
         except BaseException:
             self.stop()
             raise
@@ -322,19 +332,20 @@ class OrderApp(App):
         super().__init__(jar, log, None)
 
     def start(self):
-        """띄우고 주문 조회에 처음 응답한 시각을 돌려준다."""
+        """띄우고 없는 주문의 조회가 처음 404가 된 시각을 돌려준다. 404는 DB까지 읽은 답이다."""
         require_free_ports((ORDER_PORT,))
-        env = dict(os.environ,
-                   SERVER_PORT=str(ORDER_PORT),
-                   ORDER_DB_URL='jdbc:mysql://localhost:13306/order_lab?createDatabaseIfNotExist=true'
-                                '&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true'
-                                '&characterEncoding=UTF-8',
-                   ORDER_DB_USERNAME='root', ORDER_DB_PASSWORD='root',
-                   ORDER_CLIENT_TOKEN=ORDER_CLIENT_TOKEN, ORDER_PAYMENT_EVENT_TOKEN=PAYMENT_EVENT_TOKEN,
-                   PAYMENT_BASE_URL=APP_URL, PAYMENT_ORDER_REGISTRATION_TOKEN=ORDER_REGISTRATION_TOKEN)
+        url = ('jdbc:mysql://localhost:13306/order_lab?createDatabaseIfNotExist=true&connectionTimeZone=UTC'
+               '&forceConnectionTimeZoneToSession=true&characterEncoding=UTF-8')
+        env = app_env(SERVER_PORT=str(ORDER_PORT),
+                      ORDER_DB_URL=url, ORDER_DB_USERNAME='root', ORDER_DB_PASSWORD='root',
+                      # ORDER_DB_*는 설정 파일의 자리표시자라 SPRING_DATASOURCE_*가 있으면 밀린다
+                      SPRING_DATASOURCE_URL=url, SPRING_DATASOURCE_USERNAME='root', SPRING_DATASOURCE_PASSWORD='root',
+                      ORDER_CLIENT_TOKEN=ORDER_CLIENT_TOKEN, ORDER_PAYMENT_EVENT_TOKEN=PAYMENT_EVENT_TOKEN,
+                      PAYMENT_BASE_URL=APP_URL, PAYMENT_ORDER_REGISTRATION_TOKEN=ORDER_REGISTRATION_TOKEN)
         command = [java(), f'-Xmx{ORDER_HEAP}', '-Dstdout.encoding=UTF-8', '-jar', str(self.jar),
                    '--logging.charset.console=UTF-8', '--server.address=127.0.0.1']
-        return self._launch(command, env, f'{ORDER_URL}/v1/orders/ONLINE/none', any_status=True)
+        return self._launch(command, env, f'{ORDER_URL}/v1/orders/ONLINE/none',
+                            headers={'X-Client-Token': ORDER_CLIENT_TOKEN}, ready_status=404)
 
 
 # ---- k6 ----

@@ -181,7 +181,7 @@ EOF
 
 ## 주문 반영 실험
 
-결제 앱과 주문 서비스(`order-service`)를 함께 띄우고, 앱을 거치지 않고 두 DB를 SQL로 맞춘다. 주문 서비스는 호스트 프로세스(18070, 힙 1GB)이고 DB는 같은 MySQL의 `order_lab`(root)이다. k6는 부하 명령에만 쓰고 Prometheus는 쓰지 않는다.
+결제 앱과 주문 서비스(`order-service`)를 함께 띄우고, 앱을 거치지 않고 두 DB를 SQL로 맞춘다. 주문 서비스는 호스트 프로세스(18070, 힙 1GB. 없는 주문의 조회가 404이면 준비)이고 DB는 같은 MySQL의 `order_lab`(root)이다. k6는 부하 명령에만 쓰고 Prometheus는 쓰지 않는다.
 
 ```bash
 ./gradlew --offline :bootJar :order-service:bootJar :mock-gateway:bootJar
@@ -211,6 +211,8 @@ jar는 셋이다. **전**(`before`)은 주문 반영이 없는 6b의 `c5d9f02`, 
 - 부하 실험의 `direct`, `outbox`에서 `event_counts.facts`(등록 식별자가 있는 완료 결제)가 0이거나, 완료 결제 수(`paid_payments`, 예열 포함)와 다르거나, 본 구간의 201 `PAID`보다 적다. `outbox`는 `outbox_events`도 같아야 한다.
 - `direct`인데 회차 뒤 `outbox_event`에 행이 있거나 `outbox`인데 비어 있다(`outbox-kill`도 같다). 앱이 뜬 뒤 `outbox_event` 표가 `before`에 있거나 나머지에 없으면 결과를 남기지 않고 바로 멈춘다.
 - `order-outage`의 `outbox`에서 `backlog.at_ready`가 0이다(중단이 밀림을 만들지 못했다).
+- `outbox-kill`에서 프록시가 받은 요청이 없거나, 죽이기 전에 2xx로 답한 요청이 없다.
+- `order-outage`의 `direct`에서 본 구간 시작부터 죽이기 2초 전까지 완료된 결제 가운데 죽이기 전에 받은 것이 90% 미만이거나 0이다(`delivered_before_kill`).
 
 **검산(`order_audit`).** 값은 어긋난 수라 모두 0이어야 한다. 확정 사실은 완료한 결제(순번 1)와 `COMPLETED` 취소(순번 2부터)다.
 
@@ -232,8 +234,9 @@ jar는 셋이다. **전**(`before`)은 주문 반영이 없는 6b의 `c5d9f02`, 
 |---|---|
 | `load` | 본 구간의 응답과 지연. 유효 판정은 `load` 명령과 같다(버려진 요청, 끝나지 않은 요청, k6의 비정상 종료) |
 | `outage_p95_ms`, `outage_samples`, `killed_at`, `ready_at`, `outage_seconds` | `order-outage`만. 중단 구간은 죽인 때부터 주문 서비스가 다시 응답한 때(0.5초 간격으로 확인)까지다. p95는 그 안에 응답을 받은 201 `PAID` 표본(`work/<label>.k6.csv`)으로 구한다 |
-| `backlog` | `order-outage`의 `outbox`만. 준비되기 전에 만든 이벤트 가운데 `SENT`가 아닌 수(`at_ready`)가 처음 0이 되기까지의 `seconds`. 부하가 끝나고 120초 안에 0이 안 되면 `unresolved`와 `remaining` |
-| `unreflected_payments`, `reflected_after_seconds` | 주문에 반영되지 않은 결제 수. `outbox`는 부하가 끝난 뒤 0이 되기까지의 초(120초 상한), `direct`는 60초 뒤에 한 번 센다 |
+| `backlog` | `order-outage`의 `outbox`만. 준비되기 전에 만든 이벤트 가운데 `SENT`가 아닌 수(`at_ready`)가 처음 0이 되기까지의 `seconds`. 부하가 끝나고 120초까지 `SENT`가 되지 못한 것이 있으면 `unresolved`와 `remaining` |
+| `unreflected_payments`, `reflected_after_seconds` | 주문에 반영되지 않은 결제 수. `outbox`는 부하가 끝나고 120초, `direct`는 60초까지 주문 서비스가 받은 것(`inbox_event.received_at`)만 반영으로 센다. `reflected_after_seconds`는 `outbox`에서 부하가 끝난 뒤 마지막으로 받기까지의 초다 |
+| `late_events` | 위 기한을 넘겨 받은 이벤트 수 |
 | `connections` | 본 구간에서 늘어난 커넥션 대여 수(`borrowed`, 요청당 `borrowed_per_request`)와 획득 p95. 전송 작업자가 빌린 것도 들어 있다 |
 | `delivery_lag` | `outbox`만. 본 구간이 시작한 뒤 만든 이벤트의 `outbox_event.created_at`부터 `inbox_event.received_at`까지의 p50, p95(ms) |
 
@@ -273,6 +276,7 @@ EOF
 - Prometheus는 측정마다 컨테이너를 새로 만든다. 저장소는 tmpfs다.
 - 앱(18080, 관리 18081, 힙 2GB)과 프록시(18093)는 `127.0.0.1`에만 열어 명령마다 띄우고 끝낼 때 내린다. 측정하는 동안 `caffeinate`로 잠들지 않게 한다.
 - 주문 반영 실험: 시작할 때 `order_lab`도 지운다. 주문 서비스(18070)와 `OrderProxy`(18094)는 명령마다 띄우고 내린다. 비밀값은 측정 전용의 고정값이고 호출 방향마다 다르다.
+- 앱에는 셸의 `PAYMENT_*`, `ORDER_*`, `SPRING_*`, `SERVER_*`, `MANAGEMENT_*` 환경 변수를 물려주지 않는다(모든 명령).
 - `bench/payment/work/`(커밋하지 않는다): jar, 결과, label마다의 앱·주문 서비스·k6·프록시 로그와 k6의 CSV(`order-outage`, 회차마다 수십 MB).
 - `~/.cache/paylab-bench/lock`: 5c 도구와 같이 쓰는 잠금 파일. 두 도구는 동시에 돌지 않는다.
 - MySQL 데이터 디스크의 여유가 10GB 미만이면 측정을 시작하지 않는다.

@@ -32,6 +32,9 @@ DIRECT_SETTLE_SECONDS = 60
 REFLECT_SECONDS = 120
 # 밀린 이벤트를 세는 간격
 BACKLOG_POLL_SECONDS = 0.5
+# 직접 전송의 중단 실험: 죽이기 이만큼 전까지 완료된 결제 가운데 이 비율 이상을 주문 서비스가 받았어야 한다
+IN_FLIGHT_SECONDS = 2
+DELIVERED_RATIO = 0.9
 # 설계의 값. 하나라도 다르게 돌린 회차는 합격으로 보지 않는다
 DESIGN = {
     'outbox-kill': {'orders': cancel_kill.ORDERS},
@@ -169,6 +172,26 @@ def jar_problem(mode, outbox_events):
     return None
 
 
+def kill_delivery_problem(proxy_log, kill_at):
+    """강제 종료 회차에서 전송이 있었다는 증거가 없는 까닭. 없으면 None이다. 전송하지 않는 jar를 거른다."""
+    if not any('receivedAt' in line for line in proxy_log):
+        return '프록시가 받은 요청이 없습니다. 전송하지 않는 jar입니다'
+    if kill_at is None or not any('answeredAt' in line and 200 <= line['status'] < 300
+                                  and line['answeredAt'] < kill_at * 1e6 for line in proxy_log):
+        return '죽이기 전에 주문 서비스가 2xx로 답한 요청이 없습니다'
+    return None
+
+
+def outage_delivery_problem(delivery):
+    """직접 전송의 중단 회차에서 죽이기 전의 전송이 확인되지 않는 까닭. 없으면 None이다.
+    delivery는 죽이기 조금 전까지 완료된 결제 수(completed)와 그 가운데 주문 서비스가 받은 수(received)다."""
+    completed, received = delivery['completed'], delivery['received']
+    if not received or received < completed * DELIVERED_RATIO:
+        return (f'죽이기 전에 완료된 결제 {completed}건 가운데 주문 서비스가 받은 것이 {received}건뿐입니다. '
+                '전송하지 않는 jar이거나 중단 전부터 전송이 실패했습니다')
+    return None
+
+
 def event_problem(mode, counts):
     """반영을 따질 대상이 제대로 생기지 않은 까닭. 없으면 None이다. 대상이 없으면 어긋남도 0이라 합격처럼 보인다.
 
@@ -190,7 +213,8 @@ def event_problem(mode, counts):
     return None
 
 
-def judge_load(mode, outage, summary, missing, outage_p95, order_audit, event_counts, backlog, audit_passed, drained):
+def judge_load(mode, outage, summary, missing, outage_p95, order_audit, event_counts, backlog, audit_passed, drained,
+               delivery=None):
     """부하 실험 한 회차의 판정을 모은다. before는 missing, order_audit, event_counts가 None이다."""
     if mode == 'direct':
         # 직접 전송에는 합격 기준이 없다. 반영되지 않은 수를 적는다
@@ -208,6 +232,8 @@ def judge_load(mode, outage, summary, missing, outage_p95, order_audit, event_co
         reasons.append(event_problem(mode, {**event_counts, 'responded': summary['responses'].get('201:PAID', 0)}))
     if outage and mode == 'outbox' and not backlog['at_ready']:
         reasons.append('주문 서비스가 준비됐을 때 밀린 이벤트가 0건이라 중단이 밀림을 만들지 못했습니다')
+    if outage and mode == 'direct':
+        reasons.append(outage_delivery_problem(delivery))
     # 결제 쪽 검산과 남은 복구는 어느 방식이든 맞아야 한다
     if not audit_passed:
         reasons.append('결제 검산에 실패했습니다')
@@ -335,8 +361,32 @@ def event_counts():
             'paid_payments': int(environment.scalar(paid)), 'outbox_events': outbox_event_count()}
 
 
-def missing_count():
-    return int(environment.scalar(audit_statements()['missing_events'], 'mysql'))
+def missing_count(deadline):
+    """deadline(에포크 초)까지 주문 서비스가 받은 것만 반영으로 센 누락 수."""
+    received = f'{_RECEIVED[:-1]} WHERE i.received_at <= FROM_UNIXTIME({deadline:.6f}))'
+    return int(environment.scalar(_unmatched(_FACTS, received), 'mysql'))
+
+
+def last_received(deadline):
+    return float(environment.scalar('SELECT COALESCE(UNIX_TIMESTAMP(MAX(received_at)), 0) FROM order_lab.inbox_event '
+                                    f'WHERE received_at <= FROM_UNIXTIME({deadline:.6f})', 'mysql'))
+
+
+def late_count(deadline):
+    return int(environment.scalar('SELECT COUNT(*) FROM order_lab.inbox_event '
+                                  f'WHERE received_at > FROM_UNIXTIME({deadline:.6f})', 'mysql'))
+
+
+def delivered_before(main_start, killed_at):
+    """본 구간의 시작부터 죽이기 조금 전까지 완료된 결제 수와, 그 가운데 죽이기 전에 주문 서비스가 받은 수."""
+    completed = (f'(SELECT {_REG} AS reg FROM payment_lab.payment p WHERE {_PAID} '
+                 f'AND p.updated_at >= FROM_UNIXTIME({main_start:.6f}) '
+                 f'AND p.updated_at < FROM_UNIXTIME({killed_at - IN_FLIGHT_SECONDS:.6f}))')
+    received = (f'{_RECEIVED[:-1]} WHERE i.sequence = 1 '
+                f'AND i.received_at < FROM_UNIXTIME({killed_at:.6f}))')
+    row = environment.sql(f'SELECT COUNT(*), COUNT(r.reg) FROM {completed} p LEFT JOIN {received} r ON r.reg = p.reg',
+                          'mysql')[0]
+    return {'completed': int(row[0]), 'received': int(row[1])}
 
 
 # ---- 프록시와 주문 API ----
@@ -452,7 +502,8 @@ def finish(args, result, result_file, skew):
     print(f'합격: {passed} (유효 {verdict["valid"]})')
     for reason in verdict['failed']:
         print(f'실패: {reason}')
-    for key in ('kill_states', 'event_counts', 'order_audit', 'reflected_after_seconds', 'load', 'outage_p95_ms', 'backlog',
+    for key in ('kill_states', 'event_counts', 'order_audit', 'reflected_after_seconds', 'late_events',
+                'delivered_before_kill', 'load', 'outage_p95_ms', 'backlog',
                 'connections', 'delivery_lag'):
         if key in result:
             print(f'{key}: {json.dumps(result[key], ensure_ascii=False)}')
@@ -533,14 +584,15 @@ def outbox_kill(args):
     else:
         # 직접 전송에는 합격 기준이 없다. 어긋난 수를 적고, 회차가 성립했는지만 본다
         verdict = {'valid': payment_side['valid'], 'passed': None, 'failed': list(payment_side['failed'])}
-    mismatch = jar_problem(args.mode, outbox_events)
-    if mismatch:
-        invalidate(verdict, mismatch)
+    proxy = read_proxy_log(proxy_log)
+    for reason in (jar_problem(args.mode, outbox_events), kill_delivery_problem(proxy, seen['kill_at'])):
+        if reason:
+            invalidate(verdict, reason)
     result = {'started_at': started, 'environment': described, 'verdict': mark_reduced(verdict, args),
               'payment_side': payment_side, 'order_audit': order_audit,
               'kill_states': {**states, 'pending_while_down': len(seen['pending'])} if outbox else None,
               'kill_sent_at': seen['kill_at'], 'delivery': delivery,
-              'proxy_requests': sum('receivedAt' in line for line in read_proxy_log(proxy_log)), **measured}
+              'proxy_requests': sum('receivedAt' in line for line in proxy), **measured}
     return finish(args, result, result_file, skew)
 
 
@@ -578,33 +630,52 @@ class Background:
         return self.value
 
 
+def _ended_at(load):
+    """k6가 끝난 시각. 끝난 것을 늦게 봐도 같도록 요약 파일의 시각을 쓴다. 요약이 없으면 지금이다."""
+    try:
+        return load.summary_file.stat().st_mtime
+    except OSError:
+        return time.time()
+
+
 def wait_backlog(load, ready):
     """주문 서비스가 준비되기 전에 만들어진 이벤트가 모두 SENT가 될 때까지 0.5초마다 센다.
-    부하가 끝나고 120초 안에 0이 되지 않으면 남은 수를 돌려준다."""
-    query = ("SELECT COUNT(*) FROM outbox_event WHERE state <> 'SENT' "
-             f'AND created_at < FROM_UNIXTIME({ready:.6f})')
-    first = int(environment.scalar(query))
-    remaining, load_ended = first, None
-    while remaining:
-        if load_ended is None and load.process.poll() is not None:
-            load_ended = time.time()
-        if load_ended is not None and time.time() >= load_ended + REFLECT_SECONDS:
-            return {'at_ready': first, 'seconds': None, 'unresolved': '해소되지 않음', 'remaining': remaining}
+    부하가 끝나고 120초까지 SENT가 되지 못한 것이 있으면 해소되지 않은 것이고 그 수를 돌려준다."""
+    backlog = f'SELECT COUNT(*) FROM outbox_event WHERE created_at < FROM_UNIXTIME({ready:.6f}) AND '
+    first = int(environment.scalar(backlog + "state <> 'SENT'"))
+    remaining, deadline = first, None
+    while True:
+        if deadline is None and load.process.poll() is not None:
+            deadline = _ended_at(load) + REFLECT_SECONDS
+        if not remaining or (deadline is not None and time.time() >= deadline):
+            break
         time.sleep(BACKLOG_POLL_SECONDS)
-        remaining = int(environment.scalar(query))
+        remaining = int(environment.scalar(backlog + "state <> 'SENT'"))
+    if deadline is not None:
+        # 늦게 세어 0이어도 기한 뒤에 보낸 것이 있으면 기한 안에 해소한 것이 아니다
+        remaining = int(environment.scalar(
+            backlog + f"(state <> 'SENT' OR sent_at > FROM_UNIXTIME({deadline:.6f}))"))
+    if remaining:
+        return {'at_ready': first, 'seconds': None, 'unresolved': '해소되지 않음', 'remaining': remaining}
     return {'at_ready': first, 'seconds': round(time.time() - ready, 3), 'remaining': 0}
 
 
+def reflect_deadline(mode, load_ended):
+    return load_ended + (DIRECT_SETTLE_SECONDS if mode == 'direct' else REFLECT_SECONDS)
+
+
 def wait_reflected(mode, load_ended):
-    """(주문에 반영되지 않은 결제 수, 부하가 끝난 뒤 0이 되기까지의 초). 직접 전송은 60초 뒤에 한 번 센다."""
+    """(기한까지 주문에 반영되지 않은 결제 수, 부하가 끝난 뒤 마지막으로 받기까지의 초).
+    직접 전송은 60초 뒤에 한 번 센다. 언제 세든 기한 뒤에 받은 것은 반영으로 치지 않는다."""
+    deadline = reflect_deadline(mode, load_ended)
     if mode == 'direct':
-        time.sleep(max(0, load_ended + DIRECT_SETTLE_SECONDS - time.time()))
-        return missing_count(), None
+        time.sleep(max(0, deadline - time.time()))
+        return missing_count(deadline), None
     while True:
-        last = time.time() >= load_ended + REFLECT_SECONDS
-        missing = missing_count()
+        last = time.time() >= deadline
+        missing = missing_count(deadline)
         if not missing:
-            return 0, round(max(0, time.time() - load_ended), 3)
+            return 0, round(max(0, last_received(deadline) - load_ended), 3)
         if last:
             return missing, None
         time.sleep(1)
@@ -665,13 +736,16 @@ def load_experiment(args, outage):
             load_ended = load.summary_file.stat().st_mtime
             window_result = window.result()
         summary = load.result()
-        missing = reflected_after = order_audit = counts = None
+        missing = reflected_after = order_audit = counts = late = delivery = None
         if ordered:
             missing, reflected_after = wait_reflected(args.mode, load_ended)
         drained = faults.drain()
         if ordered:
             order_audit = run_audit(audit_statements(outbox=args.mode == 'outbox'))
             counts = event_counts()
+            late = late_count(reflect_deadline(args.mode, load_ended))
+        if outage and args.mode == 'direct':
+            delivery = delivered_before(main_start, extra['killed_at'])
         checked = audit.run()
         lag = delivery_lag(lag_rows(main_start)) if args.mode == 'outbox' else None
 
@@ -684,11 +758,12 @@ def load_experiment(args, outage):
         extra.update(outage_p95_ms=outage_p95,
                      outage_samples=sum(extra['killed_at'] <= at <= extra['ready_at'] for at, _ in samples))
     verdict = judge_load(args.mode, outage, summary, missing, outage_p95, order_audit, counts, extra.get('backlog'),
-                         checked['passed'], drained)
+                         checked['passed'], drained, delivery)
     connections = connection_stats(window_result, summary['started'])
     result = {'started_at': started, 'environment': described, 'verdict': mark_reduced(verdict, args),
               'load': summary, 'load_ended_at': load_ended, 'main_started_at': main_start, **extra,
-              'unreflected_payments': missing, 'reflected_after_seconds': reflected_after,
+              'unreflected_payments': missing, 'reflected_after_seconds': reflected_after, 'late_events': late,
+              'delivered_before_kill': delivery,
               'event_counts': counts, 'order_audit': order_audit, 'connections': connections, 'delivery_lag': lag,
               'audit': checked, 'drained': drained}
     return finish(args, result, result_file, skew)

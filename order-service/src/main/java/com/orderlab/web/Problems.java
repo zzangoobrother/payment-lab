@@ -17,7 +17,10 @@ public final class Problems {
         ORDER_CONFLICT(HttpStatus.CONFLICT, "같은 주문 번호가 다른 내용으로 이미 있습니다"),
         REGISTRATION_REJECTED(HttpStatus.CONFLICT, "결제가 주문 등록을 거절했습니다. 새 주문 번호로 주문하세요"),
         PAYMENT_REGISTRATION_PENDING(HttpStatus.SERVICE_UNAVAILABLE,
-                "결제에 주문을 등록하지 못했습니다. 같은 요청을 다시 보내세요");
+                "결제에 주문을 등록하지 못했습니다. 같은 요청을 다시 보내세요"),
+        INVALID_EVENT(HttpStatus.BAD_REQUEST, "이벤트 형식이 올바르지 않습니다"),
+        SEQUENCE_GAP(HttpStatus.CONFLICT, "앞 순번의 이벤트가 아직 반영되지 않았습니다"),
+        EVENT_REJECTED(HttpStatus.UNPROCESSABLE_CONTENT, "이벤트가 주문과 맞지 않습니다");
 
         private final HttpStatus status;
         private final String detail;

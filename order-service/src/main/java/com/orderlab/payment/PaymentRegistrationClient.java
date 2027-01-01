@@ -40,11 +40,7 @@ public class PaymentRegistrationClient {
 
     PaymentRegistrationClient(@Value("${payment.base-url}") String baseUrl,
             @Value("${payment.order-registration-token}") String token) {
-        URI uri = URI.create(baseUrl.replaceAll("/+$", ""));
-        if (uri.getHost() == null || !("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))) {
-            // 설정값은 메시지에 넣지 않는다
-            throw new IllegalStateException("payment.base-url은 http 또는 https 주소여야 합니다");
-        }
+        URI uri = parseBaseUrl(baseUrl);
         JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
                 .connectTimeout(CONNECT_TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NEVER)
@@ -52,6 +48,19 @@ public class PaymentRegistrationClient {
         requestFactory.setReadTimeout(READ_TIMEOUT);
         this.client = RestClient.builder().baseUrl(uri.toString()).requestFactory(requestFactory).build();
         this.token = token;
+    }
+
+    /** 설정값은 비밀을 담을 수 있어 예외의 메시지와 원인에 넣지 않는다. */
+    private static URI parseBaseUrl(String baseUrl) {
+        try {
+            URI uri = URI.create(baseUrl.replaceAll("/+$", ""));
+            if (uri.getHost() != null && ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))) {
+                return uri;
+            }
+        } catch (IllegalArgumentException e) {
+            // 아래에서 값 없이 던진다
+        }
+        throw new IllegalStateException("payment.base-url은 http 또는 https 주소여야 합니다");
     }
 
     public Outcome register(Channel channel, String orderRef, OrderContent content, String registrationId) {

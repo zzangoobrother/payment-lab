@@ -33,6 +33,7 @@ class SchemaTest extends OrderIntegrationTest {
             "PAID,,0,1", "PAID,10,1,1",
             "PARTIALLY_CANCELED,10,0,2", "PARTIALLY_CANCELED,10,100,2",
             "CANCELED,10,99,2",
+            "PARTIALLY_CANCELED,,1,2", "CANCELED,,100,2",
             "UNKNOWN,10,0,0"})
     void rejectsRowsAgainstStatusTable(String status, Long paymentId, long canceled, long sequence) {
         assertThatThrownBy(() -> insert(status, paymentId, canceled, sequence))

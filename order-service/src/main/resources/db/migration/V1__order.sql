@@ -24,8 +24,9 @@ CREATE TABLE orders (
     CONSTRAINT chk_orders_status CHECK (
         (status = 'PAYMENT_PENDING' AND payment_id IS NULL AND canceled_amount = 0 AND last_sequence = 0)
         OR (status = 'PAID' AND payment_id IS NOT NULL AND canceled_amount = 0)
-        OR (status = 'PARTIALLY_CANCELED' AND canceled_amount > 0 AND canceled_amount < amount)
-        OR (status = 'CANCELED' AND canceled_amount = amount))
+        OR (status = 'PARTIALLY_CANCELED' AND payment_id IS NOT NULL
+            AND canceled_amount > 0 AND canceled_amount < amount)
+        OR (status = 'CANCELED' AND payment_id IS NOT NULL AND canceled_amount = amount))
 ) ENGINE = InnoDB;
 
 CREATE TABLE order_item (

@@ -98,7 +98,7 @@ class OrderApiTest extends OrderIntegrationTest {
         }
         assertThat(countOrders()).isEqualTo(1);
         assertThat(registrations()).hasSize(calls);
-        // 수신 API는 아직 없으므로 인증을 지났는지만 본다
+        // 본문이 없어 400이다. 여기서는 인증을 지났는지만 본다
         assertThat(perform(post("/v1/payment-events").header("X-Service-Token", EVENT_TOKEN)).status())
                 .isNotEqualTo(401);
     }

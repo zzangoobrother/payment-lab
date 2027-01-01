@@ -5,11 +5,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -32,8 +35,8 @@ import com.paymentlab.support.CsvTamper;
 import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
+import com.paymentlab.support.PartialCancelScenarios;
 import com.paymentlab.support.PointInvariants;
-import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestRoutePolicies;
 import java.math.BigDecimal;
@@ -69,12 +72,11 @@ import tools.jackson.databind.json.JsonMapper;
 @AutoConfigureMockMvc
 // 중단 시나리오가 대상 하나마다 커밋되는 모습을 보려고 1로 둔다. 청크 크기는 결과를 바꾸지 않는다
 @TestPropertySource(properties = "settlement.close.chunk-size=1")
-class SettlementAcceptanceTest extends RecoveryScenarios {
+class SettlementAcceptanceTest extends PartialCancelScenarios {
 
     private static final String BASE = "/v1/ops/settlement";
     private static final String OPERATOR = "op-acceptance";
     private static final String REASON = "인수 테스트";
-    private static final long MEMBER_ID = 1L;
     /** 설정된 결제사 전부. B는 거래가 없어도 빈 파일을 적재해야 파일 미도착이 남지 않는다. */
     private static final List<String> PROVIDERS = List.of("A", "B");
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
@@ -1551,6 +1553,243 @@ class SettlementAcceptanceTest extends RecoveryScenarios {
         assertThat(runRow(DAY, 1)).containsEntry("status", "CLOSED");
         assertThat(storedHash(1)).isEqualTo(expectedS3Hash());
         assertCloseInvariants(before);
+    }
+
+    // ---- 6b 부분 취소의 정산 ----
+
+    /** 품목 하나를 취소한다. 설계 5.2의 예시에서 A는 카드 39,000원, B는 카드 26,000원이다. */
+    private void cancelItem(long paymentId, String itemRef) {
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-" + paymentId + "-" + itemRef, paymentId,
+                List.of(itemRef)));
+        assertThat(paymentStatus(paymentId)).isIn("PAID", "CANCELED");
+    }
+
+    /** 결제의 카드 원장에 만든 매입 청구. "종류:금액:상태"이고 만든 순서다. */
+    private List<String> requestRows(long paymentId) {
+        return jdbcTemplate.queryForList("""
+                SELECT CONCAT(r.kind, ':', r.amount, ':', r.status) FROM acquisition_request r
+                JOIN payment_entry e ON e.id = r.payment_entry_id JOIN payment_leg l ON l.id = e.leg_id
+                WHERE l.payment_id = ? ORDER BY r.id""", String.class, paymentId);
+    }
+
+    /** 지급 그룹의 예정 입금액을 은행 입금 파일로 올린다. 입금이 0 이하인 그룹은 빼고 올린다. */
+    private void depositPayoutsOfA(LocalDate businessDate) throws Exception {
+        Map<String, Object> payout = jdbcTemplate.queryForMap("SELECT expected_date, net_amount FROM payout_record"
+                + " WHERE provider = 'A' AND business_date = ?", businessDate);
+        uploadDeposit(LocalDate.parse(payout.get("expected_date").toString()), "BANK-TX-" + businessDate,
+                payoutRef(businessDate), (long) payout.get("net_amount"));
+    }
+
+    /**
+     * 지급 그룹 "영업일:지급 순액:수수료". 모든 그룹에서 지급 순액 + 수수료 = 매입 완료된 매입액 - 환불액이고,
+     * 입금액 = 지급 순액인지 함께 확인한다.
+     */
+    private List<String> balancedPayouts() {
+        List<String> groups = new ArrayList<>();
+        for (Map<String, Object> payout : jdbcTemplate.queryForList(
+                "SELECT provider, payout_group_id, business_date, net_amount, fee_amount FROM payout_record"
+                        + " ORDER BY business_date, provider")) {
+            long net = (long) payout.get("net_amount");
+            long fee = (long) payout.get("fee_amount");
+            assertThat(net + fee).isEqualTo(count("SELECT COALESCE(SUM(IF(kind = 'PURCHASE', amount, -amount)), 0)"
+                    + " FROM acquisition_record WHERE status = 'ACQUIRED' AND provider = ? AND payout_group_id = ?",
+                    payout.get("provider"), payout.get("payout_group_id")));
+            String ref = PayoutRef.of((String) payout.get("provider"), (String) payout.get("payout_group_id"));
+            assertThat(count("SELECT COALESCE(SUM(amount), 0) FROM deposit_record WHERE payout_ref = ?", ref))
+                    .isEqualTo(net);
+            groups.add(payout.get("business_date") + ":" + net + ":" + fee);
+        }
+        return groups;
+    }
+
+    /** 영업일들의 입금을 올리고 대사, 마감까지 한 뒤 열린 이슈가 없고 모든 그룹이 마감됐는지 확인한다. */
+    private void depositAndClose(LocalDate... businessDates) throws Exception {
+        for (LocalDate businessDate : businessDates) {
+            depositPayoutsOfA(businessDate);
+        }
+        for (LocalDate businessDate : businessDates) {
+            reconcile(businessDate);
+        }
+        for (LocalDate businessDate : businessDates) {
+            close(businessDate);
+        }
+        assertThat(unresolvedOfAllStages()).isEmpty();
+        assertThat(count("SELECT COUNT(*) FROM settlement_item WHERE kind = 'GROUP'"))
+                .isEqualTo(count("SELECT COUNT(*) FROM payout_record"))
+                .isEqualTo(businessDates.length);
+        assertThat(jdbcTemplate.queryForList("SELECT DISTINCT status FROM settlement_run", String.class))
+                .containsExactly("CLOSED");
+    }
+
+    @Test
+    void c15_partialCancelBeforeAcquisitionStillClaimsTheRest() throws Exception {
+        long example = paidExample("O-E");
+        pay("O-M", 100_000);
+        cancelItem(example, "B");
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        // 첫 실행은 매입을 보내고 환불을 미룬다. 둘째 실행이 환불을 만든다
+        submit(DAY);
+        submit(DAY);
+
+        assertThat(requestRows(example))
+                .containsExactly("PURCHASE:65000:ACCEPTED", "REFUND:26000:ACCEPTED");
+        importFiles(DAY);
+        reconcile(DAY);
+        nextDay();
+        depositAndClose(DAY);
+        // 매입 165,000원 - 환불 26,000원 = 139,000원
+        assertThat(balancedPayouts()).containsExactly(DAY + ":136915:2085");
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void c15_partialCancelAfterAcquisitionIsRefunded() throws Exception {
+        long example = paidExample("O-E");
+        nextDay();
+        daily(DAY);
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED");
+        cancelItem(example, "B");
+        pay("O-M", 100_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        daily(NEXT_DAY);
+
+        assertThat(requestRows(example))
+                .containsExactly("PURCHASE:65000:ACCEPTED", "REFUND:26000:ACCEPTED");
+        nextDay();
+        depositAndClose(DAY, NEXT_DAY);
+        assertThat(balancedPayouts()).containsExactly(DAY + ":64025:975", NEXT_DAY + ":72890:1110");
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void c15_stepwiseFullCancelBeforeAcquisitionIsNetted() throws Exception {
+        long example = paidExample("O-E");
+        pay("O-M", 100_000);
+        cancelItem(example, "B");
+        cancelItem(example, "A");
+        assertThat(paymentStatus(example)).isEqualTo("CANCELED");
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        daily(DAY);
+
+        assertThat(requestRows(example)).containsExactlyInAnyOrder("PURCHASE:65000:NETTED",
+                "REFUND:26000:NETTED", "REFUND:39000:NETTED");
+        nextDay();
+        depositAndClose(DAY);
+        assertThat(balancedPayouts()).containsExactly(DAY + ":98500:1500");
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void c15_mixedCancelsReconcileThroughDepositAndClose() throws Exception {
+        long partialBefore = paidExample("O-1");
+        long partialAfter = paidExample("O-2");
+        long stepwise = paidExample("O-3");
+        long canceledAtOnce = pay("O-4", 30_000);
+        pay("O-5", 200_000);
+        cancelItem(partialBefore, "B");
+        cancelItem(stepwise, "B");
+        cancelItem(stepwise, "A");
+        cancel(canceledAtOnce);
+        nextDay();
+        submit(DAY);
+        daily(DAY);
+        cancelItem(partialAfter, "B");
+        pay("O-6", 200_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        submit(NEXT_DAY);
+        daily(NEXT_DAY);
+
+        assertThat(requestRows(partialBefore))
+                .containsExactly("PURCHASE:65000:ACCEPTED", "REFUND:26000:ACCEPTED");
+        assertThat(requestRows(partialAfter))
+                .containsExactly("PURCHASE:65000:ACCEPTED", "REFUND:26000:ACCEPTED");
+        assertThat(requestRows(stepwise)).containsExactlyInAnyOrder("PURCHASE:65000:NETTED",
+                "REFUND:26000:NETTED", "REFUND:39000:NETTED");
+        assertThat(requestRows(canceledAtOnce))
+                .containsExactlyInAnyOrder("PURCHASE:30000:NETTED", "REFUND:30000:NETTED");
+        nextDay();
+        depositAndClose(DAY, NEXT_DAY);
+        // D: 65,000 + 65,000 + 200,000 - 26,000 = 304,000원. D+1: 200,000 - 26,000 = 174,000원
+        assertThat(balancedPayouts()).containsExactly(DAY + ":299440:4560", NEXT_DAY + ":171390:2610");
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void c15a_lostPurchaseResponseIsNotNetted() throws Exception {
+        long example = paidExample("O-E");
+        String purchaseRequestId = acquisitionRequestId(example);
+        mockGateway.armAcquisitionFault(purchaseRequestId, "DELAY_RESPONSE", 3_000);
+        nextDay();
+        submit(DAY);
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:UNKNOWN");
+        cancelItem(example, "B");
+        cancelItem(example, "A");
+        pay("O-M", 100_000);
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        postJob("SUBMIT_ACQUISITION", NEXT_DAY, "A")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.counts.deferred").value(2))
+                .andExpect(jsonPath("$.counts.netted").value(0));
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED");
+        assertThat(jdbcTemplate.queryForList("SELECT CONCAT(request_id, ':', submit_count) FROM acquisition_request"
+                + " WHERE kind = 'PURCHASE' AND amount = 65000", String.class))
+                .containsExactly(purchaseRequestId + ":2");
+        verify(settlementGateway, times(2)).submit(argThat(sent -> sent.requestId().equals(purchaseRequestId)));
+        submit(NEXT_DAY);
+
+        assertThat(requestRows(example)).containsExactlyInAnyOrder("PURCHASE:65000:ACCEPTED",
+                "REFUND:26000:ACCEPTED", "REFUND:39000:ACCEPTED");
+        importFiles(DAY);
+        importFiles(NEXT_DAY);
+        reconcile(DAY);
+        reconcile(NEXT_DAY);
+        nextDay();
+        depositAndClose(DAY, NEXT_DAY);
+        // D: 65,000원. D+1: 100,000 - 65,000 = 35,000원
+        assertThat(balancedPayouts()).containsExactly(DAY + ":64025:975", NEXT_DAY + ":34475:525");
+        assertLedgersIntact(before);
+    }
+
+    @Test
+    void c15b_refundOnlyDayOpensNegativePayout() throws Exception {
+        long example = paidExample("O-E");
+        nextDay();
+        daily(DAY);
+        cancelItem(example, "B");
+        LedgerSnapshot before = snapshot();
+        nextDay();
+
+        daily(NEXT_DAY);
+
+        assertThat(requestRows(example))
+                .containsExactly("PURCHASE:65000:ACCEPTED", "REFUND:26000:ACCEPTED");
+        String refundGroup = "PAYOUT:" + payoutRef(NEXT_DAY);
+        nextDay();
+        depositPayoutsOfA(DAY);
+        reconcile(DAY);
+        reconcile(NEXT_DAY);
+        assertThat(unresolvedOfAllStages())
+                .extracting(item -> item.get("issueType").asString(), item -> item.get("status").asString())
+                .containsExactly(tuple("NEGATIVE_PAYOUT", "OPEN"));
+        assertThat(issueRow("NEGATIVE_PAYOUT").get("source_ref")).isEqualTo(refundGroup);
+        close(DAY);
+        assertThat(providersOfItems(DAY, 1)).containsExactly("A");
+        JsonNode candidate = query("/closes/candidates?businessDate=" + NEXT_DAY).get("candidates").get(0);
+        assertThat(candidate.get("included").asBoolean()).isFalse();
+        assertThat(candidate.get("exclusionReason").asString()).isEqualTo("OPEN_ISSUE");
+        close(NEXT_DAY);
+        assertThat(count("SELECT COUNT(*) FROM settlement_run WHERE business_date = ?", NEXT_DAY)).isZero();
+        assertLedgersIntact(before);
     }
 
     private String acquisitionRequestId(long paymentId) {

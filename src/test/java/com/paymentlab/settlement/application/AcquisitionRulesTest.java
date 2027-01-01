@@ -23,7 +23,7 @@ class AcquisitionRulesTest {
 
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
     private static final long ENTRY_ID = 7L;
-    private static final long CANCEL_ENTRY_ID = 9L;
+    private static final long FULL_CANCEL_ENTRY_ID = 9L;
     private static final long AMOUNT = 80_000;
     private static final String ORIGINAL = "AUTH-1";
     private static final String OTHER_ORIGINAL = "AUTH-2";
@@ -56,9 +56,9 @@ class AcquisitionRulesTest {
         return result(recordId, "PURCHASE", AMOUNT, "ACQUIRED", DAY, false);
     }
 
-    private static AcquisitionFacts facts(RequestView request, Long cancelEntryId, LocalDate today,
+    private static AcquisitionFacts facts(RequestView request, Long fullCancelEntryId, LocalDate today,
             ResultView... results) {
-        return new AcquisitionFacts(ENTRY_ID, 3L, "A", "AUTHORIZE", DAY, ORIGINAL, request, cancelEntryId,
+        return new AcquisitionFacts(ENTRY_ID, 3L, "A", "AUTHORIZE", DAY, ORIGINAL, request, fullCancelEntryId,
                 Arrays.asList(results), today, 1);
     }
 
@@ -80,13 +80,14 @@ class AcquisitionRulesTest {
     }
 
     @Test
-    void purchaseRejectedAsAlreadyCanceledWithCancelEntryHasNoIssue() {
-        assertThat(raised(AcquisitionRules.judge(facts(rejected("ALREADY_CANCELED"), CANCEL_ENTRY_ID, DAY))))
+    void purchaseRejectedAsAlreadyCanceledAfterFullCancelHasNoIssue() {
+        assertThat(raised(AcquisitionRules.judge(facts(rejected("ALREADY_CANCELED"), FULL_CANCEL_ENTRY_ID, DAY))))
                 .isEmpty();
     }
 
+    /** 취소 원장이 없거나 부분 취소뿐이면 전액 취소 원장 ID가 없다. */
     @Test
-    void rejectedAsAlreadyCanceledWithoutCancelEntryIsRejectedIssue() {
+    void rejectedAsAlreadyCanceledWithoutFullCancelIsRejectedIssue() {
         Map<IssueType, Verdict> verdicts = judge(rejected("ALREADY_CANCELED"));
 
         assertThat(raised(verdicts)).containsExactly(Map.entry(IssueType.ACQUISITION_REJECTED, IssueStatus.OPEN));
@@ -95,19 +96,19 @@ class AcquisitionRulesTest {
     }
 
     @Test
-    void rejectedIssueClearsWithCancelEntryRef() {
+    void rejectedIssueClearsWithLastCancelEntryRef() {
         Map<IssueType, Verdict> verdicts =
-                AcquisitionRules.judge(facts(rejected("ALREADY_CANCELED"), CANCEL_ENTRY_ID, DAY));
+                AcquisitionRules.judge(facts(rejected("ALREADY_CANCELED"), FULL_CANCEL_ENTRY_ID, DAY));
 
         assertThat(verdicts.get(IssueType.ACQUISITION_REJECTED))
-                .isEqualTo(new Verdict.Clear("ENTRY:" + CANCEL_ENTRY_ID));
+                .isEqualTo(new Verdict.Clear("ENTRY:" + FULL_CANCEL_ENTRY_ID));
     }
 
     @Test
-    void otherRejectCodeWithoutResultIsRejectedIssueEvenWithCancelEntry() {
-        for (Long cancelEntryId : Arrays.asList(null, CANCEL_ENTRY_ID)) {
+    void otherRejectCodeWithoutResultIsRejectedIssueEvenAfterFullCancel() {
+        for (Long fullCancelEntryId : Arrays.asList(null, FULL_CANCEL_ENTRY_ID)) {
             Map<IssueType, Verdict> verdicts =
-                    AcquisitionRules.judge(facts(rejected("TEST_REJECT"), cancelEntryId, DAY));
+                    AcquisitionRules.judge(facts(rejected("TEST_REJECT"), fullCancelEntryId, DAY));
 
             assertThat(verdicts.get(IssueType.ACQUISITION_REJECTED))
                     .isEqualTo(new Verdict.Raise(IssueStatus.OPEN, null, null, "TEST_REJECT", "A", 3L));
@@ -115,11 +116,11 @@ class AcquisitionRulesTest {
     }
 
     @Test
-    void rejectedRefundIsRejectedIssueEvenWithCancelEntry() {
+    void rejectedRefundIsRejectedIssueEvenAfterFullCancel() {
         RequestView refund = new RequestView(AcquisitionKind.REFUND, AcquisitionRequestStatus.REJECTED,
                 "ALREADY_CANCELED", Money.won(AMOUNT), false, false);
 
-        Map<IssueType, Verdict> verdicts = AcquisitionRules.judge(facts(refund, CANCEL_ENTRY_ID, DAY));
+        Map<IssueType, Verdict> verdicts = AcquisitionRules.judge(facts(refund, FULL_CANCEL_ENTRY_ID, DAY));
 
         assertThat(raised(verdicts)).containsExactly(Map.entry(IssueType.ACQUISITION_REJECTED, IssueStatus.OPEN));
     }

@@ -36,6 +36,7 @@ import com.paymentlab.settlement.application.SourceFileRejectedException;
 import com.paymentlab.settlement.domain.BusinessCalendar;
 import com.paymentlab.settlement.domain.ExclusionReason;
 import com.paymentlab.settlement.domain.JobType;
+import com.paymentlab.settlement.domain.PayoutRef;
 import com.paymentlab.settlement.domain.ScheduleDay;
 import com.paymentlab.settlement.domain.ScheduleDayStatus;
 import com.paymentlab.settlement.domain.SettlementRun;
@@ -51,8 +52,8 @@ import com.paymentlab.support.DepositFile;
 import com.paymentlab.support.ExpectedSnapshot;
 import com.paymentlab.support.LedgerSnapshot;
 import com.paymentlab.support.MeterProbe;
+import com.paymentlab.support.PartialCancelScenarios;
 import com.paymentlab.support.PrematurePayoutWatch;
-import com.paymentlab.support.RecoveryScenarios;
 import com.paymentlab.support.SourceFileFixtures;
 import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
@@ -88,7 +89,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /** 일별 체인의 주기(4d 설계 5.3, 5.4, 6장 CH). 주기 한 번을 직접 부르고 시각은 TestTime으로 옮긴다. */
 @TestPropertySource(properties = {"settlement.schedule.start-date=2026-12-16", "settlement.close.chunk-size=1"})
-class DailyChainWorkerTest extends RecoveryScenarios {
+class DailyChainWorkerTest extends PartialCancelScenarios {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
@@ -448,6 +449,104 @@ class DailyChainWorkerTest extends RecoveryScenarios {
     private void assertClosedDay(LocalDate date) {
         assertThat(day(date).status()).isEqualTo(ScheduleDayStatus.DONE);
         assertThat(run(date, 1).status()).isEqualTo(SettlementRunStatus.CLOSED);
+    }
+
+    // ---- 부분 취소(6b 설계 C-15c) ----
+
+    /** 영업일 D에 카드 65,000원 결제에서 26,000원을 취소하고 다른 결제 100,000원을 더한 뒤 D+1로 옮긴다. */
+    private long partiallyCanceledDay() {
+        long example = paidExample("O-E");
+        pay("O-M", 100_000);
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "C-B-" + example, example, List.of("B")));
+        nextDay();
+        return example;
+    }
+
+    /** 결제의 카드 원장에 만든 청구. "종류:금액:상태:청구 영업일"이고 만든 순서다. */
+    private List<String> requestRows(long paymentId) {
+        return jdbcTemplate.queryForList("""
+                SELECT CONCAT(r.kind, ':', r.amount, ':', r.status, ':', r.business_date) FROM acquisition_request r
+                JOIN payment_entry e ON e.id = r.payment_entry_id JOIN payment_leg l ON l.id = e.leg_id
+                WHERE l.payment_id = ? ORDER BY r.id""", String.class, paymentId);
+    }
+
+    /** 지급 예정일이 되면 그 금액을 입금하고 대사한 뒤, 금액 불일치 이슈가 없었는지 본다. */
+    private void depositAndAssertNoAmountMismatch(LocalDate... dates) {
+        for (LocalDate date : dates) {
+            Map<String, Object> payout = jdbcTemplate.queryForMap("SELECT payout_group_id, expected_date, net_amount"
+                    + " FROM payout_record WHERE provider = 'A' AND business_date = ?", date);
+            LocalDate expectedDate = LocalDate.parse(payout.get("expected_date").toString());
+            importJob.upload(SourceType.DEPOSITS, properties.bankAccountRef(), expectedDate,
+                    DepositFile.of(properties.bankAccountRef(), expectedDate)
+                            .row("BANK-TX-" + date, PayoutRef.of("A", (String) payout.get("payout_group_id")),
+                                    (long) payout.get("net_amount"))
+                            .build(), "ops", "테스트");
+        }
+        for (LocalDate date : dates) {
+            reconcile(date);
+        }
+        assertThat(count("""
+                SELECT COUNT(*) FROM reconciliation_issue WHERE issue_type IN ('AMOUNT_MISMATCH',
+                    'ACQUISITION_AMOUNT_MISMATCH', 'PAYOUT_GROSS_MISMATCH', 'FEE_MISMATCH', 'DEPOSIT_SHORT',
+                    'DEPOSIT_OVER')""")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM deposit_record")).isEqualTo(dates.length);
+    }
+
+    @Test
+    void deferredRefundIsSubmittedAgainBeforeTheChainMovesOn() {
+        long example = partiallyCanceledDay();
+        takeLedger();
+
+        tick();
+
+        // 첫 청구는 매입만 보내고 환불은 미룬다. 환불이 남아 있어 지급 예정은 기다린다
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED:" + DAY);
+        assertThat(scheduled(DAY)).doesNotContain("IMPORT_PAYOUTS A");
+        assertThat(day(DAY).status()).isEqualTo(ScheduleDayStatus.OPEN);
+        testTime.set(day(DAY).nextAttemptAt());
+
+        tick();
+
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED:" + DAY,
+                "REFUND:26000:ACCEPTED:" + DAY);
+        assertThat(scheduledCount(DAY, JobType.SUBMIT_ACQUISITION, "A")).isEqualTo(2);
+        assertThat(scheduled(DAY).lastIndexOf("SUBMIT_ACQUISITION A"))
+                .isLessThan(scheduled(DAY).indexOf("IMPORT_PAYOUTS A"));
+        assertClosedDay(DAY);
+        testTime.advance(Duration.ofDays(1));
+        depositAndAssertNoAmountMismatch(DAY);
+    }
+
+    @Test
+    void refundStillDeferredAtTheDeadlineIsClaimedOnALaterDay() {
+        long example = partiallyCanceledDay();
+        tick();
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED:" + DAY);
+        pay("O-N", 100_000);
+        takeLedger();
+        testTime.set(calendar.endOf(DAY).plus(properties.schedule().submitWait()));
+
+        tick();
+
+        assertThat(scheduledCount(DAY, JobType.SUBMIT_ACQUISITION, "A")).isEqualTo(1);
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED:" + DAY);
+        assertClosedDay(DAY);
+        testTime.advance(Duration.ofHours(10));
+
+        tick();
+
+        assertThat(requestRows(example)).containsExactly("PURCHASE:65000:ACCEPTED:" + DAY,
+                "REFUND:26000:ACCEPTED:" + NEXT_DAY);
+        // 원장 영업일보다 늦게 매입된 환불은 지금 규칙대로 지연 이슈가 열려, 확인해 닫기 전까지 그 그룹은 마감되지 않는다
+        assertThat(jdbcTemplate.queryForList("SELECT issue_type FROM reconciliation_issue WHERE status = 'OPEN'",
+                String.class)).containsExactly("ACQUISITION_LATE");
+        assertThat(day(NEXT_DAY).status()).isEqualTo(ScheduleDayStatus.OPEN);
+        closeOpenIssues();
+        testTime.set(day(NEXT_DAY).nextAttemptAt());
+        tick();
+        assertClosedDay(NEXT_DAY);
+        testTime.advance(Duration.ofDays(1));
+        depositAndAssertNoAmountMismatch(DAY, NEXT_DAY);
     }
 
     // ---- 시나리오 ----

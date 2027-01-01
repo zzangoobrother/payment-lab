@@ -248,6 +248,13 @@ class BatchPlanTest extends IntegrationTest {
     }
 
     @Test
+    void fullCancelsByLegReadOnlyThoseLegs() {
+        assertThat(plan(() -> assertThat(ledgerReader.findFullCancels(ids())).isEmpty(), "SELECT leg_id",
+                ids().toArray()))
+                .containsExactly("payment_entry range uk_payment_entry_leg_action_cancel 8");
+    }
+
+    @Test
     void attemptsByRequestIdsStartFromThoseRequestIds() {
         List<AuthKey> keys = keys("PAY-").stream().map(id -> new AuthKey("A", "AUTH", id)).toList();
         ReconcileScope scope = new ReconcileScope(DAY, DAY, testTime.now(), null);

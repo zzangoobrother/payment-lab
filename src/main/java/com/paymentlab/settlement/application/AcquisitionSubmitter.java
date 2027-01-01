@@ -90,8 +90,9 @@ public class AcquisitionSubmitter {
         CardEntry entry = ledger.findEntry(request.paymentEntryId()).orElseThrow(() -> new IllegalStateException(
                 "청구의 카드 원장이 없습니다: requestId=" + request.requestId()));
         boolean purchase = request.kind() == AcquisitionKind.PURCHASE;
-        // 보낸 적 있는 청구는 결제사가 접수했을 수 있어 취소가 생겼어도 다시 보낸다
-        if (purchase && request.isUnsent() && ledger.cancelEntryExists(entry.legId())) {
+        // 전액 취소만 상계한다. 부분 취소는 승인 원금으로 보내고 취소분은 환불로 청구한다.
+        // 보낸 적 있는 청구는 결제사가 접수했을 수 있어 전액 취소가 생겼어도 다시 보낸다
+        if (purchase && request.isUnsent() && ledger.isFullyCanceled(entry.legId())) {
             request.net(clock.instant());
             run.counters().add("netted", 1);
             guard.saveProgress(run);

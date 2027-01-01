@@ -17,7 +17,7 @@ import com.paymentlab.settlement.infrastructure.CardLedgerReader;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
-import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.PartialCancelScenarios;
 import com.paymentlab.support.TestCallers;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -32,12 +32,10 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** 카드 원장에서 매입 청구를 만드는 1단계(설계 5.6)를 실제 결제·취소 흐름의 원장으로 검증한다. */
-class AcquisitionRequestCreatorTest extends RecoveryScenarios {
+class AcquisitionRequestCreatorTest extends PartialCancelScenarios {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
-    /** TestOrders가 만드는 주문의 회원. */
-    private static final long MEMBER_ID = 1L;
 
     @Autowired
     AcquisitionRequestCreator creator;
@@ -278,6 +276,67 @@ class AcquisitionRequestCreatorTest extends RecoveryScenarios {
         assertThat(b.amount()).isEqualTo(Money.won(50_000));
         assertThat(requestCount()).isEqualTo(5);
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void partiallyCanceledPurchaseIsClaimedAtTheAuthorizedAmount() {
+        long paymentId = paidItems("O-1", 0, 0, item("A", 60_000, 0), item("B", 40_000, 0));
+        cancelItem(paymentId, "B");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        assertThat(create("A", DAY)).isEqualTo(counts(1, 0, 1));
+
+        AcquisitionRequest purchase = requestOf(entryId(paymentId, "AUTHORIZE"));
+        assertThat(purchase.status()).isEqualTo(AcquisitionRequestStatus.CREATED);
+        assertThat(purchase.amount()).isEqualTo(Money.won(100_000));
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void fullCancelWithoutCancelRecordStillNetsThePurchase() {
+        testPoints.earn(MEMBER_ID, 30_000, testTime.now().plus(Duration.ofDays(30)));
+        long compensated = compensatedPayment("O-X");
+        long beforeV15 = paidPayment("O-1");
+        cancel(beforeV15);
+        // V15 이전의 취소는 원장에 취소 건이 없다
+        jdbcTemplate.update("UPDATE payment_entry SET cancel_id = NULL WHERE action = 'CANCEL'");
+        assertThat(count("SELECT COUNT(*) FROM payment_entry WHERE action = 'CANCEL' AND cancel_id IS NULL"))
+                .isEqualTo(2);
+
+        assertThat(create("A", DAY)).isEqualTo(counts(0, 4, 0));
+
+        assertThat(requestOf(entryId(compensated, "AUTHORIZE")).status())
+                .isEqualTo(AcquisitionRequestStatus.NETTED);
+        assertThat(requestOf(entryId(beforeV15, "AUTHORIZE")).status())
+                .isEqualTo(AcquisitionRequestStatus.NETTED);
+    }
+
+    @Test
+    void legIsFullyCanceledOnlyWhenCancelEntriesSumToTheAuthorization() {
+        long paymentId = paidItems("O-1", 0, 0, item("A", 60_000, 0), item("B", 40_000, 0));
+        long other = paidPayment("O-2");
+        long legId = cardLegId(paymentId);
+        List<Long> legIds = List.of(legId, cardLegId(other));
+
+        cancelItem(paymentId, "B");
+
+        assertThat(ledger.findFullCancels(legIds)).isEmpty();
+        assertThat(ledger.isFullyCanceled(legId)).isFalse();
+
+        cancelItem(paymentId, "A");
+
+        long last = count("SELECT MAX(id) FROM payment_entry WHERE leg_id = ? AND action = 'CANCEL'", legId);
+        assertThat(ledger.findFullCancels(legIds)).containsExactly(Map.entry(legId, last));
+        assertThat(ledger.isFullyCanceled(legId)).isTrue();
+    }
+
+    private long cardLegId(long paymentId) {
+        return count("SELECT id FROM payment_leg WHERE payment_id = ? AND method = 'CARD'", paymentId);
+    }
+
+    private void cancelItem(long paymentId, String itemRef) {
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-" + paymentId + "-" + itemRef,
+                paymentId, List.of(itemRef)));
     }
 
     @Test

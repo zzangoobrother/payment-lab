@@ -59,23 +59,33 @@ public class CardLedgerReader {
                 CardLedgerReader::map, provider, provider, LocalDateTime.ofInstant(createdBefore, ZoneOffset.UTC));
     }
 
-    public boolean cancelEntryExists(long legId) {
-        return findCancelEntryId(legId).isPresent();
+    public boolean isFullyCanceled(long legId) {
+        return findFullCancels(List.of(legId)).containsKey(legId);
     }
 
-    /** Leg의 카드 취소 원장 ID. */
-    public Optional<Long> findCancelEntryId(long legId) {
-        return Optional.ofNullable(findCancelEntryIds(List.of(legId)).get(legId));
+    /**
+     * 전액 취소된 Leg의 ID → 마지막 카드 취소 원장 ID. 전액 취소는 {@code CANCEL} 원장의 합이
+     * {@code AUTHORIZE} 원장 금액과 같은 것이다. 부분 취소만 된 Leg와 취소가 없는 Leg는 빠진다.
+     */
+    public Map<Long, Long> findFullCancels(Collection<Long> legIds) {
+        Map<Long, Long> cancelEntryIds = new LinkedHashMap<>();
+        for (List<Long> batch : SqlBatches.split(new LinkedHashSet<>(legIds))) {
+            jdbcTemplate.query("SELECT leg_id, MAX(CASE WHEN action = 'CANCEL' THEN id END) AS cancel_entry_id"
+                            + " FROM payment_entry FORCE INDEX (uk_payment_entry_leg_action_cancel)"
+                            + " WHERE leg_id IN (" + SqlBatches.placeholders(batch.size()) + ")"
+                            + " AND attempt_id IS NOT NULL GROUP BY leg_id"
+                            + " HAVING SUM(CASE WHEN action = 'CANCEL' THEN amount ELSE 0 END)"
+                            + " = SUM(CASE WHEN action = 'AUTHORIZE' THEN amount ELSE 0 END)",
+                    rs -> {
+                        cancelEntryIds.put(rs.getLong("leg_id"), rs.getLong("cancel_entry_id"));
+                    }, batch.toArray());
+        }
+        return cancelEntryIds;
     }
 
     /** Leg ID → 카드 승인 원장 ID. 없는 Leg는 빠진다. */
     public Map<Long, Long> findAuthorizationEntryIds(Collection<Long> legIds) {
         return findEntryIds(legIds, "AUTHORIZE");
-    }
-
-    /** Leg ID → 카드 취소 원장 ID. 없는 Leg는 빠진다. */
-    public Map<Long, Long> findCancelEntryIds(Collection<Long> legIds) {
-        return findEntryIds(legIds, "CANCEL");
     }
 
     public Optional<CardEntry> findEntry(long entryId) {

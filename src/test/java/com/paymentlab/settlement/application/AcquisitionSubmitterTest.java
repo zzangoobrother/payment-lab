@@ -24,7 +24,7 @@ import com.paymentlab.settlement.infrastructure.AcquisitionRequestRepository;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import com.paymentlab.support.LedgerSnapshot;
-import com.paymentlab.support.RecoveryScenarios;
+import com.paymentlab.support.PartialCancelScenarios;
 import com.paymentlab.support.TestCallers;
 import com.paymentlab.support.TestGatewayFaults;
 import java.sql.Connection;
@@ -44,7 +44,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** 매입 청구 전송(설계 5.6 2단계)을 실제 MySQL과 Mock 결제사로 검증한다. */
-class AcquisitionSubmitterTest extends RecoveryScenarios {
+class AcquisitionSubmitterTest extends PartialCancelScenarios {
 
     /** BASE_TIME(2026-12-16T01:00Z)이 속한 영업일. */
     private static final LocalDate DAY = LocalDate.of(2026, 12, 16);
@@ -169,6 +169,42 @@ class AcquisitionSubmitterTest extends RecoveryScenarios {
         assertThat(requestOf(paymentId, "CANCEL").status()).isEqualTo(AcquisitionRequestStatus.NETTED);
         assertThat(mockGateway.stats().acquisitionCalls()).isZero();
         LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void neverSubmittedPurchaseIsSentInFullAfterPartialCancel() throws SQLException {
+        long paymentId = paidItems("O-1", 0, 0, item("A", 60_000, 0), item("B", 40_000, 0));
+        createRequests();
+        cancelItem(paymentId, "B");
+        LedgerSnapshot before = LedgerSnapshot.take(jdbcTemplate);
+
+        assertThat(submit("A")).isEqualTo(counts(0, 0, 1, 1, 0, 0));
+        assertThat(requestOf(paymentId, "AUTHORIZE").status()).isEqualTo(AcquisitionRequestStatus.ACCEPTED);
+        assertThat(requestOf(paymentId, "AUTHORIZE").amount()).isEqualTo(Money.won(100_000));
+
+        assertThat(submit("A")).isEqualTo(counts(1, 0, 0, 1, 0, 0));
+        assertThat(requestOf(paymentId, "CANCEL").amount()).isEqualTo(Money.won(40_000));
+        assertThat(mockAcquisitionKinds()).containsExactly("PURCHASE", "REFUND");
+        LedgerSnapshot.take(jdbcTemplate).assertUnchangedSince(before);
+    }
+
+    @Test
+    void neverSubmittedPurchaseIsNettedOnceItemsAreAllCanceled() {
+        long paymentId = paidItems("O-1", 0, 0, item("A", 60_000, 0), item("B", 40_000, 0));
+        createRequests();
+        cancelItem(paymentId, "B");
+        cancelItem(paymentId, "A");
+        assertThat(paymentStatus(paymentId)).isEqualTo("CANCELED");
+
+        assertThat(submit("A")).isEqualTo(counts(0, 1, 2, 0, 0, 0));
+        assertThat(requestOf(paymentId, "AUTHORIZE").status()).isEqualTo(AcquisitionRequestStatus.NETTED);
+        assertThat(submit("A")).isEqualTo(counts(0, 2, 0, 0, 0, 0));
+        assertThat(mockGateway.stats().acquisitionCalls()).isZero();
+    }
+
+    private void cancelItem(long paymentId, String itemRef) {
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-" + paymentId + "-" + itemRef,
+                paymentId, List.of(itemRef)));
     }
 
     @Test

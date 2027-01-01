@@ -36,7 +36,7 @@ public class AcquisitionFactsReader {
     }
 
     /**
-     * 원장 ID → 입력. 요청한 순서다. 원장 → 청구 → 취소 원장 → 결과 순으로 읽는다.
+     * 원장 ID → 입력. 요청한 순서다. 원장 → 청구 → 전액 취소 → 결과 순으로 읽는다.
      *
      * @throws IllegalStateException 없는 원장이 있으면
      */
@@ -48,7 +48,7 @@ public class AcquisitionFactsReader {
             }
         }
         Map<Long, AcquisitionRequestReader.Row> requestsByEntry = requests.byEntryIds(entryIds);
-        Map<Long, Long> cancelEntryIds = ledger.findCancelEntryIds(
+        Map<Long, Long> fullCancels = ledger.findFullCancels(
                 entries.values().stream().map(CardEntry::legId).toList());
         Map<String, Map<String, List<AcquisitionRecordReader.Row>>> results = results(requestsByEntry.values());
 
@@ -58,7 +58,7 @@ public class AcquisitionFactsReader {
             AcquisitionRequestReader.Row request = requestsByEntry.get(entryId);
             facts.put(entryId, new AcquisitionFacts(entryId, entry.paymentId(), entry.provider(), entry.action(),
                     calendar.dateOf(entry.createdAt()), entry.authorizationExtTxId(), view(request),
-                    cancelEntryIds.get(entry.legId()), views(request, results), today,
+                    fullCancels.get(entry.legId()), views(request, results), today,
                     properties.acquisitionDueDays()));
         }
         return facts;

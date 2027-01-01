@@ -140,11 +140,11 @@ public final class AcquisitionRules {
     private static Verdict rejected(AcquisitionFacts facts, List<ResultView> usable, boolean sent) {
         RequestView request = facts.request();
         if (request != null && request.status() == AcquisitionRequestStatus.REJECTED && facts.results().isEmpty()) {
-            // 매입 전 취소로 거절된 승인 청구는 불일치가 아니다
+            // 매입 전 전액 취소로 거절된 승인 청구는 불일치가 아니다. 부분 취소뿐이면 남은 금액이 청구되지 않은 것이다
             boolean canceledBeforeAcquisition = request.kind() == AcquisitionKind.PURCHASE
-                    && ALREADY_CANCELED.equals(request.rejectCode()) && facts.cancelEntryIdOnLeg() != null;
+                    && ALREADY_CANCELED.equals(request.rejectCode()) && facts.fullCancelEntryId() != null;
             return canceledBeforeAcquisition
-                    ? new Verdict.Clear(SourceRef.of("ENTRY", facts.cancelEntryIdOnLeg()))
+                    ? new Verdict.Clear(SourceRef.of("ENTRY", facts.fullCancelEntryId()))
                     : raise(facts, IssueStatus.OPEN, null, null, request.rejectCode());
         }
         return sent && usable.stream().anyMatch(result -> REJECTED.equals(result.status()))

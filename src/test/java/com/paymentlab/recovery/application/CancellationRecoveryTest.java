@@ -144,7 +144,7 @@ class CancellationRecoveryTest extends RecoveryScenarios {
     @Test
     void inquiryRejectedRestoresPaid() throws Exception {
         PreparedCancelState s = prepareCanceledAtGateway("O-7002");
-        // 결제사 기록을 같은 금액의 거절로 바꿔 놓는다(생성 컬럼 canceled_original_ext_tx_id는 자동으로 비워진다)
+        // 결제사 기록을 같은 금액의 거절로 바꿔 놓는다
         updateMockCancellation("UPDATE mock_cancellation SET status = 'REJECTED', reject_code = 'TEST_REJECT', "
                 + "cancel_ext_tx_id = NULL WHERE cancel_request_id = ?", merchantRequestId(s.attemptId()));
         testTime.advance(Duration.ofSeconds(10));

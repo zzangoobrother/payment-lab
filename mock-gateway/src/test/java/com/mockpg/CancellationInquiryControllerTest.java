@@ -136,12 +136,12 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
     @Test
     void rejectedRowIsReturnedWithAmount() throws Exception {
         String ext = approve("i2", 1000);
-        cancel("ic2", ext, 400);
+        cancel("ic2", ext, 1001);
 
         MvcResult result = inquire("ic2", ext);
 
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
-        assertThat(json(result)).contains("\"status\":\"REJECTED\"", "AMOUNT_NOT_FULL", "\"amount\":400");
+        assertThat(json(result)).contains("\"status\":\"REJECTED\"", "AMOUNT_EXCEEDED", "\"amount\":1001");
     }
 
     @Test
@@ -212,6 +212,31 @@ class CancellationInquiryControllerTest extends MockDatabaseTest {
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         assertThat(json(result)).contains("\"status\":\"CONFLICT\"");
         assertThat(rowStatus("ic6b")).isEqualTo("CONFLICTED");
+    }
+
+    @Test
+    void expiredUnrecordedCancelAfterPartialIsNotFoundFinal() throws Exception {
+        String ext = approve("p5", 1000);
+        assertThat(json(cancel("p5a", ext, 400))).contains("CANCELED");
+        setClock(AFTER_WINDOW);
+
+        MvcResult result = inquire("p5b", ext);
+
+        assertThat(json(result)).contains("\"status\":\"NOT_FOUND_FINAL\"");
+        assertThat(rowStatus("p5b")).isEqualTo("NOT_PROCESSED");
+    }
+
+    @Test
+    void expiredUnrecordedCancelAfterFullIsConflict() throws Exception {
+        String ext = approve("p6", 1000);
+        assertThat(json(cancel("p6a", ext, 400))).contains("CANCELED");
+        assertThat(json(cancel("p6b", ext, 600))).contains("CANCELED");
+        setClock(AFTER_WINDOW);
+
+        MvcResult result = inquire("p6c", ext);
+
+        assertThat(json(result)).contains("\"status\":\"CONFLICT\"");
+        assertThat(rowStatus("p6c")).isEqualTo("CONFLICTED");
     }
 
     @Test

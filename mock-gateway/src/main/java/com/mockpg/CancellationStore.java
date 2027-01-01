@@ -17,6 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 취소 판정을 DB(mock_cancellation)에 기록한다. 판정은 cancelRequestId 행 하나로 고정되고,
+ * 한 원거래에는 성공한 취소의 합이 승인 금액을 넘지 않는 한 여러 건이 성공할 수 있다.
  * 같은 원거래에 대한 판정은 원거래 행(mock_authorization)의 FOR UPDATE 잠금으로 직렬화한다.
  * 승인 저장소와 달리 한 트랜잭션(READ_COMMITTED) 안에서 조회·잠금·재조회·INSERT를 수행한다.
  */
@@ -30,7 +31,7 @@ public class CancellationStore {
     static final String PENDING = "PENDING";
 
     static final String ORIGINAL_NOT_APPROVED = "ORIGINAL_NOT_APPROVED";
-    static final String AMOUNT_NOT_FULL = "AMOUNT_NOT_FULL";
+    static final String AMOUNT_EXCEEDED = "AMOUNT_EXCEEDED";
     static final String TEST_REJECT = "TEST_REJECT";
 
     public record CancelView(String cancelRequestId, String status, String cancelExtTxId, String rejectCode,
@@ -120,7 +121,7 @@ public class CancellationStore {
 
     /**
      * 취소 조회. 행이 있으면 잠금 없이 저장된 판정을 돌려주고, 기한 안의 미기록은 아무것도 쓰지 않는다.
-     * 기한이 지난 미기록만 원거래 잠금 아래에서 CONFLICTED 또는 NOT_PROCESSED(tombstone)로 고정한다.
+     * 기한이 지난 미기록만 원거래 잠금 아래에서 CONFLICTED(남은 금액 0) 또는 NOT_PROCESSED(tombstone)로 고정한다.
      */
     public CancelView inquire(String cancelRequestId, String originalExtTxId, Instant requestedAt) {
         cancelInquireCalls.incrementAndGet();
@@ -142,7 +143,10 @@ public class CancellationStore {
                 return inquiryView(again, originalExtTxId);
             }
             String canonicalId = canonicalId(original, originalExtTxId);
-            String rowStatus = hasOtherCanceled(canonicalId, cancelRequestId) ? CONFLICTED : NOT_PROCESSED;
+            // 앞선 부분 취소만으로는 충돌이 아니다. 남은 금액이 없을 때만 CONFLICTED다
+            boolean fullyCanceled = original != null
+                    && canceledSum(canonicalId, cancelRequestId) >= original.amount();
+            String rowStatus = fullyCanceled ? CONFLICTED : NOT_PROCESSED;
             Row stored = insertOrLoad(new Row(cancelRequestId, canonicalId, rowStatus, null, null, null),
                     requestedAt, now);
             return inquiryView(stored, originalExtTxId);
@@ -186,18 +190,7 @@ public class CancellationStore {
         }
         // 이후의 비교·저장은 요청 문자열이 아니라 잠근 승인 행의 ext_tx_id를 쓴다(행이 없으면 요청 문자열)
         String canonicalId = canonicalId(original, originalExtTxId);
-        Row row;
-        if (hasOtherCanceled(canonicalId, cancelRequestId)) {
-            row = new Row(cancelRequestId, canonicalId, CONFLICTED, amount, null, null);
-        } else if (isExpired(requestedAt, now)) {
-            row = new Row(cancelRequestId, canonicalId, NOT_PROCESSED, amount, null, null);
-        } else if (fault != null && fault.action() == CancellationFaults.Action.REJECT) {
-            row = new Row(cancelRequestId, canonicalId, REJECTED, amount, null, TEST_REJECT);
-        } else if (fault != null && fault.action() == CancellationFaults.Action.HOLD) {
-            row = new Row(cancelRequestId, canonicalId, PENDING, amount, null, null);
-        } else {
-            row = judge(cancelRequestId, canonicalId, amount, original);
-        }
+        Row row = judge(cancelRequestId, canonicalId, amount, original, isExpired(requestedAt, now), fault);
         Row stored = insertOrLoad(row, requestedAt, now);
         if (stored != row) {
             return replay(stored, originalExtTxId, amount);
@@ -207,13 +200,32 @@ public class CancellationStore {
         return toDecision(stored, delay);
     }
 
-    /** 충돌·기한을 통과한 뒤의 판정: 원거래 상태 → 금액 → 성공. */
-    private Row judge(String cancelRequestId, String originalExtTxId, long amount, Original original) {
+    /**
+     * 신규 판정. 원거래 잠금 아래에서 부른다.
+     * 순서: 남은 금액 초과(충돌) → 기한 → 장애 예약 → 원거래 상태 → 승인 금액 초과 → 성공.
+     * HOLD로 멈춘 요청은 CANCELED가 아니라서 합에 들어가지 않는다.
+     */
+    private Row judge(String cancelRequestId, String originalExtTxId, long amount, Original original,
+            boolean expired, CancellationFaults.Fault fault) {
+        long canceled = canceledSum(originalExtTxId, cancelRequestId);
+        if (canceled > 0 && (original == null || amount > original.amount() - canceled)) {
+            return new Row(cancelRequestId, originalExtTxId, CONFLICTED, amount, null, null);
+        }
+        if (expired) {
+            return new Row(cancelRequestId, originalExtTxId, NOT_PROCESSED, amount, null, null);
+        }
+        if (fault != null && fault.action() == CancellationFaults.Action.REJECT) {
+            return new Row(cancelRequestId, originalExtTxId, REJECTED, amount, null, TEST_REJECT);
+        }
+        if (fault != null && fault.action() == CancellationFaults.Action.HOLD) {
+            return new Row(cancelRequestId, originalExtTxId, PENDING, amount, null, null);
+        }
         if (original == null || !"APPROVED".equals(original.status())) {
             return new Row(cancelRequestId, originalExtTxId, REJECTED, amount, null, ORIGINAL_NOT_APPROVED);
         }
-        if (original.amount() != amount) {
-            return new Row(cancelRequestId, originalExtTxId, REJECTED, amount, null, AMOUNT_NOT_FULL);
+        // 성공한 취소가 있으면 위에서 남은 금액을 이미 확인했으므로, 여기 걸리는 것은 첫 취소뿐이다
+        if (amount > original.amount()) {
+            return new Row(cancelRequestId, originalExtTxId, REJECTED, amount, null, AMOUNT_EXCEEDED);
         }
         return new Row(cancelRequestId, originalExtTxId, CANCELED, amount,
                 providerId + "-C-" + UUID.randomUUID(), null);
@@ -249,7 +261,7 @@ public class CancellationStore {
         };
     }
 
-    /** HOLD로 멈춘 요청을 일반 규칙(충돌 → 원거래 상태 → 금액 → 성공)으로 확정한다. */
+    /** HOLD로 멈춘 요청을 신규 판정과 같은 규칙(기한 검사와 장애 예약만 제외)으로 확정한다. */
     public CancelView release(String cancelRequestId) {
         Instant now = clock.now();
         return tx.execute(status -> {
@@ -266,9 +278,7 @@ public class CancellationStore {
                 return row.view();
             }
             String canonicalId = canonicalId(original, row.originalExtTxId());
-            Row decided = hasOtherCanceled(canonicalId, cancelRequestId)
-                    ? new Row(cancelRequestId, canonicalId, CONFLICTED, row.amount(), null, null)
-                    : judge(cancelRequestId, canonicalId, row.amount(), original);
+            Row decided = judge(cancelRequestId, canonicalId, row.amount(), original, false, null);
             jdbc.update("""
                     UPDATE mock_cancellation
                     SET status = ?, cancel_ext_tx_id = ?, reject_code = ?, updated_at = ?
@@ -290,12 +300,12 @@ public class CancellationStore {
                 .stream().findFirst().orElse(null);
     }
 
-    private boolean hasOtherCanceled(String originalExtTxId, String cancelRequestId) {
-        Long count = jdbc.queryForObject("""
-                SELECT COUNT(*) FROM mock_cancellation
+    private long canceledSum(String originalExtTxId, String exceptRequestId) {
+        Long sum = jdbc.queryForObject("""
+                SELECT COALESCE(SUM(amount), 0) FROM mock_cancellation
                 WHERE original_ext_tx_id = ? AND status = 'CANCELED' AND cancel_request_id <> ?
-                """, Long.class, originalExtTxId, cancelRequestId);
-        return count != null && count > 0;
+                """, Long.class, originalExtTxId, exceptRequestId);
+        return sum == null ? 0 : sum;
     }
 
     private Row findRow(String cancelRequestId, boolean forUpdate) {

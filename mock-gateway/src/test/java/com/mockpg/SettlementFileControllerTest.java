@@ -137,7 +137,10 @@ class SettlementFileControllerTest extends MockDatabaseTest {
         postOk("/v1/authorizations", """
                 {"requestId":"declined","amount":1,"authToken":"mock-decline","requestedAt":"%s"}
                 """.formatted(AT));
-        cancel("c-rejected", lastAuth, 1, AT);
+        cancel("c-rejected", lastAuth, 401, AT);
+        assertThat(jdbcTemplate.queryForMap(
+                "SELECT status, reject_code FROM mock_cancellation WHERE cancel_request_id = 'c-rejected'"))
+                .containsEntry("status", "REJECTED").containsEntry("reject_code", "AMOUNT_EXCEEDED");
         setClock(businessDays.endOf(D.plusDays(1)));
 
         // 같은 시각이면 extTxId 순이다("A-C-..."와 "A-{uuid}")

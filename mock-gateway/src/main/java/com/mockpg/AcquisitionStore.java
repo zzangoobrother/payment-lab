@@ -155,8 +155,8 @@ public class AcquisitionStore {
     }
 
     private String judgePurchase(Claim claim, Original original) {
-        if (exists("SELECT COUNT(*) FROM mock_cancellation WHERE original_ext_tx_id = ? AND status = 'CANCELED'",
-                claim.originalExtTxId())) {
+        // 전액 취소된 원승인만 거절한다. 부분 취소된 원승인은 승인 원금으로 매입을 받는다
+        if (original != null && canceledSum(claim.originalExtTxId()) >= original.amount()) {
             return ALREADY_CANCELED;
         }
         if (original == null || !AuthorizationStore.APPROVED.equals(original.status())) {
@@ -186,6 +186,14 @@ public class AcquisitionStore {
         }
         return exists("SELECT COUNT(*) FROM mock_acquisition WHERE refund_cancel = ?", claim.cancelExtTxId())
                 ? ALREADY_REFUNDED : null;
+    }
+
+    private long canceledSum(String originalExtTxId) {
+        Long sum = jdbc.queryForObject("""
+                SELECT COALESCE(SUM(amount), 0) FROM mock_cancellation
+                WHERE original_ext_tx_id = ? AND status = 'CANCELED'
+                """, Long.class, originalExtTxId);
+        return sum == null ? 0 : sum;
     }
 
     private boolean hasAcceptedPurchase(String originalExtTxId) {

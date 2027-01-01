@@ -134,10 +134,10 @@ import cancel_kill, environment
 held = environment.lock()
 checks = cancel_kill.checks(cancel_kill.ORDERS, cancel_kill.MEMBERS)
 body = ';'.join(f"SELECT '{key}', ({query})" for key, query in checks.items())
-# 서로 다른 결제의 취소 두 건(@c1, @c2)과 첫 건의 결제(@p1), 두 건의 시도(@a1, @a2)를 고른다
+# 서로 다른 결제의 완료된 취소 두 건(@c1, @c2)과 첫 건의 결제(@p1), 두 건의 시도(@a1, @a2)를 고른다
 pick = ("SELECT id, payment_id, attempt_id INTO @c1, @p1, @a1 FROM payment_cancel WHERE card_amount > 0 "
-        "ORDER BY id LIMIT 1; SELECT id, attempt_id INTO @c2, @a2 FROM payment_cancel "
-        "WHERE card_amount > 0 AND payment_id <> @p1 ORDER BY id LIMIT 1; ")
+        "AND status = 'COMPLETED' ORDER BY id LIMIT 1; SELECT id, attempt_id INTO @c2, @a2 FROM payment_cancel "
+        "WHERE card_amount > 0 AND status = 'COMPLETED' AND payment_id <> @p1 ORDER BY id LIMIT 1; ")
 for mutation in (
         "DO 0",
         "UPDATE point_account SET balance = balance + 1 LIMIT 1",

@@ -7,20 +7,28 @@ import com.paymentlab.outbox.adapter.OrderEventClient;
 import com.paymentlab.outbox.application.OutboxSender;
 import com.paymentlab.outbox.infrastructure.OutboxStore;
 import com.paymentlab.outbox.worker.OutboxConfig;
+import com.paymentlab.outbox.worker.OutboxDeliveryCheck;
 import com.paymentlab.outbox.worker.OutboxScheduler;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Configuration;
 
 /** 전송 설정의 기동 검사와 빈 등록(Phase 6c 설계 5.6, O-16). */
+@ExtendWith(OutputCaptureExtension.class)
 class OutboxPropertiesTest {
 
     @Configuration
@@ -115,6 +123,38 @@ class OutboxPropertiesTest {
     void urlRegistersSenderAndScheduler() {
         workers.withPropertyValues(URL, TOKEN).run(context -> assertThat(context).hasSingleBean(OutboxSender.class)
                 .hasSingleBean(OutboxScheduler.class));
+    }
+
+    /** 배경 전송은 컨텍스트가 뜰 때가 아니라 앱이 준비됐을 때 스스로 시작하고, 컨텍스트가 닫히면 멈춘다. */
+    @Test
+    void schedulerStartsWhenApplicationIsReady() {
+        AtomicReference<OutboxScheduler> started = new AtomicReference<>();
+        workers.withPropertyValues(URL, TOKEN).run(context -> {
+            OutboxScheduler scheduler = context.getBean(OutboxScheduler.class);
+            started.set(scheduler);
+            assertThat(scheduler.isRunning()).isFalse();
+
+            context.publishEvent(new ApplicationReadyEvent(new SpringApplication(), new String[0],
+                    context.getSourceApplicationContext(), Duration.ZERO));
+
+            assertThat(scheduler.isRunning()).isTrue();
+        });
+        assertThat(started.get().isRunning()).isFalse();
+    }
+
+    /** 등록은 받는데 보낼 곳이 없으면 적체 지표도 알림도 없으므로 기동 때 알린다. */
+    @ParameterizedTest
+    @CsvSource({"registration-secret, '', true", "registration-secret, http://localhost:8070, false",
+            "'', '', false"})
+    void warnsWhenOrdersAreRegisteredButNotDelivered(String registrationToken, String url, boolean warned,
+            CapturedOutput output) {
+        runner.withUserConfiguration(OutboxDeliveryCheck.class)
+                .withPropertyValues("payment.order.registration-token=" + registrationToken,
+                        "payment.outbox.order-service-url=" + url, TOKEN)
+                .run(context -> assertThat(context).hasNotFailed());
+
+        assertThat(output.getOut().contains("결제 이벤트를 보내지 않습니다")).isEqualTo(warned);
+        assertThat(output.getAll()).doesNotContain("registration-secret");
     }
 
     @Test

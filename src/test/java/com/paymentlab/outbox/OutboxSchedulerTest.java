@@ -149,7 +149,7 @@ class OutboxSchedulerTest extends OutboxScenarios {
             scheduler.stop();
 
             assertThat(scheduler.isRunning()).isFalse();
-            assertThat(outboxThreads()).isEmpty();
+            awaitNoOutboxThreads();
             scheduler.start();
             await().atMost(Duration.ofSeconds(5)).until(() -> threads.size() == 6);
         } finally {
@@ -175,7 +175,7 @@ class OutboxSchedulerTest extends OutboxScenarios {
             scheduler.stop();
 
             assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(5));
-            assertThat(outboxThreads()).isEmpty();
+            awaitNoOutboxThreads();
             assertThat(states()).containsExactly("PENDING", "PENDING");
             // 끊긴 전송은 실패로 세지 않고 선점을 남긴다
             assertThat(row(first)).containsEntry("attempt_count", 0);
@@ -192,6 +192,11 @@ class OutboxSchedulerTest extends OutboxScenarios {
         } finally {
             scheduler.stop();
         }
+    }
+
+    /** awaitTermination은 스레드가 완전히 끝나기 직전에 돌아올 수 있어 잠깐 기다린다. */
+    private static void awaitNoOutboxThreads() {
+        await().atMost(Duration.ofSeconds(1)).untilAsserted(() -> assertThat(outboxThreads()).isEmpty());
     }
 
     private static List<String> outboxThreads() {

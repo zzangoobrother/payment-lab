@@ -18,6 +18,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.LongStream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
@@ -191,21 +193,22 @@ class OutboxClaimTest extends OutboxScenarios {
         String candidates = sqls.stream().filter(sql -> sql.contains("ORDER BY")).findFirst().orElseThrow();
         Object[] args = {now, now, now, now, now, 0L, 10};
         List<String> plan = explain(candidates, args);
-        System.out.println("EXPLAIN 후보: " + plan);
         assertThat(plan).anySatisfy(line -> assertThat(line).startsWith("e ").contains("idx_outbox_event_due"))
                 .anySatisfy(line -> assertThat(line).startsWith("p ").contains("uk_outbox_event_sequence"))
                 .noneSatisfy(line -> assertThat(line).contains(" ALL "));
 
-        // LIMIT까지만 읽는지 실제로 실행해 본다
+        // LIMIT까지만 읽는지 실제로 실행해, 밀린 1만 건 가운데 인덱스에서 읽은 행 수를 본다
         String analyzed = jdbcTemplate.queryForObject("EXPLAIN ANALYZE " + candidates, String.class, args);
-        System.out.println("EXPLAIN ANALYZE 후보: " + analyzed);
+        Matcher scan = Pattern.compile("on e using idx_outbox_event_due .*\\(actual time=\\S+ rows=(\\d+)")
+                .matcher(analyzed);
+        assertThat(scan.find()).as(analyzed).isTrue();
+        assertThat(Integer.parseInt(scan.group(1))).as(analyzed).isLessThan(100);
 
         String lock = sqls.stream().filter(sql -> sql.contains("SKIP LOCKED")).findFirst().orElseThrow();
         // 선점한 행은 조건에 걸리지 않아 계획이 나오지 않으므로 선점하지 않은 행으로 본다
         long waiting = jdbcTemplate.queryForObject(
                 "SELECT MAX(id) FROM outbox_event WHERE sequence = 1 AND lease_owner IS NULL", Long.class);
         List<String> lockPlan = explain(lock, waiting, now, now);
-        System.out.println("EXPLAIN 잠금: " + lockPlan);
         assertThat(lockPlan).anySatisfy(line -> assertThat(line).startsWith("e ").contains("PRIMARY"))
                 .noneSatisfy(line -> assertThat(line).contains(" ALL "));
     }

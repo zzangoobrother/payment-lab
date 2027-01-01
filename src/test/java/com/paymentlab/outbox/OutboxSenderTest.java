@@ -20,15 +20,26 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
@@ -37,6 +48,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 /** 전송 한 바퀴(Phase 6c 설계 5.6). 배경 전송은 끄고 runOnce를 직접 부른다. O 번호는 설계 6.1의 검증 표다. */
 @TestPropertySource(properties = {"payment.outbox.order-service-token=test-event-token",
         "payment.outbox.sender-enabled=false"})
+@ExtendWith(OutputCaptureExtension.class)
 class OutboxSenderTest extends OutboxScenarios {
 
     private static final FakeOrderService ORDER_SERVICE = new FakeOrderService();
@@ -233,6 +245,25 @@ class OutboxSenderTest extends OutboxScenarios {
         assertThat(row(id)).isEqualTo(sent);
     }
 
+    /** 전송 도중 선점이 넘어가 결과를 기록하지 못하면 세지 않고, 격리나 실패가 아니라 무시했다고 남긴다. */
+    @ParameterizedTest
+    @CsvSource({"200, SENT, MORE", "422, PARKED, MORE", "500, RETRY, UNAVAILABLE"})
+    void resultThatIsNotRecordedIsNotCounted(int status, String result, RunResult expected, CapturedOutput output) {
+        long id = insertPaidEvent(1);
+        ORDER_SERVICE.respondWith(status);
+        ORDER_SERVICE.onRequest(request -> jdbcTemplate.update(
+                "UPDATE outbox_event SET lease_owner = 'other' WHERE id = ?", id));
+        double before = sends(result);
+
+        assertThat(sender.runOnce()).isEqualTo(expected);
+
+        assertThat(sends(result)).isEqualTo(before);
+        assertThat(row(id)).containsEntry("state", "PENDING").containsEntry("attempt_count", 0)
+                .containsEntry("lease_owner", "other");
+        assertThat(output).contains("결제 이벤트 전송 결과 무시: eventId=E-1-1, paymentId=1, result=")
+                .doesNotContain("결제 이벤트 격리").doesNotContain("결제 이벤트 전송 실패");
+    }
+
     /** SENT나 PARKED에 선점자가 남아 있어도 기록하지 않는다. */
     @ParameterizedTest
     @ValueSource(strings = {"SENT", "PARKED"})
@@ -336,6 +367,86 @@ class OutboxSenderTest extends OutboxScenarios {
 
         assertThat(countState("SENT")).isEqualTo(20);
         assertThat(row(poison)).containsEntry("state", "PENDING").containsEntry("last_result", "HTTP_500");
+    }
+
+    /** 계속 실패하는 이벤트가 스레드 수(4)보다 많아도 정상 이벤트는 모두 나간다. */
+    @Test
+    void moreFailingEventsThanSendersDoNotBlockOthers() {
+        int failing = 6;
+        int healthy = 20;
+        for (long payment = 1; payment <= failing + healthy; payment++) {
+            insertPaidEvent(payment);
+        }
+        ORDER_SERVICE.onRequest(request -> ORDER_SERVICE.respondWith(
+                Long.parseLong(key(request.body()).split(":")[0]) <= failing ? 500 : 200));
+
+        for (int i = 0; i < 40 && countState("SENT") < healthy; i++) {
+            sender.runOnce();
+            testTime.advance(Duration.ofSeconds(1));
+        }
+
+        assertThat(countState("SENT")).isEqualTo(healthy);
+        assertThat(jdbcTemplate.queryForList(
+                "SELECT last_result FROM outbox_event WHERE state = 'PENDING'", String.class))
+                .hasSize(failing).containsOnly("HTTP_500");
+    }
+
+    /** O-5: 여러 스레드가 함께 돌아도 결제마다 순번대로 도착한다. 도착 순서는 주문 서비스가 받은 순서다. */
+    @Test
+    void concurrentSendersKeepOrderPerPayment() throws Exception {
+        int payments = 40;
+        for (long payment = 1; payment <= payments; payment++) {
+            insertPayment(payment);
+            for (int sequence = 1; sequence <= 3; sequence++) {
+                insertEvent(payment, sequence);
+            }
+        }
+        // 처음 두 요청이 서로를 기다려, 전송이 실제로 겹친 채 진행되게 한다
+        CountDownLatch overlapped = new CountDownLatch(2);
+        AtomicBoolean timedOut = new AtomicBoolean();
+        ORDER_SERVICE.onRequest(request -> {
+            overlapped.countDown();
+            try {
+                if (!overlapped.await(5, TimeUnit.SECONDS)) {
+                    timedOut.set(true);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        int threads = 4;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            CyclicBarrier barrier = new CyclicBarrier(threads);
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(executor.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    // 다른 스레드가 선점한 동안에는 IDLE일 수 있어 남은 것이 없을 때까지 돈다
+                    while (countState("PENDING") > 0 && System.nanoTime() < deadline) {
+                        sender.runOnce();
+                        Thread.yield();
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> future : futures) {
+                future.get(90, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(timedOut).isFalse();
+        assertThat(states()).hasSize(payments * 3).containsOnly("SENT");
+        List<String> received = receivedKeys();
+        assertThat(received).hasSize(payments * 3);
+        for (long payment = 1; payment <= payments; payment++) {
+            String prefix = payment + ":";
+            assertThat(received.stream().filter(k -> k.startsWith(prefix)))
+                    .containsExactly(payment + ":1", payment + ":2", payment + ":3");
+        }
     }
 
     @Test

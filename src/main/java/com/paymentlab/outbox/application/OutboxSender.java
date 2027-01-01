@@ -58,7 +58,7 @@ public class OutboxSender {
 
     private static Counter counter(MeterRegistry registry, String result) {
         return Counter.builder(SENDS)
-                .description("주문 서비스로 보낸 결제 이벤트의 결과별 횟수")
+                .description("DB에 기록한 결제 이벤트 전송 결과의 수(선점을 잃어 무시한 결과는 뺀다)")
                 .tag("result", result)
                 .register(registry);
     }
@@ -83,34 +83,46 @@ public class OutboxSender {
             SendResult result = client.send(event.payload());
             switch (result.kind()) {
                 case ACCEPTED -> {
-                    sent.increment();
-                    store.markSent(event.id(), owner, clock.instant());
-                    log.debug("결제 이벤트 전송: eventId={}, paymentId={}, result={}", event.eventId(),
-                            event.paymentId(), result.detail());
+                    if (record(store.markSent(event.id(), owner, clock.instant()), sent, event, result)) {
+                        log.debug("결제 이벤트 전송: eventId={}, paymentId={}, result={}", event.eventId(),
+                                event.paymentId(), result.detail());
+                    }
                 }
                 case REJECTED -> {
-                    parked.increment();
-                    store.park(event.id(), owner, result.detail());
-                    log.warn("결제 이벤트 격리: eventId={}, paymentId={}, result={}", event.eventId(),
-                            event.paymentId(), result.detail());
+                    if (record(store.park(event.id(), owner, result.detail()), parked, event, result)) {
+                        log.warn("결제 이벤트 격리: eventId={}, paymentId={}, result={}", event.eventId(),
+                                event.paymentId(), result.detail());
+                    }
                 }
                 case UNAVAILABLE -> {
                     // 종료의 인터럽트로 끊긴 전송은 주문 서비스의 실패가 아니다
                     if (Thread.currentThread().isInterrupted()) {
                         return RunResult.UNAVAILABLE;
                     }
-                    retried.increment();
-                    store.reschedule(event.id(), owner, result.detail(),
-                            clock.instant().plus(backoff(event.attemptCount() + 1)));
+                    boolean recorded = record(store.reschedule(event.id(), owner, result.detail(),
+                            clock.instant().plus(backoff(event.attemptCount() + 1))), retried, event, result);
                     // 나머지는 실패한 것이 아니므로 주문 서비스가 돌아오면 바로 나가게 둔다
                     release(events.subList(i + 1, events.size()), owner);
-                    log.warn("결제 이벤트 전송 실패: eventId={}, paymentId={}, result={}", event.eventId(),
-                            event.paymentId(), result.detail());
+                    if (recorded) {
+                        log.warn("결제 이벤트 전송 실패: eventId={}, paymentId={}, result={}", event.eventId(),
+                                event.paymentId(), result.detail());
+                    }
                     return RunResult.UNAVAILABLE;
                 }
             }
         }
         return RunResult.MORE;
+    }
+
+    /** 행이 바뀐 결과만 센다. 선점을 잃었으면 새 선점자가 결과를 정하므로 무시했다고만 남긴다. */
+    private boolean record(int updated, Counter counter, ClaimedEvent event, SendResult result) {
+        if (updated == 0) {
+            log.info("결제 이벤트 전송 결과 무시: eventId={}, paymentId={}, result={}", event.eventId(),
+                    event.paymentId(), result.detail());
+            return false;
+        }
+        counter.increment();
+        return true;
     }
 
     private void release(List<ClaimedEvent> events, String owner) {

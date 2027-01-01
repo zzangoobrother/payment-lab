@@ -13,7 +13,7 @@
 ./gradlew test
 ```
 
-Mock Gateway jar를 먼저 만들고 Docker로 MySQL과 Mock Gateway 컨테이너를 띄워 실행한다.
+세 모듈(결제 앱, `mock-gateway`, `order-service`)의 테스트를 모두 돈다. 결제 앱의 테스트는 두 jar를 먼저 만들고 Docker로 MySQL, Mock Gateway, 주문 서비스 컨테이너를 띄워 실행한다.
 
 ## 로컬 실행
 
@@ -23,14 +23,18 @@ Mock Gateway jar를 먼저 만들고 Docker로 MySQL과 Mock Gateway 컨테이�
 # 1. Mock Gateway와 주문 서비스 jar 빌드 (각 Dockerfile이 build/libs의 jar를 복사한다)
 ./gradlew :mock-gateway:bootJar :order-service:bootJar
 
-# 2. MySQL(3306), Mock Gateway A(8091)·B(8092), 주문 서비스(8070) 기동
-#    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 나머지가 시작된다(depends_on: service_healthy)
-docker compose up -d --build
-
-# 3. 결제 API 앞단의 비밀값 (앱 기동 전에 설정한다)
-#    두 값은 서로 달라야 한다. 같으면 앱이 기동하지 않고, 비우면 그 채널의 요청이 모두 401이다
+# 2. 비밀값 (컨테이너와 앱을 띄우기 전에 설정한다. 아래 "두 서비스의 비밀값과 주소")
+#    결제 API의 두 값은 서로 달라야 한다. 같으면 앱이 기동하지 않고, 비우면 그 채널의 요청이 모두 401이다
 export PAYMENT_ONLINE_TOKEN='<충분히 긴 임의 문자열>'
 export PAYMENT_POS_TOKEN='<위와 다른 충분히 긴 임의 문자열>'
+export ORDER_CLIENT_TOKEN='<임의 문자열>'
+export PAYMENT_ORDER_REGISTRATION_TOKEN='<임의 문자열>'
+export ORDER_PAYMENT_EVENT_TOKEN='<임의 문자열>'
+export PAYMENT_ORDER_SERVICE_URL='http://localhost:8070'
+
+# 3. MySQL(3306), Mock Gateway A(8091)·B(8092), 주문 서비스(8070) 기동
+#    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 나머지가 시작된다(depends_on: service_healthy)
+docker compose up -d --build
 
 # 4. 앱 기동 (local 프로파일이 MySQL과 Mock Gateway 주소를 설정한다)
 ./gradlew bootRun --args='--spring.profiles.active=local'
@@ -38,7 +42,46 @@ export PAYMENT_POS_TOKEN='<위와 다른 충분히 긴 임의 문자열>'
 
 Mock Gateway는 승인 기록을 같은 MySQL의 별도 데이터베이스 `mockpg`에 저장한다. Mock이 기동할 때 자신의 Flyway(`mock-gateway`의 마이그레이션)로 `mockpg`와 `mock_authorization` 테이블을 만들므로(`createDatabaseIfNotExist=true`, 빈 볼륨에서도 별도 준비가 필요 없다) Mock을 재시작해도 승인 기록이 남아 조회에 답한다. 앱 데이터베이스(`payment_lab`)와 섞이지 않는다.
 
-결제할 주문은 Phase 1에서 Stub이므로 직접 넣는다.
+### 두 서비스의 비밀값과 주소
+
+비밀값은 환경 변수로만 넣는다. 비어 있으면 그 방향의 요청이 모두 401이다.
+
+| 환경 변수 | 주는 곳 | 쓰임 |
+|---|---|---|
+| `ORDER_CLIENT_TOKEN` | 주문 서비스 | 주문 API를 부르는 앞단의 `X-Client-Token` |
+| `PAYMENT_ORDER_REGISTRATION_TOKEN` | 주문 서비스와 결제 앱 | 주문 → 결제 등록의 `X-Service-Token` |
+| `ORDER_PAYMENT_EVENT_TOKEN` | 주문 서비스와 결제 앱 | 결제 → 주문 이벤트의 `X-Service-Token` |
+| `PAYMENT_ORDER_SERVICE_URL` | 결제 앱 | 이벤트를 보낼 주문 서비스 주소. 사용자 정보와 쿼리가 없는 http(s) 주소 |
+
+- compose의 주문 서비스는 `docker compose up`을 실행한 셸의 값을 받는다. **비밀값 없이 띄우면 주문 API가 모두 401이다.** `export`한 뒤 `docker compose up -d`를 다시 하면 컨테이너가 새 값으로 다시 만들어진다. 아래 `monitoring` 프로파일로 다시 띄울 때도 같은 셸에서 한다.
+- 등록 비밀값만 주고 `PAYMENT_ORDER_SERVICE_URL`을 빠뜨리면 **이벤트가 쌓이기만 한다.** 전송 작업자가 돌지 않고 적체 지표와 알림도 없다. 앱이 기동할 때 `주문 등록은 받지만 payment.outbox.order-service-url이 비어 있어 결제 이벤트를 보내지 않습니다` WARN만 남는다. 주소를 넣고 다시 띄우면 밀린 것부터 나간다.
+- 주소가 있는데 `ORDER_PAYMENT_EVENT_TOKEN`이 비었거나 주소 형식이 틀리면 앱이 기동하지 않는다.
+
+### 주문 만들기
+
+주문 서비스의 API로 만들면 결제 서비스에 등록까지 된다. 이렇게 만든 주문의 결제와 취소만 주문 서비스에 전달된다.
+
+```bash
+curl -i -X PUT http://localhost:8070/v1/orders/ONLINE/O-5001 \
+  -H "X-Client-Token: $ORDER_CLIENT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"memberId":1,"amount":85000,"couponDiscount":5000,"items":[{"itemRef":"A","listAmount":60000,"productDiscount":6000},{"itemRef":"B","listAmount":40000,"productDiscount":4000}]}'
+
+curl -i http://localhost:8070/v1/orders/ONLINE/O-5001 -H "X-Client-Token: $ORDER_CLIENT_TOKEN"
+```
+
+본문의 필드는 모두 필수이고 품목이 없으면 `items`는 빈 배열이다. 결제는 아래의 결제 API를 그대로 쓴다.
+
+| 주문 API 응답 | 의미 |
+|---|---|
+| 201 / 200 | 새로 만들어 등록했다 / 같은 내용의 주문이 이미 있다 |
+| 409 `ORDER_CONFLICT` | 같은 번호가 다른 내용으로 있다. 등록한 주문은 바꿀 수 없다 |
+| 503 `PAYMENT_REGISTRATION_PENDING` | 등록 결과를 모른다. 같은 요청을 다시 보낸다 |
+| 409 `REGISTRATION_REJECTED` | 결제가 거절했다. 새 주문 번호를 쓴다 |
+| 400 `INVALID_REQUEST`, 422 `AMOUNT_MISMATCH` | 형식이 틀렸다 / 품목 합이 주문 금액과 다르다 |
+
+### 결제 DB에 직접 넣기
+
+주문 서비스 없이 결제만 시험할 때 쓴다. 이렇게 넣은 주문의 결제는 이벤트를 만들지 않는다.
 
 ```bash
 docker exec -i payment-lab-mysql mysql -upaymentlab -ppaymentlab payment_lab <<'SQL'
@@ -47,9 +90,11 @@ VALUES ('O-1001', 'ONLINE', 1, 80000, NOW(6));
 SQL
 ```
 
+### 결제 요청
+
 결제 요청 (본문은 엄격 JSON: 중복 키·알 수 없는 enum·소수 금액은 400). `authToken`이 `mock-approve`/`mock-decline`/`mock-delay-<ms>`이면 Mock Gateway가 승인/거절/지연한다.
 
-아래 `curl` 명령은 앱을 띄운 터미널이 아니면 위의 두 `export`를 같은 값으로 다시 해야 한다. 신원 헤더는 아래 "결제 API의 호출자"를 본다.
+아래 `curl` 명령은 앱을 띄운 터미널이 아니면 위의 `export`를 같은 값으로 다시 해야 한다. 신원 헤더는 아래 "결제 API의 호출자"를 본다.
 
 ```bash
 curl -i -X POST http://localhost:8080/v1/payments \
@@ -387,6 +432,46 @@ DELETE FROM flyway_schema_history WHERE version = '15' AND success = 0;
 
 첫 문장 **뒤에서** 실패했다면 앞 문장의 표와 열이 남아 있으므로 이력만 고쳐서는 안 된다. 백업에서 되돌린다.
 
+**Phase 6c 배포(앱 `V16`).** 주문 등록 식별자와 `outbox_event`를 더한다. 기존 주문과 결제에는 이벤트를 만들지 않는다.
+
+1. **이전 버전 앱을 모두 내린다.** 함께 돌면 이벤트 없이 결제를 확정한다.
+2. DB를 백업한다.
+3. 주문 서비스를 띄우고, 위 "두 서비스의 비밀값과 주소"의 값을 준 새 앱을 띄운다. 앱이 기동할 때 Flyway가 적용한다.
+
+**적용한 뒤에는 이전 버전으로 되돌리지 않는다.** 이전 버전(6b)도 V16이 적용된 DB에서 그대로 뜬다. Flyway가 "DB의 버전이 더 새롭다"는 WARN만 남긴다. 그동안 한 결제와 취소는 오류 없이 이벤트가 빠진다.
+
+그래도 되돌려야 하면 **결제와 취소 요청을 앞단에서 먼저 막는다.** 새 버전을 다시 올린 뒤 아래 SQL로 세 경우를 찾는다(`paymentlab` 계정으로 실행할 수 있다).
+
+```sql
+-- 1. 이전 버전이 시작한 결제: 주문은 등록됐는데 결제에 등록 식별자가 없다
+SELECT p.id AS payment_id, p.channel, p.order_ref, p.status
+FROM payment_lab.payment p
+JOIN payment_lab.orders po ON po.channel = p.channel AND po.order_ref = p.order_ref
+WHERE po.registration_id IS NOT NULL AND p.order_registration_id IS NULL AND p.status <> 'FAILED';
+
+-- 2. 승인을 이전 버전이 확정한 결제: 완료인데 PAYMENT_PAID 이벤트가 없다
+SELECT p.id AS payment_id, p.channel, p.order_ref, p.status
+FROM payment_lab.payment p
+WHERE p.order_registration_id IS NOT NULL AND p.status IN ('PAID', 'CANCELING', 'CANCELED')
+  AND NOT EXISTS (SELECT 1 FROM payment_lab.outbox_event e
+                  WHERE e.payment_id = p.id AND e.event_type = 'PAYMENT_PAID');
+
+-- 3. 이전 버전이 끝낸 취소: 완료된 취소인데 이벤트가 없다
+SELECT c.id AS cancel_id, c.payment_id, p.channel, p.order_ref
+FROM payment_lab.payment_cancel c
+JOIN payment_lab.payment p ON p.id = c.payment_id
+WHERE p.order_registration_id IS NOT NULL AND c.status = 'COMPLETED'
+  AND NOT EXISTS (SELECT 1 FROM payment_lab.outbox_event e WHERE e.cancel_id = c.id);
+```
+
+| 경우 | 남는 상태(6b jar로 한 번 확인) |
+|---|---|
+| 1 | 주문이 `PAYMENT_PENDING`으로 남는다 |
+| 2 | 주문이 `PAYMENT_PENDING`으로 남는다. 새 버전에서 취소하면 순번 CHECK(`chk_outbox_event_sequence`)에 걸려 **확정이 롤백된다.** 응답은 202 `CANCELING`이고, 조회 작업도 3번 실패해 `PARKED`(`APPLY_ROLLBACK`)가 된다. 결제사에 취소 요청은 이미 나간 뒤다 |
+| 3 | 주문의 취소액이 결제보다 적다. 그 결제를 새 버전에서 더 취소하면 그 이벤트는 422로 격리된다 |
+
+빠진 이벤트를 만들어 넣는 기능은 없다. 찾은 주문은 결제 원장과 대조해 따로 처리해야 하며, 그 절차는 만들지 않았다. 2번의 결제는 새 버전에서 취소하지 않는다.
+
 ## 결제사 승인 기록 보존 전제
 
 `WINDOWED` 시도의 확정 미처리 판정(NOT_FOUND_FINAL → FAILED)은 **결제사(Mock) 승인 기록이 끊김 없이 보존된다**는 전제 위에 있다. Mock DB(`mockpg`)가 유실되거나 승인 이전 시점으로 복원되면, 기한이 지난 조회가 실제로 있던 승인을 찾지 못하고 `NOT_PROCESSED`를 **저장**한 뒤 NOT_FOUND_FINAL을 돌려준다. 앱은 이를 FAILED로 확정하고 같은 주문의 재결제를 허용하므로 이중 승인이 될 수 있다. 조회 자체가 판정을 저장하므로 한 번 잘못 저장된 판정은 이후 조회와 승인 요청에도 그대로 쓰인다. 빈 DB 자동 생성(`createDatabaseIfNotExist`, Mock Flyway)은 최초 기동 편의 기능일 뿐 기록 복구를 보장하지 않는다.
@@ -461,7 +546,7 @@ LIMIT 10;
 
 ### 실행
 
-"로컬 실행"의 2번에서 프로파일을 함께 준다. 앱 기동(3·4번)은 그대로다. 프로파일 없이 `docker compose up -d --build`를 쓰면 MySQL, Mock, 주문 서비스만 뜬다.
+"로컬 실행"의 3번에서 프로파일을 함께 준다. 앱 기동(4번)은 그대로다. 프로파일 없이 `docker compose up -d --build`를 쓰면 MySQL, Mock, 주문 서비스만 뜬다. 비밀값을 `export`한 셸에서 실행한다.
 
 ```bash
 docker compose --profile monitoring up -d --build
@@ -521,6 +606,8 @@ Docker Desktop(macOS에서 확인)의 컨테이너는 `host.docker.internal`로 
 | 대사 상태 | `settlement.reconcile.latest`, `settlement.reconcile.last.success` | `latest`만 `status` |
 | 포인트 잔액·예약 적체 | `point.balance`, `point.reserved`, `point.reservations.held`, `point.reservations.held.age.max` | |
 | 상태 집계가 멈췄는지 | `payment.metrics.snapshot.last.success` | `group` |
+| 보내지 못한 결제 이벤트(전송을 켠 앱만) | `payment.outbox.events`, `payment.outbox.oldest.pending.age` | `events`만 `state`(`PENDING`, `PARKED`) |
+| 결제 이벤트 전송 결과(전송을 켠 앱만) | `payment.outbox.sends` | `result`(`SENT`, `PARKED`, `RETRY`) |
 
 - **사건**(시도 결과, 호출 타이머, HTTP, 회로 전이, 선점 실패 누계)은 앱이 난 순간에 센다. 시도 결과는 트랜잭션이 커밋된 뒤에 세며, 커밋과 기록 사이에 프로세스가 죽으면 그 건은 빠진다. 재시작하면 0부터다.
 - **상태**(복구, 정산, 포인트, 행 잠금)는 앱이 주기적으로 DB를 읽어 갱신한다(복구·행 잠금 15초, 정산·포인트 1분. 설정 `payment.metrics.snapshot.*`). 조회가 실패하면 마지막 값을 그대로 둔다.
@@ -560,6 +647,8 @@ SELECT provider, operation, status, COUNT(*) FROM payment_attempt GROUP BY provi
 | `SettlementCloseStuck`(critical) | 마감 회차가 1시간 넘게 `PREPARED`다 | "중단된 마감" |
 | `DepositOverdue`(warning) | `NOT_DEPOSITED`·`DEPOSIT_SHORT`의 `OPEN` 이슈가 있다 | "입금 단계 이슈와 대응" |
 | `MetricsSnapshotStale`(warning) | 상태 집계가 5분 넘게 갱신되지 않았거나, 한 번도 성공하지 못한 채 1분이 지났다. 그 묶음의 값과 알림은 믿을 수 없다 | 알림의 `group` 라벨, 앱 로그의 집계 실패, DB 상태 |
+| `OutboxStuck`(critical) | 가장 오래 기다린 결제 이벤트가 5분을 넘은 상태가 1분 이어진다 | "결제 이벤트 전송 점검 (Phase 6c)" |
+| `OutboxParked`(warning) | 격리된 결제 이벤트가 있다 | "결제 이벤트 전송 점검 (Phase 6c)" |
 | `AppDown`(critical) | Prometheus가 1분 넘게 앱의 지표를 수집하지 못한다. 이 동안 상태 지표와 그 알림은 사라진다 | 앱 프로세스와 로그, 관리 포트의 주소·포트 설정(리눅스면 위 "관리 포트와 주소") |
 
 **`RecoveryStuck`과 `CircuitOpened`가 함께 켜진 경우.** 결제사가 오래 답하지 않아, 5분 간격으로 돌아오는 그 결제사의 작업이 조회 속도보다 많아졌을 수 있다(응답 없는 조회는 10건에 약 21초다). 완전한 장애가 20분쯤 이어지면 작업이 약 140건을 넘어 생긴다(계산이며 재지 않았다). 이때는 먼저 `CircuitOpened`의 `provider` 라벨로 결제사 상태를 확인하고, 결제사별 적체 SQL에서 그 결제사의 적체인지 본다. 결제사가 살아나면 루프가 밀린 조회를 당겨 처리한다. 다른 결제사의 적체이거나 선점 실패 로그가 있으면 앱·DB 문제를 따로 본다.
@@ -574,7 +663,7 @@ sum by (provider, result, reason) (increase(payment_attempt_results_total{operat
 
 ## 운영 API
 
-복구 작업 조회와 재시도를 위한 API다. 모든 요청에 `X-Ops-Token`(`payment.ops.token`과 같은 값)과 `X-Operator-Id`(1~64자, 영숫자·`-`·`_`) 헤더가 정확히 한 번씩 있어야 하며, 없거나 틀리면 401이다. 존재하지 않는 `/v1/ops/**` 경로도 인증이 먼저라서 토큰이 없으면 401, 유효한 토큰이면 404다. 토큰은 환경 변수 `PAYMENT_OPS_TOKEN`으로만 주입한다. **토큰이 비어 있으면 운영 API 전체가 401이라 사실상 꺼진다**(설정 누락 시 열리지 않는다).
+복구 작업 조회와 재시도, 결제 이벤트 재전송(아래 "결제 이벤트 전송 점검 (Phase 6c)") 등에 쓰는 API다. 모든 요청에 `X-Ops-Token`(`payment.ops.token`과 같은 값)과 `X-Operator-Id`(1~64자, 영숫자·`-`·`_`) 헤더가 정확히 한 번씩 있어야 하며, 없거나 틀리면 401이다. 존재하지 않는 `/v1/ops/**` 경로도 인증이 먼저라서 토큰이 없으면 401, 유효한 토큰이면 404다. 토큰은 환경 변수 `PAYMENT_OPS_TOKEN`으로만 주입한다. **토큰이 비어 있으면 운영 API 전체가 401이라 사실상 꺼진다**(설정 누락 시 열리지 않는다).
 
 ```bash
 export PAYMENT_OPS_TOKEN='<충분히 긴 임의 문자열>'   # 앱 기동 전에 설정한다
@@ -694,6 +783,119 @@ WHERE t.ledger_amount <> IF(t.status = 'COMPLETED', t.card_amount + t.point_amou
 | `taskType = SEND_COMPENSATION_CANCEL`, `lastFailure`로 격리 | 작업자의 반영이 연속 실패했다. Attempt는 SENDING이고 조회 작업이 없다. `lastFailure` 값과 관계없이 **결제사에는 이미 취소됐을 수 있다**(`APPLY_ROLLBACK`은 전송 뒤 반영이 실패한 것이다) | 결제사 원장에서 취소 여부를 먼저 확인한 뒤 수기 조치한다. 확인 없이 다시 환불하지 않는다 |
 
 앱에서 새 보상 시도를 만들거나 결과를 확정하는 운영 API는 아직 없다(decisions.md "Phase 3 포인트 결정" 이월). 보상 취소 결과를 조회 중일 때(`INQUIRE_CANCELLATION`, Attempt가 SENDING·UNKNOWN)의 재시도와 CONFLICT 대조는 고객 취소와 같다(결제 상태만 `RECOVERING`이다).
+
+## 결제 이벤트 전송 점검 (Phase 6c)
+
+결제 완료와 취소 완료는 확정과 같은 트랜잭션에 `outbox_event`로 저장되고, 전송 작업자가 주문 서비스의 `POST /v1/payment-events`로 보낸다. 상태는 `PENDING`(보낼 것), `SENT`(2xx를 받음), `PARKED`(격리. 사람이 다시 보내야 한다)다. 한 결제의 앞 이벤트가 `SENT`가 아니면 뒤 이벤트는 보내지 않는다.
+
+| 알림 | 뜻 | 먼저 볼 것 |
+|---|---|---|
+| `OutboxStuck` | 가장 오래된 `PENDING`을 만든 지 5분을 넘은 상태가 1분 이어진다 | 아래 SQL의 `last_result`, 주문 서비스가 떠 있는지 |
+| `OutboxParked` | `PARKED`가 1건 이상이다 | 아래 SQL의 `last_result` |
+
+5분은 실측으로 정한 값이 아니다. 두 알림은 전송 주소를 설정한 앱의 지표로만 켜진다.
+
+격리됐거나 밀린 이벤트를 본다. 본문(`payload`)에는 금액이 있으므로 뽑지 않는다.
+
+```sql
+SELECT e.id, e.payment_id, p.channel, p.order_ref, e.sequence, e.event_type, e.state,
+       e.attempt_count, e.last_result, e.created_at, e.next_attempt_at, e.event_id
+FROM payment_lab.outbox_event e
+JOIN payment_lab.payment p ON p.id = e.payment_id
+WHERE e.state <> 'SENT'
+ORDER BY e.payment_id, e.sequence;
+```
+
+| `last_result` | 상태 | 원인 |
+|---|---|---|
+| `HTTP_404` | `PARKED` | 주문 서비스에 그 주문이 없다. 모든 이벤트가 404면 주소의 경로가 틀린 것이다 |
+| `HTTP_409` | `PARKED` | 앞 순번이 주문에 없다. 순서대로 보내는 한 생기지 않으며, 주문 DB를 예전 시점으로 되돌렸을 때 생긴다 |
+| `HTTP_422` | `PARKED` | 이벤트가 주문과 맞지 않다(등록 식별자, 금액, 품목, 지난 순번, 같은 ID의 다른 본문). 주문 서비스 로그에서 `eventId`의 `result=REJECTED_…`를 본다 |
+| `HTTP_400` | `PARKED` | 주문 서비스가 본문 형식을 거절했다. 두 서비스의 버전을 본다 |
+| `CONNECT_FAILED`, `TIMEOUT`, `IO_ERROR`, `HTTP_5xx` | `PENDING` | 주문 서비스가 응답하지 않거나 실패한다. 1초, 5초, 15초, 30초(상한) 간격으로 횟수 제한 없이 다시 보낸다 |
+| `HTTP_401` | `PENDING` | 두 서비스의 `ORDER_PAYMENT_EVENT_TOKEN`이 다르다. 고치면 다시 보내진다 |
+| 그 밖의 `HTTP_…`, `CLIENT_ERROR` | `PENDING` | 주소(리다이렉트는 따르지 않는다)와 앱 로그를 본다 |
+
+계속 5xx를 받는 이벤트가 많으면 **다른 이벤트도 늦어진다.** 실패할 때마다 그 스레드가 5초(`pause-on-failure`) 쉬기 때문이다. 유실은 아니며 지연 시간은 재지 않았다.
+
+### 다시 보내기
+
+원인을 없앤 뒤 운영 API로 다시 보낸다. `PARKED`와 `SENT`를 `PENDING`으로 돌린다. 본문은 고칠 수 없다.
+
+```bash
+curl -s -X POST http://localhost:8080/v1/ops/outbox-events/3/retry \
+  -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+```
+
+200이면 곧 다시 나간다(응답의 `lastResult`는 앞 전송의 값이다). 없는 ID는 404 `OUTBOX_EVENT_NOT_FOUND`, 이미 `PENDING`이면 409 `OUTBOX_EVENT_PENDING`이다. 바꾼 요청은 `ops_audit_log`에 남는다.
+
+여러 건은 순번 순으로 하나씩 다시 보낸다. 주소의 경로가 틀려 모두 404로 격리된 경우라면 주소를 고쳐 앱을 다시 띄운 뒤 실행한다. 격리된 앞 이벤트를 보내면 기다리던 뒤 이벤트는 저절로 따라 나간다.
+
+```bash
+for id in $(docker exec payment-lab-mysql mysql -upaymentlab -ppaymentlab -N -e \
+    "SELECT id FROM payment_lab.outbox_event WHERE state = 'PARKED' AND last_result = 'HTTP_404' ORDER BY payment_id, sequence" 2>/dev/null); do
+  curl -s -w ' %{http_code}\n' -X POST http://localhost:8080/v1/ops/outbox-events/$id/retry \
+    -H "X-Ops-Token: $PAYMENT_OPS_TOKEN" -H 'X-Operator-Id: op-kim'
+done
+```
+
+### 두 DB 맞춰 보기
+
+`payment_lab`과 `order_lab`을 함께 읽으므로 두 스키마를 읽을 수 있는 계정이 필요하다(개발용 compose에서는 root. `paymentlab`은 `order_lab`을 읽지 못한다).
+
+```bash
+docker exec -i payment-lab-mysql mysql -uroot -proot --table < recon.sql
+```
+
+`recon.sql`은 아래 내용이다. **세 조회 모두 0행이어야 한다.** 보내는 중인 이벤트가 있으면 잠깐 나올 수 있으므로 한 번 더 확인한다.
+
+```sql
+-- 1. 결제는 완료인데 주문은 대기
+SELECT p.id AS payment_id, p.channel, p.order_ref, p.status AS payment_status, p.updated_at
+FROM payment_lab.payment p
+JOIN payment_lab.orders po ON po.channel = p.channel AND po.order_ref = p.order_ref
+JOIN order_lab.orders o ON o.registration_id = po.registration_id
+WHERE p.status IN ('PAID', 'CANCELING', 'CANCELED') AND o.status = 'PAYMENT_PENDING';
+
+-- 2. 취소 누적액이 다름
+SELECT p.id AS payment_id, o.channel, o.order_ref,
+       SUM(g.canceled_amount) AS payment_canceled, o.canceled_amount AS order_canceled
+FROM payment_lab.payment p
+JOIN payment_lab.payment_leg g ON g.payment_id = p.id
+JOIN order_lab.orders o ON o.payment_id = p.id
+WHERE p.status IN ('PAID', 'CANCELING', 'CANCELED')
+GROUP BY p.id, o.id
+HAVING payment_canceled <> order_canceled;
+
+-- 3. 결제에는 등록됐는데 주문 서비스에는 없음
+SELECT po.id AS payment_order_id, po.channel, po.order_ref
+FROM payment_lab.orders po
+LEFT JOIN order_lab.orders o ON o.registration_id = po.registration_id
+WHERE po.registration_id IS NOT NULL AND o.id IS NULL;
+```
+
+### 주문 DB를 예전 백업으로 되돌린 뒤
+
+결제에는 `SENT`인 이벤트가 주문에는 없을 수 있다. 자동으로 맞춰지지 않는다.
+
+1. 위 세 조회로 어긋난 주문을 확인한다.
+2. 아래 SQL로 주문에 빠진 이벤트를 찾는다.
+
+   ```sql
+   SELECT e.id, e.payment_id, e.sequence, e.event_type, e.state, o.last_sequence
+   FROM payment_lab.outbox_event e
+   JOIN payment_lab.payment p ON p.id = e.payment_id
+   JOIN order_lab.orders o ON o.registration_id = p.order_registration_id
+   WHERE e.sequence > o.last_sequence
+   ORDER BY e.payment_id, e.sequence;
+   ```
+
+3. 나온 순서(결제마다 순번이 빠른 것부터)대로 다시 보내기를 한다. `PENDING`인 것은 저절로 나가므로 건너뛴다. 앞 이벤트를 먼저 `PENDING`으로 돌리면 뒤 이벤트는 그것이 `SENT`가 될 때까지 기다린다. **뒤 이벤트를 먼저 보내면 409로 격리된다.**
+4. 순서대로 해도, 다시 보내는 순간 뒤 이벤트가 이미 전송 중이면 먼저 도착해 409로 격리될 수 있다. 그러면 앞 이벤트가 `SENT`가 된 뒤 그것을 한 번 더 재시도한다.
+5. 위 세 조회가 0행인지 다시 본다. 이미 반영된 것을 또 보내도 200이고 바뀌지 않는다.
+
+- 오래된 `SENT`를 다시 보내면 나이를 `created_at`으로 재므로, 1분 안에 나가지 못하면 `OutboxStuck`이 켜진다.
+- 백업 뒤에 만들어져 **주문 행까지 사라진 주문**은 3번 조회로 찾을 수만 있다. 다시 보내도 404로 격리되며 되살리는 절차는 없다.
 
 ## 라우팅과 결제사 장애 격리 (Phase 2c)
 

@@ -52,6 +52,28 @@ services:
       mysql:
         condition: service_healthy
 
+  # 주문 서비스(Phase 6c). 결제 앱은 호스트에서 뜨므로 host.docker.internal로 부른다.
+  # 비밀값은 환경 변수로만 받는다. 비어 있으면 그 방향의 요청이 모두 401이다
+  order-service:
+    build: ./order-service
+    container_name: payment-lab-order-service
+    ports:
+      - "8070:8070"
+    extra_hosts:
+      # Linux의 Docker Engine에는 이 이름이 없다
+      - "host.docker.internal:host-gateway"
+    environment:
+      ORDER_DB_URL: jdbc:mysql://mysql:3306/order_lab?createDatabaseIfNotExist=true
+      ORDER_DB_USERNAME: root
+      ORDER_DB_PASSWORD: root
+      ORDER_CLIENT_TOKEN: ${ORDER_CLIENT_TOKEN:-}
+      ORDER_PAYMENT_EVENT_TOKEN: ${ORDER_PAYMENT_EVENT_TOKEN:-}
+      PAYMENT_ORDER_REGISTRATION_TOKEN: ${PAYMENT_ORDER_REGISTRATION_TOKEN:-}
+      PAYMENT_BASE_URL: http://host.docker.internal:8080
+    depends_on:
+      mysql:
+        condition: service_healthy
+
   # 지표 화면과 알림 규칙(설계 5.11). --profile monitoring을 줄 때만 뜬다. MySQL과 앱에 의존하지 않는다
   prometheus:
     image: prom/prometheus:v3.13.1

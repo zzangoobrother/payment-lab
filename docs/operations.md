@@ -20,11 +20,11 @@ Mock Gateway jar를 먼저 만들고 Docker로 MySQL과 Mock Gateway 컨테이�
 프로젝트 루트에서 순서대로 실행한다.
 
 ```bash
-# 1. Mock Gateway jar 빌드 (Dockerfile이 build/libs/mock-gateway.jar를 복사한다)
-./gradlew :mock-gateway:bootJar
+# 1. Mock Gateway와 주문 서비스 jar 빌드 (각 Dockerfile이 build/libs의 jar를 복사한다)
+./gradlew :mock-gateway:bootJar :order-service:bootJar
 
-# 2. MySQL(3306)과 Mock Gateway A(8091)·B(8092) 기동
-#    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 Mock이 시작된다(depends_on: service_healthy)
+# 2. MySQL(3306), Mock Gateway A(8091)·B(8092), 주문 서비스(8070) 기동
+#    MySQL healthcheck(TCP 접속·인증)를 통과한 뒤에만 나머지가 시작된다(depends_on: service_healthy)
 docker compose up -d --build
 
 # 3. 결제 API 앞단의 비밀값 (앱 기동 전에 설정한다)
@@ -461,7 +461,7 @@ LIMIT 10;
 
 ### 실행
 
-"로컬 실행"의 2번에서 프로파일을 함께 준다. 앱 기동(3·4번)은 그대로다. 프로파일 없이 `docker compose up -d --build`를 쓰면 MySQL과 Mock만 뜬다.
+"로컬 실행"의 2번에서 프로파일을 함께 준다. 앱 기동(3·4번)은 그대로다. 프로파일 없이 `docker compose up -d --build`를 쓰면 MySQL, Mock, 주문 서비스만 뜬다.
 
 ```bash
 docker compose --profile monitoring up -d --build

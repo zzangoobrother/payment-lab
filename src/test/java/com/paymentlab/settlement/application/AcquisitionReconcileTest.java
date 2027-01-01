@@ -485,6 +485,20 @@ class AcquisitionReconcileTest extends PartialCancelScenarios {
         assertIssues(entryId, open(IssueType.ACQUISITION_REJECTED));
         assertThat(issue(entryRef(entryId), IssueType.ACQUISITION_REJECTED).detail()).isEqualTo("ALREADY_CANCELED");
         assertLedgerUnchanged(before);
+
+        // 첫 전송 때 미뤄진 부분 취소의 환불은 다음 전송에서 보낼 것 없이 상계로 끝난다
+        submit(DAY);
+        assertThat(requestStatus(entryId(paymentId, "CANCEL"))).isEqualTo("NETTED");
+
+        // 남은 품목까지 취소해 취소액이 매입액을 덮으면 이슈가 해소된다
+        cancelService.cancel(new CancelCommand(TestCallers.MEMBER, "CANCEL-A-" + paymentId, paymentId,
+                List.of("A")));
+        LedgerSnapshot canceled = LedgerSnapshot.take(jdbcTemplate);
+
+        reconcile(DAY);
+
+        assertIssues(entryId, tuple(IssueType.ACQUISITION_REJECTED, IssueStatus.RESOLVED));
+        assertLedgerUnchanged(canceled);
     }
 
     @Test

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.paymentlab.payment.domain.PaymentErrorCode;
 import com.paymentlab.payment.domain.PaymentException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -53,6 +54,34 @@ class CancelRequestTest {
     void emptyStreamWithDeclaredLengthIsRejected() {
         assertInvalid(drained("application/json", 10));
         assertInvalid(drained(null, 10));
+    }
+
+    @Test
+    void drainedFormBodyOfUnknownLengthIsRejected() {
+        // chunked 폼 본문은 앞단의 파라미터 읽기가 먼저 소비할 수 있다
+        assertInvalid(drained("application/x-www-form-urlencoded", -1));
+        assertInvalid(drained("Application/X-WWW-Form-Urlencoded;charset=UTF-8", -1));
+    }
+
+    private static MockHttpServletRequest json(String body) {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setContentType("application/json");
+        request.setContent(body.getBytes(StandardCharsets.UTF_8));
+        return request;
+    }
+
+    @Test
+    void unpairedSurrogateItemRefIsRejected() {
+        // UTF-8로 바꾸면 "?"가 되어 품목 "?"의 요청과 해시가 같아진다
+        assertInvalid(json("{\"itemRefs\":[\"\\uD800\"]}"));
+        assertInvalid(json("{\"itemRefs\":[\"A\\uDC00\"]}"));
+        assertInvalid(json("{\"itemRefs\":[\"\\uDC00\\uD800\"]}"));
+    }
+
+    @Test
+    void surrogatePairItemRefIsAccepted() throws IOException {
+        assertThat(itemRefsOf(json("{\"itemRefs\":[\"\\uD83D\\uDE00\"]}")))
+                .containsExactly("\uD83D\uDE00");
     }
 
     @Test

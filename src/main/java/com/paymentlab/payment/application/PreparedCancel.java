@@ -7,7 +7,8 @@ import com.paymentlab.gateway.port.CancellationRequest;
  * <ul>
  * <li>ownedByCaller=true, cancelAttemptId≠null: 이 요청이 카드 취소를 시작했다. request가 있고, 응답은 TX2가 반영한 결과를 따른다.</li>
  * <li>ownedByCaller=true, cancelAttemptId=null: 카드 몫이 없어 이 요청이 TX1에서 취소를 마쳤다. 결제사를 부르지 않는다.</li>
- * <li>ownedByCaller=false, lockTimeKind≠null: 새 키가 이미 CANCELING·CANCELED인 결제를 만났다.
+ * <li>ownedByCaller=false, lockTimeKind≠null: 새 키가 이미 진행 중이거나 완료된 같은 대상의 취소를 만났다.
+ * 부분 취소 뒤에는 결제가 PAID여도 그럴 수 있다.
  * Payment 잠금을 쥔 TX1에서 만든 lockTimeView·lockTimeKind를 그대로 응답한다(설계 §5.3 보장 범위).</li>
  * <li>ownedByCaller=false, lockTimeKind=null: 같은 키 재생. cancelId의 취소 건 상태로 응답한다.</li>
  * </ul>

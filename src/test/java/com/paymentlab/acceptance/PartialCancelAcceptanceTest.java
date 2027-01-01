@@ -235,6 +235,18 @@ class PartialCancelAcceptanceTest extends PartialCancelScenarios {
     }
 
     @Test
+    void chunkedFormBodyIsRejected() throws Exception {
+        long paymentId = paidExample("O-8208");
+
+        assertThat(send(cancelBuilder(paymentId, "f-1")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(
+                        "itemRefs=B".getBytes(StandardCharsets.UTF_8)))))).isEqualTo(400);
+
+        assertNothingCanceled(paymentId);
+    }
+
+    @Test
     void jsonItemsAndEmptyBodyStillCancel() throws Exception {
         long paymentId = paidExample("O-8206");
 

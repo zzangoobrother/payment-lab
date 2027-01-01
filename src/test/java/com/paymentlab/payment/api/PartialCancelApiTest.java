@@ -310,6 +310,19 @@ class PartialCancelApiTest extends PartialCancelScenarios {
         assertThat(cancelIdempotencyRows()).isZero();
     }
 
+    /** 짝이 없는 서로게이트는 본문 오류이고, 짝이 맞는 보충 문자는 품목 판정까지 간다. */
+    @Test
+    void unpairedSurrogateItemRefIs400() throws Exception {
+        long paymentId = paidExample("O-8117");
+
+        assertRefused(paymentId, "k", items("\\uD800"), 400, "INVALID_REQUEST");
+        assertRefused(paymentId, "k", items("\\uD83D\\uDE00"), 422, "UNKNOWN_ITEM");
+
+        assertThat(paymentStatus(paymentId)).isEqualTo("PAID");
+        assertThat(cancelAttemptAmounts(paymentId)).isEmpty();
+        assertThat(cancelIdempotencyRows()).isZero();
+    }
+
     @Test
     void boundarySizesAreAccepted() throws Exception {
         long paymentId = paidExample("O-8112");

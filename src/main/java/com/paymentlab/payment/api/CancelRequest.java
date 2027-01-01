@@ -17,8 +17,9 @@ import tools.jackson.databind.json.JsonMapper;
  * 품목을 골라 취소하는 요청 본문.
  * 본문이 0바이트일 때만 남은 것 전부의 취소다. {@code @RequestBody(required = false)}는 {@code null}이나 공백뿐인
  * 본문도 "없음"으로 넘겨 전액 취소가 되므로 원본 바이트를 직접 읽는다.
- * 읽은 것이 0바이트여도 앞단이 먼저 읽었을 수 있다(multipart 처리, 폼 파라미터를 읽는 필터 등). 그래서 본문이
- * 있었다는 흔적(multipart 형식, 0보다 큰 Content-Length)이 있으면 거절하고, 정말 없었을 때만 전체 취소로 본다.
+ * 읽은 것이 0바이트여도 앞단이 먼저 읽었을 수 있다(multipart 처리, 폼 파라미터를 읽는 필터 등). 그래서 다음 중
+ * 하나면 거절하고 나머지는 전체 취소로 본다: multipart 형식, 0보다 큰 Content-Length, 길이를 알 수 없는 폼 형식.
+ * 이 밖의 형식으로 길이 없이 온 본문을 앞단이 먼저 읽는 경우까지 알아내지는 못한다.
  */
 record CancelRequest(List<String> itemRefs) {
 
@@ -31,7 +32,11 @@ record CancelRequest(List<String> itemRefs) {
     static List<String> itemRefsOf(HttpServletRequest request, JsonMapper jsonMapper) throws IOException {
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (body.length == 0) {
-            if (isMultipart(request.getContentType()) || request.getContentLengthLong() > 0) {
+            String contentType = request.getContentType();
+            long contentLength = request.getContentLengthLong();
+            if (startsWithIgnoreCase(contentType, "multipart/") || contentLength > 0
+                    || (contentLength < 0
+                            && startsWithIgnoreCase(contentType, MediaType.APPLICATION_FORM_URLENCODED_VALUE))) {
                 throw invalid();
             }
             return null;
@@ -55,8 +60,7 @@ record CancelRequest(List<String> itemRefs) {
         return parsed.itemRefs();
     }
 
-    private static boolean isMultipart(String contentType) {
-        String prefix = "multipart/";
+    private static boolean startsWithIgnoreCase(String contentType, String prefix) {
         return contentType != null && contentType.regionMatches(true, 0, prefix, 0, prefix.length());
     }
 
@@ -80,7 +84,14 @@ record CancelRequest(List<String> itemRefs) {
     private static boolean isValidRef(String itemRef) {
         // order_item.item_ref VARCHAR(64)와 같이 문자 수로 센다
         return Objects.nonNull(itemRef) && !itemRef.isBlank()
-                && itemRef.codePointCount(0, itemRef.length()) <= MAX_ITEM_REF_LENGTH;
+                && itemRef.codePointCount(0, itemRef.length()) <= MAX_ITEM_REF_LENGTH
+                && isWellFormed(itemRef);
+    }
+
+    /** 짝 없는 서로게이트는 UTF-8로 바꾸면 "?"가 되어, 품목 "?"를 고른 요청과 같은 해시가 된다. */
+    private static boolean isWellFormed(String itemRef) {
+        return itemRef.codePoints()
+                .noneMatch(codePoint -> codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE);
     }
 
     private static PaymentException invalid() {

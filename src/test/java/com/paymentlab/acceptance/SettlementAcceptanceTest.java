@@ -1572,7 +1572,7 @@ class SettlementAcceptanceTest extends PartialCancelScenarios {
                 WHERE l.payment_id = ? ORDER BY r.id""", String.class, paymentId);
     }
 
-    /** 지급 그룹의 예정 입금액을 은행 입금 파일로 올린다. 입금이 0 이하인 그룹은 빼고 올린다. */
+    /** 지급 그룹의 예정 입금액을 은행 입금 파일로 올린다. */
     private void depositPayoutsOfA(LocalDate businessDate) throws Exception {
         Map<String, Object> payout = jdbcTemplate.queryForMap("SELECT expected_date, net_amount FROM payout_record"
                 + " WHERE provider = 'A' AND business_date = ?", businessDate);

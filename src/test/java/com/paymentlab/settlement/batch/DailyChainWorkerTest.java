@@ -470,6 +470,13 @@ class DailyChainWorkerTest extends PartialCancelScenarios {
                 WHERE l.payment_id = ? ORDER BY r.id""", String.class, paymentId);
     }
 
+    /** 결제사 A의 지급 순액과 수수료. 입금 파일은 payout_record에서 만들므로 금액은 여기서 따로 못 박는다. */
+    private void assertPayout(LocalDate date, long netAmount, long feeAmount) {
+        assertThat(jdbcTemplate.queryForMap("SELECT net_amount, fee_amount FROM payout_record"
+                + " WHERE provider = 'A' AND business_date = ?", date))
+                .containsEntry("net_amount", netAmount).containsEntry("fee_amount", feeAmount);
+    }
+
     /** 지급 예정일이 되면 그 금액을 입금하고 대사한 뒤, 금액 불일치 이슈가 없었는지 본다. */
     private void depositAndAssertNoAmountMismatch(LocalDate... dates) {
         for (LocalDate date : dates) {
@@ -513,6 +520,8 @@ class DailyChainWorkerTest extends PartialCancelScenarios {
         assertThat(scheduled(DAY).lastIndexOf("SUBMIT_ACQUISITION A"))
                 .isLessThan(scheduled(DAY).indexOf("IMPORT_PAYOUTS A"));
         assertClosedDay(DAY);
+        // 매입 65,000 + 100,000 - 환불 26,000 = 139,000. 수수료는 1.5%를 원 미만 버림: 2,085
+        assertPayout(DAY, 136_915, 2_085);
         testTime.advance(Duration.ofDays(1));
         depositAndAssertNoAmountMismatch(DAY);
     }
@@ -545,6 +554,10 @@ class DailyChainWorkerTest extends PartialCancelScenarios {
         testTime.set(day(NEXT_DAY).nextAttemptAt());
         tick();
         assertClosedDay(NEXT_DAY);
+        // D: 매입 65,000 + 100,000 = 165,000, 수수료 1.5% 원 미만 버림 2,475
+        assertPayout(DAY, 162_525, 2_475);
+        // D+1: 매입 100,000 - 환불 26,000 = 74,000, 수수료 1,110
+        assertPayout(NEXT_DAY, 72_890, 1_110);
         testTime.advance(Duration.ofDays(1));
         depositAndAssertNoAmountMismatch(DAY, NEXT_DAY);
     }

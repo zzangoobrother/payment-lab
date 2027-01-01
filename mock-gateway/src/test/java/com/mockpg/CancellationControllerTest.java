@@ -230,6 +230,24 @@ class CancellationControllerTest extends MockDatabaseTest {
     }
 
     @Test
+    void expiredCancelAfterPartialIsJudgedByRemaining() throws Exception {
+        String ext = approve("p5", 1000);
+        assertThat(json(cancel("p5a", ext, 400))).contains("CANCELED");
+        setClock(REQUESTED_AT.plus(WINDOW).plusNanos(1_000));
+
+        // 남은 600원 안이면 기한 초과(410), 남은 금액을 넘으면 이미 취소(409)다
+        MvcResult within = cancel("p5b", ext, 600);
+        MvcResult beyond = cancel("p5c", ext, 700);
+
+        assertThat(within.getResponse().getStatus()).isEqualTo(410);
+        assertThat(json(within)).contains("CANCELLATION_WINDOW_EXPIRED");
+        assertThat(rowStatus("p5b")).isEqualTo("NOT_PROCESSED");
+        assertThat(beyond.getResponse().getStatus()).isEqualTo(409);
+        assertThat(json(beyond)).contains("ALREADY_CANCELED");
+        assertThat(rowStatus("p5c")).isEqualTo("CONFLICTED");
+    }
+
+    @Test
     void heldCancelDoesNotCountUntilReleased() throws Exception {
         String ext = approve("p3", 1000);
         fault(ext, "HOLD", 0);

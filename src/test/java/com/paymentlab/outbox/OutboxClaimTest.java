@@ -213,6 +213,46 @@ class OutboxClaimTest extends OutboxScenarios {
                 .noneSatisfy(line -> assertThat(line).contains(" ALL "));
     }
 
+    /** 보낸 이벤트가 1만 건 쌓여도 적체 집계는 보내지 못한 것만 인덱스 범위로 읽는다. */
+    @Test
+    void backlogUsesIndexWhenSentEventsPileUp() {
+        int payments = 5_000;
+        LocalDateTime now = utc(testTime.now());
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbcTemplate.batchUpdate("INSERT INTO payment (id, order_ref, channel, member_id, amount, currency,"
+                    + " status, version, created_at, updated_at) VALUES (?, ?, 'ONLINE', 1, 100, 'KRW', 'PAID', 0, ?, ?)",
+                    LongStream.rangeClosed(1, payments)
+                            .mapToObj(i -> new Object[] {i, "O-" + i, now, now}).toList());
+            jdbcTemplate.batchUpdate("INSERT INTO payment_cancel (id, payment_id, card_amount, point_amount, status,"
+                    + " created_at, completed_at) VALUES (?, ?, 1, 0, 'COMPLETED', ?, ?)",
+                    LongStream.rangeClosed(1, payments).mapToObj(i -> new Object[] {i, i, now, now}).toList());
+            jdbcTemplate.batchUpdate("INSERT INTO outbox_event (event_id, payment_id, sequence, event_type, cancel_id,"
+                    + " payload, state, attempt_count, next_attempt_at, created_at, sent_at)"
+                    + " VALUES (?, ?, ?, ?, ?, '{}', 'SENT', 1, ?, ?, ?)",
+                    LongStream.range(0, payments * 2L).mapToObj(i -> {
+                        long payment = i / 2 + 1;
+                        boolean cancel = i % 2 == 1;
+                        return new Object[] {"E-" + i, payment, cancel ? 2 : 1,
+                                cancel ? "PAYMENT_CANCELED" : "PAYMENT_PAID", cancel ? payment : null, now, now, now};
+                    }).toList());
+            // 마지막 결제 다섯 건의 취소 이벤트만 아직 보내지 못했다
+            jdbcTemplate.update("UPDATE outbox_event SET state = 'PENDING', sent_at = NULL"
+                    + " WHERE sequence = 2 AND payment_id > ?", payments - 5);
+            jdbcTemplate.update("UPDATE outbox_event SET state = 'PARKED', sent_at = NULL"
+                    + " WHERE sequence = 2 AND payment_id = ?", payments - 5);
+        });
+        jdbcTemplate.execute("ANALYZE TABLE outbox_event");
+        assertThat(countState("SENT")).isEqualTo(9_994);
+
+        List<OutboxStore.Backlog> backlog = new ArrayList<>();
+        List<String> sqls = statements.capture(() -> backlog.add(store.backlog(jdbcTemplate)));
+
+        assertThat(backlog).containsExactly(new OutboxStore.Backlog(5, 1, now));
+        String sql = sqls.stream().filter(s -> s.contains("MIN(CASE")).findFirst().orElseThrow();
+        assertThat(explain(sql)).singleElement().asString()
+                .contains("range", "idx_outbox_event_due").doesNotContain(" ALL ");
+    }
+
     private List<String> explain(String sql, Object... args) {
         return jdbcTemplate.query("EXPLAIN FORMAT=TRADITIONAL " + sql,
                 (rs, rowNum) -> String.join(" ", rs.getString("table"), rs.getString("type"), rs.getString("key"),

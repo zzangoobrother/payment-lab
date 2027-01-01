@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 
+import com.paymentlab.outbox.adapter.OrderEventClient;
 import com.paymentlab.outbox.application.OutboxSender;
 import com.paymentlab.outbox.application.OutboxSender.RunResult;
 import com.paymentlab.outbox.infrastructure.OutboxStore;
@@ -72,10 +73,20 @@ class OutboxSenderTest extends OutboxScenarios {
     DataSource dataSource;
     @MockitoSpyBean
     OutboxStore store;
+    @Autowired
+    OutboxProperties properties;
 
     @BeforeEach
     void resetOrderService() {
         ORDER_SERVICE.reset();
+    }
+
+    /** 연결과 읽기 제한만 바꾼 전송기. 선점 기한은 설정 검증(묶음의 최대 전송 시간보다 길어야 한다)에 맞춘다. */
+    private OutboxSender senderWithTimeout(Duration timeout) {
+        OutboxProperties slow = new OutboxProperties(properties.orderServiceUrl(), properties.orderServiceToken(),
+                timeout, timeout, properties.senders(), properties.batchSize(), properties.pollInterval(),
+                timeout.multipliedBy(2L * properties.batchSize() + 1), properties.pauseOnFailure(), false);
+        return new OutboxSender(store, new OrderEventClient(slow), slow, testTime.clock(), registry);
     }
 
     /** 받은 요청을 "결제:순번"으로 읽는다. */
@@ -369,9 +380,13 @@ class OutboxSenderTest extends OutboxScenarios {
         assertThat(row(poison)).containsEntry("state", "PENDING").containsEntry("last_result", "HTTP_500");
     }
 
-    /** 계속 실패하는 이벤트가 스레드 수(4)보다 많아도 정상 이벤트는 모두 나간다. */
+    /**
+     * 계속 실패하는 이벤트가 여러 개(기본 스레드 수 4보다 많은 6개)여도 정상 이벤트는 모두 나간다.
+     * 한 스레드에서 한 바퀴씩 돌리므로, 여러 스레드가 함께 도는 상황이 아니라 실패한 이벤트가 백오프로 밀려
+     * 뒤의 이벤트에 자리를 내주는지를 본다.
+     */
     @Test
-    void moreFailingEventsThanSendersDoNotBlockOthers() {
+    void severalFailingEventsDoNotBlockOthers() {
         int failing = 6;
         int healthy = 20;
         for (long payment = 1; payment <= failing + healthy; payment++) {
@@ -414,6 +429,9 @@ class OutboxSenderTest extends OutboxScenarios {
                 Thread.currentThread().interrupt();
             }
         });
+        // 시계가 멈춰 있어, 한 요청이라도 읽기 제한을 넘겨 백오프가 걸리면 다시 선점되지 않는다.
+        // 부하가 큰 환경에서 흔들리지 않도록 이 테스트는 제한 시간을 넉넉히 둔 전송기를 쓴다
+        OutboxSender patient = senderWithTimeout(Duration.ofSeconds(20));
         int threads = 4;
         ExecutorService executor = Executors.newFixedThreadPool(threads);
         try {
@@ -425,7 +443,7 @@ class OutboxSenderTest extends OutboxScenarios {
                     barrier.await(10, TimeUnit.SECONDS);
                     // 다른 스레드가 선점한 동안에는 IDLE일 수 있어 남은 것이 없을 때까지 돈다
                     while (countState("PENDING") > 0 && System.nanoTime() < deadline) {
-                        sender.runOnce();
+                        patient.runOnce();
                         Thread.yield();
                     }
                     return null;

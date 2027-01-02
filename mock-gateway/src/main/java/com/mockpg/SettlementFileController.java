@@ -71,8 +71,9 @@ public class SettlementFileController {
     }
 
     @GetMapping("/{type}")
-    public ResponseEntity<?> export(@PathVariable String type,
-            @RequestParam(required = false) String businessDate, HttpServletResponse response) {
+    public ResponseEntity<?> export(@PathVariable("type") String type,
+            @RequestParam(name = "businessDate", required = false) String businessDate,
+            HttpServletResponse response) {
         // 오류 응답까지 모두 캐시하지 않는다
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         if (!TYPES.contains(type)) {

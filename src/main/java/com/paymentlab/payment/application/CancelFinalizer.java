@@ -29,12 +29,14 @@ public class CancelFinalizer {
     private final PaymentEntryRepository entries;
     private final PointLegSettlement pointLegs;
     private final PaymentCancelItemRepository cancelItems;
+    private final PaymentEvents events;
 
     public CancelFinalizer(PaymentEntryRepository entries, PointLegSettlement pointLegs,
-            PaymentCancelItemRepository cancelItems) {
+            PaymentCancelItemRepository cancelItems, PaymentEvents events) {
         this.entries = entries;
         this.pointLegs = pointLegs;
         this.cancelItems = cancelItems;
+        this.events = events;
     }
 
     /** Leg를 바꾸기 직전의 상태와 누적액. */
@@ -81,6 +83,8 @@ public class CancelFinalizer {
         cancelItems.findByCancelId(cancel.id()).forEach(PaymentCancelItem::complete);
         cancel.complete(now);
         payment.completeCancel(cancel.id(), ledgers, now);
+        events.canceled(payment, cancel,
+                Money.sum(legs.stream().map(before -> before.leg().canceledAmount()).toList()), now);
     }
 
     /** 다른 결제의 취소 건으로는 아무것도 바꾸지 않는다. 메시지에는 ID만 담는다. */

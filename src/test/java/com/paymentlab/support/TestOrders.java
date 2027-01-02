@@ -6,6 +6,7 @@ import com.paymentlab.payment.domain.QuoteItem;
 import com.paymentlab.shared.Channel;
 import com.paymentlab.shared.money.Money;
 import java.time.Instant;
+import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -49,5 +50,15 @@ public class TestOrders {
                     item.productDiscount().value());
         }
         return order;
+    }
+
+    /**
+     * 이미 만든 주문을 주문 서비스가 등록한 주문으로 만들고 등록 식별자를 돌려준다.
+     * 결제를 시작할 때 결제로 복사되므로 결제 전에 불러야 한다.
+     */
+    public String register(OrderStub order) {
+        String registrationId = UUID.randomUUID().toString();
+        jdbcTemplate.update("UPDATE orders SET registration_id = ? WHERE id = ?", registrationId, order.id());
+        return registrationId;
     }
 }

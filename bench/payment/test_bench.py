@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import socket
 import sqlite3
 import tempfile
@@ -23,6 +24,7 @@ import channel
 import environment
 import faults
 import measure
+import order_outbox
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
@@ -801,6 +803,534 @@ class CancelClientTest(unittest.TestCase):
         self.assertEqual((0, 1), (client.done, len(client.unexpected)))
 
 
+class OrderOutboxVerdictTest(unittest.TestCase):
+    """주문 반영 실험의 판정 함수(Phase 6c 설계 6.3~6.5)."""
+
+    CLEAN = {**{key: 0 for key in order_outbox.CRITERIA}, 'before_send': 2, 'applied_before_mark': 3}
+
+    @staticmethod
+    def log(event, received=1.0, answered=None, status=None):
+        lines = [{'request': 1, 'eventId': event, 'receivedAt': int(received * 1e6)}]
+        if answered is not None:
+            lines.append({'request': 1, 'eventId': event, 'answeredAt': int(answered * 1e6), 'status': status})
+        return lines
+
+    def test_kill_states_read_the_proxy_log_up_to_the_kill(self):
+        log = (self.log('before', answered=9.0, status=200) + self.log('after', answered=11.0, status=200)
+               + self.log('refused', answered=9.0, status=409) + self.log('waiting')
+               + self.log('done', answered=8.0, status=200))
+        pending = ['never', 'before', 'after', 'refused', 'waiting']
+        # done은 PENDING이 아니어서 어느 쪽에도 세지 않는다
+        self.assertEqual({'before_send': 1, 'applied_before_mark': 1},
+                         order_outbox.kill_states(pending, log, kill_at=10.0))
+
+    def test_a_received_event_is_not_before_send_even_without_an_answer(self):
+        self.assertEqual({'before_send': 0, 'applied_before_mark': 0},
+                         order_outbox.kill_states(['a'], self.log('a'), kill_at=10.0))
+
+    def test_any_of_the_retries_answered_before_the_kill_counts_once(self):
+        log = self.log('a', answered=5.0, status=503) + self.log('a', answered=6.0, status=200) * 2
+        self.assertEqual(1, order_outbox.kill_states(['a'], log, kill_at=10.0)['applied_before_mark'])
+
+    def test_without_a_kill_time_nothing_is_applied_before_it(self):
+        log = self.log('a', answered=6.0, status=200)
+        self.assertEqual(0, order_outbox.kill_states(['a'], log, kill_at=None)['applied_before_mark'])
+
+    def test_clean_counts_pass(self):
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, order_outbox.outbox_verdict(self.CLEAN))
+
+    def test_the_criteria_are_the_ones_of_the_design(self):
+        self.assertEqual({'missing_events', 'excess_events', 'outbox_not_sent_count', 'inbox_count',
+                          'event_id_mismatch', 'order_status_mismatch', 'canceled_amount_mismatch', 'item_mismatch',
+                          'orders_not_canceled', 'items_not_canceled', 'amount_not_full', 'sequence_mismatch',
+                          'outbox_pending', 'outbox_parked', 'after_deadline', 'payment_side_failed'},
+                         set(order_outbox.CRITERIA))
+
+    def test_every_criterion_alone_fails_and_is_named(self):
+        for key, label in order_outbox.CRITERIA.items():
+            result = order_outbox.outbox_verdict({**self.CLEAN, key: 1})
+            self.assertEqual((True, False, [f'{label}: 1']), (result['valid'], result['passed'], result['failed']), key)
+
+    def test_a_missing_value_is_a_failure(self):
+        counts = dict(self.CLEAN)
+        del counts['missing_events']
+        result = order_outbox.outbox_verdict(counts)
+        self.assertFalse(result['passed'])
+        self.assertIn('확인하지 못함', result['failed'][0])
+
+    def test_a_round_without_either_state_is_invalid(self):
+        for key in ('before_send', 'applied_before_mark'):
+            for value in (0, None):
+                result = order_outbox.outbox_verdict({**self.CLEAN, key: value})
+                self.assertEqual((False, False), (result['valid'], result['passed']), (key, value))
+                self.assertIn('무효', result['failed'][0])
+
+    def test_window_p95_ignores_samples_outside_the_window(self):
+        samples = [(9.9, 900.0), (10.0, 10.0), (15.0, 20.0), (20.0, 30.0), (20.1, 900.0)]
+        self.assertEqual(30.0, order_outbox.window_p95(samples, 10.0, 20.0))
+
+    def test_window_p95_without_samples_is_none_and_fails(self):
+        self.assertIsNone(order_outbox.window_p95([(1.0, 5.0)], 10.0, 20.0))
+        self.assertIsNone(order_outbox.window_p95([(1.0, 5.0)], None, None))
+        verdict = order_outbox.load_verdict({'201:PAID': 5}, 100.0, missing=0, outage_p95=None, outage=True)
+        self.assertFalse(verdict['passed'])
+
+    def test_load_verdict_follows_responses_latency_and_reflection(self):
+        ok = dict(responses={'201:PAID': 5}, p95=100.0, missing=0, outage_p95=200.0, outage=True)
+        self.assertTrue(order_outbox.load_verdict(**ok)['passed'])
+        for broken in ({'responses': {'201:PAID': 5, '503:NONE': 1}}, {'p95': 501.0}, {'p95': None},
+                       {'outage_p95': 501.0}, {'missing': 1}, {'missing': None}):
+            self.assertFalse(order_outbox.load_verdict(**{**ok, **broken})['passed'], broken)
+        # 비용 측정은 지연의 기준을 회차마다 두지 않는다. 전의 jar와 견주는 값이다
+        self.assertTrue(order_outbox.load_verdict({'201:PAID': 5}, 900.0)['passed'])
+
+    def test_delivery_lag_is_in_milliseconds(self):
+        rows = [(100.0, 100.0 + n / 1000) for n in range(1, 101)]
+        self.assertEqual({'count': 100, 'p50_ms': 50.0, 'p95_ms': 95.0}, order_outbox.delivery_lag(rows))
+        self.assertEqual({'count': 0, 'p50_ms': None, 'p95_ms': None}, order_outbox.delivery_lag([]))
+
+    def test_paid_samples_are_read_from_the_k6_csv(self):
+        text = ('metric_name,timestamp,metric_value,check\n'
+                'http_reqs,1767000000100,1.000000,\n'
+                'paid_ms,1767000000123,104.500000,\n')
+        self.assertEqual([(1767000000.123, 104.5)], order_outbox.paid_samples(io.StringIO(text)))
+
+
+class OrderOutboxEventTest(unittest.TestCase):
+    """대상이 없거나 방식과 jar가 어긋난 회차는 무효다."""
+
+    SUMMARY = {'responses': {'201:PAID': 5}, 'p95': 100.0, 'dropped': 0, 'started': 5, 'k6_exit_code': 0,
+               'interrupted': False}
+    OUTBOX = {'facts': 8, 'paid_payments': 8, 'outbox_events': 8}
+    DIRECT = {'facts': 8, 'paid_payments': 8, 'outbox_events': 0}
+
+    def judge(self, mode='outbox', outage=False, counts=None, **changed):
+        values = dict(summary=self.SUMMARY, missing=0, outage_p95=100.0, order_audit={'missing_events': 0},
+                      event_counts=counts or (self.DIRECT if mode == 'direct' else self.OUTBOX),
+                      backlog={'at_ready': 3}, audit_passed=True, drained=True,
+                      delivery={'completed': 10, 'received': 10})
+        if mode == 'before':
+            values.update(missing=None, order_audit=None, event_counts=None)
+        values.update(changed)
+        return order_outbox.judge_load(mode, outage, **values)
+
+    def test_a_round_with_its_events_is_valid(self):
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, self.judge())
+        self.assertEqual({'valid': True, 'passed': None, 'failed': []}, self.judge('direct'))
+        self.assertEqual({'valid': True, 'passed': True, 'failed': []}, self.judge('before'))
+
+    def test_a_round_without_event_targets_is_invalid_in_both_deliveries(self):
+        for mode, passed in (('direct', None), ('outbox', False)):
+            for counts in ({'facts': 0, 'paid_payments': 8}, {'facts': 7, 'paid_payments': 8},
+                           {'facts': 4, 'paid_payments': 4}):
+                rows = 0 if mode == 'direct' else counts['facts'] or 1
+                verdict = self.judge(mode, counts={**counts, 'outbox_events': rows})
+                self.assertEqual((False, passed), (verdict['valid'], verdict['passed']), (mode, counts))
+                self.assertIn('이벤트 대상', verdict['failed'][-1])
+
+    def test_the_outbox_rows_must_match_the_event_targets(self):
+        verdict = self.judge(counts={**self.OUTBOX, 'outbox_events': 7})
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertIn('outbox_event 7행', verdict['failed'][0])
+
+    def test_a_jar_that_does_not_fit_the_mode_is_invalid(self):
+        self.assertFalse(self.judge('direct', counts=self.OUTBOX)['valid'])
+        self.assertFalse(self.judge('outbox', counts=self.DIRECT)['valid'])
+        self.assertIsNone(order_outbox.jar_problem('before', 0))
+
+    def test_an_unchecked_reflection_is_not_read_as_zero(self):
+        self.assertFalse(self.judge(missing=None)['passed'])
+
+    def test_an_outage_without_a_backlog_is_invalid(self):
+        verdict = self.judge(outage=True, backlog={'at_ready': 0})
+        self.assertEqual((False, False), (verdict['valid'], verdict['passed']))
+        self.assertTrue(self.judge('direct', outage=True, backlog=None)['valid'])
+
+    def test_the_schema_must_fit_the_mode(self):
+        for mode, tables, fits in (('before', '0', True), ('before', '1', False), ('direct', '1', True),
+                                   ('direct', '0', False), ('outbox', '1', True), ('outbox', '0', False)):
+            with mock.patch.object(environment, 'scalar', return_value=tables):
+                if fits:
+                    order_outbox.require_schema(mode)
+                else:
+                    with self.assertRaises(SystemExit, msg=(mode, tables)):
+                        order_outbox.require_schema(mode)
+
+
+class OrderOutboxLoadExperimentTest(unittest.TestCase):
+    """load_experiment()의 조립. 앱, k6, SQL, 시계를 바꿔 끼운다."""
+
+    def run_experiment(self, mode='outbox', counts=(8, 8, 8), backlog_counts=(3, 0), missing=(0,),
+                       read_window=None, wait=None, delivery=('10', '10'), sent_late=0):
+        facts, paid, rows = counts
+        backlog, unreflected = list(backlog_counts), list(missing)
+        clock = [1000.0]
+        saved, self.calls = [], []
+
+        def scalar(query, db='payment_lab'):
+            if 'information_schema' in query:
+                return '0' if mode == 'before' else '1'
+            if 'sent_at >' in query:
+                return str(sent_late)
+            if 'MAX(received_at)' in query:
+                return '1100.5'
+            if 'received_at >' in query:
+                return '0'
+            if "state <> 'SENT'" in query:
+                return str(backlog.pop(0))
+            if 'order_lab.inbox_event' in query:
+                return str(unreflected.pop(0))
+            if 'outbox_event' in query:
+                return str(rows)
+            return str(facts if 'order_registration_id' in query else paid)
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / 'summary.json').write_text('{}')
+            (tmp / 'k6.csv').write_text('metric_name,timestamp,metric_value\npaid_ms,1030000,50\n')
+            os.utime(tmp / 'summary.json', (1100.0, 1100.0))
+            load = mock.MagicMock(summary_file=tmp / 'summary.json')
+            load.__enter__.return_value = load
+            load.__exit__.side_effect = lambda *args: self.calls.append('k6_stopped') and False
+            load.process.poll.return_value = 0
+            load.result.return_value = {'responses': {'201:PAID': 5}, 'p95': 100.0, 'dropped': 0, 'started': 5,
+                                        'k6_exit_code': 0, 'interrupted': False}
+            if wait:
+                load.wait.side_effect = wait
+            order_app = mock.MagicMock()
+            order_app.start.return_value = 1052.0
+            patches = [mock.patch.object(environment, name, return_value=value) for name, value in (
+                ('require_k6', None), ('reset_databases', None), ('reset_order_database', None),
+                ('OrderApp', order_app), ('seed_orders', None), ('copy_orders_to_order_service', None),
+                ('Load', load))]
+            patches += [
+                mock.patch.object(environment, 'scalar', side_effect=scalar),
+                mock.patch.object(environment, 'sql', side_effect=lambda query, db='payment_lab':
+                                  [list(delivery)] if 'COUNT(r.reg)' in query else []),
+                mock.patch.object(order_outbox, 'prepare',
+                                  return_value=(tmp / 'out.json', lambda suffix: tmp / suffix, 0.0)),
+                mock.patch.object(order_outbox, 'payment_app', return_value=mock.MagicMock()),
+                mock.patch.object(order_outbox, 'describe', return_value={}),
+                mock.patch.object(order_outbox, 'wait_main_started', return_value=990.0),
+                mock.patch.object(order_outbox, 'run_audit', return_value={'missing_events': 0}),
+                mock.patch.object(order_outbox, 'finish',
+                                  side_effect=lambda args, result, *rest: saved.append(result) or 0),
+                mock.patch.object(channel, 'read_window',
+                                  side_effect=read_window or (lambda *args: (990.0, [], {}, {}, '수집 실패'))),
+                mock.patch.object(faults, 'drain', return_value=True),
+                mock.patch.object(audit, 'run', return_value={'passed': True}),
+                mock.patch.object(order_outbox.time, 'time', side_effect=lambda: clock[0]),
+                mock.patch.object(order_outbox.time, 'sleep', side_effect=sleep),
+            ]
+            outage = mode != 'before'
+            args = bench.parse(['order-outage' if outage else 'order-cost', '--mode', mode, '--jar', 'a',
+                                '--order-jar', 'b', '--label', 'unit'])
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                order_outbox.load_experiment(args, outage)
+        return saved[0]
+
+    def test_the_outage_round_joins_the_backlog_the_reflection_and_the_counts(self):
+        result = self.run_experiment(missing=(2, 0))
+        self.assertEqual((True, True, []), tuple(result['verdict'][key] for key in ('valid', 'passed', 'failed')))
+        self.assertEqual((3, 0, 0), (result['backlog']['at_ready'], result['backlog']['remaining'],
+                                     result['unreflected_payments']))
+        self.assertEqual({'facts': 8, 'paid_payments': 8, 'outbox_events': 8}, result['event_counts'])
+
+    def test_unreflected_payments_after_the_limit_fail_the_round(self):
+        result = self.run_experiment(missing=[2] * 200)
+        self.assertEqual((2, None, False), (result['unreflected_payments'], result['reflected_after_seconds'],
+                                            result['verdict']['passed']))
+
+    def test_an_outage_that_left_no_backlog_is_invalid(self):
+        result = self.run_experiment(backlog_counts=(0,))
+        self.assertFalse(result['verdict']['valid'])
+
+    def test_a_direct_round_without_event_targets_is_invalid(self):
+        result = self.run_experiment('direct', counts=(0, 8, 0))
+        self.assertEqual((False, None, 0), (result['verdict']['valid'], result['verdict']['passed'],
+                                            result['unreflected_payments']))
+
+    def test_the_before_round_has_nothing_to_reflect(self):
+        result = self.run_experiment('before')
+        self.assertEqual((True, None, None), (result['verdict']['valid'], result['event_counts'],
+                                              result['unreflected_payments']))
+
+    def test_a_failure_does_not_wait_for_the_window_reader(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def sleeping(*args):
+            release.wait(30)
+
+        started = time.monotonic()
+        with self.assertRaises(SystemExit):
+            self.run_experiment('before', read_window=sleeping, wait=SystemExit('k6가 끝나지 않습니다'))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(['k6_stopped'], self.calls)
+
+
+class OrderOutboxDeadlineTest(unittest.TestCase):
+    """기한 뒤에 받거나 보낸 것은 늦게 세어도 기한 안의 것이 아니다."""
+
+    LOAD_ENDED = 1000.0
+
+    def load(self, ended=True):
+        summary = mock.Mock(**{'stat.return_value.st_mtime': self.LOAD_ENDED})
+        return mock.Mock(summary_file=summary, **{'process.poll.return_value': 0 if ended else None})
+
+    def reflected(self, mode, received, now):
+        """received는 확정 사실마다의 수신 시각이다. 가짜 조회는 SQL의 기한을 그대로 따른다."""
+        def scalar(query, db='payment_lab'):
+            limit = float(re.search(r'received_at <= FROM_UNIXTIME\(([0-9.]+)\)', query)[1])
+            seen = [at for at in received if at <= min(limit, clock[0])]
+            if 'MAX(received_at)' in query:
+                return str(max(seen, default=0))
+            return str(len(received) - len(seen))
+
+        clock = [now]
+        with mock.patch.object(environment, 'scalar', side_effect=scalar), \
+                mock.patch.object(order_outbox.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(order_outbox.time, 'sleep',
+                                  side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            return order_outbox.wait_reflected(mode, self.LOAD_ENDED)
+
+    def test_the_last_event_just_after_the_deadline_is_missing_even_when_counted_late(self):
+        # 밀림을 기다리다 150초 뒤에야 처음 세는 경우와, 기한을 걸쳐 세는 경우
+        for now in (1150.0, 1001.0):
+            self.assertEqual((1, None), self.reflected('outbox', [999.0, 1120.5], now), now)
+        self.assertEqual((0, 119.5), self.reflected('outbox', [999.0, 1119.5], 1150.0))
+
+    def test_the_direct_round_counts_what_arrived_within_a_minute(self):
+        self.assertEqual((1, None), self.reflected('direct', [999.0, 1060.5], 1090.0))
+
+    def backlog(self, sent, now, ready=900.0):
+        """sent는 준비 전에 만든 이벤트마다의 보낸 시각이다."""
+        def scalar(query, db='payment_lab'):
+            if 'MAX(sent_at)' in query:
+                return str(max(at for at in sent if at <= clock[0]))
+            late = re.search(r'sent_at > FROM_UNIXTIME\(([0-9.]+)\)', query)
+            return str(sum(at > clock[0] or bool(late) and at > float(late[1]) for at in sent))
+
+        clock = [now]
+        with mock.patch.object(environment, 'scalar', side_effect=scalar), \
+                mock.patch.object(order_outbox.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(order_outbox.time, 'sleep',
+                                  side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            return order_outbox.wait_backlog(self.load(), ready)
+
+    def test_a_backlog_cleared_after_the_deadline_is_unresolved(self):
+        for now in (1150.0, 1000.0):
+            found = self.backlog([950.0, 1120.25], now)
+            self.assertEqual((None, '해소되지 않음', 1),
+                             (found['seconds'], found['unresolved'], found['remaining']), now)
+        self.assertEqual(0, self.backlog([950.0, 1119.0], 1000.0)['remaining'])
+
+    def delivered(self, sent, now, restarted=0.0):
+        """강제 종료 실험의 대기. 기한은 다시 띄우고 720초다. sent는 이벤트마다의 보낸 시각이다."""
+        def scalar(query, db='payment_lab'):
+            late = re.search(r'sent_at > FROM_UNIXTIME\(([0-9.]+)\)', query)
+            return str(sum(at > clock[0] or bool(late) and at > float(late[1]) for at in sent))
+
+        clock = [now]
+        with mock.patch.object(environment, 'scalar', side_effect=scalar), \
+                mock.patch.object(order_outbox.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(order_outbox.time, 'sleep',
+                                  side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            return order_outbox.wait_delivered('outbox', restarted)
+
+    def test_an_event_sent_after_the_kill_deadline_fails_the_round_even_when_counted_late(self):
+        # 기한을 걸쳐 기다리는 경우와, 기한이 지난 뒤에야 처음 세는 경우
+        for now in (700.0, 730.0):
+            self.assertEqual(1, self.delivered([10.0, 720.5], now, restarted=0.001)['after_deadline'], now)
+        self.assertEqual(0, self.delivered([10.0, 719.5], 700.0, restarted=0.001)['after_deadline'])
+
+    def test_the_backlog_time_ends_when_the_last_event_was_sent_not_when_it_was_seen(self):
+        self.assertEqual(50.25, self.backlog([910.0, 950.25], 1000.0)['seconds'])
+
+
+class OrderOutboxEvidenceTest(unittest.TestCase):
+    """전송하지 않는 jar의 회차는 무효다."""
+
+    def test_the_kill_round_needs_an_accepted_request_before_the_kill(self):
+        received = {'request': 1, 'eventId': 'a', 'receivedAt': 5_000_000}
+
+        def answered(at, status):
+            return [received, {'request': 1, 'eventId': 'a', 'answeredAt': int(at * 1e6), 'status': status}]
+
+        self.assertIsNone(order_outbox.kill_delivery_problem(answered(6, 200), 10.0))
+        self.assertIn('받은 요청이 없습니다', order_outbox.kill_delivery_problem([], 10.0))
+        for log, kill_at in (([received], 10.0), (answered(11, 200), 10.0), (answered(6, 503), 10.0),
+                             (answered(6, 200), None)):
+            self.assertIn('2xx', order_outbox.kill_delivery_problem(log, kill_at), (log, kill_at))
+
+    def test_the_direct_outage_needs_most_completed_payments_delivered(self):
+        for completed, received, fine in ((100, 100, True), (100, 90, True), (100, 89, False), (100, 0, False),
+                                          (0, 0, False)):
+            reason = order_outbox.outage_delivery_problem({'completed': completed, 'received': received})
+            self.assertEqual(fine, reason is None, (completed, received))
+
+    def test_the_direct_outage_without_delivery_is_invalid_and_recorded(self):
+        case = OrderOutboxLoadExperimentTest('run_experiment')
+        result = case.run_experiment('direct', counts=(8, 8, 0), delivery=('10', '0'))
+        self.assertEqual((False, None), (result['verdict']['valid'], result['verdict']['passed']))
+        self.assertEqual({'completed': 10, 'received': 0}, result['delivered_before_kill'])
+        self.assertTrue(case.run_experiment('direct', counts=(8, 8, 0))['verdict']['valid'])
+
+    def test_payments_are_counted_up_to_two_seconds_before_the_kill(self):
+        with mock.patch.object(environment, 'sql', return_value=[['3', '2']]) as sql:
+            self.assertEqual({'completed': 3, 'received': 2}, order_outbox.delivered_before(100.0, 130.0))
+        query = sql.call_args.args[0]
+        self.assertIn('p.updated_at >= FROM_UNIXTIME(100.000000)', query)
+        self.assertIn('p.updated_at < FROM_UNIXTIME(128.000000)', query)
+        self.assertIn('i.received_at < FROM_UNIXTIME(130.000000)', query)
+
+
+class AppEnvironmentTest(unittest.TestCase):
+    """도구를 돌리는 셸의 설정이 앱에 새어 들어가지 않는다."""
+
+    PARENT = {'SPRING_DATASOURCE_URL': 'jdbc:mysql://elsewhere/db', 'SPRING_DATASOURCE_USERNAME': 'other',
+              'SPRING_DATASOURCE_PASSWORD': 'other', 'SPRING_APPLICATION_JSON': '{}', 'ORDER_DB_URL': 'x',
+              'PAYMENT_ORDER_SERVICE_URL': 'http://elsewhere', 'payment.outbox.senders': '8',
+              'SERVER_ADDRESS': '0.0.0.0', 'MANAGEMENT_SERVER_ADDRESS': '0.0.0.0', 'PATH': '/bin',
+              # 시스템 속성은 환경 변수로 준 설정보다 우선한다
+              **dict.fromkeys(('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS'),
+                              '-Dspring.datasource.url=jdbc:mysql://elsewhere/db')}
+
+    def launched(self, app):
+        with mock.patch.dict(os.environ, self.PARENT, clear=True), \
+                mock.patch.object(environment, 'require_free_ports'), \
+                mock.patch.object(environment, 'java', return_value='java'), \
+                mock.patch.object(environment.App, '_launch') as launch:
+            app.start()
+        return launch.call_args
+
+    def test_jvm_options_of_the_shell_do_not_reach_the_apps(self):
+        for app in (environment.OrderApp('a.jar', 'a.log'), environment.App('a.jar', 'a.log', 'http://a')):
+            env = self.launched(app).args[1]
+            self.assertFalse([key for key, value in env.items() if 'elsewhere' in value])
+
+    def test_the_order_service_gets_the_measurement_database(self):
+        command, env, url = self.launched(environment.OrderApp('a.jar', 'a.log')).args
+        self.assertIn('localhost:13306/order_lab', env['SPRING_DATASOURCE_URL'])
+        self.assertEqual(env['ORDER_DB_URL'], env['SPRING_DATASOURCE_URL'])
+        self.assertEqual(('root', 'root', '/bin'), (env['SPRING_DATASOURCE_USERNAME'],
+                                                    env['SPRING_DATASOURCE_PASSWORD'], env['PATH']))
+        self.assertFalse({'PAYMENT_ORDER_SERVICE_URL', 'SPRING_APPLICATION_JSON', 'SERVER_ADDRESS',
+                          'payment.outbox.senders'} & set(env))
+
+    def test_the_payment_app_does_not_inherit_the_order_service_settings(self):
+        env = self.launched(environment.App('a.jar', 'a.log', 'http://a')).args[1]
+        self.assertIn('localhost:13306/payment_lab', env['SPRING_DATASOURCE_URL'])
+        self.assertFalse({'PAYMENT_ORDER_SERVICE_URL', 'ORDER_DB_URL', 'SPRING_APPLICATION_JSON',
+                          'MANAGEMENT_SERVER_ADDRESS', 'payment.outbox.senders'} & set(env))
+
+    def test_the_order_service_is_ready_only_on_404_with_the_client_token(self):
+        launch = self.launched(environment.OrderApp('a.jar', 'a.log'))
+        self.assertEqual({'headers': {'X-Client-Token': environment.ORDER_CLIENT_TOKEN}, 'ready_status': 404},
+                         launch.kwargs)
+        statuses, tokens = [401, 500, 200, 404], []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                tokens.append(self.headers['X-Client-Token'])
+                self.send_response(statuses.pop(0))
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(environment.time, 'sleep'):
+            environment.wait_http(f'http://127.0.0.1:{server.server_port}/', 10, **launch.kwargs)
+        self.assertEqual(([], [environment.ORDER_CLIENT_TOKEN] * 4), (statuses, tokens))
+
+
+class OrderOutboxBlockedTest(unittest.TestCase):
+
+    def test_negative_counts_are_refused(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bench.parse(['outbox-blocked', '--jar', 'a', '--label', 'x', '--counts', '0', '-1'])
+
+    def test_a_query_that_does_not_return_a_full_batch_fails_the_run(self):
+        def sql(text, db='payment_lab'):
+            # 후보 9건과 시간 한 줄
+            return [['1', 'x']] * 9 + [['elapsed', '100']] if 'SYSDATE' in text else []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            patches = [mock.patch.object(environment, name, return_value=value) for name, value in (
+                ('require_free_ports', None), ('require_mocks', None), ('reset_databases', None),
+                ('describe', {}), ('App', mock.MagicMock()), ('scalar', '2027-01-01 00:00:00'))]
+            patches += [mock.patch.object(environment, 'WORK', pathlib.Path(tmp)),
+                        mock.patch.object(environment, 'sql', side_effect=sql)]
+            args = bench.parse(['outbox-blocked', '--jar', __file__, '--label', 'unit', '--repeats', '1'])
+            with contextlib.ExitStack() as stack, self.assertRaisesRegex(SystemExit, '9건'):
+                for patch in patches:
+                    stack.enter_context(patch)
+                order_outbox.outbox_blocked(args)
+
+
+class OrderOutboxSqlTest(unittest.TestCase):
+
+    def test_the_audit_has_one_statement_per_counted_name(self):
+        outbox = order_outbox.audit_statements(orders=300, outbox=True)
+        self.assertEqual(set(order_outbox.CRITERIA) - {'payment_side_failed', 'after_deadline'}, set(outbox))
+        direct = order_outbox.audit_statements(orders=300, outbox=False)
+        # 직접 전송은 outbox_event가 비어 있어 그 표를 보는 조회를 돌리지 않는다
+        self.assertFalse([key for key, query in direct.items() if 'outbox_event' in query])
+        # 부하 실험에는 취소가 없어 강제 종료의 고정 기대값을 보지 않는다
+        load = order_outbox.audit_statements()
+        self.assertFalse({'orders_not_canceled', 'sequence_mismatch', 'inbox_count'} & set(load))
+
+    def test_the_blocked_query_is_the_one_the_app_runs(self):
+        source = (REPO / 'src/main/java/com/paymentlab/outbox/infrastructure/OutboxStore.java').read_text()
+        constants = {}
+        for name in ('CLAIMABLE', 'CANDIDATES'):
+            expression = re.search(rf'private static final String {name} = (.*?);\n', source, re.S)[1]
+            constants[name] = ''.join(constants[word] if word else literal for literal, word in
+                                      re.findall(r'"((?:[^"\\]|\\.)*)"|\b([A-Z_]+)\b', expression))
+        self.assertEqual(constants['CANDIDATES'], order_outbox.CANDIDATES)
+        self.assertEqual(7, order_outbox.CANDIDATES.count('?'))
+        self.assertNotIn('?', order_outbox.candidates_sql('2027-01-01 00:00:00.000000', 10))
+
+
+class OrderOutboxCommandTest(unittest.TestCase):
+
+    def parse(self, *argv):
+        return bench.parse([argv[0], '--jar', 'a', '--order-jar', 'b', '--label', 'x', *argv[1:]])
+
+    def test_the_defaults_are_the_design_values(self):
+        args = self.parse('order-outage', '--mode', 'outbox')
+        self.assertEqual((100, 30, 120, 30, 30), (args.rps, args.warm, args.seconds, args.kill_at, args.down))
+        self.assertEqual({}, order_outbox.non_design(args))
+        self.assertEqual({}, order_outbox.non_design(self.parse('outbox-kill', '--mode', 'direct')))
+        self.assertEqual({}, order_outbox.non_design(self.parse('order-cost', '--mode', 'before')))
+
+    def test_a_shortened_round_cannot_pass(self):
+        args = self.parse('outbox-kill', '--mode', 'outbox', '--orders', '30')
+        self.assertEqual({'orders': 30}, order_outbox.non_design(args))
+        verdict = order_outbox.mark_reduced({'valid': True, 'passed': True, 'failed': []}, args)
+        self.assertEqual((True, False, {'orders': 30}), (verdict['valid'], verdict['passed'], verdict['non_design']))
+        self.assertIn('orders=30', verdict['failed'][0])
+
+    def test_the_modes_of_each_command(self):
+        for argv in (('outbox-kill', '--mode', 'before'), ('order-cost', '--mode', 'direct')):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.parse(*argv)
+
+    def test_the_outage_must_end_inside_the_load(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.parse('order-outage', '--mode', 'outbox', '--seconds', '60')
+
+
 class FakeApp:
     """강제 종료와 재시작만 흉내 낸다."""
 
@@ -853,7 +1383,7 @@ class ExperimentTest(unittest.TestCase):
     INTERRUPTED = [['COMPLETED', '1', '607.5'], ['NOT_PROCESSED', '1', '912.25']]
 
     def run_experiment(self, app=None, done_at_first=4, armed=1, client_class=None, send=None, interrupted=None,
-                       statuses=(('COMPLETED', '9'),)):
+                       statuses=(('COMPLETED', '9'),), **hooks):
         app = app or FakeApp()
         made, drained = [], []
         self.audited = []
@@ -896,7 +1426,7 @@ class ExperimentTest(unittest.TestCase):
         with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
             for patch in patches:
                 stack.enter_context(patch)
-            result = cancel_kill.experiment(app)
+            result = cancel_kill.experiment(app, **hooks)
         return result, app, made, drained
 
     def test_kill_restart_and_deadline_from_the_restart(self):
@@ -950,6 +1480,16 @@ class ExperimentTest(unittest.TestCase):
     def test_no_armed_delay_fails(self):
         result, _, _, _ = self.run_experiment(armed=0)
         self.assertEqual([f"{cancel_kill.CRITERIA['missing_delays']}: 1"], result['verdict']['failed'])
+
+    def test_the_hooks_run_around_the_kill_and_replace_the_seeding(self):
+        calls = []
+        app = FakeApp()
+        app.calls = calls
+        result, _, _, _ = self.run_experiment(
+            app=app, seed=lambda: calls.append('seed'), before_kill=lambda: calls.append('before_kill'),
+            while_down=lambda: calls.append('while_down'))
+        self.assertEqual(['seed', 'before_kill', 'kill', 'while_down', 'start'], calls)
+        self.assertTrue(result['verdict']['passed'])
 
     def test_a_thread_that_died_of_a_tool_error_cannot_pass(self):
         def send(task):
@@ -1428,6 +1968,51 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(200, after['requests'] - before['requests'])
         self.assertTrue(0.1 <= delayed / 200 <= 0.3, delayed)
         self.assertGreaterEqual(slow, delayed)
+
+
+class OrderProxyTest(unittest.TestCase):
+    """OrderProxy.java를 가짜 주문 서비스 앞에 띄운다. java 21이 필요하다."""
+
+    DELAY_MILLIS = 300
+
+    def test_it_delays_the_answer_forwards_the_headers_and_logs_each_value_as_it_appears(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                seen.append((self.path, self.headers['Content-Type'], self.headers['X-Service-Token'], body))
+                self.send_response(409)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        target = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / 'proxy.log'
+            with order_outbox.OrderProxy(0, f'http://127.0.0.1:{target.server_port}', self.DELAY_MILLIS, log) as proxy:
+                request = urllib.request.Request(
+                    f'http://127.0.0.1:{proxy.port}/v1/payment-events', data=b'{"eventId":"e-1","type":"X"}',
+                    headers={'Content-Type': 'application/json', 'X-Service-Token': 'secret'})
+                started = time.time()
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(request, timeout=10)
+                self.assertGreaterEqual(time.time() - started, self.DELAY_MILLIS / 1000)
+                self.assertEqual(409, raised.exception.code)
+                time.sleep(0.2)
+            lines = order_outbox.read_proxy_log(log)
+        self.assertEqual([('/v1/payment-events', 'application/json', 'secret', b'{"eventId":"e-1","type":"X"}')], seen)
+        self.assertEqual([['eventId', 'receivedAt', 'request'], ['answeredAt', 'eventId', 'request', 'status'],
+                          ['eventId', 'request', 'returnedAt']], [sorted(line) for line in lines])
+        received, answered, returned = lines
+        self.assertEqual(('e-1', 409), (received['eventId'], answered['status']))
+        self.assertLessEqual(abs(received['receivedAt'] / 1e6 - started), 2)
+        self.assertGreaterEqual(returned['returnedAt'] - answered['answeredAt'], self.DELAY_MILLIS * 1000)
 
 
 if __name__ == '__main__':

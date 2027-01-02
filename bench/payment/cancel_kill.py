@@ -478,10 +478,13 @@ def mock_faults():
 
 # ---- 실험 ----
 
-def experiment(app):
-    """앱이 뜬 상태에서 결제, 취소, 강제 종료, 재시작, 검산까지 한다."""
+def experiment(app, seed=None, before_kill=None, while_down=None):
+    """앱이 뜬 상태에서 결제, 취소, 강제 종료, 재시작, 검산까지 한다.
+
+    seed는 주문을 만드는 방법(기본은 SQL), before_kill은 SIGKILL 직전, while_down은 프로세스가 끝나고
+    기다린 뒤 다시 띄우기 전에 부른다."""
     earn_points()
-    seed_orders()
+    (seed or seed_orders)()
     with concurrent.futures.ThreadPoolExecutor(THREADS) as pool:
         payments = list(pool.map(pay, range(ORDERS)))
     armed = arm_delays()
@@ -512,6 +515,8 @@ def experiment(app):
             # 죽이기 직전의 완료 수다
             with client.changed:
                 completed_at_kill = client.done
+            if before_kill:
+                before_kill()
             app.kill()
             killed_at = time.time()
             returncode = app.process.returncode
@@ -522,6 +527,8 @@ def experiment(app):
                 "SELECT id FROM payment_attempt WHERE operation = 'CANCEL' AND status = 'SENDING' ORDER BY id")]
             print(f'강제 종료: 완료 {completed_at_kill}/{total}, 진행 중인 취소 {in_progress}건', flush=True)
             time.sleep(max(0, killed_at + DOWN_SECONDS - time.time()))
+            if while_down:
+                while_down()
             ready = app.start()
             client.wait(lambda: False, ready + DEADLINE_SECONDS - time.time())
     finally:

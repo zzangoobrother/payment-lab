@@ -20,6 +20,7 @@ import channel
 import environment
 import faults
 import measure
+import order_outbox
 
 # --label은 work/results/ 아래의 파일 이름이 된다
 NAME = re.compile(r'[A-Za-z0-9_-]{1,64}')
@@ -83,12 +84,15 @@ def parser():
     mixed.add_argument('--warm', type=int, default=15)
     mixed.add_argument('--seconds', type=positive, default=120)
     measured('cancel-kill', '부분 취소 도중 앱을 SIGKILL하고 다시 띄운다')
+    order_outbox.add_commands(measured, positive)
     return root
 
 
 def parse(argv):
     root = parser()
     args = root.parse_args(argv)
+    if args.command == 'order-outage' and args.kill_at + args.down >= args.seconds:
+        root.error(f'중단이 부하 안에 끝나야 합니다: --kill-at {args.kill_at} + --down {args.down} >= {args.seconds}')
     if args.command == 'channel':
         if args.warm < 0:
             root.error(f'--warm은 0 이상이어야 합니다: {args.warm}')
@@ -434,6 +438,8 @@ def main(argv=None):
         if args.command == 'cancel-kill':
             # 주문, 장애 주입, 검산이 다른 측정과 달라 measurement()를 쓰지 않는다
             return cancel_kill.run(args)
+        if args.command in order_outbox.COMMANDS:
+            return order_outbox.COMMANDS[args.command](args)
         return measurement(args)
     finally:
         held.close()

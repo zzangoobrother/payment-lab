@@ -25,7 +25,8 @@ class PaymentAttemptRoutingTest {
             mock(com.paymentlab.payment.application.PointLegSettlement.class), mock(PaymentAttemptRepository.class),
             mock(RecoveryScheduling.class), new com.paymentlab.payment.application.CompensationPolicy(3),
             mock(com.paymentlab.payment.infrastructure.PaymentCancelRepository.class),
-            mock(com.paymentlab.payment.application.CancelFinalizer.class));
+            mock(com.paymentlab.payment.application.CancelFinalizer.class),
+            mock(com.paymentlab.payment.application.PaymentEvents.class));
 
     private static <T> T withId(T entity, long id) {
         ReflectionTestUtils.setField(entity, "id", id);

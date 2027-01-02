@@ -40,13 +40,13 @@ public class OpsSettlementCloseController {
     }
 
     @PostMapping("/issues/{id}/close")
-    public SettlementIssueView closeIssue(@PathVariable long id, @RequestBody IssueCloseRequest body,
+    public SettlementIssueView closeIssue(@PathVariable("id") long id, @RequestBody IssueCloseRequest body,
             @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
         return service.closeIssue(id, body.reason(), body.adjustmentRef(), operatorId);
     }
 
     @PostMapping("/closes/{id}/abort")
-    public OpsSettlementCloseService.AbortedClose abortClose(@PathVariable long id,
+    public OpsSettlementCloseService.AbortedClose abortClose(@PathVariable("id") long id,
             @RequestBody CloseAbortRequest body,
             @RequestAttribute(OpsAuthInterceptor.OPERATOR_ATTRIBUTE) String operatorId) {
         return service.abortClose(id, body.reason(), operatorId);
@@ -97,12 +97,12 @@ public class OpsSettlementCloseController {
     }
 
     @GetMapping("/closes/{id}")
-    public SettlementCloseView close(@PathVariable long id) {
+    public SettlementCloseView close(@PathVariable("id") long id) {
         return service.close(id);
     }
 
     @GetMapping("/closes/{id}/items")
-    public SettlementCloseItemView.Listing closeItems(@PathVariable long id,
+    public SettlementCloseItemView.Listing closeItems(@PathVariable("id") long id,
             @RequestParam(name = "page", defaultValue = "0") int page,
             @RequestParam(name = "size", defaultValue = "20") int size) {
         OpsSettlementController.requirePage(page, size);

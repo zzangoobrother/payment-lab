@@ -19,4 +19,11 @@ public interface PaymentCancelItemRepository extends JpaRepository<PaymentCancel
             select i.completedLineId from PaymentCancelItem i, PaymentCancel c
             where i.cancelId = c.id and c.paymentId = :paymentId and i.completedLineId is not null""")
     Set<Long> findCompletedLineIds(@Param("paymentId") long paymentId);
+
+    /** 취소 건이 대상으로 하는 품목 번호를 확정본 줄의 ID 순으로 읽는다. */
+    @Query("""
+            select l.itemRef from PaymentCancelItem i, PaymentQuoteLine l
+            where i.quoteLineId = l.id and i.cancelId = :cancelId
+            order by l.id""")
+    List<String> findItemRefs(@Param("cancelId") long cancelId);
 }

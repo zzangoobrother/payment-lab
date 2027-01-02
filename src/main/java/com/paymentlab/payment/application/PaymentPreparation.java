@@ -61,13 +61,14 @@ public class PaymentPreparation {
     private final PointLegSettlement pointLegs;
     private final PayHooks hooks;
     private final QuoteRecorder quotes;
+    private final PaymentEvents events;
     private final Clock clock;
 
     public PaymentPreparation(OrderStubRepository orders, PaymentRepository payments, PaymentLegRepository legs,
             PaymentAttemptRepository attempts, IdempotencyRequestRepository idempotencyRequests,
             Router router, RecoveryScheduling recovery, PointReservationService points,
             PaymentEntryRepository entries, PointLegSettlement pointLegs, PayHooks hooks,
-            QuoteRecorder quotes, Clock clock) {
+            QuoteRecorder quotes, PaymentEvents events, Clock clock) {
         this.orders = orders;
         this.payments = payments;
         this.legs = legs;
@@ -80,6 +81,7 @@ public class PaymentPreparation {
         this.pointLegs = pointLegs;
         this.hooks = hooks;
         this.quotes = quotes;
+        this.events = events;
         this.clock = clock;
     }
 
@@ -182,13 +184,14 @@ public class PaymentPreparation {
         }
         PaymentEntry entry = entries.findAuthorization(leg.id()).orElse(null);
         payment.markPaid(List.of(new LegLedger(leg, entry, null)), confirmedAt);
+        events.paid(payment, confirmedAt);
         linkOrderAndSaveIdempotencyRow(command, order, payment, payloadHash, now);
         return PreparedPayment.completedLocally(payment.id());
     }
 
     private Payment startPayment(PayCommand command, OrderStub order, Instant now) {
         return payments.save(Payment.start(command.orderRef(), command.channel(), order.memberId(),
-                order.amount(), command.legs(), command.cardGroup(), now));
+                order.amount(), command.legs(), command.cardGroup(), order.registrationId(), now));
     }
 
     /** 부족하면 예외로 TX1 전체가 롤백되어 결제·멱등 행이 남지 않고, 같은 키로 다시 요청할 수 있다. */

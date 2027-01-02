@@ -6,15 +6,15 @@
 
 | 항목 | 값 |
 |---|---|
-| 자동 테스트 | 2,195건(앱 2,033건, mock-gateway 162건). 실패 0, 오류 0, 건너뜀 0 |
-| 실행 | 2027-01-01 17:39~17:49, 커밋 `c5d9f02`의 내용(실행 뒤 커밋 전에 주석의 줄바꿈만 바꿨다). 그 뒤로 `src`와 `mock-gateway`는 바뀌지 않았다 |
+| 자동 테스트 | 2,478건(앱 2,211건, mock-gateway 163건, order-service 104건). 실패 0, 오류 0, 건너뜀 0 |
+| 실행 | 2027-01-02 01:41~01:51, 커밋 `aa109e3`의 내용. 그 뒤로 코드는 바뀌지 않았다(문서만 바뀌었다) |
 | 앞 실행의 실패 | 2026-12-31 23:58의 전체 실행(커밋 `dbe5a57`, 2,035건)에서 포인트 적립의 동시 요청 테스트 1건이 DB 교착으로 실패했다. 원인을 찾아 `2264219`에서 고쳤다([결정 기록](spec/decisions.md) "포인트 적립 교착 수정") |
-| 명령 | `caffeinate -is ./gradlew --offline --parallel -I <힙 2GB init 스크립트> :mock-gateway:test --rerun :test --rerun` |
-| 측정 도구의 파이썬 테스트 | `bench/payment` 116건, `bench/settlement` 60건 통과(2027-01-01) |
+| 명령 | `./gradlew test` |
+| 측정 도구의 파이썬 테스트 | `bench/payment` 166건, `bench/settlement` 60건 통과(2027-01-02) |
 
 - I-01\~I-06과 T01\~T11에 이어지는 테스트가 있다. 다만 명세의 조건을 일부만, 또는 다른 방법으로 확인한 곳이 있다(2, 3절).
-- 프로세스를 강제로 끝내는 시험은 자동 테스트에 없다. 5c·5d·6b의 측정에서 확인했다.
-- 부분 취소(Phase 6b)의 불변식과 테스트의 대응은 2절 끝의 표에 있다.
+- 프로세스를 강제로 끝내는 시험은 자동 테스트에 없다. 5c·5d·6b·6c의 측정에서 확인했다.
+- 부분 취소(Phase 6b)와 주문 반영(Phase 6c)의 테스트 대응은 2절 끝의 표에 있다.
 
 ## 2. 불변식
 
@@ -70,6 +70,31 @@
 | 추가 | 잘못된 본문(multipart, 폼, 서로게이트)을 전체 취소로 읽지 않는다 | `PartialCancelAcceptanceTest.multipartBodyWithLengthIsRejected`, `chunkedMultipartBodyIsRejected`, `formBodyIsRejected`, `CancelRequestTest.drainedFormBodyOfUnknownLengthIsRejected`, `unpairedSurrogateItemRefIsRejected` |
 | 추가 | 정산의 조회가 전액 취소 판정에서 대상 Leg만 읽는다 | `BatchPlanTest.fullCancelsByLegReadOnlyThoseLegs` |
 
+### 주문 반영 (Phase 6c)
+
+번호는 [6c 설계](superpowers/specs/2027-01-01-phase6c-order-outbox-design.md) 6.1의 것이다. `order-service`의 클래스에는 (주문)을 붙였다.
+
+| 번호 | 확인한 것 | 검증하는 테스트 |
+|---|---|---|
+| O-1, O-2 | 결제 완료와 취소 완료의 모든 확정 경로가 이벤트를 남긴다 | `PaymentEventRecorderTest.paidPaths`, `cancelPaths`, `cancelPathsWithoutCardShare`, `cancelPathsWithoutItems`, `lastCancelPathIncludesFreeItem` |
+| O-3 | 실패, 보상 취소, 거절·미처리 취소, 등록되지 않은 주문, V16 전 결제는 이벤트가 없다 | `PaymentEventRecorderTest.noEventForFailedOrCompensatedPayment`, `noEventForRejectedOrNotProcessedCancel`, `noEventForUnregisteredOrder`, `noEventForPaymentStartedBeforeMigration` |
+| O-4 | 이벤트 저장이 실패하면 확정도 롤백 | `PaymentEventRecorderTest.insertFailureRollsBackAndRecoveryConfirms`, `insertFailureRollsBackPointOnlyPayment`, `insertFailureRollsBackCancelWithoutCardShare` |
+| O-5 | 동시에 선점해도 한 작업자만 보내고 결제마다 순번대로 | `OutboxClaimTest.concurrentClaims`, `OutboxSenderTest.concurrentSendersKeepOrderPerPayment` |
+| O-6 | 반영 뒤 응답 유실에도 한 번만 | `OrderOutboxAcceptanceTest.lostResponseIsAppliedOnce` |
+| O-7, O-7b | 선점을 잃은 작업자의 늦은 결과는 무시 | `OutboxSenderTest.lateResultsAreIgnored`, `OpsOutboxApiTest.lateSuccessAfterRetryIsIgnored` |
+| O-7a | DB 오류 뒤에도 작업자가 돈다 | `OutboxSenderTest.databaseErrorIsRetried`, `OutboxSchedulerTest.keepsRunningAfterExceptions` |
+| O-8, O-9 | 격리되거나 계속 실패하는 이벤트가 다른 결제를 막지 않는다 | `OutboxClaimTest.blockedEventsDoNotStarveOthers`, `OutboxSenderTest.poisonDoesNotBlock`, `severalFailingEventsDoNotBlockOthers`, `OpsOutboxApiTest.retriedParkedEventReleasesTheNextOnes` |
+| O-10 | 주문 서비스가 멈춰도 결제와 취소가 된다 | `OrderOutboxAcceptanceTest.paymentContinuesWhileOrderServiceIsDown` |
+| O-11, O-12 | 중복 수신은 한 번만, 맞지 않는 이벤트는 거절 | (주문) `PaymentEventApiTest.duplicateIsAppliedOnce`, `sameIdDifferentBody`, `rejectionsLeaveOrderUnchanged`, `sameIdOrPaymentOnOtherOrder`, `PaymentEventRulesTest` |
+| O-13 | 등록 응답 유실, 이벤트가 등록 응답보다 먼저 | (주문) `OrderRegistrationFlowTest.lostResponseThenRetry`, `eventBeforeRegistrationResponse`, `PaymentEventApiTest.paidAfterLostRegistrationResponse` |
+| O-14 | 동시 요청, 다른 내용, 기존 SQL 주문과 같은 번호 | `OrderRegistrationApiTest.concurrent`, `conflicts`, `existingSqlOrderIsAlwaysDifferent`, (주문) `OrderRegistrationFlowTest.concurrentSameRef`, `OrderOutboxAcceptanceTest.conflictingLegacyOrder` |
+| O-15 | 비밀값 없음·틀림·중복 헤더는 401 | `OrderRegistrationApiTest.tokens`, `emptyConfiguredTokenRejectsEverything`, (주문) `OrderApiTest.tokens`, `PaymentEventApiTest.tokens` |
+| O-16, O-16a | 전송 주소가 없으면 저장만, 주문 DB를 되돌린 뒤 재전송 | `OutboxDisabledTest.eventsAreStoredWithoutSender`, `OrderOutboxAcceptanceTest.restoredOrderDatabase` |
+| O-17 | 실제 두 앱으로 등록 → 결제 → 부분 취소 → 전액 취소 | `OrderOutboxAcceptanceTest.orderFollowsPayment` |
+| O-18 | 기존 데이터에 V16 적용 | `V16MigrationTest.existingRowsAreKeptAndNoEventIsCreated` |
+| 추가 | 전송을 기다리는 동안 커넥션을 쥐지 않는다 | `OutboxSenderTest.holdsNoConnectionWhileSending` |
+| 추가 | 컨트롤러 인자에 이름을 적었다(아래 5.7) | 세 모듈의 `HandlerArgumentNameTest` |
+
 ## 3. 시나리오
 
 | 번호 | 조건 (설계 제안서 p.18) | 테스트 | 명세와 다르게 확인한 점 |
@@ -102,6 +127,9 @@
 | 부분 취소 900개 도중 앱 `SIGKILL`(결제 300건, 동시 10, 3회) | 품목마다 완료된 취소 정확히 1건, 초과 취소·합계 불일치·포인트 중복 복원 0건 | [6b](performance/phase6b-partial-cancel.md#강제-종료-실험) |
 | 정산 회귀(전액 취소만 있는 입력). 바꾸기 전과 뒤의 결과 대조 | 4,000건 `normal`·`mismatch` 차이 0 | [6b](performance/phase6b-partial-cancel.md#결과-대조) |
 | 같은 조건의 10만 건 ②~⑥ 중앙값(각 3회) | 53.25초 → 53.39초(1.003배, 기준 1.2배). 차이는 확인되지 않았다 | [6b](performance/phase6b-partial-cancel.md#10만-건의-시간) |
+| 취소 도중 앱 `SIGKILL`, 주문 반영(Outbox, 3회) | 이벤트 1,200건 누락·중복 반영 0. 비교용 직접 전송의 유실도 0 | [6c](performance/phase6c-order-outbox.md#강제-종료-실험) |
+| 주문 서비스 30초 중단(각 3회) | 반영되지 않은 결제: 직접 전송 3,175~3,186건(약 21%), Outbox 0 | [6c](performance/phase6c-order-outbox.md#주문-서비스-중단-실험) |
+| 주문 반영의 비용(초당 100건, 3회 중앙값) | p95 133.8ms → 148.4ms(1.11배), 결제당 커넥션 3.05 → 4.65 | [6c](performance/phase6c-order-outbox.md#비용) |
 
 ### 채널 격리 (Phase 6a)
 
@@ -168,6 +196,14 @@
 - **다시 확인:** `PartialCancelAcceptanceTest.multipartBodyWithLengthIsRejected`, `chunkedMultipartBodyIsRejected`.
 - 근거: [결정 기록](spec/decisions.md) "Phase 6b 부분 취소 결정"
 
+### 5.7 앱을 다시 띄운 직후의 겹친 요청이 500
+
+- **증상:** 6c의 강제 종료 실험 1차(직접 전송과 Outbox 각 1회차)에서, 다시 띄운 직후 취소 요청 하나가 500을 받아 결제 쪽 검산에 걸렸다.
+- **원인:** Spring Framework 7.1.0 `MethodParameter.getParameterName()`의 경합이다. 한 스레드가 이름을 채우는 사이에 다른 스레드가 `null`을 받는다. `@PathVariable long id`처럼 이름을 적지 않은 인자에서, 앱이 뜨고 처음 몰린 요청이 겹칠 때만 생긴다. 6c 전부터 있었다.
+- **고친 방법:** 세 모듈의 컨트롤러 인자 19곳에 이름을 직접 적어 그 경로를 타지 않게 했다.
+- **다시 확인:** 네 실험을 모두 다시 했고 로그에 이 예외가 없었다. 드문 경합이라 로그에 없다는 것만으로는 증거가 아니고, 그 경로를 타지 않는다는 것이 근거다. `HandlerArgumentNameTest`가 이름을 빠뜨리면 실패한다.
+- 근거: [6c 측정](performance/phase6c-order-outbox.md#1차-측정과-찾은-버그)
+
 ## 6. 검증하지 않은 것과 한계
 
 **환경**
@@ -195,9 +231,16 @@
 - 품목 저장으로 늘어난 결제 쓰기의 비용, 부분 취소가 섞인 정산의 시간, 청구 단계(①)의 시간은 재지 않았다.
 - 결제사의 부분 취소 계약은 Mock의 것이다. 앱 밖에서 원거래가 일부만 취소되면 취소 조회로는 알 수 없고 승인 대사에서 드러난다.
 
+**주문 반영**
+
+- 주문 서비스가 죽지 않고 느리기만 한 경우, 두 서비스가 함께 죽는 경우, MySQL 장애는 재지 않았다.
+- 결제 앱을 여러 대 띄운 전송은 확인하지 않았다. 한 앱에서 여러 스레드가 겹쳐 선점하고 보내는 것만 자동 테스트로 확인했다.
+- 알림 `OutboxStuck`, `OutboxParked`가 Prometheus에서 켜지는 것은 실측하지 않았다.
+- 주문이 먼저 취소·만료되는 경우, 두 DB 서버의 분리, 보낸 이벤트의 정리는 만들지 않았다.
+
 **정산**
 
 - 10만 건을 넘는 규모는 확인하지 않았다. 그룹 하나는 한 트랜잭션이라 수십만 건이면 1분을 넘을 수 있다.
 - 청구 전송 단계(①)는 1회만 쟀다(829.85초).
 
-측정의 전체 한계는 [5d](performance/phase5d-payment-load-recovery.md#한계), [5c](performance/phase5c-settlement-batch.md#한계), [6a](performance/phase6a-channel-isolation.md#한계), [6b](performance/phase6b-partial-cancel.md#한계) 문서에 있다.
+측정의 전체 한계는 [5d](performance/phase5d-payment-load-recovery.md#한계), [5c](performance/phase5c-settlement-batch.md#한계), [6a](performance/phase6a-channel-isolation.md#한계), [6b](performance/phase6b-partial-cancel.md#한계), [6c](performance/phase6c-order-outbox.md#재지-않은-것) 문서에 있다.

@@ -68,7 +68,7 @@ public class PaymentController {
      * 완료 200, 진행 중 202, 결제사 거절은 422(CANCEL_REJECTED)로 응답한다.
      */
     @PostMapping("/{id}/cancel")
-    public ResponseEntity<PaymentView> cancel(@PathVariable long id,
+    public ResponseEntity<PaymentView> cancel(@PathVariable("id") long id,
             @RequestAttribute(ClientAuthInterceptor.CALLER_ATTRIBUTE) Caller caller,
             HttpServletRequest servletRequest) throws IOException {
         String idempotencyKey = idempotencyKeyOf(servletRequest);
@@ -84,7 +84,7 @@ public class PaymentController {
     }
 
     @GetMapping("/{id}")
-    public PaymentView get(@PathVariable long id,
+    public PaymentView get(@PathVariable("id") long id,
             @RequestAttribute(ClientAuthInterceptor.CALLER_ATTRIBUTE) Caller caller) {
         return paymentQuery.viewOwnedBy(caller, id);
     }

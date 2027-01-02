@@ -28,7 +28,7 @@ class AttemptResultApplierTest {
     private final AttemptResultApplier applier =
             new AttemptResultApplier(mock(PaymentEntryRepository.class), pointLegs,
                     mock(PaymentAttemptRepository.class), mock(RecoveryScheduling.class), new CompensationPolicy(3),
-                    mock(PaymentCancelRepository.class), mock(CancelFinalizer.class));
+                    mock(PaymentCancelRepository.class), mock(CancelFinalizer.class), mock(PaymentEvents.class));
     private final PaymentLeg pointLeg = mock(PaymentLeg.class);
     private final Payment payment = mock(Payment.class);
     private final PaymentLeg leg = mock(PaymentLeg.class);

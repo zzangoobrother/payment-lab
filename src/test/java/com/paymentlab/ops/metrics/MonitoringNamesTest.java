@@ -36,6 +36,7 @@ import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfig
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.TestPropertySource;
 import org.yaml.snakeyaml.Yaml;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -46,6 +47,9 @@ import tools.jackson.databind.json.JsonMapper;
  */
 // 테스트에서는 지표 내보내기가 기본으로 꺼지므로 켜야 Prometheus 경로가 생긴다
 @AutoConfigureMetrics
+// 주문 서비스 주소가 있어야 결제 이벤트 지표가 생긴다. 전송 스레드는 끄므로 이 주소로 보내지 않는다
+@TestPropertySource(properties = {"payment.outbox.order-service-url=http://127.0.0.1:1",
+        "payment.outbox.order-service-token=test-event-token", "payment.outbox.sender-enabled=false"})
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class MonitoringNamesTest extends IntegrationTest {
 
